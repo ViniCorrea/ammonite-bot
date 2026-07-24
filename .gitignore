@@ -1,0 +1,8 @@
+docs/superpowers/
+.env
+target/
+
+
+# Added by cargo
+
+/target

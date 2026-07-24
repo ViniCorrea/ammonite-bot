@@ -1,0 +1,21 @@
+mod error;
+mod http;
+
+pub use error::GameError;
+pub use http::HttpGameClient;
+
+use crate::models::{Character, MoveData, GatherData};
+
+// Decisão consciente: usamos `async fn` puro na trait. O lint alerta que o
+// Future gerado não é garantidamente `Send` — o que só importaria se fôssemos
+// mandá-lo pra outra thread (tokio::spawn num runtime multi-thread). Este crate
+// é interno, sempre consumido por genéricos (dispatch estático, sem `dyn`) e num
+// loop single-task gated por cooldown, então nunca precisamos de `Send` aqui.
+// Silenciado só nesta trait (não no crate todo) pra não esconder o mesmo alerta
+// caso ele importe em outro lugar no futuro.
+#[allow(async_fn_in_trait)]
+pub trait GameClient {
+    async fn get_character(&self, name: &str) -> Result<Character, GameError>;
+    async fn move_character(&self, name: &str, x: i32, y: i32) -> Result<MoveData, GameError>;
+    async fn gather(&self, name: &str) -> Result<GatherData, GameError>;
+}
