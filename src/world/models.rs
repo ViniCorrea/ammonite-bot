@@ -1,9 +1,9 @@
-use serde::Deserialize;
+use serde::{Serialize, Deserialize};
 
 // Definição ESTÁTICA de um recurso (GET /resources): "o quê" existe.
 // Enxuto de propósito — só o que o GOAP consome nesta fatia (o "onde" vem do mapa).
 // serde ignora campos não-mapeados (name, drops...) por padrão.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Resource {
     // PERF: String aloca + copia os bytes do JSON na desserialização (um zero-copy
     // &str com #[serde(borrow)] evitaria isso, mas amarraria o struct ao lifetime
@@ -24,7 +24,7 @@ pub struct Resource {
 // NOTA de escopo: existe um campo `layer` (overworld/underground) — o mesmo
 // (x,y) pode existir em camadas diferentes. Esta fatia ignora `layer` de
 // propósito; ver a "Nota final" do plano (§ fora de escopo).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapTile {
     pub x: i32,
     pub y: i32,
@@ -33,7 +33,7 @@ pub struct MapTile {
 
 // A "caixa" de interações do tile. Nesta fatia só nos importa `content`
 // (o que há PARA interagir no tile); `transition` e outros são ignorados.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapInteractions {
     pub content: Option<MapContent>,
 }
@@ -41,7 +41,7 @@ pub struct MapInteractions {
 // O conteúdo de um tile. `type` é keyword do Rust → renomeamos o campo.
 // (Em C# usaríamos [JsonPropertyName("type")]; em Python, Field(alias="type");
 // em JS não há colisão. serde faz o mesmo papel com rename.)
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapContent {
     // PERF: mesma troca do Resource.code acima — String aloca por tile desserializado,
     // mas o mapa também é carregado uma vez no boot para o cache; owned é o certo aqui.

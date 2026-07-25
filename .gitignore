@@ -1,6 +1,8 @@
 docs/superpowers/
+.superpowers/
 .env
 target/
+/cache/
 
 
 # Added by cargo
