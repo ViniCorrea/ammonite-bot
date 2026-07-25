@@ -1,0 +1,14 @@
+// Step é o PRIMITIVO EXECUTÁVEL: um enum de dados puro (sum type), igual ao
+// `Command` do REPL. Um "plano" é só um Vec<Step>. Repare que Step NÃO tem
+// método async nem toca na rede — é dado inerte. Todo o async vive no Executor,
+// que faz `match` sobre o Step. Essa separação (dado sync × execução async) é o
+// que, na L2, deixará o `dyn Action` do planejador livre do problema de
+// async-fn-em-trait-object (ver design §7.2 / ADR-0006).
+//
+// Analogia: em C# seria um `record`/enum de comando (padrão Command); em Python,
+// um dataclass; em TS, uma discriminated union `{ kind: 'move', x, y } | ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Move { x: i32, y: i32 },
+    Gather,
+}
