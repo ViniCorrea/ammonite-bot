@@ -19,3 +19,11 @@ pub trait GameClient {
     async fn move_character(&self, name: &str, x: i32, y: i32) -> Result<MoveData, GameError>;
     async fn gather(&self, name: &str) -> Result<GatherData, GameError>;
 }
+
+// Dublê de teste (equivalente a um Mock<IGameClient> do Moq em C#, ou um
+// unittest.mock com side_effect em Python). Só compilado em `cargo test`,
+// então não pesa no binário de produção.
+#[cfg(test)]
+mod mock;
+#[cfg(test)]
+pub(crate) use mock::{character_at, gather_ok, move_ok, MockGameClient};
