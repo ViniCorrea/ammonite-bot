@@ -16,11 +16,25 @@ pub struct Resource {
     pub level: i32,
 }
 
-// Um tile do mapa (GET /maps): "onde". content é opcional (tile pode ser vazio).
+// Um tile do mapa (GET /maps): "onde". O conteúdo relevante (recurso/monstro/
+// banco...) NÃO fica no topo do tile — a API o aninha em `interactions.content`
+// (shape verificado AO VIVO). Campos extras do tile (map_id, name, skin, layer,
+// access, transition) são ignorados pelo serde por padrão.
+//
+// NOTA de escopo: existe um campo `layer` (overworld/underground) — o mesmo
+// (x,y) pode existir em camadas diferentes. Esta fatia ignora `layer` de
+// propósito; ver a "Nota final" do plano (§ fora de escopo).
 #[derive(Debug, Clone, Deserialize)]
 pub struct MapTile {
     pub x: i32,
     pub y: i32,
+    pub interactions: MapInteractions,
+}
+
+// A "caixa" de interações do tile. Nesta fatia só nos importa `content`
+// (o que há PARA interagir no tile); `transition` e outros são ignorados.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MapInteractions {
     pub content: Option<MapContent>,
 }
 
@@ -65,19 +79,23 @@ mod tests {
 
     #[test]
     fn deserializes_map_tile_with_resource_content() {
-        let json = r#"{ "x": 2, "y": 0, "content": { "type": "resource", "code": "copper_rocks" } }"#;
+        // Shape REAL da API (verificado ao vivo): content aninhado em `interactions`,
+        // + campos extras (map_id, name, layer, transition) que serde ignora.
+        let json = r#"{ "map_id": 26, "name": "Mine", "x": 3, "y": -5, "layer": "underground",
+            "interactions": { "content": { "type": "resource", "code": "gold_rocks" }, "transition": null } }"#;
         let t: MapTile = serde_json::from_str(json).unwrap();
-        assert_eq!((t.x, t.y), (2, 0));
-        let c = t.content.unwrap();
+        assert_eq!((t.x, t.y), (3, -5));
+        let c = t.interactions.content.unwrap();
         assert_eq!(c.type_, "resource");
-        assert_eq!(c.code, "copper_rocks");
+        assert_eq!(c.code, "gold_rocks");
     }
 
     #[test]
     fn deserializes_map_tile_with_empty_content() {
-        let json = r#"{ "x": 9, "y": 9, "content": null }"#;
+        let json = r#"{ "map_id": 1, "x": 9, "y": 9, "layer": "overworld",
+            "interactions": { "content": null, "transition": null } }"#;
         let t: MapTile = serde_json::from_str(json).unwrap();
-        assert!(t.content.is_none());
+        assert!(t.interactions.content.is_none());
     }
 
     #[test]
