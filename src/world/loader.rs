@@ -1,0 +1,93 @@
+use std::path::Path;
+use crate::client::{DataClient, GameError};
+use crate::world::cache::{self, CachedWorld};
+use crate::world::knowledge::Knowledge;
+
+// Boot do conhecimento de mundo. Lê a versão do servidor; se o cache em disco
+// existe e a versão bate, carrega do disco (zero requests de dados). Senão,
+// busca tudo via DataClient, grava o cache, e devolve o Knowledge.
+pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowledge, GameError> {
+    let version = client.get_server_version().await?;
+
+    // Cache válido? (existe E versão bate). Qualquer falha de leitura → None → re-busca.
+    if let Some(cached) = cache::load(cache_path) {
+        if cached.version == version {
+            return Ok(Knowledge::build(cached.resources, cached.maps));
+        }
+    }
+
+    // Miss/stale: busca fresca e regrava.
+    let resources = client.get_resources().await?;
+    let maps = client.get_maps().await?;
+    let world = CachedWorld { version, resources, maps };
+    // PERF: `cache::save` recebe `&world` (empréstimo) e roda ANTES do `Knowledge::build`
+    // abaixo, que consome `world.resources`/`world.maps` POR VALOR (move). Como o save
+    // só toma emprestado, ele não impede o move seguinte — então nada aqui é clonado.
+    // Se a ordem fosse invertida (build primeiro), `world` já teria sido esvaziado pelo
+    // move e o save não teria o que gravar; a saída fácil seria clonar os Vecs só para
+    // o save, pagando 2x a alocação. Salvar-antes-de-construir é o que evita esse clone.
+    // Em C#/Python/JS não existiria essa armadilha: uma referência ao objeto e o
+    // "consumo" dele coexistem livremente (GC cuida da vida útil); em Rust ownership é
+    // explícito, e a ORDEM das operações é o que decide se algo precisa ser clonado.
+    let _ = cache::save(cache_path, &world); // falha ao gravar não impede jogar
+    Ok(Knowledge::build(world.resources, world.maps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::MockDataClient;
+    use crate::world::models::{Resource, MapTile, MapInteractions, MapContent};
+
+    fn setup_mock() -> MockDataClient {
+        let m = MockDataClient::new();
+        m.set_version("v1");
+        m.add_resource(Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1 });
+        m.add_map(MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } });
+        m
+    }
+
+    #[tokio::test]
+    async fn cache_miss_fetches_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json");
+        let mock = setup_mock();
+
+        let k = load(&mock, &path).await.unwrap();
+
+        assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0)]);
+        assert!(path.exists()); // gravou o cache
+        assert!(mock.calls().contains(&"get_resources".to_string()));
+    }
+
+    #[tokio::test]
+    async fn cache_hit_same_version_skips_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json");
+        // 1º boot: popula o cache
+        load(&setup_mock(), &path).await.unwrap();
+
+        // 2º boot: mesma versão → NÃO deve chamar get_resources/get_maps
+        let mock2 = MockDataClient::new();
+        mock2.set_version("v1");
+        let k = load(&mock2, &path).await.unwrap();
+
+        assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0)]);
+        assert!(!mock2.calls().contains(&"get_resources".to_string()));
+        assert!(mock2.calls().contains(&"get_server_version".to_string()));
+    }
+
+    #[tokio::test]
+    async fn cache_stale_version_refetches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json");
+        load(&setup_mock(), &path).await.unwrap();
+
+        let mock2 = setup_mock();
+        mock2.set_version("v2"); // season nova
+        let k = load(&mock2, &path).await.unwrap();
+
+        assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0)]);
+        assert!(mock2.calls().contains(&"get_resources".to_string())); // re-buscou
+    }
+}
