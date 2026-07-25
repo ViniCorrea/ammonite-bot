@@ -44,11 +44,18 @@ impl MockGameClient {
 
 impl GameClient for MockGameClient {
     async fn get_character(&self, name: &str) -> Result<Character, GameError> {
+        // PERF: format! aloca uma String nova no heap por chamada. Aqui é log de
+        // teste (irrelevante); num hot path real, escrever num buffer reusado
+        // (write!) evitaria a alocação. Marco só pra treinar o olho.
         self.calls.lock().unwrap().push(format!("get_character({name})"));
+        // PERF: clone() copia o Character (campos Copy + uma String → 1 alocação).
+        // A trait pede owned, então devolvemos por valor; sem o clone teríamos que
+        // emprestar sob o lock. Custo desprezível neste dublê.
         Ok(self.character.lock().unwrap().clone())
     }
 
     async fn move_character(&self, _name: &str, x: i32, y: i32) -> Result<MoveData, GameError> {
+        // PERF: idem get_character — format! aloca uma String; irrelevante em teste.
         self.calls.lock().unwrap().push(format!("move_character({x},{y})"));
         let r = self
             .moves
@@ -58,12 +65,16 @@ impl GameClient for MockGameClient {
             .expect("MockGameClient: nenhuma resposta de move enfileirada");
         // Mantém o "estado" do personagem coerente: um move bem-sucedido move o mock.
         if let Ok(ref data) = r {
+            // PERF: clone do Character para gravar o novo estado do mock; cópia
+            // rasa e barata, só em teste.
             *self.character.lock().unwrap() = data.character.clone();
         }
         r
     }
 
     async fn gather(&self, _name: &str) -> Result<GatherData, GameError> {
+        // PERF: .to_string() aloca. Poderia ser um literal &'static empurrado como
+        // Cow<str>, mas o log é Vec<String> (tipo fixo). Irrelevante em teste.
         self.calls.lock().unwrap().push("gather()".to_string());
         self.gathers
             .lock()

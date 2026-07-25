@@ -94,11 +94,25 @@ pub async fn run_cycles<C: GameClient>(
     plan: &[Step],
     cycles: usize,
 ) -> Result<Character, GameError> {
-    let mut last = client.get_character(name).await?;
+    // Cada run_plan já relê as crenças (get_character) no seu início. Se
+    // fizéssemos uma leitura ANTES do laço, ela seria um round-trip jogado fora
+    // sempre que cycles >= 1 (o valor seria sobrescrito logo na 1ª volta). Como
+    // o cooldown já nos deixa I/O-bound, gastar uma chamada HTTP à toa é
+    // justamente o custo que importa evitar. Então só lemos no caso degenerado
+    // cycles == 0 (não há plano a rodar → devolvemos o estado atual).
+    //
+    // PERF: `Option<Character>` evita a leitura extra E qualquer clone — o
+    // Character é MOVIDO para dentro do Some a cada volta (sem cópia); a rede só
+    // é tocada por run_plan. O laço em si é O(cycles), sem alocação. Em C# seria
+    // um `Character?`; em Python/JS, começar em `None`/`null` e reatribuir.
+    let mut last: Option<Character> = None;
     for _ in 0..cycles {
-        last = run_plan(client, name, plan).await?;
+        last = Some(run_plan(client, name, plan).await?);
     }
-    Ok(last)
+    match last {
+        Some(character) => Ok(character),
+        None => client.get_character(name).await,
+    }
 }
 
 // Repete o plano indefinidamente — o "joga sozinho" da L0. Só retorna se um erro
@@ -248,5 +262,18 @@ mod tests {
 
         let gathers = mock.calls().iter().filter(|c| *c == "gather()").count();
         assert_eq!(gathers, 2);
+    }
+
+    #[tokio::test]
+    async fn run_cycles_zero_reads_state_once_and_runs_no_steps() {
+        // Caso degenerado: 0 ciclos = nada a executar. Deve devolver o estado
+        // atual com UMA leitura e sem tocar em move/gather (garante que a leitura
+        // pré-loop foi removida sem quebrar o retorno de cycles == 0).
+        let mock = MockGameClient::new(character_at(7, 7));
+
+        let c = run_cycles(&mock, "hero", &[Step::Gather], 0).await.unwrap();
+
+        assert_eq!((c.x, c.y), (7, 7));
+        assert_eq!(mock.calls(), vec!["get_character(hero)".to_string()]);
     }
 }
