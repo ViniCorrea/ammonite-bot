@@ -1,4 +1,5 @@
 use crate::client::ActionClient;
+use crate::world::knowledge::Knowledge;
 
 // Um enum é um "tipo soma": um valor que é EXATAMENTE UMA das variantes abaixo.
 // Cada variante é um rótulo distinto; algumas carregam dados, outras não.
@@ -9,6 +10,7 @@ pub enum Command {
     Gather,                  // unit
     Quit,                    // unit
     Auto { cycles: Option<usize> }, // roda o plano fixo N vezes (ou p/ sempre se None)
+    Where { code: String }, // imprime os tiles de um recurso (demo do conhecimento de mundo)
 }
 
 fn parse_command(input: &str) -> Result<Command, String> {
@@ -39,12 +41,13 @@ fn parse_command(input: &str) -> Result<Command, String> {
                 .map_err(|_| format!("Invalid cycle count: {}", n))?;
             Ok(Command::Auto { cycles: Some(cycles) })
         }
+        ["where", code] => Ok(Command::Where { code: code.to_string() }),
         // qualquer outra coisa (inclui a lista vazia []) cai aqui
         _ => Err(format!("Unknown command: {}", input)),
     }
 }
 
-pub async fn run<C: ActionClient>(client: &C, character_name: &str) {
+pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &Knowledge) {
     use std::io::{self, Write};
 
     loop {
@@ -89,6 +92,16 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str) {
                 match result {
                     Ok(character) => println!("Auto finished: {:?}", character),
                     Err(e) => eprintln!("Auto stopped: {}", e),
+                }
+            }
+            Ok(Command::Where { code }) => {
+                let tiles = knowledge.resource_tiles(&code);
+                if tiles.is_empty() {
+                    println!("{}: nenhum tile conhecido", code);
+                } else {
+                    // PERF: monta uma String só pra imprimir; cold path (comando manual).
+                    let coords: Vec<String> = tiles.iter().map(|(x, y)| format!("({},{})", x, y)).collect();
+                    println!("{}: {}", code, coords.join(", "));
                 }
             }
             Ok(Command::Quit) => {
@@ -160,5 +173,15 @@ mod tests {
     #[test]
     fn rejects_auto_with_non_numeric_count() {
         assert!(parse_command("auto x").is_err());
+    }
+
+    #[test]
+    fn parses_where_with_code() {
+        assert_eq!(parse_command("where copper_rocks"), Ok(Command::Where { code: "copper_rocks".to_string() }));
+    }
+
+    #[test]
+    fn rejects_where_without_code() {
+        assert!(parse_command("where").is_err());
     }
 }
