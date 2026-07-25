@@ -28,10 +28,22 @@ pub trait ActionClient {
     async fn gather(&self, name: &str) -> Result<GatherData, GameError>;
 }
 
+use crate::world::models::{Resource, MapTile};
+
+// GETs do mundo (dados estáticos). Segregado de ActionClient (ADR-0011): o
+// carregador de conhecimento/planejador depende só disto. Mesmo padrão de
+// genéricos/dispatch estático — HttpGameClient implementa as duas traits.
+#[allow(async_fn_in_trait)]
+pub trait DataClient {
+    async fn get_resources(&self) -> Result<Vec<Resource>, GameError>;
+    async fn get_maps(&self) -> Result<Vec<MapTile>, GameError>;
+    async fn get_server_version(&self) -> Result<String, GameError>;
+}
+
 // Dublê de teste (equivalente a um Mock<IGameClient> do Moq em C#, ou um
 // unittest.mock com side_effect em Python). Só compilado em `cargo test`,
 // então não pesa no binário de produção.
 #[cfg(test)]
 mod mock;
 #[cfg(test)]
-pub(crate) use mock::{character_at, gather_ok, move_ok, MockGameClient};
+pub(crate) use mock::{character_at, gather_ok, move_ok, MockGameClient, MockDataClient};

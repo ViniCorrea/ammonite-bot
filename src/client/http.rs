@@ -1,7 +1,8 @@
 use serde::de::DeserializeOwned;
 use crate::client::error::{map_error_code, ErrorEnvelope};
-use crate::client::{ActionClient, GameError};
+use crate::client::{ActionClient, DataClient, GameError};
 use crate::models::{Character, Envelope, GatherData, MoveData};
+use crate::world::models::{Resource, MapTile, PagedEnvelope};
 
 pub struct HttpGameClient {
     // PERF (já aplicado): guardamos UM reqwest::Client e reusamos em toda request.
@@ -20,6 +21,25 @@ impl HttpGameClient {
             base_url: base_url.into(),
             token: token.into(),
         }
+    }
+
+    // Busca todas as páginas de um endpoint de dados e concatena.
+    // PERF: acumulamos num Vec que cresce por página — realloc amortizado O(1).
+    // Poderíamos pré-alocar com `total` da 1ª resposta (Vec::with_capacity) pra
+    // evitar reallocs; cold path (roda 1x no boot), então deixo simples e anoto.
+    // (Em C#: List<T> + AddRange; em Python: list.extend; em JS: arr.push(...page).)
+    async fn get_all_pages<T: DeserializeOwned>(&self, endpoint: &str) -> Result<Vec<T>, GameError> {
+        let mut all = Vec::new();
+        let mut page = 1;
+        loop {
+            let url = format!("{}/{}?page={}&size=100", self.base_url, endpoint, page);
+            let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
+            let env: PagedEnvelope<T> = handle_response(resp).await?;
+            all.extend(env.data);
+            if page >= env.pages { break; }
+            page += 1;
+        }
+        Ok(all)
     }
 }
 
@@ -69,5 +89,30 @@ impl ActionClient for HttpGameClient {
             .await?;
         let envelope: Envelope<GatherData> = handle_response(resp).await?;
         Ok(envelope.data)
+    }
+}
+
+impl DataClient for HttpGameClient {
+    async fn get_resources(&self) -> Result<Vec<Resource>, GameError> {
+        self.get_all_pages("resources").await
+    }
+    async fn get_maps(&self) -> Result<Vec<MapTile>, GameError> {
+        self.get_all_pages("maps").await
+    }
+    async fn get_server_version(&self) -> Result<String, GameError> {
+        // Verificado ao vivo (Step 1): GET / → data.version + data.season.number.
+        // Compomos os dois na chave de cache: uma nova season invalida o mundo.
+        let url = format!("{}/", self.base_url);
+        let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
+        let envelope: Envelope<serde_json::Value> = handle_response(resp).await?;
+        let version = envelope.data.get("version").and_then(|v| v.as_str()).unwrap_or("unknown");
+        // season.number é inteiro; formatamos como sufixo "#s{n}". Se ausente,
+        // caímos pra bare version (sem sufixo) — ver o `None` do match abaixo.
+        let season = envelope.data.get("season").and_then(|s| s.get("number")).and_then(|n| n.as_i64());
+        let key = match season {
+            Some(n) => format!("{}#s{}", version, n),
+            None => version.to_string(),
+        };
+        Ok(key)
     }
 }

@@ -109,6 +109,73 @@ pub(crate) fn gather_ok() -> GatherData {
     GatherData { cooldown: past_cooldown("gathering"), character: character_at(0, 0) }
 }
 
+// Dublê de teste para `DataClient` (GETs de mundo). Filas de páginas + versão
+// + call-log, no mesmo espírito do MockGameClient acima, mas para o segundo
+// segregado (ADR-0011). `add_resource`/`add_map` empurram itens individuais
+// (não páginas) — quem chama `get_resources`/`get_maps` recebe tudo enfileirado
+// concatenado, simulando o `get_all_pages` já achatado.
+pub(crate) struct MockDataClient {
+    resources: std::sync::Mutex<Vec<crate::world::models::Resource>>,
+    maps: std::sync::Mutex<Vec<crate::world::models::MapTile>>,
+    version: std::sync::Mutex<String>,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl MockDataClient {
+    pub(crate) fn new() -> Self {
+        MockDataClient {
+            resources: std::sync::Mutex::new(Vec::new()),
+            maps: std::sync::Mutex::new(Vec::new()),
+            version: std::sync::Mutex::new("v1".to_string()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+    // PERF: v.to_string() aloca uma String nova a partir do &str recebido (cópia
+    // dos bytes pro heap). Igual ao gather() do MockGameClient acima: dublê de
+    // teste, então é irrelevante — em C# seria um `string` (sempre heap) de
+    // qualquer forma; em Python/JS não há distinção owned/borrowed pra notar.
+    pub(crate) fn set_version(&self, v: &str) { *self.version.lock().unwrap() = v.to_string(); }
+    // PERF: sem alocação extra aqui — `r`/`t` já chegam por valor (owned), então
+    // push() só move pro Vec (sem clone/copy adicional). Diferente do
+    // set_version acima, que recebe emprestado e precisa alocar pra virar owned.
+    pub(crate) fn add_resource(&self, r: crate::world::models::Resource) { self.resources.lock().unwrap().push(r); }
+    pub(crate) fn add_map(&self, t: crate::world::models::MapTile) { self.maps.lock().unwrap().push(t); }
+    // PERF: clone() do Vec<String> inteiro (log de chamadas) — igual ao
+    // MockGameClient, custo desprezível em teste. Só existe pra devolver por
+    // valor sem manter o lock do Mutex emprestado além do escopo da chamada.
+    pub(crate) fn calls(&self) -> Vec<String> { self.calls.lock().unwrap().clone() }
+}
+
+impl crate::client::DataClient for MockDataClient {
+    async fn get_resources(&self) -> Result<Vec<crate::world::models::Resource>, crate::client::GameError> {
+        // PERF: "...".to_string() aloca uma String por chamada só pro log de
+        // teste. Igual ao gather() do MockGameClient (mesmo arquivo): num hot
+        // path real um buffer reusado (write!) evitaria a alocação; aqui é
+        // dublê de teste, custo irrelevante (em C# seria um `string` de
+        // qualquer forma; em Python/JS não haveria alocação a "evitar").
+        self.calls.lock().unwrap().push("get_resources".to_string());
+        // PERF: clone() copia o Vec<Resource> inteiro (Vec + heap de cada
+        // String de code/skill) toda vez que o mock é consultado. A trait pede
+        // owned, e devolver sem clonar exigiria mover pra fora do Mutex (o que
+        // esvaziaria o dublê a cada chamada). Cold path de teste — irrelevante;
+        // equivalente a um `List<T>.ToList()` em C# ou `list(x)` em Python.
+        Ok(self.resources.lock().unwrap().clone())
+    }
+    async fn get_maps(&self) -> Result<Vec<crate::world::models::MapTile>, crate::client::GameError> {
+        // PERF: idem get_resources — alocação de String só pro log, irrelevante em teste.
+        self.calls.lock().unwrap().push("get_maps".to_string());
+        // PERF: idem get_resources — clone-on-read do Vec<MapTile> guardado sob o Mutex.
+        Ok(self.maps.lock().unwrap().clone())
+    }
+    async fn get_server_version(&self) -> Result<String, crate::client::GameError> {
+        // PERF: idem acima — alocação de String só pro log, irrelevante em teste.
+        self.calls.lock().unwrap().push("get_server_version".to_string());
+        // PERF: clone() de uma única String (bem mais barato que os Vecs acima,
+        // mas mesmo padrão de clone-on-read sob Mutex); custo desprezível em teste.
+        Ok(self.version.lock().unwrap().clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
