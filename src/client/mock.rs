@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use crate::client::{GameClient, GameError};
+use crate::client::{ActionClient, GameError};
 use crate::models::{Character, Cooldown, GatherData, MoveData};
 
 // Respostas são consumidas da frente de uma fila (VecDeque = Queue<T> do C# /
@@ -42,7 +42,7 @@ impl MockGameClient {
     }
 }
 
-impl GameClient for MockGameClient {
+impl ActionClient for MockGameClient {
     async fn get_character(&self, name: &str) -> Result<Character, GameError> {
         // PERF: format! aloca uma String nova no heap por chamada. Aqui é log de
         // teste (irrelevante); num hot path real, escrever num buffer reusado

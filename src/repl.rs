@@ -1,4 +1,4 @@
-use crate::client::GameClient;
+use crate::client::ActionClient;
 
 // Um enum é um "tipo soma": um valor que é EXATAMENTE UMA das variantes abaixo.
 // Cada variante é um rótulo distinto; algumas carregam dados, outras não.
@@ -44,7 +44,7 @@ fn parse_command(input: &str) -> Result<Command, String> {
     }
 }
 
-pub async fn run<C: GameClient>(client: &C, character_name: &str) {
+pub async fn run<C: ActionClient>(client: &C, character_name: &str) {
     use std::io::{self, Write};
 
     loop {

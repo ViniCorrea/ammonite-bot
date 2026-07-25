@@ -1,4 +1,4 @@
-use artifactsmmo_bot::client::{GameClient, GameError, HttpGameClient};
+use artifactsmmo_bot::client::{ActionClient, GameError, HttpGameClient};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

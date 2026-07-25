@@ -13,8 +13,16 @@ use crate::models::{Character, MoveData, GatherData};
 // loop single-task gated por cooldown, então nunca precisamos de `Send` aqui.
 // Silenciado só nesta trait (não no crate todo) pra não esconder o mesmo alerta
 // caso ele importe em outro lugar no futuro.
+//
+// ADR-0011 (segregação de interface): esta trait é o cliente do *personagem* —
+// estado + ações (mover, coletar). `get_character` fica aqui mesmo sendo um GET,
+// porque é estado volátil (posição, HP, cooldown), não dado estático do mundo
+// (mapas, itens, receitas). O equivalente seria separar uma `IPlayerClient` de
+// uma `IWorldDataClient` em C#, ou dois clients HTTP distintos em Python/JS: um
+// pra ações do jogador, outro pra consultas de catálogo/mundo. Um `DataClient`
+// futuro cobre esse segundo caso.
 #[allow(async_fn_in_trait)]
-pub trait GameClient {
+pub trait ActionClient {
     async fn get_character(&self, name: &str) -> Result<Character, GameError>;
     async fn move_character(&self, name: &str, x: i32, y: i32) -> Result<MoveData, GameError>;
     async fn gather(&self, name: &str) -> Result<GatherData, GameError>;

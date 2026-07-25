@@ -1,5 +1,5 @@
 use crate::brain::step::Step;
-use crate::client::{GameClient, GameError};
+use crate::client::{ActionClient, GameError};
 use crate::game;
 use crate::models::Character;
 
@@ -10,7 +10,7 @@ use crate::models::Character;
 //
 // PERF: `match` sobre enum vira um salto por discriminante (jump table) — O(1),
 // sem alocação. É o mesmo custo de um switch em C#/C. Nada a otimizar aqui.
-pub(crate) async fn execute_step<C: GameClient>(
+pub(crate) async fn execute_step<C: ActionClient>(
     client: &C,
     name: &str,
     step: &Step,
@@ -40,7 +40,7 @@ fn is_transient(err: &GameError) -> bool {
 }
 
 // Executa um passo com resiliência. Laço de retry com backoff limitado.
-pub(crate) async fn execute_step_resilient<C: GameClient>(
+pub(crate) async fn execute_step_resilient<C: ActionClient>(
     client: &C,
     name: &str,
     step: &Step,
@@ -73,7 +73,7 @@ pub(crate) async fn execute_step_resilient<C: GameClient>(
 // Roda o plano UMA vez, passo a passo, resiliente. Começa relendo as crenças
 // (get_character) — na L0 o valor é só logar/retornar o estado; nas camadas
 // seguintes essa leitura alimenta as decisões.
-pub async fn run_plan<C: GameClient>(
+pub async fn run_plan<C: ActionClient>(
     client: &C,
     name: &str,
     plan: &[Step],
@@ -88,7 +88,7 @@ pub async fn run_plan<C: GameClient>(
 }
 
 // Repete o plano `cycles` vezes (útil para demo/teste controlado).
-pub async fn run_cycles<C: GameClient>(
+pub async fn run_cycles<C: ActionClient>(
     client: &C,
     name: &str,
     plan: &[Step],
@@ -118,7 +118,7 @@ pub async fn run_cycles<C: GameClient>(
 // Repete o plano indefinidamente — o "joga sozinho" da L0. Só retorna se um erro
 // fatal borbular. (Trivial de propósito: é apenas run_plan num loop; não tem
 // teste dedicado porque não terminaria.)
-pub async fn run_forever<C: GameClient>(
+pub async fn run_forever<C: ActionClient>(
     client: &C,
     name: &str,
     plan: &[Step],

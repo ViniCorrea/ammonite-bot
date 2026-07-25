@@ -1,6 +1,6 @@
 use serde::de::DeserializeOwned;
 use crate::client::error::{map_error_code, ErrorEnvelope};
-use crate::client::{GameClient, GameError};
+use crate::client::{ActionClient, GameError};
 use crate::models::{Character, Envelope, GatherData, MoveData};
 
 pub struct HttpGameClient {
@@ -35,7 +35,7 @@ async fn handle_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result
     }
 }
 
-impl GameClient for HttpGameClient {
+impl ActionClient for HttpGameClient {
     async fn get_character(&self, name: &str) -> Result<Character, GameError> {
         let url = format!("{}/characters/{}", self.base_url, name);
         let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
