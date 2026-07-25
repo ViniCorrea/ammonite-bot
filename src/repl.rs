@@ -8,6 +8,7 @@ pub enum Command {
     Move { x: i32, y: i32 }, // variante "struct-like": carrega duas coordenadas
     Gather,                  // unit
     Quit,                    // unit
+    Auto { cycles: Option<usize> }, // roda o plano fixo N vezes (ou p/ sempre se None)
 }
 
 fn parse_command(input: &str) -> Result<Command, String> {
@@ -31,6 +32,13 @@ fn parse_command(input: &str) -> Result<Command, String> {
         ["gather"] => Ok(Command::Gather),
         // padrão "ou": casa ["quit"] OU ["exit"]
         ["quit"] | ["exit"] => Ok(Command::Quit),
+        ["auto"] => Ok(Command::Auto { cycles: None }),
+        ["auto", n] => {
+            let cycles = n
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid cycle count: {}", n))?;
+            Ok(Command::Auto { cycles: Some(cycles) })
+        }
         // qualquer outra coisa (inclui a lista vazia []) cai aqui
         _ => Err(format!("Unknown command: {}", input)),
     }
@@ -67,6 +75,20 @@ pub async fn run<C: GameClient>(client: &C, character_name: &str) {
                 match crate::game::gather(client, character_name).await {
                     Ok(character) => println!("Gathered resources: {:?}", character),
                     Err(e) => eprintln!("Error gathering: {}", e),
+                }
+            }
+            Ok(Command::Auto { cycles }) => {
+                let plan = crate::brain::executor::fixed_gather_plan();
+                // Some(n) → n ciclos e volta ao prompt; None → joga até um erro fatal.
+                let result = match cycles {
+                    Some(n) => {
+                        crate::brain::executor::run_cycles(client, character_name, &plan, n).await
+                    }
+                    None => crate::brain::executor::run_forever(client, character_name, &plan).await,
+                };
+                match result {
+                    Ok(character) => println!("Auto finished: {:?}", character),
+                    Err(e) => eprintln!("Auto stopped: {}", e),
                 }
             }
             Ok(Command::Quit) => {
@@ -123,5 +145,20 @@ mod tests {
     #[test]
     fn rejects_empty_command() {
         assert!(parse_command("").is_err());
+    }
+
+    #[test]
+    fn parses_auto_without_count() {
+        assert_eq!(parse_command("auto"), Ok(Command::Auto { cycles: None }));
+    }
+
+    #[test]
+    fn parses_auto_with_count() {
+        assert_eq!(parse_command("auto 5"), Ok(Command::Auto { cycles: Some(5) }));
+    }
+
+    #[test]
+    fn rejects_auto_with_non_numeric_count() {
+        assert!(parse_command("auto x").is_err());
     }
 }
