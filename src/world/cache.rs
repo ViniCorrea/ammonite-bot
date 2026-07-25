@@ -27,11 +27,6 @@ pub fn load(path: &Path) -> Option<CachedWorld> {
 // Grava o cache. Cria o diretório pai se ele faltar. Propaga erro de I/O REAL
 // (disco cheio, permissão) — aqui a falha importa, diferente do load.
 pub fn save(path: &Path, world: &CachedWorld) -> std::io::Result<()> {
-    // você: se path.parent() existir, create_dir_all nele; depois
-    //       serde_json::to_vec(world) e std::fs::write(path, bytes).
-    //   dica: serde_json::to_vec devolve Result<_, serde_json::Error>, que NÃO é
-    //         io::Error. Converta com .map_err(std::io::Error::other) para casar
-    //         com o -> io::Result do save. (Te mostro a forma idiomática ao lado.)
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
