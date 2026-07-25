@@ -21,6 +21,55 @@ pub(crate) async fn execute_step<C: GameClient>(
     }
 }
 
+// Quantas vezes retentamos um erro transitório antes de desistir, e quanto
+// esperamos entre tentativas. Constantes = fáceis de achar e ajustar.
+const MAX_RETRIES: u32 = 5;
+const BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+// Erros "transitórios" são os que provavelmente somem se tentarmos de novo:
+// rede instável, cooldown (499 — clock skew/corrida), rate limit (429). Tudo o
+// mais é "fatal" para a L0 (que é burra e não sabe se recuperar): borbulha.
+//
+// PERF: `matches!` vira um teste de discriminante + comparação de i32 — custo
+// desprezível. Não há alocação.
+fn is_transient(err: &GameError) -> bool {
+    matches!(
+        err,
+        GameError::Network(_) | GameError::OnCooldown { .. } | GameError::Api { code: 429, .. }
+    )
+}
+
+// Executa um passo com resiliência. Laço de retry com backoff limitado.
+pub(crate) async fn execute_step_resilient<C: GameClient>(
+    client: &C,
+    name: &str,
+    step: &Step,
+) -> Result<Character, GameError> {
+    let mut attempts: u32 = 0;
+    loop {
+        match execute_step(client, name, step).await {
+            Ok(character) => return Ok(character),
+
+            // Já estou no destino (490): para um Move isso é sucesso, não erro.
+            // O move não devolveu personagem, então releio o estado atual.
+            Err(GameError::AlreadyAtDestination) if matches!(step, Step::Move { .. }) => {
+                return client.get_character(name).await;
+            }
+
+            // Transitório e ainda dentro do orçamento de tentativas: espera e retenta.
+            Err(ref e) if is_transient(e) && attempts < MAX_RETRIES => {
+                attempts += 1;
+                // PERF: tokio::time::sleep NÃO ocupa CPU — registra um timer e
+                // devolve a thread ao runtime (é I/O-bound puro). Zero busy-wait.
+                tokio::time::sleep(BACKOFF).await;
+            }
+
+            // Fatal, ou esgotou as tentativas: borbulha.
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,5 +95,61 @@ mod tests {
         execute_step(&mock, "hero", &Step::Gather).await.unwrap();
 
         assert_eq!(mock.calls(), vec!["gather()".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_transient_error_then_succeeds() {
+        // start_paused: o tokio usa relógio VIRTUAL. O sleep do backoff é
+        // auto-avançado (quando não há mais nada pronto), então o teste é
+        // instantâneo mesmo com BACKOFF de 2s. (Equivale a fake timers do
+        // Jest/sinon em JS, ou freezegun em Python.)
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_gather(Err(GameError::OnCooldown { message: "cd".to_string() }));
+        mock.push_gather(Ok(gather_ok()));
+
+        execute_step_resilient(&mock, "hero", &Step::Gather).await.unwrap();
+
+        assert_eq!(mock.calls().len(), 2); // 1 falha + 1 sucesso
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_after_max_retries() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        for _ in 0..(MAX_RETRIES + 1) {
+            mock.push_gather(Err(GameError::OnCooldown { message: "cd".to_string() }));
+        }
+
+        let res = execute_step_resilient(&mock, "hero", &Step::Gather).await;
+
+        assert!(res.is_err());
+        assert_eq!(mock.calls().len() as u32, MAX_RETRIES + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fatal_error_bubbles_up() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_gather(Err(GameError::CharacterNotFound));
+
+        let res = execute_step_resilient(&mock, "hero", &Step::Gather).await;
+
+        assert!(matches!(res, Err(GameError::CharacterNotFound)));
+        assert_eq!(mock.calls().len(), 1); // não retentou
+    }
+
+    #[tokio::test]
+    async fn already_at_destination_counts_as_success() {
+        let mock = MockGameClient::new(character_at(3, -2));
+        mock.push_move(Err(GameError::AlreadyAtDestination));
+
+        let c = execute_step_resilient(&mock, "hero", &Step::Move { x: 3, y: -2 })
+            .await
+            .unwrap();
+
+        // Voltou via get_character (o mock guarda o personagem em (3,-2)).
+        assert_eq!((c.x, c.y), (3, -2));
+        assert_eq!(
+            mock.calls(),
+            vec!["move_character(3,-2)".to_string(), "get_character(hero)".to_string()]
+        );
     }
 }
