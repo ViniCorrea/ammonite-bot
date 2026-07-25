@@ -70,6 +70,59 @@ pub(crate) async fn execute_step_resilient<C: GameClient>(
     }
 }
 
+// Roda o plano UMA vez, passo a passo, resiliente. Começa relendo as crenças
+// (get_character) — na L0 o valor é só logar/retornar o estado; nas camadas
+// seguintes essa leitura alimenta as decisões.
+pub async fn run_plan<C: GameClient>(
+    client: &C,
+    name: &str,
+    plan: &[Step],
+) -> Result<Character, GameError> {
+    let mut last = client.get_character(name).await?;
+    // PERF: iterar &[Step] por referência não copia os Steps (empresta). Cada
+    // execute_step_resilient recebe &Step. Nada é clonado no loop.
+    for step in plan {
+        last = execute_step_resilient(client, name, step).await?;
+    }
+    Ok(last)
+}
+
+// Repete o plano `cycles` vezes (útil para demo/teste controlado).
+pub async fn run_cycles<C: GameClient>(
+    client: &C,
+    name: &str,
+    plan: &[Step],
+    cycles: usize,
+) -> Result<Character, GameError> {
+    let mut last = client.get_character(name).await?;
+    for _ in 0..cycles {
+        last = run_plan(client, name, plan).await?;
+    }
+    Ok(last)
+}
+
+// Repete o plano indefinidamente — o "joga sozinho" da L0. Só retorna se um erro
+// fatal borbular. (Trivial de propósito: é apenas run_plan num loop; não tem
+// teste dedicado porque não terminaria.)
+pub async fn run_forever<C: GameClient>(
+    client: &C,
+    name: &str,
+    plan: &[Step],
+) -> Result<Character, GameError> {
+    loop {
+        run_plan(client, name, plan).await?;
+    }
+}
+
+// O plano fixo da L0: ir a um tile de recurso e coletar. Na L2 o GOAP passa a
+// DERIVAR este Vec<Step>; aqui ele é escrito à mão (o "plano fixo no código").
+//
+// NOTE: as coordenadas são um exemplo — ajuste para um tile de recurso real do
+// seu mapa (ex.: um nó de cobre/freixo próximo ao spawn do seu personagem).
+pub fn fixed_gather_plan() -> Vec<Step> {
+    vec![Step::Move { x: 2, y: 0 }, Step::Gather]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +204,49 @@ mod tests {
             mock.calls(),
             vec!["move_character(3,-2)".to_string(), "get_character(hero)".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn run_plan_executes_steps_in_order() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Ok(move_ok(2, 0)));
+        mock.push_gather(Ok(gather_ok()));
+
+        let plan = vec![Step::Move { x: 2, y: 0 }, Step::Gather];
+        run_plan(&mock, "hero", &plan).await.unwrap();
+
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "get_character(hero)".to_string(), // leitura inicial de crenças
+                "move_character(2,0)".to_string(),
+                "gather()".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_plan_stops_on_fatal_error() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Err(GameError::CharacterNotFound));
+
+        let plan = vec![Step::Move { x: 2, y: 0 }, Step::Gather];
+        let res = run_plan(&mock, "hero", &plan).await;
+
+        assert!(res.is_err());
+        assert!(!mock.calls().contains(&"gather()".to_string())); // parou antes do gather
+    }
+
+    #[tokio::test]
+    async fn run_cycles_repeats_the_plan() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_gather(Ok(gather_ok()));
+        mock.push_gather(Ok(gather_ok()));
+
+        let plan = vec![Step::Gather];
+        run_cycles(&mock, "hero", &plan, 2).await.unwrap();
+
+        let gathers = mock.calls().iter().filter(|c| *c == "gather()").count();
+        assert_eq!(gathers, 2);
     }
 }
