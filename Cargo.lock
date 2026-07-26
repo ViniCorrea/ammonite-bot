@@ -27,6 +27,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "reqwest",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,0 +1,32 @@
+# Architecture Decision Records (ADRs)
+
+Registros das decisões de arquitetura do cérebro/automação do bot ArtifactsMMO. Cada ADR captura **uma decisão**, o **contexto** que a motivou, as **alternativas rejeitadas** (e por quê), e as **consequências**.
+
+Formato inspirado no modelo de Michael Nygard. Estão em português por serem material de estudo do projeto.
+
+Documento de arquitetura que originou estas decisões: [`../superpowers/specs/2026-07-24-cerebro-automacao-design.md`](../superpowers/specs/2026-07-24-cerebro-automacao-design.md).
+
+## Índice
+
+| # | Decisão | Status |
+|---|---|---|
+| [0001](0001-cerebro-hibrido-bdi.md) | Cérebro híbrido BDI (Utility + GOAP + Executor) como arquitetura de decisão | Aceito |
+| [0002](0002-goap-para-planejamento.md) | GOAP para o papel de planejamento | Aceito |
+| [0003](0003-sem-machine-learning.md) | Sem Machine Learning / Reinforcement Learning | Aceito |
+| [0004](0004-filosofia-de-performance.md) | Filosofia de performance: I/O-bound, CPU livre, favorecer inteligência | Aceito |
+| [0005](0005-estado-de-planejamento-struct-copy.md) | Estado de planejamento como struct `Copy` tipado | Aceito |
+| [0006](0006-acoes-como-trait-objects.md) | Ações GOAP como trait objects; planejamento síncrono, execução async | Aceito |
+| [0007](0007-planejador-astar-do-zero.md) | Planejador A\* do zero, busca pra frente | Aceito |
+| [0008](0008-concorrencia-sem-paralelismo.md) | Concorrência sem paralelismo: task async por personagem, runtime single-thread | Aceito |
+| [0009](0009-coordenacao-atores-canais.md) | Coordenação multi-personagem por atores + canais | Aceito |
+| [0010](0010-banco-sem-lock-servidor-autoritativo.md) | Banco compartilhado sem lock client-side (servidor autoritativo) | Aceito |
+| [0011](0011-dataclient-actionclient-separados.md) | Separar `DataClient` e `ActionClient` | Aceito |
+| [0012](0012-dado-estatico-vs-dinamico.md) | Dado estático cacheado vs estado dinâmico relido (persistência em disco, sem DB) | Aceito |
+| [0013](0013-entrega-incremental-camadas.md) | Entrega incremental em camadas L0→L3 | Aceito |
+
+## Status possíveis
+
+- **Proposto** — em discussão
+- **Aceito** — decidido e em vigor
+- **Substituído por ADR-XXXX** — superado por decisão posterior
+- **Descontinuado** — não se aplica mais

@@ -115,27 +115,46 @@ pub async fn run_cycles<C: ActionClient>(
     }
 }
 
-// Repete o plano indefinidamente — o "joga sozinho" da L0. Só retorna se um erro
-// fatal borbular. (Trivial de propósito: é apenas run_plan num loop; não tem
-// teste dedicado porque não terminaria.)
-pub async fn run_forever<C: ActionClient>(
+// Move ao `tile` UMA vez e então SÓ coleta — `Some(n)` vezes, ou pra sempre se
+// `None`. É a forma eficiente do "auto".
+//
+// POR QUÊ (a otimização): repetir o plano [Move, Gather] a cada ciclo (run_cycles)
+// desperdiça ~3 round-trips por gather — o run_plan relê crenças (get_character) no
+// início de CADA ciclo, e o Move re-tenta ir pro tile onde já estamos → o servidor
+// responde 490 (AlreadyAtDestination) → o executor faz mais uma releitura. A ~0,7s
+// por round-trip, isso somava os ~2-4s de espera a mais. Aqui o
+// move acontece UMA vez; o laço só tem o gather + o cooldown.
+pub async fn run_gather_loop<C: ActionClient>(
     client: &C,
     name: &str,
-    plan: &[Step],
+    tile: (i32, i32),
+    count: Option<usize>,
 ) -> Result<Character, GameError> {
-    loop {
-        run_plan(client, name, plan).await?;
+    let mut last = execute_step_resilient(client, name, &Step::Move { x: tile.0, y: tile.1 }).await?;
+    match count {
+        Some(n) => {
+            for _ in 0..n {
+                last = execute_step_resilient(client, name, &Step::Gather).await?;
+            }
+            Ok(last)
+        }
+        None => loop {
+            // Sem `last =` aqui: o loop diverge (tipo `!`, nunca faz break), então o
+            // valor guardado seria uma escrita morta — o compilador avisa
+            // (unused_assignments). No braço Some, `last` É lido no `Ok(last)`; aqui não.
+            execute_step_resilient(client, name, &Step::Gather).await?;
+        },
     }
+    
 }
 
-// O plano fixo da L0: ir a um tile de recurso e coletar. Na L2 o GOAP passa a
-// DERIVAR este Vec<Step>; aqui ele é escrito à mão (o "plano fixo no código").
+// Tile de recurso do "auto" demo (L0). Na L2 o GOAP DERIVA o tile a partir do
+// Knowledge (plan_gather escolhe o mais perto); aqui é fixo no código.
 //
 // NOTE: as coordenadas são um exemplo — ajuste para um tile de recurso real do
 // seu mapa (ex.: um nó de cobre/freixo próximo ao spawn do seu personagem).
-pub fn fixed_gather_plan() -> Vec<Step> {
-    vec![Step::Move { x: 2, y: 0 }, Step::Gather]
-}
+// PERF: `const` de tupla de i32 — vive no binário, zero custo em runtime.
+pub const DEMO_GATHER_TILE: (i32, i32) = (2, 0);
 
 #[cfg(test)]
 mod tests {
@@ -275,5 +294,32 @@ mod tests {
 
         assert_eq!((c.x, c.y), (7, 7));
         assert_eq!(mock.calls(), vec!["get_character(hero)".to_string()]);
+    }
+
+    // [HANDS-ON] Este é o contrato do run_gather_loop que você vai escrever. O
+    // ponto da otimização está na sequência EXATA de chamadas esperada: UM move,
+    // depois só gathers — ZERO get_character entre eles. Compare com run_cycles, que
+    // relê crenças e re-move a cada volta. Rode com:
+    //   cargo test --lib run_gather_loop_moves_once_then_gathers_n_times
+    #[tokio::test]
+    async fn run_gather_loop_moves_once_then_gathers_n_times() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Ok(move_ok(2, 0)));
+        mock.push_gather(Ok(gather_ok()));
+        mock.push_gather(Ok(gather_ok()));
+        mock.push_gather(Ok(gather_ok()));
+
+        run_gather_loop(&mock, "hero", (2, 0), Some(3)).await.unwrap();
+
+        // Move UMA vez, coleta TRÊS vezes, e nenhuma releitura de crenças no meio.
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "move_character(2,0)".to_string(),
+                "gather()".to_string(),
+                "gather()".to_string(),
+                "gather()".to_string(),
+            ]
+        );
     }
 }

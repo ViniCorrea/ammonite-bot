@@ -1,24 +1,46 @@
-use chrono::TimeDelta;
+use std::time::Duration;
 
 use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown}};
+use tokio::time::Instant;
 
-
-fn ceil_to_seconds(delta: TimeDelta) -> u64 {
-    let seconds = delta.num_seconds();
-    if delta.num_milliseconds() % 1000 > 0 {
-        (seconds + 1) as u64
-    } else {
-        seconds as u64
-    }
+// Quanto esperar por um cooldown. Fonte da verdade da DURAÇÃO: `total_seconds` do
+// SERVIDOR — NÃO derivamos de `expiration - Utc::now()`, porque isso amarraria a
+// espera à sincronia do relógio de PAREDE local. Em WSL2 o relógio da VM atrasa
+// depois que o host suspende (drift); um relógio atrasado inflava `remaining` → o
+// bot super-esperava pelo tanto do skew (bug observado: ~10s a mais num cooldown de
+// 30s). Usando total_seconds, a espera fica imune a skew nos dois sentidos.
+//
+// PORÉM total_seconds sozinho super-espera ~UMA perna de rede: o servidor INICIOU o
+// cooldown quando processou a ação (perna de SUBIDA atrás), mas só começamos a
+// contar quando a RESPOSTA chega. Esse tempo já foi "gasto" esperando o round-trip.
+// Descontamos ~rtt/2 (metade do round-trip) do sono para acordar mais perto do fim
+// real do cooldown.
+//
+// Por que rtt/2 e não `expiration - now`? Porque o rtt é medido com `Instant`
+// (relógio MONOTÔNICO — imune a skew por construção), não com o relógio de parede.
+// E erra pro lado SEGURO: a perna de DESCIDA real (a resposta, corpo maior) tende a
+// ser >= rtt/2, então subtrair rtt/2 ainda super-espera um tiquinho — nunca acorda
+// mais que ~rtt/2 cedo → risco de 499 mínimo. (O clamp `min(expiration-now, total)`
+// reintroduziria o relógio de parede E poderia acordar cedo sob relógio adiantado,
+// pagando um backoff de 2s no 499 — prejuízo líquido. Por isso rtt/2 monotônico.)
+//
+// PERF: função pura (não dorme, não faz I/O) — só aritmética de Duration. Por ser
+// pura, dá pra testar a duração diretamente passando um `rtt` fixo, sem tempo real.
+fn cooldown_duration(cooldown: &Cooldown, rtt: Duration) -> Duration {
+    // .max(0): total_seconds é i64; um valor negativo (não deveria ocorrer) viraria
+    // um u64 gigante no cast e dormiria "para sempre". O clamp barra isso.
+    let base = Duration::from_secs(cooldown.total_seconds.max(0) as u64);
+    // saturating_sub: se rtt/2 >= base, o resultado satura em ZERO (Duration não tem
+    // negativo). Nunca "estoura" pra baixo.
+    base.saturating_sub(rtt / 2)
 }
 
-pub async fn wait_for_cooldown(cooldown: &Cooldown) {
-    let expiration: chrono::DateTime<chrono::Utc> = cooldown.expiration.parse().expect("API deveria sempre mandar um timestamp válido");
-    let remaining = expiration - chrono::Utc::now();
-
-    if remaining > chrono::Duration::zero() {
-        let remaining_std = std::time::Duration::from_secs(ceil_to_seconds(remaining));
-        tokio::time::sleep(remaining_std).await;
+pub async fn wait_for_cooldown(cooldown: &Cooldown, rtt: Duration) {
+    let dur = cooldown_duration(cooldown, rtt);
+    if !dur.is_zero() {
+        // PERF: tokio::time::sleep registra um timer e devolve a thread ao runtime —
+        // I/O puro, zero busy-wait (o bot é I/O-bound pelo cooldown de qualquer forma).
+        tokio::time::sleep(dur).await;
     }
 }
 
@@ -27,13 +49,84 @@ pub async fn status<C: ActionClient>(client: &C, name: &str) -> Result<Character
 }
 
 pub async fn move_to<C: ActionClient>(client: &C, name: &str, x: i32, y: i32) -> Result<Character, GameError> {
+    // Marca ANTES da chamada; `sent.elapsed()` DEPOIS é o round-trip (rtt). Instant
+    // é monotônico (não é afetado por ajuste de relógio). Sob testes com
+    // start_paused o relógio virtual não avança durante I/O real → rtt ≈ 0 → sem
+    // desconto (não há latência real a compensar); em produção, rtt é o real.
+    let sent = Instant::now();
     let move_data = client.move_character(name, x, y).await?;
-    wait_for_cooldown(&move_data.cooldown).await;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&move_data.cooldown, rtt).await;
     Ok(move_data.character)
 }
 
 pub async fn gather<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {
+    let sent = Instant::now();
     let gather_data = client.gather(name).await?;
-    wait_for_cooldown(&gather_data.cooldown).await;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&gather_data.cooldown, rtt).await;
     Ok(gather_data.character)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Cooldown;
+    use std::time::Duration;
+
+    // Cooldown com um `expiration` propositalmente absurdo: se a duração dependesse
+    // do relógio local, esse timestamp mudaria o resultado. Como passamos a usar
+    // total_seconds, ele é ignorado — é exatamente essa a prova de imunidade a skew.
+    fn cd(total: i64, expiration: &str) -> Cooldown {
+        Cooldown {
+            total_seconds: total,
+            remaining_seconds: total,
+            expiration: expiration.to_string(),
+            reason: "gathering".to_string(),
+        }
+    }
+
+    // Nos testes de skew abaixo passamos rtt = ZERO de propósito: isola o
+    // comportamento de imunidade a relógio do desconto de rtt (com ZERO, a duração
+    // é exatamente total_seconds). O desconto tem seus próprios testes logo depois.
+
+    #[test]
+    fn duracao_ignora_expiration_no_passado() {
+        // Relógio local "adiantado": expiration já passou. O código antigo daria
+        // remaining < 0 → não esperava nada. Agora respeitamos total_seconds.
+        assert_eq!(cooldown_duration(&cd(30, "2000-01-01T00:00:00Z"), Duration::ZERO), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn duracao_ignora_expiration_no_futuro_distante() {
+        // O BUG reportado: relógio local ATRASADO → expiration parece muito à
+        // frente → o código antigo super-esperava (30 + skew). Agora: total_seconds.
+        assert_eq!(cooldown_duration(&cd(30, "2999-01-01T00:00:00Z"), Duration::ZERO), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn duracao_zero_quando_nao_ha_cooldown() {
+        assert_eq!(cooldown_duration(&cd(0, "2999-01-01T00:00:00Z"), Duration::ZERO), Duration::from_secs(0));
+    }
+
+    #[test]
+    fn duracao_clampa_total_negativo_a_zero() {
+        // total_seconds negativo (não deveria ocorrer) NÃO pode virar um u64 gigante
+        // no `as u64` — o .max(0) barra isso.
+        assert_eq!(cooldown_duration(&cd(-5, "2999-01-01T00:00:00Z"), Duration::ZERO), Duration::from_secs(0));
+    }
+
+    #[test]
+    fn duracao_desconta_metade_do_rtt() {
+        // rtt de 2s → desconta 1s: o servidor iniciou o cooldown ~1s atrás (perna de
+        // subida), então dos 30s sobram 29s a esperar.
+        assert_eq!(cooldown_duration(&cd(30, "2999-01-01T00:00:00Z"), Duration::from_secs(2)), Duration::from_secs(29));
+    }
+
+    #[test]
+    fn duracao_satura_em_zero_se_rtt_domina() {
+        // rtt de 4s (rtt/2 = 2s) num cooldown de 1s → saturating_sub barra o negativo
+        // e devolve ZERO (não esperamos nada; o round-trip já cobriu o cooldown).
+        assert_eq!(cooldown_duration(&cd(1, "2999-01-01T00:00:00Z"), Duration::from_secs(4)), Duration::ZERO);
+    }
 }

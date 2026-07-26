@@ -11,6 +11,39 @@ pub enum Command {
     Quit,                    // unit
     Auto { cycles: Option<usize> }, // roda o plano fixo N vezes (ou p/ sempre se None)
     Where { code: String }, // imprime os tiles de um recurso (demo do conhecimento de mundo)
+    GatherPlan { code: String, n: u32 }, // planeja (A*) e mostra o Vec<Step> p/ coletar n de code (dry-run)
+    Help,                    // unit: lista os comandos disponíveis
+}
+
+// Fonte ÚNICA de verdade dos comandos: (sintaxe, descrição). Tanto `help` quanto o
+// banner de inicialização leem daqui — adicionar um comando futuro é UMA linha aqui
+// e a ajuda se atualiza sozinha (DRY). Em C# seria um Dictionary<string,string>; em
+// Python uma lista de tuplas; em JS um array de objetos.
+// PERF: &'static — vive no binário, zero alocação em runtime.
+const COMMANDS: &[(&str, &str)] = &[
+    ("status",            "mostra o status do personagem"),
+    ("move <x> <y>",      "move para as coordenadas"),
+    ("gather",            "coleta uma vez no tile atual"),
+    ("gather <code> <n>", "planeja (dry-run) coletar n unidades de um recurso"),
+    ("auto [n]",          "roda o plano fixo n vezes (ou pra sempre se omitido)"),
+    ("where <code>",      "mostra os tiles conhecidos de um recurso"),
+    ("help",              "mostra esta ajuda"),
+    ("quit / exit",       "sai do REPL"),
+];
+
+// Monta o texto de ajuda alinhado. É uma função PURA (devolve String, não imprime) —
+// por isso dá pra testar direto, sem capturar stdout. O handler do REPL só faz o
+// println! sobre o resultado.
+// PERF: aloca uma String por chamada; cold path (comando manual), irrelevante.
+fn help_text() -> String {
+    // Largura da coluna de sintaxe = a maior, pra alinhar as descrições.
+    let largura = COMMANDS.iter().map(|(sintaxe, _)| sintaxe.len()).max().unwrap_or(0);
+    let mut out = String::from("Comandos disponíveis:\n");
+    for &(sintaxe, descricao) in COMMANDS {
+        // {:<largura$} = alinhado à esquerda, preenchido até `largura` (argumento nomeado).
+        out.push_str(&format!("  {:<largura$}  {}\n", sintaxe, descricao));
+    }
+    out
 }
 
 fn parse_command(input: &str) -> Result<Command, String> {
@@ -42,13 +75,26 @@ fn parse_command(input: &str) -> Result<Command, String> {
             Ok(Command::Auto { cycles: Some(cycles) })
         }
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
-        // qualquer outra coisa (inclui a lista vazia []) cai aqui
-        _ => Err(format!("Unknown command: {}", input)),
+        // "gather" + code + n: planejar-e-coletar. O braço ["gather"] acima já
+        // capturou a coleta única, então aqui só chega a forma de 3 elementos.
+        ["gather", code, n] => {
+            let n = n.parse::<u32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::GatherPlan { code: code.to_string(), n })
+        }
+        ["help"] => Ok(Command::Help),
+        // qualquer outra coisa (inclui a lista vazia []) cai aqui. A dica pro `help`
+        // só aparece AQUI (comando desconhecido), não nos erros de parse específicos
+        // como "coordenada inválida" — onde o problema já está claro.
+        _ => Err(format!("Comando desconhecido: {}. Digite `help` para ver os comandos.", input.trim())),
     }
 }
 
 pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &Knowledge) {
     use std::io::{self, Write};
+
+    // Banner de boas-vindas: contexto (quem você é) + o empurrão pro `help`.
+    println!("ArtifactsMMO REPL — personagem: {}", character_name);
+    println!("Digite `help` para ver os comandos, `quit` para sair.");
 
     loop {
         print!("> ");
@@ -81,14 +127,18 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                 }
             }
             Ok(Command::Auto { cycles }) => {
-                let plan = crate::brain::executor::fixed_gather_plan();
-                // Some(n) → n ciclos e volta ao prompt; None → joga até um erro fatal.
-                let result = match cycles {
-                    Some(n) => {
-                        crate::brain::executor::run_cycles(client, character_name, &plan, n).await
-                    }
-                    None => crate::brain::executor::run_forever(client, character_name, &plan).await,
-                };
+                // move-once-gather-N: move ao tile de recurso UMA vez e coleta
+                // `cycles` vezes (Some) ou pra sempre (None), sem re-mover nem reler
+                // crenças entre gathers. É a otimização que corta os ~2-4s de espera
+                // a mais por gather — ver run_gather_loop. `cycles` (Option<usize>)
+                // mapeia direto pro `count` da função.
+                let result = crate::brain::executor::run_gather_loop(
+                    client,
+                    character_name,
+                    crate::brain::executor::DEMO_GATHER_TILE,
+                    cycles,
+                )
+                .await;
                 match result {
                     Ok(character) => println!("Auto finished: {:?}", character),
                     Err(e) => eprintln!("Auto stopped: {}", e),
@@ -103,6 +153,30 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                     let coords: Vec<String> = tiles.iter().map(|(x, y)| format!("({},{})", x, y)).collect();
                     println!("{}: {}", code, coords.join(", "));
                 }
+            }
+            Ok(Command::GatherPlan { code, n }) => {
+                // Lê a posição atual (o A* parte de onde você está). Dry-run: só
+                // planeja e imprime — NÃO executa (nenhum cooldown gasto nesta fatia).
+                match crate::game::status(client, character_name).await {
+                    Ok(character) => {
+                        let start_pos = (character.x, character.y);
+                        match crate::brain::planner::plan_gather(knowledge, &code, n, start_pos) {
+                            Ok(steps) => {
+                                // PERF: monta Strings só para exibir; cold path (comando manual).
+                                println!("Plano ({} steps) a partir de ({},{}):", steps.len(), character.x, character.y);
+                                for (i, step) in steps.iter().enumerate() {
+                                    println!("  {}. {:?}", i + 1, step);
+                                }
+                            }
+                            Err(e) => eprintln!("Não foi possível planejar: {:?}", e),
+                        }
+                    }
+                    Err(e) => eprintln!("Error fetching status: {}", e),
+                }
+            }
+            Ok(Command::Help) => {
+                // help_text() já termina em '\n' por linha; print! evita linha extra.
+                print!("{}", help_text());
             }
             Ok(Command::Quit) => {
                 println!("Exiting...");
@@ -183,5 +257,44 @@ mod tests {
     #[test]
     fn rejects_where_without_code() {
         assert!(parse_command("where").is_err());
+    }
+
+    #[test]
+    fn parses_gather_plan_command() {
+        assert_eq!(parse_command("gather copper_rocks 5"), Ok(Command::GatherPlan { code: "copper_rocks".to_string(), n: 5 }));
+    }
+
+    #[test]
+    fn rejects_gather_plan_with_non_numeric_count() {
+        assert!(parse_command("gather copper_rocks x").is_err());
+    }
+
+    #[test]
+    fn rejects_gather_plan_without_count() {
+        // "gather" sozinho continua sendo o Command::Gather de UMA coleta (L0),
+        // não o planejamento — o shape ["gather"] casa antes de ["gather", ..].
+        assert_eq!(parse_command("gather"), Ok(Command::Gather));
+    }
+
+    #[test]
+    fn parses_help_command() {
+        assert_eq!(parse_command("help"), Ok(Command::Help));
+    }
+
+    #[test]
+    fn help_text_lista_todos_os_comandos() {
+        // Garante que a ajuda reflete a tabela COMMANDS por completo — se alguém
+        // adicionar um comando na tabela, o texto passa a mostrá-lo automaticamente.
+        let texto = help_text();
+        for (sintaxe, descricao) in COMMANDS {
+            assert!(texto.contains(sintaxe), "help_text deve conter a sintaxe '{}'", sintaxe);
+            assert!(texto.contains(descricao), "help_text deve conter a descrição de '{}'", sintaxe);
+        }
+    }
+
+    #[test]
+    fn unknown_command_error_aponta_para_help() {
+        let err = parse_command("fly").unwrap_err();
+        assert!(err.contains("help"), "erro de comando desconhecido deve sugerir `help`");
     }
 }
