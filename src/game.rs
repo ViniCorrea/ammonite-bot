@@ -108,6 +108,9 @@ pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Characte
     Ok(character)
 }
 
+// PERF: fight devolve FightData (contém Vec<Character> + logs) em vez de só
+// Character — é 1 struct por ação (cold path, I/O-bound pelo cooldown), custo
+// irrelevante; anotado por ser o ponto otimizável conforme aprendizado.
 pub async fn fight<C: ActionClient>(client: &C, name: &str) -> Result<FightData, GameError> {
     let sent = Instant::now();
     let data = client.fight(name).await?;
