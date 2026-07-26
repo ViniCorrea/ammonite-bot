@@ -69,7 +69,7 @@ impl HttpGameClient {
             attempt += 1;
             if attempt >= MAX_ATTEMPTS {
                 return Err(GameError::RateLimited {
-                    message: format!("429 após {MAX_ATTEMPTS} tentativas"),
+                    message: format!("429 after {MAX_ATTEMPTS} attempts"),
                 });
             }
             // Honra Retry-After (segundos) se presente; senão exponencial 200/400ms.
