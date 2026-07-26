@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown}};
+use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown, FightData, CraftData, WithdrawData, RecycleData}};
 use tokio::time::Instant;
 
 // Quanto esperar por um cooldown. Fonte da verdade da DURAÇÃO: `total_seconds` do
@@ -108,6 +108,38 @@ pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Characte
     Ok(character)
 }
 
+pub async fn fight<C: ActionClient>(client: &C, name: &str) -> Result<FightData, GameError> {
+    let sent = Instant::now();
+    let data = client.fight(name).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data)
+}
+
+pub async fn craft<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<CraftData, GameError> {
+    let sent = Instant::now();
+    let data = client.craft(name, code, quantity).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data)
+}
+
+pub async fn withdraw<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<WithdrawData, GameError> {
+    let sent = Instant::now();
+    let data = client.withdraw(name, code, quantity).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data)
+}
+
+pub async fn recycle<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<RecycleData, GameError> {
+    let sent = Instant::now();
+    let data = client.recycle(name, code, quantity).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +214,13 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(mock.calls(), vec!["get_character(hero)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn craft_chama_client_e_retorna_data() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        let d = craft(&mock, "hero", "copper_dagger", 1).await.unwrap();
+        assert!(mock.calls().iter().any(|c| c == "craft(hero)"));
+        let _ = d.extra.details.xp; // compila → tipo certo
     }
 }
