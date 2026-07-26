@@ -15,6 +15,10 @@ pub enum Command {
     GatherResource { code: String, n: u32 }, // planeja (A*) E executa: coleta n de code
     Plan { code: String, n: u32 }, // dry-run: planeja e mostra o Vec<Step>, sem executar
     Help,                    // unit: lista os comandos disponíveis
+    Fight,                   // unit: luta contra o monstro no tile atual
+    Craft { code: String, quantity: i32 },    // fabrica quantity unidades de code
+    Withdraw { code: String, quantity: i32 }, // saca quantity unidades de code do banco
+    Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
 }
 
 // Fonte ÚNICA de verdade dos comandos: (sintaxe, descrição). Tanto `help` quanto o
@@ -31,6 +35,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("auto [n]",          "roda o plano fixo n vezes (ou pra sempre se omitido)"),
     ("live [n]",          "L1 utility: decide e age sozinho por n ticks (ou até idle/erro)"),
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
+    ("fight",             "luta contra o monstro no tile atual"),
+    ("craft <code> <n>",  "fabrica n unidades de um item"),
+    ("withdraw <code> <n>", "saca n unidades do banco"),
+    ("recycle <code> <n>", "recicla n unidades de um item"),
     ("help",              "mostra esta ajuda"),
     ("quit / exit",       "sai do REPL"),
 ];
@@ -84,6 +92,19 @@ fn parse_command(input: &str) -> Result<Command, String> {
             Ok(Command::Live { max_ticks: Some(max_ticks) })
         }
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
+        ["fight"] => Ok(Command::Fight),
+        ["craft", code, n] => {
+            let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::Craft { code: code.to_string(), quantity })
+        }
+        ["withdraw", code, n] => {
+            let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::Withdraw { code: code.to_string(), quantity })
+        }
+        ["recycle", code, n] => {
+            let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::Recycle { code: code.to_string(), quantity })
+        }
         // "gather" + code + n: planejar E executar. O braço ["gather"] acima já
         // capturou a coleta única, então aqui só chega a forma de 3 elementos.
         ["gather", code, n] => {
@@ -276,6 +297,70 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                         }
                     }
                     Err(e) => eprintln!("Error fetching status: {}", e),
+                }
+            }
+            Ok(Command::Fight) => {
+                match crate::game::fight(client, character_name).await {
+                    Ok(data) => {
+                        // PERF: monta uma String só pra formatar os drops; cold path (comando manual).
+                        match data.fight.characters.first() {
+                            Some(result) => {
+                                let drops: Vec<String> = result.drops.iter()
+                                    .map(|d| format!("{}x{}", d.code, d.quantity))
+                                    .collect();
+                                println!(
+                                    "Fight: {} em {} turnos contra {} — xp={} gold={} hp_final={} drops=[{}]",
+                                    data.fight.result, data.fight.turns, data.fight.opponent,
+                                    result.xp, result.gold, result.final_hp, drops.join(", ")
+                                );
+                            }
+                            None => {
+                                // Sem entrada por-personagem no resultado (não deveria ocorrer solo).
+                                println!("Fight: {} em {} turnos contra {} (sem detalhes por personagem)",
+                                    data.fight.result, data.fight.turns, data.fight.opponent);
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("Error fighting: {}", e),
+                }
+            }
+            Ok(Command::Craft { code, quantity }) => {
+                match crate::game::craft(client, character_name, &code, quantity).await {
+                    Ok(data) => {
+                        // PERF: monta uma String só pra formatar os itens; cold path (comando manual).
+                        let items: Vec<String> = data.extra.details.items.iter()
+                            .map(|i| format!("{}x{}", i.code, i.quantity))
+                            .collect();
+                        println!("Craft: xp={} itens=[{}]", data.extra.details.xp, items.join(", "));
+                    }
+                    Err(e) => eprintln!("Error crafting: {}", e),
+                }
+            }
+            Ok(Command::Withdraw { code, quantity }) => {
+                match crate::game::withdraw(client, character_name, &code, quantity).await {
+                    Ok(data) => {
+                        // PERF: monta Strings só pra formatar itens/banco; cold path (comando manual).
+                        let items: Vec<String> = data.extra.items.iter()
+                            .map(|i| format!("{}x{}", i.code, i.quantity))
+                            .collect();
+                        let bank: Vec<String> = data.extra.bank.iter()
+                            .map(|i| format!("{}x{}", i.code, i.quantity))
+                            .collect();
+                        println!("Withdraw: sacado=[{}] banco=[{}]", items.join(", "), bank.join(", "));
+                    }
+                    Err(e) => eprintln!("Error withdrawing: {}", e),
+                }
+            }
+            Ok(Command::Recycle { code, quantity }) => {
+                match crate::game::recycle(client, character_name, &code, quantity).await {
+                    Ok(data) => {
+                        // PERF: monta uma String só pra formatar os itens; cold path (comando manual).
+                        let items: Vec<String> = data.extra.details.items.iter()
+                            .map(|i| format!("{}x{}", i.code, i.quantity))
+                            .collect();
+                        println!("Recycle: itens=[{}] gold={}", items.join(", "), data.extra.details.gold);
+                    }
+                    Err(e) => eprintln!("Error recycling: {}", e),
                 }
             }
             Ok(Command::Help) => {
@@ -543,5 +628,49 @@ mod tests {
     #[test]
     fn rejects_live_with_non_numeric_count() {
         assert!(parse_command("live x").is_err());
+    }
+
+    #[test]
+    fn parses_fight_command() {
+        assert_eq!(parse_command("fight"), Ok(Command::Fight));
+    }
+
+    #[test]
+    fn parses_craft_command() {
+        assert_eq!(
+            parse_command("craft copper_dagger 2"),
+            Ok(Command::Craft { code: "copper_dagger".to_string(), quantity: 2 })
+        );
+    }
+
+    #[test]
+    fn rejects_craft_with_non_numeric_count() {
+        assert!(parse_command("craft x y").is_err());
+    }
+
+    #[test]
+    fn parses_withdraw_command() {
+        assert_eq!(
+            parse_command("withdraw copper_ore 10"),
+            Ok(Command::Withdraw { code: "copper_ore".to_string(), quantity: 10 })
+        );
+    }
+
+    #[test]
+    fn rejects_withdraw_with_non_numeric_count() {
+        assert!(parse_command("withdraw x y").is_err());
+    }
+
+    #[test]
+    fn parses_recycle_command() {
+        assert_eq!(
+            parse_command("recycle copper 2"),
+            Ok(Command::Recycle { code: "copper".to_string(), quantity: 2 })
+        );
+    }
+
+    #[test]
+    fn rejects_recycle_with_non_numeric_count() {
+        assert!(parse_command("recycle x y").is_err());
     }
 }
