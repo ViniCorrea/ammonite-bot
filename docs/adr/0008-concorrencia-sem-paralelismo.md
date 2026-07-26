@@ -3,6 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §9.1 (Decisão A4.1); ADR-0004 (I/O-bound), ADR-0006 (async isolado), ADR-0009 (coordenação)
+- **Implementação:** ⬜ Pendente (L3) — só há 1 personagem, sem `tokio::spawn` por personagem. **Divergência a acertar na L3:** `main.rs` ainda usa `#[tokio::main]` *default* (multi-thread), não o `current_thread` decidido aqui. Inofensivo por ora (nenhum `spawn` cross-thread; loop single-task gated por cooldown, daí o `#[allow(async_fn_in_trait)]` sem `Send`), mas o flavor single-thread + task-por-personagem só entram com o multi-personagem.
 
 ## Contexto
 

@@ -3,6 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §2.1; ADR-0005 (estado), ADR-0008 (concorrência); memória `project-cpu-budget-cooldown`, `feedback-perf-annotations`
+- **Implementação:** ♾️ Princípio transversal em vigor — anotações `// PERF:` com o *porquê* presentes no código (ex.: `brain/utility.rs`, `brain/action.rs`, `main.rs`); `reqwest::Client` reusado (keep-alive), a única otimização de I/O que de fato importa.
 
 ## Contexto
 

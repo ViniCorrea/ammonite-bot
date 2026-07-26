@@ -3,6 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §7.2 (Decisão A2); ADR-0002 (GOAP), ADR-0005 (estado), ADR-0011 (clients)
+- **Implementação:** ✅ com refinamento — trait `Action` object-safe (`precondition`/`apply`/`cost`/`name`) em `brain/action.rs`; o planejador opera sobre `&[Box<dyn Action>]` gerados do `Knowledge`. **Refinamento não previsto aqui:** em vez de `execute` na própria `Action`, adotou-se `Action::lower() -> Step` (dado puro) + um Executor à parte que faz o `async` — uma etapa de *lowering* estilo compilador. Refinamento detalhado no [ADR-0015](0015-step-ir-executavel-lowering.md).
 
 ## Contexto
 

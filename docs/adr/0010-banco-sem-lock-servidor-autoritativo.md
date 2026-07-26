@@ -3,6 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §9.4 (Decisão A4.4); ADR-0009 (coordenação), ADR-0012 (estado)
+- **Implementação:** 🟡 Parcial — `deposit` existe (`game::deposit`) e o servidor já é a fonte da verdade. **Falta o tratamento do `461`** (transação de banco em progresso): o Executor hoje retenta `Network`/`499`/`429`, mas ainda não `461` — ele entra junto com o multi-personagem, único cenário em que há contenção de banco.
 
 ## Contexto
 

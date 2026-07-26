@@ -3,6 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §9.2, §9.3 (Decisão A4.2/A4.3); ADR-0008 (execução), ADR-0010 (banco)
+- **Implementação:** ⬜ Pendente (L3) — sem atores/canais (`mpsc`) nem Coordenador ainda; o cérebro só governa 1 personagem. É o topo do roadmap (ADR-0013), depende do L3a/L3b.
 
 ## Contexto
 

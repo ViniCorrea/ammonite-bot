@@ -3,6 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §6 (Tier B-6); ADR-0006 (ações), ADR-0012 (estado)
+- **Implementação:** ✅ `ActionClient` e `DataClient` separados em `client/mod.rs`; ambos implementados por `HttpGameClient` (`client/http.rs`) e por mocks distintos (`MockGameClient`/`MockDataClient`). Nota consciente registrada no código: `get_character` ficou no `ActionClient` (estado volátil do personagem), não no `DataClient` (catálogo estático do mundo).
 
 ## Contexto
 

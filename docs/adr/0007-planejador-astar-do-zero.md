@@ -3,6 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §8.1 (Decisão A3); ADR-0002 (GOAP), ADR-0005 (estado), ADR-0004 (performance)
+- **Implementação:** ✅ `brain/planner.rs` — A\* pra frente escrito do zero: `Node` ordenado por f=g+h, `PlanState` (ADR-0005) como nó, heurística = (N−gathered)·custo, custo de aresta em cooldown-segundos, teto de nós como rede de segurança.
 
 ## Contexto
 

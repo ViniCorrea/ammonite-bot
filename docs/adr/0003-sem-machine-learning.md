@@ -3,6 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §1, §12; ADR-0001 (híbrido)
+- **Implementação:** ♾️ Princípio em vigor — decisão permanente de escopo; não há ML/RL no código e não há o que "implementar". Serve de guarda-corpo contra reintroduzir a ideia.
 
 ## Contexto
 
