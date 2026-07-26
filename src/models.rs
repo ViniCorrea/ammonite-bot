@@ -83,6 +83,50 @@ pub type GatherData  = ActionData<Empty>;
 pub type RestData    = ActionData<Empty>;
 pub type DepositData = ActionData<Empty>;
 
+// --- craft (SkillDataSchema) ---
+#[derive(Debug, Clone, Deserialize)]
+pub struct SkillPayload { pub details: SkillInfo }
+#[derive(Debug, Clone, Deserialize)]
+pub struct SkillInfo { pub xp: i32, pub items: Vec<ItemStack> }
+
+// --- recycle (RecyclingDataSchema) ---
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecyclePayload { pub details: RecyclingItems }
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecyclingItems { pub items: Vec<ItemStack>, pub enhanced: bool, pub gold: i32 }
+
+// --- withdraw (BankItemTransactionSchema, simétrico ao deposit) ---
+#[derive(Debug, Clone, Deserialize)]
+pub struct BankPayload { pub items: Vec<ItemStack>, pub bank: Vec<ItemStack> }
+
+pub type CraftData    = ActionData<SkillPayload>;
+pub type RecycleData  = ActionData<RecyclePayload>;
+pub type WithdrawData = ActionData<BankPayload>;
+
+// --- fight: EXCEÇÃO ao genérico (multi-personagem, sem character singular) ---
+#[derive(Debug, Clone, Deserialize)]
+pub struct FightData {
+    pub cooldown: Cooldown,
+    pub fight: FightResult,
+    pub characters: Vec<Character>, // party; bot solo → 1 elemento
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct FightResult {
+    pub result: String,            // "win" | "loss"
+    pub turns: i32,
+    pub opponent: String,
+    pub logs: Vec<String>,
+    pub characters: Vec<FightCharResult>,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct FightCharResult {
+    pub character_name: String,
+    pub xp: i32,
+    pub gold: i32,
+    pub drops: Vec<ItemStack>,
+    pub final_hp: i32,
+}
+
 // wrapper do formato {"data": ...} que toda resposta da API usa;
 // ao ser genérico, o Rust gera uma versão especializada por tipo (Envelope<Character>, Envelope<MoveData>, ...) em tempo de compilação
 #[derive(Debug, Deserialize)]
@@ -211,5 +255,64 @@ mod tests {
         let data: MoveData = serde_json::from_str(json).unwrap();
         assert_eq!(data.cooldown.total_seconds, 5);
         assert_eq!(data.character.x, 4);
+    }
+
+    #[test]
+    fn desserializa_craft_data() {
+        // SkillDataSchema: cooldown + details{xp, items} + character.
+        let json = r#"{
+            "cooldown": { "total_seconds": 20, "remaining_seconds": 20, "started_at": "t", "expiration": "t", "reason": "crafting" },
+            "details": { "xp": 30, "items": [ { "code": "copper_dagger", "quantity": 1 } ] },
+            "character": { "name": "Aeloria", "level": 5, "hp": 80, "max_hp": 100, "x": 0, "y": 0 }
+        }"#;
+        let d: CraftData = serde_json::from_str(json).unwrap();
+        assert_eq!(d.extra.details.xp, 30);
+        assert_eq!(d.extra.details.items[0].code, "copper_dagger");
+        assert_eq!(d.character.name, "Aeloria");
+    }
+
+    #[test]
+    fn desserializa_recycle_data() {
+        // RecyclingDataSchema: details{items, enhanced, gold}.
+        let json = r#"{
+            "cooldown": { "total_seconds": 5, "remaining_seconds": 5, "started_at": "t", "expiration": "t", "reason": "recycling" },
+            "details": { "items": [ { "code": "copper", "quantity": 2 } ], "enhanced": false, "gold": 0 },
+            "character": { "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }
+        }"#;
+        let d: RecycleData = serde_json::from_str(json).unwrap();
+        assert_eq!(d.extra.details.items[0].quantity, 2);
+        assert!(!d.extra.details.enhanced);
+    }
+
+    #[test]
+    fn desserializa_withdraw_data() {
+        // BankItemTransactionSchema: items (o que saiu) + bank (estado do banco).
+        let json = r#"{
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "withdraw" },
+            "items": [ { "code": "copper_ore", "quantity": 10 } ],
+            "bank":  [ { "code": "copper_ore", "quantity": 90 } ],
+            "character": { "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }
+        }"#;
+        let d: WithdrawData = serde_json::from_str(json).unwrap();
+        assert_eq!(d.extra.items[0].quantity, 10);
+        assert_eq!(d.extra.bank[0].quantity, 90);
+    }
+
+    #[test]
+    fn desserializa_fight_data_multi_personagem() {
+        // CharacterFightDataSchema: NÃO tem `character` singular — tem `characters`
+        // (array, suporte a party) e xp/gold/drops ficam por personagem.
+        let json = r#"{
+            "cooldown": { "total_seconds": 10, "remaining_seconds": 10, "started_at": "t", "expiration": "t", "reason": "fight" },
+            "fight": {
+                "result": "win", "turns": 3, "opponent": "chicken", "logs": ["hit"],
+                "characters": [ { "character_name": "Aeloria", "xp": 20, "gold": 5, "drops": [ { "code": "feather", "quantity": 2 } ], "final_hp": 80 } ]
+            },
+            "characters": [ { "name": "Aeloria", "level": 5, "hp": 80, "max_hp": 100, "x": 0, "y": 0 } ]
+        }"#;
+        let d: FightData = serde_json::from_str(json).unwrap();
+        assert_eq!(d.fight.result, "win");
+        assert_eq!(d.fight.characters[0].gold, 5);
+        assert_eq!(d.characters[0].name, "Aeloria");
     }
 }
