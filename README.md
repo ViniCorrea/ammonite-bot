@@ -45,12 +45,17 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Coletar (gather)** | `game::gather` | recursos + tiles + `best_gatherable` | `Candidate::Gather` | ✅ |
 | **Descansar (rest)** | `game::rest` | — | `Candidate::Rest` | ✅ |
 | **Depositar no banco** | `game::deposit` | `nearest_bank` | `Candidate::Deposit` | ✅ |
-| **Sacar do banco (withdraw)** | — | — | — | ⬜ |
-| **Combate (fight)** | — | monstros, HP/loot | — | ⬜ |
-| **Crafting** | — | receitas, workshops | — | ⬜ |
+| **Sacar do banco (withdraw)** | `game::withdraw` | ⬜ | ⬜ | 🟡 |
+| **Combate (fight)** | `game::fight` | ⬜ | ⬜ | 🟡 |
+| **Crafting** | `game::craft` | ⬜ | ⬜ | 🟡 |
+| **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
 | **Equipamento** | — | gear | — | ⬜ |
 | **Tasks (Tasksmaster)** | — | quests | — | ⬜ |
 | **Grand Exchange (economia)** | — | preços/ordens | — | ⬜ |
+
+`🟡` = camada de client/`game` pronta (sabe falar com a API), mas ainda não modelada no `Knowledge` nem candidata na Utility.
+
+Os catálogos estáticos `items`/`monsters`/`npcs`/`tasks` já são **buscáveis** via `DataClient` (implementado na Task 6 da fatia de largura de API), mas ainda não estão indexados no `Knowledge` — por isso não mudam nenhum ⬜ das colunas Utility/Knowledge acima.
 
 ---
 
@@ -61,7 +66,8 @@ src/
 ├── main.rs           # boot: carrega .env, cria client, carrega Knowledge, sobe o REPL
 ├── lib.rs            # re-exports
 ├── models.rs         # DTOs de personagem/cooldown/resposta de ação (serde)
-├── game.rs           # ações de alto nível: status, move_to, gather, rest, deposit (+ wait_for_cooldown)
+├── game.rs           # ações de alto nível: status, move_to, gather, rest, deposit,
+│                     #   fight, craft, withdraw, recycle (+ wait_for_cooldown)
 ├── repl.rs           # REPL interativo: parse de comandos + handlers
 ├── client/           # camada de rede
 │   ├── http.rs       #   HttpGameClient (reqwest) — implementa ActionClient
@@ -79,7 +85,7 @@ src/
     └── utility.rs    #   L1
 ```
 
-**Resumo em uma frase:** o bot é hoje um *coletor reativo* competente — sabe decidir entre coletar, descansar e depositar por utilidade, planejar a rota até um recurso com A\*, e executar respeitando o cooldown — mas ainda não luta, fabrica, faz tasks nem negocia.
+**Resumo em uma frase:** o bot é hoje um *coletor reativo* competente — sabe decidir entre coletar, descansar e depositar por utilidade, planejar a rota até um recurso com A\*, e executar respeitando o cooldown; o client e o REPL já sabem *falar* lutar/fabricar/sacar/reciclar com a API, mas nenhuma camada de cérebro ainda *decide* fazer isso — ainda não há tasks nem negociação em lugar nenhum.
 
 ---
 
@@ -109,6 +115,10 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `plan <code> <n>` | dry-run: mostra o plano sem executar |
 | `auto [n]` | roda o plano fixo `n` vezes (ou pra sempre) |
 | `live [n]` | **L1**: decide e age sozinho por `n` ticks (ou até idle/erro) |
+| `fight` | luta uma vez contra o monstro no tile atual |
+| `craft <code> <n>` | fabrica `n` unidades do item `<code>` |
+| `withdraw <code> <n>` | saca `n` unidades do item `<code>` do banco |
+| `recycle <code> <n>` | recicla `n` unidades do item `<code>` |
 | `where <code>` | mostra os tiles conhecidos de um recurso |
 | `help` | mostra a ajuda |
 | `quit` / `exit` | sai do REPL |

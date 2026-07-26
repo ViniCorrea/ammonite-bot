@@ -27,6 +27,7 @@ Documento de arquitetura que originou estas decisões: [`../superpowers/specs/20
 | [0015](0015-step-ir-executavel-lowering.md) | `Step` como IR executável e *lowering* `Action → Step` | Aceito | ✅ |
 | [0016](0016-resiliencia-executor-retry.md) | Resiliência do Executor: classificação de erros + retry com backoff | Aceito | ✅ |
 | [0017](0017-estrategia-testes-dois-niveis.md) | Estratégia de testes em dois níveis (mocks de trait + `wiremock`) | Aceito | ✅ |
+| [0018](0018-politica-retry-rate-limit.md) | Política de retry para rate limit (429) na camada de transporte HTTP | Aceito | ✅ |
 
 ## Status possíveis
 
