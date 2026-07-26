@@ -1,7 +1,7 @@
 use serde::de::DeserializeOwned;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData};
 use crate::world::models::{Resource, MapTile, PagedEnvelope};
 
 pub struct HttpGameClient {
@@ -88,6 +88,13 @@ impl ActionClient for HttpGameClient {
             .send()
             .await?;
         let envelope: Envelope<GatherData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
+    async fn rest(&self, name: &str) -> Result<RestData, GameError> {
+        let url = format!("{}/my/{}/action/rest", self.base_url, name);
+        let resp = self.http.post(&url).bearer_auth(&self.token).send().await?;
+        let envelope: Envelope<RestData> = handle_response(resp).await?;
         Ok(envelope.data)
     }
 }

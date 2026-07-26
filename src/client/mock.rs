@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crate::client::{ActionClient, GameError};
-use crate::models::{Character, Cooldown, GatherData, MoveData};
+use crate::models::{Character, Cooldown, GatherData, MoveData, RestData};
 
 // Respostas são consumidas da frente de uma fila (VecDeque = Queue<T> do C# /
 // collections.deque do Python). Guardamos por VALOR e damos pop_front (move de
@@ -16,6 +16,7 @@ pub(crate) struct MockGameClient {
     character: Mutex<Character>,
     moves: Mutex<VecDeque<Result<MoveData, GameError>>>,
     gathers: Mutex<VecDeque<Result<GatherData, GameError>>>,
+    rests: Mutex<VecDeque<Result<RestData, GameError>>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -25,6 +26,7 @@ impl MockGameClient {
             character: Mutex::new(character),
             moves: Mutex::new(VecDeque::new()),
             gathers: Mutex::new(VecDeque::new()),
+            rests: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -35,6 +37,10 @@ impl MockGameClient {
 
     pub(crate) fn push_gather(&self, r: Result<GatherData, GameError>) {
         self.gathers.lock().unwrap().push_back(r);
+    }
+
+    pub(crate) fn push_rest(&self, r: Result<RestData, GameError>) {
+        self.rests.lock().unwrap().push_back(r);
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -82,6 +88,17 @@ impl ActionClient for MockGameClient {
             .pop_front()
             .expect("MockGameClient: nenhuma resposta de gather enfileirada")
     }
+
+    async fn rest(&self, _name: &str) -> Result<RestData, GameError> {
+        self.calls.lock().unwrap().push("rest()".to_string());
+        let r = self.rests.lock().unwrap().pop_front()
+            .expect("MockGameClient: nenhuma resposta de rest enfileirada");
+        // Mantém o "estado" do personagem coerente: um rest bem-sucedido restaura HP.
+        if let Ok(ref data) = r {
+            *self.character.lock().unwrap() = data.character.clone();
+        }
+        r
+    }
 }
 
 // ---- Helpers de construção (fábricas de dados de teste) ----
@@ -112,6 +129,10 @@ pub(crate) fn move_ok(x: i32, y: i32) -> MoveData {
 
 pub(crate) fn gather_ok() -> GatherData {
     GatherData { cooldown: past_cooldown("gathering"), character: character_at(0, 0) }
+}
+
+pub(crate) fn rest_ok() -> RestData {
+    RestData { cooldown: past_cooldown("rest"), character: character_at(0, 0) }
 }
 
 // Dublê de teste para `DataClient` (GETs de mundo). Filas de páginas + versão

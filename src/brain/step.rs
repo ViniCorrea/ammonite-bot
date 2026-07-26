@@ -11,4 +11,5 @@
 pub enum Step {
     Move { x: i32, y: i32 },
     Gather,
+    Rest,   // descansa no tile atual: restaura HP, gasta cooldown (L1 Utility)
 }

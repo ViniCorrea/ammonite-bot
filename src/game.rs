@@ -68,6 +68,17 @@ pub async fn gather<C: ActionClient>(client: &C, name: &str) -> Result<Character
     Ok(gather_data.character)
 }
 
+pub async fn rest<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {
+    // Mesmo protocolo de cooldown de move_to/gather: marca antes, mede o rtt
+    // monotônico depois, espera o cooldown descontando rtt/2. Não duplicamos a
+    // lógica — reusamos wait_for_cooldown.
+    let sent = Instant::now();
+    let rest_data = client.rest(name).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&rest_data.cooldown, rtt).await;
+    Ok(rest_data.character)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

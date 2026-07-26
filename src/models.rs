@@ -62,6 +62,16 @@ pub struct GatherData {
     pub character: Character,
 }
 
+// Resposta de POST /action/rest. Mesma forma de MoveData/GatherData (cooldown +
+// character); mantida como struct própria p/ seguir a convenção existente do
+// arquivo. (DRY: os quatro são idênticos — um `ActionData` genérico unificaria,
+// mas isso é uma limpeza separada; aqui espelho o padrão vigente.)
+#[derive(Debug, Clone, Deserialize)]
+pub struct RestData {
+    pub cooldown: Cooldown,
+    pub character: Character,
+}
+
 // wrapper do formato {"data": ...} que toda resposta da API usa;
 // ao ser genérico, o Rust gera uma versão especializada por tipo (Envelope<Character>, Envelope<MoveData>, ...) em tempo de compilação
 #[derive(Debug, Deserialize)]

@@ -18,6 +18,7 @@ pub(crate) async fn execute_step<C: ActionClient>(
     match step {
         Step::Move { x, y } => game::move_to(client, name, *x, *y).await,
         Step::Gather => game::gather(client, name).await,
+        Step::Rest => game::rest(client, name).await,
     }
 }
 
@@ -160,7 +161,17 @@ pub const DEMO_GATHER_TILE: (i32, i32) = (2, 0);
 mod tests {
     use super::*;
     use crate::brain::step::Step;
-    use crate::client::{character_at, gather_ok, move_ok, MockGameClient};
+    use crate::client::{character_at, gather_ok, move_ok, rest_ok, MockGameClient};
+
+    #[tokio::test]
+    async fn rest_step_calls_rest() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_rest(Ok(rest_ok()));
+
+        execute_step(&mock, "hero", &Step::Rest).await.unwrap();
+
+        assert_eq!(mock.calls(), vec!["rest()".to_string()]);
+    }
 
     #[tokio::test]
     async fn move_step_calls_move_and_returns_updated_character() {
