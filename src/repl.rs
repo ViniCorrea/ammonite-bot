@@ -297,7 +297,7 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
 mod tests {
     use super::*;
     use crate::client::{character_at, gather_ok, move_ok, GameError, MockGameClient};
-    use crate::models::{Character, Cooldown, GatherData, RestData};
+    use crate::models::{Character, Cooldown, Empty, RestData};
     use crate::world::knowledge::Knowledge;
     use crate::world::models::{MapContent, MapInteractions, MapTile, Resource};
 
@@ -376,7 +376,7 @@ mod tests {
         let k = world();
         let low_hp_on_tile = Character { name: "hero".to_string(), level: 1, hp: 20, max_hp: 100, x: 2, y: 0, inventory: Vec::new(), inventory_max_items: 100 };
         let mock = MockGameClient::new(low_hp_on_tile);
-        mock.push_rest(Ok(RestData { cooldown: expired("rest"), character: character_full_hp(2, 0) }));
+        mock.push_rest(Ok(RestData { cooldown: expired("rest"), character: character_full_hp(2, 0), extra: Empty {} }));
         mock.push_gather(Ok(gather_ok()));
 
         live_loop(&mock, "hero", &k, Some(2)).await;

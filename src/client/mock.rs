@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crate::client::{ActionClient, GameError};
-use crate::models::{Character, Cooldown, GatherData, MoveData, RestData, DepositData};
+use crate::models::{Character, Cooldown, Empty, GatherData, MoveData, RestData, DepositData};
 
 // Respostas são consumidas da frente de uma fila (VecDeque = Queue<T> do C# /
 // collections.deque do Python). Guardamos por VALOR e damos pop_front (move de
@@ -141,19 +141,19 @@ fn past_cooldown(reason: &str) -> Cooldown {
 }
 
 pub(crate) fn move_ok(x: i32, y: i32) -> MoveData {
-    MoveData { cooldown: past_cooldown("movement"), character: character_at(x, y) }
+    MoveData { cooldown: past_cooldown("movement"), character: character_at(x, y), extra: Empty {} }
 }
 
 pub(crate) fn gather_ok() -> GatherData {
-    GatherData { cooldown: past_cooldown("gathering"), character: character_at(0, 0) }
+    GatherData { cooldown: past_cooldown("gathering"), character: character_at(0, 0), extra: Empty {} }
 }
 
 pub(crate) fn rest_ok() -> RestData {
-    RestData { cooldown: past_cooldown("rest"), character: character_at(0, 0) }
+    RestData { cooldown: past_cooldown("rest"), character: character_at(0, 0), extra: Empty {} }
 }
 
 pub(crate) fn deposit_ok() -> DepositData {
-    DepositData { cooldown: past_cooldown("deposit"), character: character_at(0, 0) }
+    DepositData { cooldown: past_cooldown("deposit"), character: character_at(0, 0), extra: Empty {} }
 }
 
 // Dublê de teste para `DataClient` (GETs de mundo). Filas de páginas + versão

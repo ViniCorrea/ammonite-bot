@@ -50,40 +50,38 @@ pub struct Cooldown {
     pub reason: String,
 }
 
+// Núcleo comum de toda resposta de AÇÃO com personagem singular: cooldown +
+// character + um payload T específico da ação. `#[serde(flatten)]` hasteia os
+// campos de T para o mesmo nível de cooldown/character — é o que deixa um só
+// genérico cobrir chaves diferentes (details, items/bank...) por ação.
+// PERF: monomorfização — o compilador gera uma versão especializada por T
+// (ActionData<Empty>, ActionData<SkillPayload>, ...), zero custo de dispatch.
 #[derive(Debug, Clone, Deserialize)]
-pub struct MoveData {
+pub struct ActionData<T> {
     pub cooldown: Cooldown,
     pub character: Character,
+    #[serde(flatten)]
+    pub extra: T,
 }
 
+// Payload vazio para as ações sem dado extra (move/gather/rest/deposit). Struct
+// de chaves vazias (`{}`), não unit struct: o flatten precisa desserializar de um
+// map, e um struct vazio aceita qualquer map ignorando as chaves.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Empty {}
+
+// {code, quantity} — aparece em vários payloads (DropSchema e SimpleItemSchema da
+// API são estruturalmente idênticos). Unificado aqui por DRY.
 #[derive(Debug, Clone, Deserialize)]
-pub struct GatherData {
-    pub cooldown: Cooldown,
-    pub character: Character,
+pub struct ItemStack {
+    pub code: String,
+    pub quantity: i32,
 }
 
-// Resposta de POST /action/rest. Mesma forma de MoveData/GatherData (cooldown +
-// character); mantida como struct própria p/ seguir a convenção existente do
-// arquivo. (DRY: os quatro são idênticos — um `ActionData` genérico unificaria,
-// mas isso é uma limpeza separada; aqui espelho o padrão vigente.)
-#[derive(Debug, Clone, Deserialize)]
-pub struct RestData {
-    pub cooldown: Cooldown,
-    pub character: Character,
-}
-
-// Resposta de POST /action/bank/deposit/item (um item). Mapeamos cooldown +
-// character (ignoramos `items` e `bank` devolvidos). Mesma convenção dos outros
-// *Data. NOTA: verificado ao vivo (Step 1) — a rota real é
-// `/action/bank/deposit/item` (não `/action/bank/deposit`) e o corpo é um ARRAY
-// de `{code, quantity}` (a API já suporta depositar vários itens numa chamada só,
-// até 20). Aqui enviamos um array de 1 elemento por chamada — mantém
-// `deposit_item` como a unidade testada pelo brief; ver PERF em game::deposit.
-#[derive(Debug, Clone, Deserialize)]
-pub struct DepositData {
-    pub cooldown: Cooldown,
-    pub character: Character,
-}
+pub type MoveData    = ActionData<Empty>;
+pub type GatherData  = ActionData<Empty>;
+pub type RestData    = ActionData<Empty>;
+pub type DepositData = ActionData<Empty>;
 
 // wrapper do formato {"data": ...} que toda resposta da API usa;
 // ao ser genérico, o Rust gera uma versão especializada por tipo (Envelope<Character>, Envelope<MoveData>, ...) em tempo de compilação
@@ -197,5 +195,21 @@ mod tests {
         let c: Character = serde_json::from_str(json).unwrap();
         assert_eq!(c.inv_count(), 0);
         assert_eq!(c.inventory_max_items, 0);
+    }
+
+    #[test]
+    fn action_data_empty_ignora_campos_extras_via_flatten() {
+        // Resposta real de POST /action/move (CharacterMovementDataSchema): tem
+        // destination/path além de cooldown/character. ActionData<Empty> deve
+        // desserializar ignorando os extras (flatten num struct vazio = no-op).
+        let json = r#"{
+            "cooldown": { "total_seconds": 5, "remaining_seconds": 5, "started_at": "2026-07-26T00:00:00Z", "expiration": "2026-07-26T00:00:05Z", "reason": "movement" },
+            "destination": { "x": 4, "y": -2, "map_id": 1 },
+            "path": [[3,-2],[4,-2]],
+            "character": { "name": "Aeloria", "level": 5, "hp": 80, "max_hp": 100, "x": 4, "y": -2 }
+        }"#;
+        let data: MoveData = serde_json::from_str(json).unwrap();
+        assert_eq!(data.cooldown.total_seconds, 5);
+        assert_eq!(data.character.x, 4);
     }
 }
