@@ -11,7 +11,8 @@ pub enum Command {
     Quit,                    // unit
     Auto { cycles: Option<usize> }, // roda o plano fixo N vezes (ou p/ sempre se None)
     Where { code: String }, // imprime os tiles de um recurso (demo do conhecimento de mundo)
-    GatherPlan { code: String, n: u32 }, // planeja (A*) e mostra o Vec<Step> p/ coletar n de code (dry-run)
+    GatherResource { code: String, n: u32 }, // planeja (A*) E executa: coleta n de code
+    Plan { code: String, n: u32 }, // dry-run: planeja e mostra o Vec<Step>, sem executar
     Help,                    // unit: lista os comandos disponíveis
 }
 
@@ -24,7 +25,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("status",            "mostra o status do personagem"),
     ("move <x> <y>",      "move para as coordenadas"),
     ("gather",            "coleta uma vez no tile atual"),
-    ("gather <code> <n>", "planeja (dry-run) coletar n unidades de um recurso"),
+    ("gather <code> <n>", "planeja e coleta n unidades de um recurso"),
+    ("plan <code> <n>",   "dry-run: mostra o plano sem executar"),
     ("auto [n]",          "roda o plano fixo n vezes (ou pra sempre se omitido)"),
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("help",              "mostra esta ajuda"),
@@ -50,7 +52,7 @@ fn parse_command(input: &str) -> Result<Command, String> {
     // split_whitespace() quebra em palavras (por qualquer espaço), devolvendo um
     // iterador de &str — cada palavra é uma FATIA que aponta pra dentro de `input`,
     // sem copiar texto. collect() junta essas fatias num Vec.
-    let parts: Vec<&str> = input.trim().split_whitespace().collect();
+    let parts: Vec<&str> = input.split_whitespace().collect();
 
     // as_slice() dá um &[&str] pra casar padrões sobre a fatia inteira.
     match parts.as_slice() {
@@ -75,11 +77,16 @@ fn parse_command(input: &str) -> Result<Command, String> {
             Ok(Command::Auto { cycles: Some(cycles) })
         }
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
-        // "gather" + code + n: planejar-e-coletar. O braço ["gather"] acima já
+        // "gather" + code + n: planejar E executar. O braço ["gather"] acima já
         // capturou a coleta única, então aqui só chega a forma de 3 elementos.
         ["gather", code, n] => {
             let n = n.parse::<u32>().map_err(|_| format!("Invalid count: {}", n))?;
-            Ok(Command::GatherPlan { code: code.to_string(), n })
+            Ok(Command::GatherResource { code: code.to_string(), n })
+        }
+        // "plan" + code + n: dry-run — planeja e imprime, sem executar (sem cooldown).
+        ["plan", code, n] => {
+            let n = n.parse::<u32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::Plan { code: code.to_string(), n })
         }
         ["help"] => Ok(Command::Help),
         // qualquer outra coisa (inclui a lista vazia []) cai aqui. A dica pro `help`
@@ -154,7 +161,46 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                     println!("{}: {}", code, coords.join(", "));
                 }
             }
-            Ok(Command::GatherPlan { code, n }) => {
+            Ok(Command::GatherResource { code, n }) => {
+                // PERF: lemos `status` UMA vez e reusamos (character.x, character.y)
+                // como ponto de partida do A*. A alternativa (jogar os steps no
+                // run_plan) faria um get_character extra no início — 1 round-trip
+                // (~0,7s) jogado fora. Reusar o retorno é o mesmo hábito de guardar o
+                // resultado numa variável em C#/Python/JS em vez de refazer a chamada.
+                match crate::game::status(client, character_name).await {
+                    Ok(character) => {
+                        let start_pos = (character.x, character.y);
+                        // Domínio de erro 1: PLANEJAMENTO (offline, antes de qualquer
+                        // rede). PlanError é distinto do GameError da execução abaixo.
+                        match crate::brain::planner::plan_gather(knowledge, &code, n, start_pos) {
+                            Err(e) => eprintln!("Não foi possível planejar: {:?}", e),
+                            Ok(steps) if steps.is_empty() => {
+                                println!("Nada a coletar (n={} ou objetivo já satisfeito).", n);
+                            }
+                            Ok(steps) => {
+                                println!(
+                                    "Plano: {} steps a partir de ({},{}). Executando...",
+                                    steps.len(), character.x, character.y
+                                );
+                                // Domínio de erro 2: EXECUÇÃO (na rede, por-passo).
+                                for (i, step) in steps.iter().enumerate() {
+                                    match crate::brain::executor::execute_step_resilient(
+                                        client, character_name, step,
+                                    ).await {
+                                        Ok(_) => println!("[{}/{}] {:?} ✓", i + 1, steps.len(), step),
+                                        Err(e) => {
+                                            eprintln!("[{}/{}] {:?} ✗ — {}", i + 1, steps.len(), step, e);
+                                            break; // aborta o resto do plano (L0 não re-planeja)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("Error fetching status: {}", e),
+                }
+            }
+            Ok(Command::Plan { code, n }) => {
                 // Lê a posição atual (o A* parte de onde você está). Dry-run: só
                 // planeja e imprime — NÃO executa (nenhum cooldown gasto nesta fatia).
                 match crate::game::status(client, character_name).await {
@@ -260,17 +306,33 @@ mod tests {
     }
 
     #[test]
-    fn parses_gather_plan_command() {
-        assert_eq!(parse_command("gather copper_rocks 5"), Ok(Command::GatherPlan { code: "copper_rocks".to_string(), n: 5 }));
+    fn parses_gather_resource_command() {
+        assert_eq!(
+            parse_command("gather copper_rocks 5"),
+            Ok(Command::GatherResource { code: "copper_rocks".to_string(), n: 5 })
+        );
     }
 
     #[test]
-    fn rejects_gather_plan_with_non_numeric_count() {
+    fn parses_plan_command() {
+        assert_eq!(
+            parse_command("plan copper_rocks 5"),
+            Ok(Command::Plan { code: "copper_rocks".to_string(), n: 5 })
+        );
+    }
+
+    #[test]
+    fn rejects_gather_resource_with_non_numeric_count() {
         assert!(parse_command("gather copper_rocks x").is_err());
     }
 
     #[test]
-    fn rejects_gather_plan_without_count() {
+    fn rejects_plan_with_non_numeric_count() {
+        assert!(parse_command("plan copper_rocks x").is_err());
+    }
+
+    #[test]
+    fn gather_alone_is_single_gather_not_plan() {
         // "gather" sozinho continua sendo o Command::Gather de UMA coleta (L0),
         // não o planejamento — o shape ["gather"] casa antes de ["gather", ..].
         assert_eq!(parse_command("gather"), Ok(Command::Gather));
