@@ -1,4 +1,5 @@
 use serde::de::DeserializeOwned;
+use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
 use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData};
@@ -33,13 +34,55 @@ impl HttpGameClient {
         let mut page = 1;
         loop {
             let url = format!("{}/{}?page={}&size=100", self.base_url, endpoint, page);
-            let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
+            let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
             let env: PagedEnvelope<T> = handle_response(resp).await?;
             all.extend(env.data);
             if page >= env.pages { break; }
             page += 1;
         }
         Ok(all)
+    }
+
+    // Envia uma request com retry em 429 (rate-limit). Recebe uma CLOSURE que
+    // reconstrói a RequestBuilder a cada tentativa — em vez de `try_clone()`, que
+    // devolve None para bodies não-clonáveis. Reconstruir é barato (cold path) e
+    // sempre funciona.
+    //
+    // PERF: o backoff DORME (tokio::time::sleep) — I/O puro, devolve a thread ao
+    // runtime, zero busy-wait. O bot é I/O-bound pelo cooldown de qualquer forma
+    // (ADR-0004), então o custo é irrelevante.
+    //
+    // Segurança: retry em 429 é seguro para AÇÕES porque 429 = requisição rejeitada
+    // ANTES de ser processada — a ação não aconteceu, reenviar não duplica efeito.
+    async fn send_with_retry(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, GameError> {
+        const MAX_ATTEMPTS: u32 = 3;
+        const BASE_BACKOFF_MS: u64 = 200;
+        let mut attempt: u32 = 0;
+        loop {
+            let resp = build().send().await?;
+            if resp.status().as_u16() != 429 {
+                return Ok(resp); // sucesso OU erro não-429 → deixa handle_response tratar
+            }
+            attempt += 1;
+            if attempt >= MAX_ATTEMPTS {
+                return Err(GameError::RateLimited {
+                    message: format!("429 após {MAX_ATTEMPTS} tentativas"),
+                });
+            }
+            // Honra Retry-After (segundos) se presente; senão exponencial 200/400ms.
+            // PERF: parse do header é trivial; << (attempt-1) é shift de bit.
+            let backoff = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .unwrap_or_else(|| Duration::from_millis(BASE_BACKOFF_MS << (attempt - 1)));
+            tokio::time::sleep(backoff).await;
+        }
     }
 }
 
@@ -58,7 +101,7 @@ async fn handle_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result
 impl ActionClient for HttpGameClient {
     async fn get_character(&self, name: &str) -> Result<Character, GameError> {
         let url = format!("{}/characters/{}", self.base_url, name);
-        let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
+        let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
         let envelope: Envelope<Character> = handle_response(resp).await?;
         Ok(envelope.data)
     }
@@ -72,28 +115,25 @@ impl ActionClient for HttpGameClient {
         // serializaria direto pros bytes, sem a árvore intermediária (menos alloc,
         // e checado em compilação). Aqui é cold path (1 req por cooldown), então o
         // json! é aceitável e mais curto.
-        let resp = self.http.post(&url)
-            .bearer_auth(&self.token)
-            .json(&serde_json::json!({ "x": x, "y": y }))
-            .send()
-            .await?;
+        let resp = self.send_with_retry(|| {
+            self.http.post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!({ "x": x, "y": y }))
+        }).await?;
         let envelope: Envelope<MoveData> = handle_response(resp).await?;
         Ok(envelope.data)
     }
 
     async fn gather(&self, name: &str) -> Result<GatherData, GameError> {
         let url = format!("{}/my/{}/action/gathering", self.base_url, name);
-        let resp = self.http.post(&url)
-            .bearer_auth(&self.token)
-            .send()
-            .await?;
+        let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
         let envelope: Envelope<GatherData> = handle_response(resp).await?;
         Ok(envelope.data)
     }
 
     async fn rest(&self, name: &str) -> Result<RestData, GameError> {
         let url = format!("{}/my/{}/action/rest", self.base_url, name);
-        let resp = self.http.post(&url).bearer_auth(&self.token).send().await?;
+        let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
         let envelope: Envelope<RestData> = handle_response(resp).await?;
         Ok(envelope.data)
     }
@@ -109,11 +149,11 @@ impl ActionClient for HttpGameClient {
         // PERF: json! monta um Value dinâmico (mesma nota de move_character). Cold
         // path (1 req por item depositado); tipar um struct Serialize evitaria a
         // árvore intermediária, mas aqui o json! é mais curto e o custo é irrelevante.
-        let resp = self.http.post(&url)
-            .bearer_auth(&self.token)
-            .json(&serde_json::json!([{ "code": code, "quantity": quantity }]))
-            .send()
-            .await?;
+        let resp = self.send_with_retry(|| {
+            self.http.post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!([{ "code": code, "quantity": quantity }]))
+        }).await?;
         let envelope: Envelope<DepositData> = handle_response(resp).await?;
         Ok(envelope.data)
     }
@@ -130,7 +170,7 @@ impl DataClient for HttpGameClient {
         // Verificado ao vivo (Step 1): GET / → data.version + data.season.number.
         // Compomos os dois na chave de cache: uma nova season invalida o mundo.
         let url = format!("{}/", self.base_url);
-        let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
+        let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
         let envelope: Envelope<serde_json::Value> = handle_response(resp).await?;
         let version = envelope.data.get("version").and_then(|v| v.as_str()).unwrap_or("unknown");
         // season.number é inteiro; formatamos como sufixo "#s{n}". Se ausente,
@@ -141,5 +181,43 @@ impl DataClient for HttpGameClient {
             None => version.to_string(),
         };
         Ok(key)
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::matchers::{method, path};
+
+    fn char_json() -> serde_json::Value {
+        serde_json::json!({ "data": { "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 } })
+    }
+
+    #[tokio::test]
+    async fn retry_recupera_apos_429() {
+        let server = MockServer::start().await;
+        // 1ª resposta 429, 2ª 200. `up_to_n_times(1)` na 429 + mount da 200 depois.
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(char_json()))
+            .mount(&server).await;
+
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let c = client.get_character("A").await.unwrap();
+        assert_eq!(c.name, "A");
+    }
+
+    #[tokio::test]
+    async fn retry_esgota_e_devolve_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(429)).mount(&server).await;
+
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let err = client.get_character("A").await.unwrap_err();
+        assert!(matches!(err, GameError::RateLimited { .. }));
     }
 }
