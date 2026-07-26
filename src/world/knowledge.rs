@@ -13,6 +13,7 @@ use crate::world::models::{Resource, MapTile};
 pub struct Knowledge {
     resources: HashMap<String, Resource>,
     resource_tiles: HashMap<String, Vec<(i32, i32)>>,
+    bank_tiles: Vec<(i32, i32)>, // "onde deposito": todos os tiles com content bank
 }
 
 impl Knowledge {
@@ -40,21 +41,26 @@ impl Knowledge {
         //       existe E tem type_ == "resource", empurrar (x,y) em
         //       resource_tiles[content.code]. (o conteúdo é aninhado; ver MapTile)
         // resumindo cara cada codigo de um recurso, temos a coordenada de todos os tiles que o contêm.
+        // Também indexamos os tiles de banco (type_ == "bank") no mesmo laço —
+        // são dois índices, mas um único passe sobre `maps`.
         let mut resource_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+        let mut bank_tiles: Vec<(i32, i32)> = Vec::new();
         for tile in maps {
-            if let Some(content) = &tile.interactions.content
-                && content.type_ == "resource"
-            {
-                // PERF: `content.code.clone()` — cópia de heap do String da chave por
-                // tile de recurso. Aqui o clone é INEVITÁVEL: `content` é um empréstimo
-                // (`&MapContent`), e não se pode mover um campo para fora de algo que
-                // você só tomou emprestado. Precisamos de um String próprio para a chave.
-                // Cold path (1x no boot); (x,y) são i32 Copy, sem alocação.
-                resource_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y));
+            if let Some(content) = &tile.interactions.content {
+                match content.type_.as_str() {
+                    // PERF: content.code.clone() — String own p/ a chave (o `content`
+                    // é emprestado; não dá p/ mover um campo p/ fora de um &). Cold
+                    // path (boot). Igual ao clone já documentado no índice de recursos.
+                    "resource" => { resource_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y)); }
+                    // Banco: só a coordenada importa (não há "code" útil p/ depósito).
+                    // (x,y) são i32 Copy → push sem alocação.
+                    "bank" => bank_tiles.push((tile.x, tile.y)),
+                    _ => {} // monstros, workshops, etc. — fora de escopo desta fatia
+                }
             }
         }
 
-        Knowledge { resources, resource_tiles }
+        Knowledge { resources, resource_tiles, bank_tiles }
     }
 
     // Devolve &Resource (empréstimo): o dono continua sendo o Knowledge; quem
@@ -67,6 +73,45 @@ impl Knowledge {
     // um slice vazio, não um Option, para o chamador iterar sem ramificar.
     pub fn resource_tiles(&self, code: &str) -> &[(i32, i32)] {
         self.resource_tiles.get(code).map_or(&[][..], |v| v.as_slice())
+    }
+
+    // Banco mais perto de `pos` (Manhattan). Option porque o mundo pode não ter
+    // banco conhecido (mapa incompleto) — o chamador (Deposit) decide o que fazer.
+    // PERF: varre todos os bancos (tipicamente poucos) computando |dx|+|dy|. O(bancos)
+    // por chamada; cold path por tick, irrelevante. min_by_key com a distância como
+    // chave — em C# seria banks.MinBy(dist); em Python min(banks, key=dist); em JS
+    // um reduce comparando. i64 na soma p/ não estourar i32 em coords extremas.
+    pub fn nearest_bank(&self, pos: (i32, i32)) -> Option<(i32, i32)> {
+        self.bank_tiles
+            .iter()
+            .copied()
+            .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64)
+    }
+
+    // Melhor recurso coletável AGORA: maior `level` entre os que exigem `level <= cap`;
+    // empate de tier → tile mais perto de `pos`. Devolve (code, melhor_tile) já
+    // resolvido, ou None se nada é alcançável no nível atual / não tem tile.
+    //
+    // Proxy assumido (v1): usamos o `level` único do personagem como se fosse o nível
+    // de TODA skill (não modelamos mining/woodcutting separados ainda) — ver spec.
+    //
+    // PERF: O(recursos) para achar o maior tier + O(tiles do escolhido) p/ o mais
+    // perto. Cold path por tick; clareza > micro-opt. Aloca 1 String (o code do
+    // vencedor) — inevitável, o retorno é owned. Em C#/LINQ seria um GroupBy/OrderBy;
+    // aqui fazemos à mão p/ ficar explícito.
+    pub fn best_gatherable(&self, cap: i32, pos: (i32, i32)) -> Option<(String, (i32, i32))> {
+        let dist = |t: &(i32, i32)| (t.0 - pos.0).unsigned_abs() as i64 + (t.1 - pos.1).unsigned_abs() as i64;
+        self.resources
+            .values()
+            .filter(|r| r.level <= cap)                      // alcançável
+            .filter_map(|r| {
+                // nearest tile deste recurso (pula recursos sem tile conhecido)
+                let tile = self.resource_tiles(&r.code).iter().copied().min_by_key(|t| dist(t))?;
+                Some((r.level, tile, r.code.clone()))
+            })
+            // maior tier vence; empate → menor distância do tile escolhido
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| dist(&b.1).cmp(&dist(&a.1))))
+            .map(|(_lvl, tile, code)| (code, tile))
     }
 }
 
@@ -111,5 +156,66 @@ mod tests {
         if let Some(c) = t.interactions.content.as_mut() { c.type_ = "monster".to_string(); }
         let k = Knowledge::build(vec![res("copper_rocks")], vec![t]);
         assert_eq!(k.resource_tiles("copper_rocks"), &[] as &[(i32, i32)]);
+    }
+
+    fn bank_tile(x: i32, y: i32) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions {
+            content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }),
+        } }
+    }
+    fn res_lvl(code: &str, level: i32) -> Resource {
+        Resource { code: code.to_string(), skill: "mining".to_string(), level }
+    }
+
+    #[test]
+    fn nearest_bank_picks_closest_by_manhattan() {
+        let k = Knowledge::build(vec![], vec![bank_tile(4, 4), bank_tile(1, 0)]);
+        assert_eq!(k.nearest_bank((0, 0)), Some((1, 0))); // dist 1 vs 8
+    }
+
+    #[test]
+    fn nearest_bank_none_when_no_bank() {
+        let k = Knowledge::build(vec![res_lvl("copper_rocks", 1)], vec![]);
+        assert_eq!(k.nearest_bank((0, 0)), None);
+    }
+
+    #[test]
+    fn best_gatherable_picks_highest_tier_within_level() {
+        // level 5 char: iron(1) e coal(5) são alcançáveis, mithril(20) não.
+        let k = Knowledge::build(
+            vec![res_lvl("iron_rocks", 1), res_lvl("coal_rocks", 5), res_lvl("mithril_rocks", 20)],
+            vec![
+                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "iron_rocks".to_string() }) } },
+                MapTile { x: 9, y: 9, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "coal_rocks".to_string() }) } },
+                MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) } },
+            ],
+        );
+        let (code, tile) = k.best_gatherable(5, (0, 0)).unwrap();
+        assert_eq!(code, "coal_rocks"); // maior level <= 5
+        assert_eq!(tile, (9, 9));       // seu único tile
+    }
+
+    #[test]
+    fn best_gatherable_breaks_tier_ties_by_nearest_tile() {
+        // Dois recursos nível 1; a partir de (0,0) o tile mais perto vence.
+        let k = Knowledge::build(
+            vec![res_lvl("copper_rocks", 1), res_lvl("ash_tree", 1)],
+            vec![
+                MapTile { x: 6, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } },
+                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "ash_tree".to_string() }) } },
+            ],
+        );
+        let (code, tile) = k.best_gatherable(1, (0, 0)).unwrap();
+        assert_eq!(code, "ash_tree");
+        assert_eq!(tile, (2, 0));
+    }
+
+    #[test]
+    fn best_gatherable_none_when_nothing_within_level() {
+        let k = Knowledge::build(
+            vec![res_lvl("mithril_rocks", 20)],
+            vec![MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) } }],
+        );
+        assert_eq!(k.best_gatherable(5, (0, 0)), None);
     }
 }
