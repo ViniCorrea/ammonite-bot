@@ -10,10 +10,10 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     let version = client.get_server_version().await?;
 
     // Cache válido? (existe E versão bate). Qualquer falha de leitura → None → re-busca.
-    if let Some(cached) = cache::load(cache_path) {
-        if cached.version == version {
-            return Ok(Knowledge::build(cached.resources, cached.maps));
-        }
+    if let Some(cached) = cache::load(cache_path)
+        && cached.version == version
+    {
+        return Ok(Knowledge::build(cached.resources, cached.maps));
     }
 
     // Miss/stale: busca fresca e regrava.

@@ -109,8 +109,8 @@ pub fn plan<'a>(
         // Descarte de nós obsoletos na Priority Queue.
         // Como não podemos atualizar um nó no BinaryHeap, podemos ter cópias duplicadas do mesmo estado.
         // Se este nó tiver um `g` maior do que o melhor já encontrado para ele, nós o pulamos.
-        if let Some(&melhor_g) = g_score.get(&node.state) {
-            if node.g > melhor_g { continue; }
+        if let Some(&melhor_g) = g_score.get(&node.state) && node.g > melhor_g {
+            continue;
         }
 
         // 4. expandir vizinhos

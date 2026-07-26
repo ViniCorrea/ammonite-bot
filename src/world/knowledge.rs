@@ -42,15 +42,15 @@ impl Knowledge {
         // resumindo cara cada codigo de um recurso, temos a coordenada de todos os tiles que o contêm.
         let mut resource_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         for tile in maps {
-            if let Some(content) = &tile.interactions.content {
-                if content.type_ == "resource" {
-                    // PERF: `content.code.clone()` — cópia de heap do String da chave por
-                    // tile de recurso. Aqui o clone é INEVITÁVEL: `content` é um empréstimo
-                    // (`&MapContent`), e não se pode mover um campo para fora de algo que
-                    // você só tomou emprestado. Precisamos de um String próprio para a chave.
-                    // Cold path (1x no boot); (x,y) são i32 Copy, sem alocação.
-                    resource_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y));
-                }
+            if let Some(content) = &tile.interactions.content
+                && content.type_ == "resource"
+            {
+                // PERF: `content.code.clone()` — cópia de heap do String da chave por
+                // tile de recurso. Aqui o clone é INEVITÁVEL: `content` é um empréstimo
+                // (`&MapContent`), e não se pode mover um campo para fora de algo que
+                // você só tomou emprestado. Precisamos de um String próprio para a chave.
+                // Cold path (1x no boot); (x,y) são i32 Copy, sem alocação.
+                resource_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y));
             }
         }
 
