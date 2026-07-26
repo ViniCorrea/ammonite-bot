@@ -34,7 +34,7 @@ pub trait ActionClient {
     async fn recycle(&self, name: &str, code: &str, quantity: i32) -> Result<RecycleData, GameError>;
 }
 
-use crate::world::models::{Resource, MapTile};
+use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task};
 
 // GETs do mundo (dados estáticos). Segregado de ActionClient (ADR-0011): o
 // carregador de conhecimento/planejador depende só disto. Mesmo padrão de
@@ -44,6 +44,10 @@ pub trait DataClient {
     async fn get_resources(&self) -> Result<Vec<Resource>, GameError>;
     async fn get_maps(&self) -> Result<Vec<MapTile>, GameError>;
     async fn get_server_version(&self) -> Result<String, GameError>;
+    async fn get_items(&self) -> Result<Vec<Item>, GameError>;
+    async fn get_monsters(&self) -> Result<Vec<Monster>, GameError>;
+    async fn get_npcs(&self) -> Result<Vec<Npc>, GameError>;
+    async fn get_tasks(&self) -> Result<Vec<Task>, GameError>;
 }
 
 // Dublê de teste (equivalente a um Mock<IGameClient> do Moq em C#, ou um

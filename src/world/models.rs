@@ -63,6 +63,71 @@ pub struct PagedEnvelope<T> {
     pub pages: i32,
 }
 
+// Catálogo GET /items (ItemSchema) — enxuto (serde ignora conditions/effects/craft
+// por ora). PERF: Strings alocam na desserialização; catálogo é boot-time p/ cache
+// futuro, alocação amortiza a ~zero (ADR-0004).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Item {
+    pub code: String,
+    pub name: String,
+    pub level: i32,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub subtype: String,
+}
+
+// Catálogo GET /monsters (MonsterSchema) — subset de combate (escalares coesos).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Monster {
+    pub code: String,
+    pub name: String,
+    pub level: i32,
+    pub hp: i32,
+    pub attack_fire: i32,
+    pub attack_earth: i32,
+    pub attack_water: i32,
+    pub attack_air: i32,
+    pub res_fire: i32,
+    pub res_earth: i32,
+    pub res_water: i32,
+    pub res_air: i32,
+    pub min_gold: i32,
+    pub max_gold: i32,
+    pub drops: Vec<DropRate>,
+}
+
+// Taxa de drop de um monstro (DropRateSchema).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropRate {
+    pub code: String,
+    pub rate: i32,
+    pub min_quantity: i32,
+    pub max_quantity: i32,
+}
+
+// Catálogo GET /npcs/details (NPCSchema) — enxuto.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Npc {
+    pub code: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+}
+
+// Catálogo GET /tasks/list (TaskFullSchema). `skill` é Option: tasks de monstro
+// não têm skill.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Task {
+    pub code: String,
+    pub level: i32,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub min_quantity: i32,
+    pub max_quantity: i32,
+    #[serde(default)]
+    pub skill: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +169,41 @@ mod tests {
         let env: PagedEnvelope<Resource> = serde_json::from_str(json).unwrap();
         assert_eq!(env.pages, 1);
         assert_eq!(env.data.len(), 1);
+    }
+
+    #[test]
+    fn desserializa_item() {
+        let json = r#"{ "name": "Copper Dagger", "code": "copper_dagger", "level": 1, "type": "weapon", "subtype": "dagger", "description": "d", "tradeable": true, "recyclable": true, "craft": null }"#;
+        let it: Item = serde_json::from_str(json).unwrap();
+        assert_eq!(it.code, "copper_dagger");
+        assert_eq!(it.type_, "weapon");
+    }
+
+    #[test]
+    fn desserializa_monster() {
+        let json = r#"{ "name":"Chicken","code":"chicken","level":1,"type":"chicken","hp":60,
+            "attack_fire":0,"attack_earth":0,"attack_water":0,"attack_air":0,
+            "res_fire":0,"res_earth":0,"res_water":0,"res_air":0,
+            "critical_strike":0,"initiative":0,"effects":[],"min_gold":0,"max_gold":5,
+            "drops":[{"code":"feather","rate":10,"min_quantity":1,"max_quantity":1}] }"#;
+        let m: Monster = serde_json::from_str(json).unwrap();
+        assert_eq!(m.hp, 60);
+        assert_eq!(m.drops[0].code, "feather");
+    }
+
+    #[test]
+    fn desserializa_npc() {
+        let json = r#"{ "name":"Bartender","code":"bartender","description":"d","type":"merchant","items":[] }"#;
+        let n: Npc = serde_json::from_str(json).unwrap();
+        assert_eq!(n.type_, "merchant");
+    }
+
+    #[test]
+    fn desserializa_task() {
+        // skill pode vir null (tasks de monstro) → Option<String>.
+        let json = r#"{ "code":"copper_ore","level":1,"type":"resources","min_quantity":10,"max_quantity":20,"skill":"mining","rewards":{} }"#;
+        let t: Task = serde_json::from_str(json).unwrap();
+        assert_eq!(t.min_quantity, 10);
+        assert_eq!(t.skill.as_deref(), Some("mining"));
     }
 }

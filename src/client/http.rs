@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
 use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData};
-use crate::world::models::{Resource, MapTile, PagedEnvelope};
+use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task};
 
 pub struct HttpGameClient {
     // PERF (já aplicado): guardamos UM reqwest::Client e reusamos em toda request.
@@ -231,6 +231,21 @@ impl DataClient for HttpGameClient {
         };
         Ok(key)
     }
+
+    async fn get_items(&self) -> Result<Vec<Item>, GameError> {
+        self.get_all_pages("items").await
+    }
+    async fn get_monsters(&self) -> Result<Vec<Monster>, GameError> {
+        self.get_all_pages("monsters").await
+    }
+    // Verificado ao vivo: `npcs` bare 404; a rota real é `npcs/details`.
+    async fn get_npcs(&self) -> Result<Vec<Npc>, GameError> {
+        self.get_all_pages("npcs/details").await
+    }
+    // Verificado ao vivo: `tasks` bare 404; a rota real é `tasks/list`.
+    async fn get_tasks(&self) -> Result<Vec<Task>, GameError> {
+        self.get_all_pages("tasks/list").await
+    }
 }
 
 #[cfg(test)]
@@ -342,5 +357,16 @@ mod tests {
         let d = client.recycle("A", "copper", 2).await.unwrap();
         assert_eq!(d.extra.details.items[0].quantity, 2);
         assert!(!d.extra.details.enhanced);
+    }
+
+    #[tokio::test]
+    async fn get_items_pagina() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ { "name":"Copper","code":"copper","level":1,"type":"resource","subtype":"","description":"","tradeable":true,"recyclable":false,"craft":null } ], "total":1,"page":1,"size":100,"pages":1 });
+        Mock::given(method("GET")).and(path("/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let items = client.get_items().await.unwrap();
+        assert_eq!(items[0].code, "copper");
     }
 }

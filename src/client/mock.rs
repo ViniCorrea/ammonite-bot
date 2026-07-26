@@ -272,6 +272,26 @@ impl crate::client::DataClient for MockDataClient {
         // mas mesmo padrão de clone-on-read sob Mutex); custo desprezível em teste.
         Ok(self.version.lock().unwrap().clone())
     }
+
+    // Catálogos novos (Task 6): nenhum consumidor de teste precisa de dados
+    // ainda, então devolvemos vazio determinístico — só o call-log importa
+    // por ora. Mesmo padrão de clone-on-read + log dos métodos acima.
+    async fn get_items(&self) -> Result<Vec<crate::world::models::Item>, crate::client::GameError> {
+        self.calls.lock().unwrap().push("get_items".to_string());
+        Ok(Vec::new())
+    }
+    async fn get_monsters(&self) -> Result<Vec<crate::world::models::Monster>, crate::client::GameError> {
+        self.calls.lock().unwrap().push("get_monsters".to_string());
+        Ok(Vec::new())
+    }
+    async fn get_npcs(&self) -> Result<Vec<crate::world::models::Npc>, crate::client::GameError> {
+        self.calls.lock().unwrap().push("get_npcs".to_string());
+        Ok(Vec::new())
+    }
+    async fn get_tasks(&self) -> Result<Vec<crate::world::models::Task>, crate::client::GameError> {
+        self.calls.lock().unwrap().push("get_tasks".to_string());
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(test)]
