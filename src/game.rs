@@ -111,6 +111,7 @@ pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Characte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::{character_at, MockGameClient};
     use crate::models::Cooldown;
     use std::time::Duration;
 
@@ -168,5 +169,18 @@ mod tests {
         // rtt de 4s (rtt/2 = 2s) num cooldown de 1s → saturating_sub barra o negativo
         // e devolve ZERO (não esperamos nada; o round-trip já cobriu o cooldown).
         assert_eq!(cooldown_duration(&cd(1, "2999-01-01T00:00:00Z"), Duration::from_secs(4)), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn deposit_with_empty_inventory_is_a_noop() {
+        // character_at() já tem inventário vazio (Vec::new()). Sem slots com
+        // quantity > 0, o `to_deposit` filtrado fica vazio — o laço não roda:
+        // zero deposit_item, zero espera de cooldown. Trava esse fast-path.
+        let mock = MockGameClient::new(character_at(0, 0));
+
+        let result = deposit(&mock, "hero").await;
+
+        assert!(result.is_ok());
+        assert_eq!(mock.calls(), vec!["get_character(hero)".to_string()]);
     }
 }

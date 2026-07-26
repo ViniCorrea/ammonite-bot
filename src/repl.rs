@@ -103,6 +103,54 @@ fn parse_command(input: &str) -> Result<Command, String> {
     }
 }
 
+// L1 utility: decide+age a cada tick até max_ticks/idle/erro. Extraído do braço
+// Ok(Command::Live) do `run` abaixo para ser testável com MockGameClient (o
+// `run` real lê stdin, o que não dá pra dirigir num teste). Extração PURA — a
+// única mudança de comportamento é o `continue` do braço de status inicial,
+// que virou `return` (fora do loop do REPL, `continue` não faz sentido aqui).
+async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledge, max_ticks: Option<usize>) {
+    // Estado inicial: 1 leitura de crenças. Depois, cada ação devolve o
+    // Character atualizado — reusamos (zero get_character por tick).
+    // PERF: essa reutilização é o mesmo hábito de aproveitar o objeto que
+    // um POST devolve em vez de refazer um GET (ver run_gather_loop).
+    let mut character = match crate::game::status(client, name).await {
+        Ok(c) => c,
+        Err(e) => { eprintln!("live: erro lendo estado inicial: {}", e); return; }
+    };
+    let mut tick: usize = 0;
+    loop {
+        if let Some(max) = max_ticks {
+            if tick >= max { println!("live: atingiu {} ticks.", max); break; }
+        }
+        // Snapshot puro que a L1 lê.
+        let state = crate::brain::utility::WorldState {
+            hp: character.hp,
+            max_hp: character.max_hp,
+            level: character.level,
+            pos: (character.x, character.y),
+            inv_count: character.inv_count(),
+            inv_max: character.inventory_max_items.max(0) as u32,
+            knowledge,
+        };
+        let Some(candidate) = crate::brain::utility::decide(&state) else {
+            println!("live: nada a fazer (idle). Parando.");
+            break;
+        };
+        let step = crate::brain::utility::next_step(&candidate, &state);
+        match crate::brain::executor::execute_step_resilient(client, name, &step).await {
+            Ok(c) => {
+                println!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step);
+                character = c;
+            }
+            Err(e) => {
+                eprintln!("[{}] {:?} → {:?} ✗ — {}", tick + 1, candidate, step, e);
+                break; // erro fatal aborta o laço (L1 reativa não re-tenta além do resilient)
+            }
+        }
+        tick += 1;
+    }
+}
+
 pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &Knowledge) {
     use std::io::{self, Write};
 
@@ -159,46 +207,7 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                 }
             }
             Ok(Command::Live { max_ticks }) => {
-                // Estado inicial: 1 leitura de crenças. Depois, cada ação devolve o
-                // Character atualizado — reusamos (zero get_character por tick).
-                // PERF: essa reutilização é o mesmo hábito de aproveitar o objeto que
-                // um POST devolve em vez de refazer um GET (ver run_gather_loop).
-                let mut character = match crate::game::status(client, character_name).await {
-                    Ok(c) => c,
-                    Err(e) => { eprintln!("live: erro lendo estado inicial: {}", e); continue; }
-                };
-                let mut tick: usize = 0;
-                loop {
-                    if let Some(max) = max_ticks {
-                        if tick >= max { println!("live: atingiu {} ticks.", max); break; }
-                    }
-                    // Snapshot puro que a L1 lê.
-                    let state = crate::brain::utility::WorldState {
-                        hp: character.hp,
-                        max_hp: character.max_hp,
-                        level: character.level,
-                        pos: (character.x, character.y),
-                        inv_count: character.inv_count(),
-                        inv_max: character.inventory_max_items.max(0) as u32,
-                        knowledge,
-                    };
-                    let Some(candidate) = crate::brain::utility::decide(&state) else {
-                        println!("live: nada a fazer (idle). Parando.");
-                        break;
-                    };
-                    let step = crate::brain::utility::next_step(&candidate, &state);
-                    match crate::brain::executor::execute_step_resilient(client, character_name, &step).await {
-                        Ok(c) => {
-                            println!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step);
-                            character = c;
-                        }
-                        Err(e) => {
-                            eprintln!("[{}] {:?} → {:?} ✗ — {}", tick + 1, candidate, step, e);
-                            break; // erro fatal aborta o laço (L1 reativa não re-tenta além do resilient)
-                        }
-                    }
-                    tick += 1;
-                }
+                live_loop(client, character_name, knowledge, max_ticks).await;
             }
             Ok(Command::Where { code }) => {
                 let tiles = knowledge.resource_tiles(&code);
@@ -287,6 +296,118 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::{character_at, gather_ok, move_ok, GameError, MockGameClient};
+    use crate::models::{Character, Cooldown, GatherData, RestData};
+    use crate::world::knowledge::Knowledge;
+    use crate::world::models::{MapContent, MapInteractions, MapTile, Resource};
+
+    // Mesmo mundo dos testes de brain::utility::tests::world() — um tile de
+    // copper_rocks em (2,0) e um banco em (5,5). Reconstruído aqui porque
+    // aquele `world()` é privado ao módulo de testes de utility.rs.
+    fn world() -> Knowledge {
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1 }],
+            vec![
+                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } },
+                MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) } },
+            ],
+        )
+    }
+
+    // Cooldown já expirado — mesmo truque de mock::past_cooldown (privado ao
+    // módulo mock), reconstruído aqui pra montar respostas de ação com
+    // Character customizado (past_cooldown/rest_ok/etc. fixam a posição).
+    fn expired(reason: &str) -> Cooldown {
+        Cooldown { total_seconds: 0, remaining_seconds: 0, expiration: "2000-01-01T00:00:00Z".to_string(), reason: reason.to_string() }
+    }
+
+    fn character_full_hp(x: i32, y: i32) -> Character {
+        Character { name: "hero".to_string(), level: 1, hp: 100, max_hp: 100, x, y, inventory: Vec::new(), inventory_max_items: 100 }
+    }
+
+    #[tokio::test]
+    async fn live_loop_stops_after_max_ticks() {
+        // Personagem saudável, inventário vazio, nível suficiente pra coletar:
+        // decide() só pontua Gather > 0 (Rest e Deposit ficam em 0, filtrados).
+        // Tick 1: fora do tile (2,0) → Move. Tick 2 (após o move): já no tile
+        // → Gather. max_ticks=2 deve parar exatamente aí, sem um 3º tick.
+        let k = world();
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Ok(move_ok(2, 0)));
+        mock.push_gather(Ok(gather_ok()));
+
+        live_loop(&mock, "hero", &k, Some(2)).await;
+
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "get_character(hero)".to_string(),
+                "move_character(2,0)".to_string(),
+                "gather()".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_loop_breaks_idle_when_decide_returns_none() {
+        // level: 0 → candidates() omite Gather; hp cheio → Rest pontua 0;
+        // inventário vazio → Deposit pontua 0. decide() == None → idle imediato,
+        // zero ações, só a leitura inicial de status.
+        let k = world();
+        let idle_character = Character { name: "hero".to_string(), level: 0, hp: 100, max_hp: 100, x: 0, y: 0, inventory: Vec::new(), inventory_max_items: 100 };
+        let mock = MockGameClient::new(idle_character);
+
+        live_loop(&mock, "hero", &k, None).await;
+
+        assert_eq!(mock.calls(), vec!["get_character(hero)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn live_loop_feeds_returned_character_into_next_tick_decision() {
+        // Prova que `character = c` é respeitado entre ticks: o personagem
+        // inicial tem HP baixo (20/100) EM CIMA do tile de gather (2,0) — decide()
+        // escolhe Rest (score de Rest > 0.5 nesse HP, Gather é 0.5 constante).
+        // O rest() devolvido tem HP restaurado a 100 na MESMA posição (2,0). Se o
+        // loop reusasse o Character CONGELADO (bug: sem `character = c`), o tick 2
+        // ainda veria hp=20 → decidiria Rest de novo → chamaria rest() outra vez.
+        // Com a reatribuição correta, o tick 2 vê hp=100 → decide Gather → como já
+        // está no tile, chama gather() (não rest()). As sequências de .calls()
+        // divergem exatamente nesse ponto, expondo o bug de snapshot congelado.
+        let k = world();
+        let low_hp_on_tile = Character { name: "hero".to_string(), level: 1, hp: 20, max_hp: 100, x: 2, y: 0, inventory: Vec::new(), inventory_max_items: 100 };
+        let mock = MockGameClient::new(low_hp_on_tile);
+        mock.push_rest(Ok(RestData { cooldown: expired("rest"), character: character_full_hp(2, 0) }));
+        mock.push_gather(Ok(gather_ok()));
+
+        live_loop(&mock, "hero", &k, Some(2)).await;
+
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "get_character(hero)".to_string(),
+                "rest()".to_string(),
+                "gather()".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_stops_after_one_failed_action() {
+        // Personagem já no tile de gather: decide() escolhe Gather → Step::Gather
+        // direto (sem Move antes). O primeiro gather() falha com um erro FATAL
+        // (CharacterNotFound não é transitório — execute_step_resilient não
+        // retenta), então o loop deve parar após exatamente essa 1 tentativa.
+        let k = world();
+        let mock = MockGameClient::new(character_full_hp(2, 0));
+        mock.push_gather(Err(GameError::CharacterNotFound));
+
+        live_loop(&mock, "hero", &k, None).await;
+
+        assert_eq!(
+            mock.calls(),
+            vec!["get_character(hero)".to_string(), "gather()".to_string()]
+        );
+    }
 
     #[test]
     fn parses_status_command() {
