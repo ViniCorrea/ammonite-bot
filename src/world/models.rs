@@ -77,6 +77,9 @@ pub struct Item {
 }
 
 // Catálogo GET /monsters (MonsterSchema) — subset de combate (escalares coesos).
+// PERF: as Strings (code, name) alocam na desserialização — mesma troca do Item
+// acima; catálogo é boot-time p/ cache futuro, a alocação amortiza a ~zero (ADR-0004).
+// Os escalares i32 são copiados inline (zero heap).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Monster {
     pub code: String,
@@ -97,6 +100,8 @@ pub struct Monster {
 }
 
 // Taxa de drop de um monstro (DropRateSchema).
+// PERF: `code` é a única String (aloca na desserialização, boot-time → amortiza a
+// ~zero, ADR-0004); rate/min/max são i32 inline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DropRate {
     pub code: String,
@@ -106,6 +111,8 @@ pub struct DropRate {
 }
 
 // Catálogo GET /npcs/details (NPCSchema) — enxuto.
+// PERF: Strings (code, name, type_) alocam na desserialização — boot-time p/ cache,
+// amortiza a ~zero (ADR-0004); mesma troca do Item acima.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Npc {
     pub code: String,
@@ -116,6 +123,8 @@ pub struct Npc {
 
 // Catálogo GET /tasks/list (TaskFullSchema). `skill` é Option: tasks de monstro
 // não têm skill.
+// PERF: Strings (code, type_, e o Option<String> skill) alocam na desserialização —
+// boot-time p/ cache, amortiza a ~zero (ADR-0004); level/min/max são i32 inline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub code: String,

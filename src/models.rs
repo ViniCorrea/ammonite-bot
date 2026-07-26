@@ -92,8 +92,17 @@ pub struct SkillInfo { pub xp: i32, pub items: Vec<ItemStack> }
 // --- recycle (RecyclingDataSchema) ---
 #[derive(Debug, Clone, Deserialize)]
 pub struct RecyclePayload { pub details: RecyclingItems }
+// openapi marca só `items` como required; enhanced/gold são #[serde(default)] pela
+// MESMA razão defensiva de Character.inventory — se a API omitir um deles, o struct
+// ainda desserializa (bool→false, i32→0) em vez de abortar o RecycleData inteiro.
 #[derive(Debug, Clone, Deserialize)]
-pub struct RecyclingItems { pub items: Vec<ItemStack>, pub enhanced: bool, pub gold: i32 }
+pub struct RecyclingItems {
+    pub items: Vec<ItemStack>,
+    #[serde(default)]
+    pub enhanced: bool,
+    #[serde(default)]
+    pub gold: i32,
+}
 
 // --- withdraw (BankItemTransactionSchema, simétrico ao deposit) ---
 #[derive(Debug, Clone, Deserialize)]
@@ -282,6 +291,23 @@ mod tests {
         let d: RecycleData = serde_json::from_str(json).unwrap();
         assert_eq!(d.extra.details.items[0].quantity, 2);
         assert!(!d.extra.details.enhanced);
+    }
+
+    #[test]
+    fn recycle_data_defaulta_enhanced_e_gold_ausentes() {
+        // Regressão do #[serde(default)]: se a API mandar só `items` (enhanced/gold
+        // omitidos), o RecycleData ainda desserializa — bool→false, i32→0 — em vez
+        // de abortar. Mesma defesa de Character.inventory. Sem os defaults, este
+        // from_str falharia com "missing field `enhanced`".
+        let json = r#"{
+            "cooldown": { "total_seconds": 5, "remaining_seconds": 5, "started_at": "t", "expiration": "t", "reason": "recycling" },
+            "details": { "items": [ { "code": "copper", "quantity": 2 } ] },
+            "character": { "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }
+        }"#;
+        let d: RecycleData = serde_json::from_str(json).unwrap();
+        assert_eq!(d.extra.details.items[0].quantity, 2);
+        assert!(!d.extra.details.enhanced); // default bool
+        assert_eq!(d.extra.details.gold, 0); // default i32
     }
 
     #[test]
