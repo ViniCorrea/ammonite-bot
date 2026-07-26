@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData};
 use crate::world::models::{Resource, MapTile, PagedEnvelope};
 
 pub struct HttpGameClient {
@@ -157,6 +157,55 @@ impl ActionClient for HttpGameClient {
         let envelope: Envelope<DepositData> = handle_response(resp).await?;
         Ok(envelope.data)
     }
+
+    async fn fight(&self, name: &str) -> Result<FightData, GameError> {
+        // Body FightRequestSchema{participants} é só para party — bot solo omite.
+        let url = format!("{}/my/{}/action/fight", self.base_url, name);
+        let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
+        let envelope: Envelope<FightData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
+    async fn craft(&self, name: &str, code: &str, quantity: i32) -> Result<CraftData, GameError> {
+        let url = format!("{}/my/{}/action/crafting", self.base_url, name);
+        // PERF: json! monta Value dinâmico (mesma nota de move_character); cold
+        // path (1 req por craft). Struct tipado evitaria a árvore intermediária —
+        // anotado, não vale aqui.
+        let resp = self.send_with_retry(|| {
+            self.http.post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!({ "code": code, "quantity": quantity }))
+        }).await?;
+        let envelope: Envelope<CraftData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
+    async fn withdraw(&self, name: &str, code: &str, quantity: i32) -> Result<WithdrawData, GameError> {
+        // Simétrico ao deposit: body é ARRAY de {code, quantity}.
+        let url = format!("{}/my/{}/action/bank/withdraw/item", self.base_url, name);
+        // PERF: json! monta Value dinâmico (mesma nota de deposit_item); cold
+        // path (1 req por item retirado).
+        let resp = self.send_with_retry(|| {
+            self.http.post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!([{ "code": code, "quantity": quantity }]))
+        }).await?;
+        let envelope: Envelope<WithdrawData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
+    async fn recycle(&self, name: &str, code: &str, quantity: i32) -> Result<RecycleData, GameError> {
+        let url = format!("{}/my/{}/action/recycling", self.base_url, name);
+        // PERF: json! monta Value dinâmico (mesma nota de move_character); cold
+        // path (1 req por recycle).
+        let resp = self.send_with_retry(|| {
+            self.http.post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!({ "code": code, "quantity": quantity }))
+        }).await?;
+        let envelope: Envelope<RecycleData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
 }
 
 impl DataClient for HttpGameClient {
@@ -219,5 +268,79 @@ mod retry_tests {
         let client = HttpGameClient::new(server.uri(), "tok");
         let err = client.get_character("A").await.unwrap_err();
         assert!(matches!(err, GameError::RateLimited { .. }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::matchers::{method, path, body_json};
+
+    #[tokio::test]
+    async fn fight_desserializa_resposta() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 10, "remaining_seconds": 10, "started_at": "t", "expiration": "t", "reason": "fight" },
+            "fight": { "result": "win", "turns": 2, "opponent": "chicken", "logs": [],
+                       "characters": [ { "character_name": "A", "xp": 20, "gold": 5, "drops": [], "final_hp": 90 } ] },
+            "characters": [ { "name": "A", "level": 1, "hp": 90, "max_hp": 100, "x": 0, "y": 0 } ]
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/fight"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.fight("A").await.unwrap();
+        assert_eq!(d.fight.result, "win");
+    }
+
+    #[tokio::test]
+    async fn craft_envia_body_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 20, "remaining_seconds": 20, "started_at": "t", "expiration": "t", "reason": "crafting" },
+            "details": { "xp": 30, "items": [ { "code": "copper_dagger", "quantity": 1 } ] },
+            "character": { "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/crafting"))
+            .and(body_json(serde_json::json!({ "code": "copper_dagger", "quantity": 1 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.craft("A", "copper_dagger", 1).await.unwrap();
+        assert_eq!(d.extra.details.xp, 30);
+    }
+
+    #[tokio::test]
+    async fn withdraw_envia_body_array_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "withdraw" },
+            "items": [ { "code": "copper_ore", "quantity": 10 } ],
+            "bank":  [ { "code": "copper_ore", "quantity": 90 } ],
+            "character": { "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/bank/withdraw/item"))
+            .and(body_json(serde_json::json!([{ "code": "copper_ore", "quantity": 10 }])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.withdraw("A", "copper_ore", 10).await.unwrap();
+        assert_eq!(d.extra.items[0].quantity, 10);
+        assert_eq!(d.extra.bank[0].quantity, 90);
+    }
+
+    #[tokio::test]
+    async fn recycle_envia_body_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 5, "remaining_seconds": 5, "started_at": "t", "expiration": "t", "reason": "recycling" },
+            "details": { "items": [ { "code": "copper", "quantity": 2 } ], "enhanced": false, "gold": 0 },
+            "character": { "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/recycling"))
+            .and(body_json(serde_json::json!({ "code": "copper", "quantity": 2 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.recycle("A", "copper", 2).await.unwrap();
+        assert_eq!(d.extra.details.items[0].quantity, 2);
+        assert!(!d.extra.details.enhanced);
     }
 }

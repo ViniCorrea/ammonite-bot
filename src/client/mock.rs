@@ -2,7 +2,11 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crate::client::{ActionClient, GameError};
-use crate::models::{Character, Cooldown, Empty, GatherData, MoveData, RestData, DepositData};
+use crate::models::{
+    Character, Cooldown, Empty, GatherData, MoveData, RestData, DepositData,
+    FightData, FightResult, CraftData, WithdrawData, RecycleData,
+    SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems,
+};
 
 // Respostas são consumidas da frente de uma fila (VecDeque = Queue<T> do C# /
 // collections.deque do Python). Guardamos por VALOR e damos pop_front (move de
@@ -115,6 +119,53 @@ impl ActionClient for MockGameClient {
             *self.character.lock().unwrap() = data.character.clone();
         }
         r
+    }
+
+    // fight/craft/withdraw/recycle: SEM fila — devolvem um valor fixo
+    // determinístico direto (diferente do padrão pop_front dos métodos acima).
+    // Motivo: um teste futuro (Task 7) chama estas ações sem enfileirar nada
+    // primeiro, e não pode panicar por fila vazia.
+    async fn fight(&self, name: &str) -> Result<FightData, GameError> {
+        self.calls.lock().unwrap().push(format!("fight({name})"));
+        Ok(FightData {
+            cooldown: past_cooldown("fight"),
+            fight: FightResult {
+                result: "win".into(),
+                turns: 1,
+                opponent: "dummy".into(),
+                logs: vec![],
+                characters: vec![],
+            },
+            characters: vec![self.character.lock().unwrap().clone()],
+        })
+    }
+
+    async fn craft(&self, name: &str, _code: &str, _quantity: i32) -> Result<CraftData, GameError> {
+        // Fixo determinístico: code/quantity não afetam a resposta do dublê.
+        self.calls.lock().unwrap().push(format!("craft({name})"));
+        Ok(CraftData {
+            cooldown: past_cooldown("crafting"),
+            character: self.character.lock().unwrap().clone(),
+            extra: SkillPayload { details: SkillInfo { xp: 0, items: vec![] } },
+        })
+    }
+
+    async fn withdraw(&self, name: &str, _code: &str, _quantity: i32) -> Result<WithdrawData, GameError> {
+        self.calls.lock().unwrap().push(format!("withdraw({name})"));
+        Ok(WithdrawData {
+            cooldown: past_cooldown("withdraw"),
+            character: self.character.lock().unwrap().clone(),
+            extra: BankPayload { items: vec![], bank: vec![] },
+        })
+    }
+
+    async fn recycle(&self, name: &str, _code: &str, _quantity: i32) -> Result<RecycleData, GameError> {
+        self.calls.lock().unwrap().push(format!("recycle({name})"));
+        Ok(RecycleData {
+            cooldown: past_cooldown("recycling"),
+            character: self.character.lock().unwrap().clone(),
+            extra: RecyclePayload { details: RecyclingItems { items: vec![], enhanced: false, gold: 0 } },
+        })
     }
 }
 
