@@ -87,7 +87,12 @@ impl ActionClient for MockGameClient {
 // ---- Helpers de construção (fábricas de dados de teste) ----
 
 pub(crate) fn character_at(x: i32, y: i32) -> Character {
-    Character { name: "hero".to_string(), level: 1, hp: 100, max_hp: 100, x, y }
+    Character {
+        name: "hero".to_string(), level: 1, hp: 100, max_hp: 100, x, y,
+        // Inventário vazio + capacidade 100 por padrão nos testes. Casos que
+        // precisam de itens constroem o Character à mão (ver Task 4/5).
+        inventory: Vec::new(), inventory_max_items: 100,
+    }
 }
 
 // Cooldown já expirado: expiration no passado → wait_for_cooldown vê remaining < 0
