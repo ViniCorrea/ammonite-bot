@@ -19,6 +19,7 @@ pub(crate) async fn execute_step<C: ActionClient>(
         Step::Move { x, y } => game::move_to(client, name, *x, *y).await,
         Step::Gather => game::gather(client, name).await,
         Step::Rest => game::rest(client, name).await,
+        Step::Deposit => game::deposit(client, name).await,
     }
 }
 
@@ -161,7 +162,17 @@ pub const DEMO_GATHER_TILE: (i32, i32) = (2, 0);
 mod tests {
     use super::*;
     use crate::brain::step::Step;
-    use crate::client::{character_at, gather_ok, move_ok, rest_ok, MockGameClient};
+    use crate::client::{character_at, deposit_ok, gather_ok, move_ok, rest_ok, MockGameClient};
+
+    fn character_with_inv(slots: &[(&str, i32)]) -> crate::models::Character {
+        crate::models::Character {
+            name: "hero".to_string(), level: 1, hp: 100, max_hp: 100, x: 0, y: 0,
+            inventory: slots.iter().enumerate().map(|(i, (code, qty))| crate::models::InventorySlot {
+                slot: i as i32, code: code.to_string(), quantity: *qty,
+            }).collect(),
+            inventory_max_items: 100,
+        }
+    }
 
     #[tokio::test]
     async fn rest_step_calls_rest() {
@@ -171,6 +182,26 @@ mod tests {
         execute_step(&mock, "hero", &Step::Rest).await.unwrap();
 
         assert_eq!(mock.calls(), vec!["rest()".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn deposit_step_sweeps_every_non_empty_slot() {
+        // Mock returns this character (2 non-empty slots + 1 empty) on get_character,
+        // then accepts 2 deposits. Expect: 1 read + 2 deposit calls (empty slot skipped).
+        let mock = MockGameClient::new(character_with_inv(&[("copper_ore", 12), ("", 0), ("ash_wood", 8)]));
+        mock.push_deposit(Ok(deposit_ok()));
+        mock.push_deposit(Ok(deposit_ok()));
+
+        execute_step(&mock, "hero", &Step::Deposit).await.unwrap();
+
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "get_character(hero)".to_string(),
+                "deposit_item(copper_ore,12)".to_string(),
+                "deposit_item(ash_wood,8)".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

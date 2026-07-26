@@ -79,6 +79,35 @@ pub async fn rest<C: ActionClient>(client: &C, name: &str) -> Result<Character, 
     Ok(rest_data.character)
 }
 
+// Deposita TODO o inventário no banco. Lê o personagem uma vez (para saber o que
+// tem), então deposita cada slot não-vazio — uma chamada + cooldown por slot —
+// e devolve o personagem final (inventário zerado).
+//
+// PERF: 1 get_character extra por episódio de depósito (para ler o inventário).
+// Aceitável: depósito é raro, e mantém execute_step com assinatura uniforme
+// (client, name, step) sem passar o Character adiante. Alternativa (threa­dar o
+// Character pelo executor) evitaria a releitura mas invadiria run_plan/gather_loop.
+// O laço é O(slots não-vazios); cada volta é I/O-bound pelo cooldown de qualquer forma.
+pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {
+    let mut character = client.get_character(name).await?;
+    // Coletamos (code, qty) ANTES do laço: o borrow de `character.inventory` não
+    // pode coexistir com a reatribuição de `character` dentro do laço. Clonar os
+    // poucos codes é mais simples que dançar com o borrow-checker aqui.
+    // PERF: aloca um Vec pequeno (<= slots) + clona os codes não-vazios. Cold path.
+    let to_deposit: Vec<(String, i32)> = character.inventory.iter()
+        .filter(|s| s.quantity > 0)
+        .map(|s| (s.code.clone(), s.quantity))
+        .collect();
+    for (code, quantity) in to_deposit {
+        let sent = Instant::now();
+        let data = client.deposit_item(name, &code, quantity).await?;
+        let rtt = sent.elapsed();
+        wait_for_cooldown(&data.cooldown, rtt).await;
+        character = data.character;
+    }
+    Ok(character)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,7 @@
 use serde::de::DeserializeOwned;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData, RestData};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData};
 use crate::world::models::{Resource, MapTile, PagedEnvelope};
 
 pub struct HttpGameClient {
@@ -95,6 +95,26 @@ impl ActionClient for HttpGameClient {
         let url = format!("{}/my/{}/action/rest", self.base_url, name);
         let resp = self.http.post(&url).bearer_auth(&self.token).send().await?;
         let envelope: Envelope<RestData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
+    async fn deposit_item(&self, name: &str, code: &str, quantity: i32) -> Result<DepositData, GameError> {
+        // Verificado ao vivo (Step 1): a rota real é `/action/bank/deposit/item`
+        // (não `/action/bank/deposit` como o brief presumia — essa deu 404). O
+        // corpo é um ARRAY de {code, quantity} (a API aceita depositar vários
+        // itens de uma vez, até 20; cooldown = 3s * itens DIFERENTES). Enviamos
+        // um array de 1 elemento por chamada — deposit_item continua sendo a
+        // unidade testada; o sweep em game::deposit itera item a item.
+        let url = format!("{}/my/{}/action/bank/deposit/item", self.base_url, name);
+        // PERF: json! monta um Value dinâmico (mesma nota de move_character). Cold
+        // path (1 req por item depositado); tipar um struct Serialize evitaria a
+        // árvore intermediária, mas aqui o json! é mais curto e o custo é irrelevante.
+        let resp = self.http.post(&url)
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!([{ "code": code, "quantity": quantity }]))
+            .send()
+            .await?;
+        let envelope: Envelope<DepositData> = handle_response(resp).await?;
         Ok(envelope.data)
     }
 }

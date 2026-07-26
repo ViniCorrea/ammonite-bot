@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crate::client::{ActionClient, GameError};
-use crate::models::{Character, Cooldown, GatherData, MoveData, RestData};
+use crate::models::{Character, Cooldown, GatherData, MoveData, RestData, DepositData};
 
 // Respostas são consumidas da frente de uma fila (VecDeque = Queue<T> do C# /
 // collections.deque do Python). Guardamos por VALOR e damos pop_front (move de
@@ -17,6 +17,7 @@ pub(crate) struct MockGameClient {
     moves: Mutex<VecDeque<Result<MoveData, GameError>>>,
     gathers: Mutex<VecDeque<Result<GatherData, GameError>>>,
     rests: Mutex<VecDeque<Result<RestData, GameError>>>,
+    deposits: Mutex<VecDeque<Result<DepositData, GameError>>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -27,6 +28,7 @@ impl MockGameClient {
             moves: Mutex::new(VecDeque::new()),
             gathers: Mutex::new(VecDeque::new()),
             rests: Mutex::new(VecDeque::new()),
+            deposits: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -41,6 +43,10 @@ impl MockGameClient {
 
     pub(crate) fn push_rest(&self, r: Result<RestData, GameError>) {
         self.rests.lock().unwrap().push_back(r);
+    }
+
+    pub(crate) fn push_deposit(&self, r: Result<DepositData, GameError>) {
+        self.deposits.lock().unwrap().push_back(r);
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -99,6 +105,17 @@ impl ActionClient for MockGameClient {
         }
         r
     }
+
+    async fn deposit_item(&self, _name: &str, code: &str, quantity: i32) -> Result<DepositData, GameError> {
+        self.calls.lock().unwrap().push(format!("deposit_item({code},{quantity})"));
+        let r = self.deposits.lock().unwrap().pop_front()
+            .expect("MockGameClient: nenhuma resposta de deposit enfileirada");
+        // Mantém o "estado" do personagem coerente: um deposit bem-sucedido esvazia o slot.
+        if let Ok(ref data) = r {
+            *self.character.lock().unwrap() = data.character.clone();
+        }
+        r
+    }
 }
 
 // ---- Helpers de construção (fábricas de dados de teste) ----
@@ -133,6 +150,10 @@ pub(crate) fn gather_ok() -> GatherData {
 
 pub(crate) fn rest_ok() -> RestData {
     RestData { cooldown: past_cooldown("rest"), character: character_at(0, 0) }
+}
+
+pub(crate) fn deposit_ok() -> DepositData {
+    DepositData { cooldown: past_cooldown("deposit"), character: character_at(0, 0) }
 }
 
 // Dublê de teste para `DataClient` (GETs de mundo). Filas de páginas + versão

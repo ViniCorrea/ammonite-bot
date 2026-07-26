@@ -72,6 +72,19 @@ pub struct RestData {
     pub character: Character,
 }
 
+// Resposta de POST /action/bank/deposit/item (um item). Mapeamos cooldown +
+// character (ignoramos `items` e `bank` devolvidos). Mesma convenção dos outros
+// *Data. NOTA: verificado ao vivo (Step 1) — a rota real é
+// `/action/bank/deposit/item` (não `/action/bank/deposit`) e o corpo é um ARRAY
+// de `{code, quantity}` (a API já suporta depositar vários itens numa chamada só,
+// até 20). Aqui enviamos um array de 1 elemento por chamada — mantém
+// `deposit_item` como a unidade testada pelo brief; ver PERF em game::deposit.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DepositData {
+    pub cooldown: Cooldown,
+    pub character: Character,
+}
+
 // wrapper do formato {"data": ...} que toda resposta da API usa;
 // ao ser genérico, o Rust gera uma versão especializada por tipo (Envelope<Character>, Envelope<MoveData>, ...) em tempo de compilação
 #[derive(Debug, Deserialize)]

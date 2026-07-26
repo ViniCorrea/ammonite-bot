@@ -4,7 +4,7 @@ mod http;
 pub use error::GameError;
 pub use http::HttpGameClient;
 
-use crate::models::{Character, MoveData, GatherData, RestData};
+use crate::models::{Character, MoveData, GatherData, RestData, DepositData};
 
 // Decisão consciente: usamos `async fn` puro na trait. O lint alerta que o
 // Future gerado não é garantidamente `Send` — o que só importaria se fôssemos
@@ -27,6 +27,7 @@ pub trait ActionClient {
     async fn move_character(&self, name: &str, x: i32, y: i32) -> Result<MoveData, GameError>;
     async fn gather(&self, name: &str) -> Result<GatherData, GameError>;
     async fn rest(&self, name: &str) -> Result<RestData, GameError>;
+    async fn deposit_item(&self, name: &str, code: &str, quantity: i32) -> Result<DepositData, GameError>;
 }
 
 use crate::world::models::{Resource, MapTile};
@@ -47,4 +48,4 @@ pub trait DataClient {
 #[cfg(test)]
 mod mock;
 #[cfg(test)]
-pub(crate) use mock::{character_at, gather_ok, move_ok, rest_ok, MockGameClient, MockDataClient};
+pub(crate) use mock::{character_at, deposit_ok, gather_ok, move_ok, rest_ok, MockGameClient, MockDataClient};
