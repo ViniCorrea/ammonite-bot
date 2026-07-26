@@ -31,13 +31,17 @@ pub enum GameError {
 
     #[error("Inventory is full")]
     InventoryFull,
-    
+
+    #[error("Rate limited: {message}")]
+    RateLimited { message: String },
+
     #[error("API Error {code}: {message}")]
     Api { code: i32, message: String },
 }
 
 pub(crate) fn map_error_code(code: i32, message: String) -> GameError {
     match code {
+        429 => GameError::RateLimited { message },
         499 => GameError::OnCooldown { message },
         498 => GameError::CharacterNotFound,
         490 => GameError::AlreadyAtDestination,
@@ -78,5 +82,11 @@ mod tests {
     fn maps_unknown_code_to_generic_api_error() {
         let err = map_error_code(404, "Not found.".to_string());
         assert!(matches!(err, GameError::Api { code: 404, .. }));
+    }
+
+    #[test]
+    fn maps_429_to_rate_limited() {
+        let err = map_error_code(429, "Too many requests.".to_string());
+        assert!(matches!(err, GameError::RateLimited { message } if message == "Too many requests."));
     }
 }
