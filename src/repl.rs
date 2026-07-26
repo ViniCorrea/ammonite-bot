@@ -10,6 +10,7 @@ pub enum Command {
     Gather,                  // unit
     Quit,                    // unit
     Auto { cycles: Option<usize> }, // roda o plano fixo N vezes (ou p/ sempre se None)
+    Live { max_ticks: Option<usize> }, // L1 Utility: decide+age a cada tick até n/idle/erro
     Where { code: String }, // imprime os tiles de um recurso (demo do conhecimento de mundo)
     GatherResource { code: String, n: u32 }, // planeja (A*) E executa: coleta n de code
     Plan { code: String, n: u32 }, // dry-run: planeja e mostra o Vec<Step>, sem executar
@@ -28,6 +29,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("gather <code> <n>", "planeja e coleta n unidades de um recurso"),
     ("plan <code> <n>",   "dry-run: mostra o plano sem executar"),
     ("auto [n]",          "roda o plano fixo n vezes (ou pra sempre se omitido)"),
+    ("live [n]",          "L1 utility: decide e age sozinho por n ticks (ou até idle/erro)"),
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("help",              "mostra esta ajuda"),
     ("quit / exit",       "sai do REPL"),
@@ -75,6 +77,11 @@ fn parse_command(input: &str) -> Result<Command, String> {
                 .parse::<usize>()
                 .map_err(|_| format!("Invalid cycle count: {}", n))?;
             Ok(Command::Auto { cycles: Some(cycles) })
+        }
+        ["live"] => Ok(Command::Live { max_ticks: None }),
+        ["live", n] => {
+            let max_ticks = n.parse::<usize>().map_err(|_| format!("Invalid tick count: {}", n))?;
+            Ok(Command::Live { max_ticks: Some(max_ticks) })
         }
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
         // "gather" + code + n: planejar E executar. O braço ["gather"] acima já
@@ -149,6 +156,48 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                 match result {
                     Ok(character) => println!("Auto finished: {:?}", character),
                     Err(e) => eprintln!("Auto stopped: {}", e),
+                }
+            }
+            Ok(Command::Live { max_ticks }) => {
+                // Estado inicial: 1 leitura de crenças. Depois, cada ação devolve o
+                // Character atualizado — reusamos (zero get_character por tick).
+                // PERF: essa reutilização é o mesmo hábito de aproveitar o objeto que
+                // um POST devolve em vez de refazer um GET (ver run_gather_loop).
+                let mut character = match crate::game::status(client, character_name).await {
+                    Ok(c) => c,
+                    Err(e) => { eprintln!("live: erro lendo estado inicial: {}", e); continue; }
+                };
+                let mut tick: usize = 0;
+                loop {
+                    if let Some(max) = max_ticks {
+                        if tick >= max { println!("live: atingiu {} ticks.", max); break; }
+                    }
+                    // Snapshot puro que a L1 lê.
+                    let state = crate::brain::utility::WorldState {
+                        hp: character.hp,
+                        max_hp: character.max_hp,
+                        level: character.level,
+                        pos: (character.x, character.y),
+                        inv_count: character.inv_count(),
+                        inv_max: character.inventory_max_items.max(0) as u32,
+                        knowledge,
+                    };
+                    let Some(candidate) = crate::brain::utility::decide(&state) else {
+                        println!("live: nada a fazer (idle). Parando.");
+                        break;
+                    };
+                    let step = crate::brain::utility::next_step(&candidate, &state);
+                    match crate::brain::executor::execute_step_resilient(client, character_name, &step).await {
+                        Ok(c) => {
+                            println!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step);
+                            character = c;
+                        }
+                        Err(e) => {
+                            eprintln!("[{}] {:?} → {:?} ✗ — {}", tick + 1, candidate, step, e);
+                            break; // erro fatal aborta o laço (L1 reativa não re-tenta além do resilient)
+                        }
+                    }
+                    tick += 1;
                 }
             }
             Ok(Command::Where { code }) => {
@@ -358,5 +407,20 @@ mod tests {
     fn unknown_command_error_aponta_para_help() {
         let err = parse_command("fly").unwrap_err();
         assert!(err.contains("help"), "erro de comando desconhecido deve sugerir `help`");
+    }
+
+    #[test]
+    fn parses_live_without_count() {
+        assert_eq!(parse_command("live"), Ok(Command::Live { max_ticks: None }));
+    }
+
+    #[test]
+    fn parses_live_with_count() {
+        assert_eq!(parse_command("live 20"), Ok(Command::Live { max_ticks: Some(20) }));
+    }
+
+    #[test]
+    fn rejects_live_with_non_numeric_count() {
+        assert!(parse_command("live x").is_err());
     }
 }
