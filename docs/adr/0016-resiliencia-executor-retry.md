@@ -13,7 +13,7 @@ O Executor (L0) é a camada que **realmente faz a chamada** e espera o cooldown.
 
 **Classificar cada `GameError` em transitório × fatal** e retentar só os transitórios, com backoff limitado:
 
-- **Transitórios** (`is_transient`): `Network(_)`, `OnCooldown` (`499` — clock skew/corrida), `Api { code: 429 }` (rate limit). → espera `BACKOFF = 2s` e retenta, até `MAX_RETRIES = 5`; depois borbulha.
+- **Transitórios** (`is_transient`): `Network(_)`, `OnCooldown` (`499` — clock skew/corrida), `RateLimited` (rate limit `429` que sobreviveu ao retry da camada de transporte HTTP — ver ADR-0018). → espera `BACKOFF = 2s` e retenta, até `MAX_RETRIES = 5`; depois borbulha.
 - **Caso especial de sucesso disfarçado:** `AlreadyAtDestination` (`490`) durante um `Move` é **sucesso**, não erro — o Executor relê o personagem (`get_character`) e segue.
 - **Fatais** (todo o resto: inventário cheio, `404`, `Api` genérico): borbulham imediatamente. A L0 não sabe se recuperar; quem decide o próximo passo é a camada de cima (Utility/Planner).
 

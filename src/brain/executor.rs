@@ -29,15 +29,24 @@ const MAX_RETRIES: u32 = 5;
 const BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
 // Erros "transitórios" são os que provavelmente somem se tentarmos de novo:
-// rede instável, cooldown (499 — clock skew/corrida), rate limit (429). Tudo o
-// mais é "fatal" para a L0 (que é burra e não sabe se recuperar): borbulha.
+// rede instável, cooldown (499 — clock skew/corrida), rate limit (RateLimited).
+// Tudo o mais é "fatal" para a L0 (que é burra e não sabe se recuperar): borbulha.
+//
+// COMPOSIÇÃO das duas camadas de retry (ver ADR-0018): a camada de transporte HTTP
+// (send_with_retry) já absorve rajadas CURTAS de 429 com 3 tentativas rápidas
+// (Retry-After, senão 200/400ms). Se o rate limit PERSISTIR além disso, o 429 vira
+// GameError::RateLimited e chega aqui — então a L0 dá uma SEGUNDA rodada, mais lenta
+// (MAX_RETRIES × BACKOFF de 2s), como escalada para limite sustentado. Casamos
+// `RateLimited`, NÃO `Api { code: 429 }`: map_error_code (client/error.rs) sempre
+// mapeia HTTP 429 → RateLimited, então um braço `Api { code: 429 }` aqui seria
+// código morto (era o bug de composição que o ADR-0018 anotou como seam a fechar).
 //
 // PERF: `matches!` vira um teste de discriminante + comparação de i32 — custo
 // desprezível. Não há alocação.
 fn is_transient(err: &GameError) -> bool {
     matches!(
         err,
-        GameError::Network(_) | GameError::OnCooldown { .. } | GameError::Api { code: 429, .. }
+        GameError::Network(_) | GameError::OnCooldown { .. } | GameError::RateLimited { .. }
     )
 }
 
@@ -240,6 +249,23 @@ mod tests {
         execute_step_resilient(&mock, "hero", &Step::Gather).await.unwrap();
 
         assert_eq!(mock.calls().len(), 2); // 1 falha + 1 sucesso
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_rate_limited_then_succeeds() {
+        // RateLimited é o 429 que SOBREVIVEU ao retry da camada de transporte HTTP
+        // (send_with_retry, 3 tentativas rápidas). A L0 lhe dá uma SEGUNDA rodada de
+        // retry — prova de que as duas camadas COMPÕEM (ADR-0018, seam fechado).
+        // Antes desta mudança, RateLimited era fatal e este Step abortaria na 1ª falha.
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_gather(Err(GameError::RateLimited {
+            message: "429 after 3 attempts".to_string(),
+        }));
+        mock.push_gather(Ok(gather_ok()));
+
+        execute_step_resilient(&mock, "hero", &Step::Gather).await.unwrap();
+
+        assert_eq!(mock.calls().len(), 2); // 1 falha (rate limit sustentado) + 1 sucesso
     }
 
     #[tokio::test(start_paused = true)]
