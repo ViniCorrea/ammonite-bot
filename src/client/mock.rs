@@ -177,6 +177,8 @@ pub(crate) fn character_at(x: i32, y: i32) -> Character {
         // Inventário vazio + capacidade 100 por padrão nos testes. Casos que
         // precisam de itens constroem o Character à mão (ver Task 4/5).
         inventory: Vec::new(), inventory_max_items: 100,
+        attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+        res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
     }
 }
 

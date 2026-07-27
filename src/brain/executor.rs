@@ -171,6 +171,8 @@ mod tests {
                 slot: i as i32, code: code.to_string(), quantity: *qty,
             }).collect(),
             inventory_max_items: 100,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
         }
     }
 

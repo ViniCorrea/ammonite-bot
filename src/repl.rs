@@ -407,7 +407,12 @@ mod tests {
     }
 
     fn character_full_hp(x: i32, y: i32) -> Character {
-        Character { name: "hero".to_string(), level: 1, hp: 100, max_hp: 100, x, y, inventory: Vec::new(), inventory_max_items: 100 }
+        Character {
+            name: "hero".to_string(), level: 1, hp: 100, max_hp: 100, x, y,
+            inventory: Vec::new(), inventory_max_items: 100,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+        }
     }
 
     #[tokio::test]
@@ -439,7 +444,12 @@ mod tests {
         // inventário vazio → Deposit pontua 0. decide() == None → idle imediato,
         // zero ações, só a leitura inicial de status.
         let k = world();
-        let idle_character = Character { name: "hero".to_string(), level: 0, hp: 100, max_hp: 100, x: 0, y: 0, inventory: Vec::new(), inventory_max_items: 100 };
+        let idle_character = Character {
+            name: "hero".to_string(), level: 0, hp: 100, max_hp: 100, x: 0, y: 0,
+            inventory: Vec::new(), inventory_max_items: 100,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+        };
         let mock = MockGameClient::new(idle_character);
 
         live_loop(&mock, "hero", &k, None).await;
@@ -459,7 +469,12 @@ mod tests {
         // está no tile, chama gather() (não rest()). As sequências de .calls()
         // divergem exatamente nesse ponto, expondo o bug de snapshot congelado.
         let k = world();
-        let low_hp_on_tile = Character { name: "hero".to_string(), level: 1, hp: 20, max_hp: 100, x: 2, y: 0, inventory: Vec::new(), inventory_max_items: 100 };
+        let low_hp_on_tile = Character {
+            name: "hero".to_string(), level: 1, hp: 20, max_hp: 100, x: 2, y: 0,
+            inventory: Vec::new(), inventory_max_items: 100,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+        };
         let mock = MockGameClient::new(low_hp_on_tile);
         mock.push_rest(Ok(RestData { cooldown: expired("rest"), character: character_full_hp(2, 0), extra: Empty {} }));
         mock.push_gather(Ok(gather_ok()));

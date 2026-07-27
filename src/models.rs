@@ -17,6 +17,31 @@ pub struct Character {
     pub inventory: Vec<InventorySlot>,
     #[serde(default)]
     pub inventory_max_items: i32,
+    // Stats elementais de combate (ordem canônica fire/earth/water/air). serde(default):
+    // preserva a desserialização do shape antigo (mocks/testes sem esses campos) — i32→0,
+    // o que faz CombatStats "não vencer nada" e mantém os testes legados verdes.
+    // PERF: oito i32 inline no struct — zero heap, copiados junto com o resto do
+    // Character que já circula por valor. Irrelevante (bot I/O-bound pelo cooldown).
+    #[serde(default)] pub attack_fire: i32,
+    #[serde(default)] pub attack_earth: i32,
+    #[serde(default)] pub attack_water: i32,
+    #[serde(default)] pub attack_air: i32,
+    #[serde(default)] pub res_fire: i32,
+    #[serde(default)] pub res_earth: i32,
+    #[serde(default)] pub res_water: i32,
+    #[serde(default)] pub res_air: i32,
+}
+
+// Recorte enxuto dos stats que o estimador de combate precisa — desacopla a
+// função pura do Character inteiro e evita passar 8 argumentos soltos. Copy: o
+// estimador raciocina sobre uma cópia barata (arrays de i32 inline, zero heap).
+// `hp` é o HP ATUAL (não max_hp): lutar com vida parcial reduz a margem de vitória.
+// PERF: [i32; 4] é inline no struct (não Vec) — sem alocação, Copy trivial.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CombatStats {
+    pub attack: [i32; 4], // [fire, earth, water, air]
+    pub res: [i32; 4],    // [fire, earth, water, air]
+    pub hp: i32,          // HP ATUAL
 }
 
 // Um slot do inventário do personagem (parte de GET /characters). A API manda o
@@ -39,6 +64,16 @@ impl Character {
     // em JS `inventory.reduce((a,s)=>a+s.quantity,0)`.
     pub fn inv_count(&self) -> u32 {
         self.inventory.iter().map(|s| s.quantity.max(0) as u32).sum()
+    }
+
+    // Extrai os stats de combate na ordem canônica [fire,earth,water,air]. hp = HP atual.
+    // PERF: constrói um CombatStats Copy (arrays inline) — zero alocação, O(1).
+    pub fn combat_stats(&self) -> CombatStats {
+        CombatStats {
+            attack: [self.attack_fire, self.attack_earth, self.attack_water, self.attack_air],
+            res: [self.res_fire, self.res_earth, self.res_water, self.res_air],
+            hp: self.hp,
+        }
     }
 }
 
@@ -322,6 +357,32 @@ mod tests {
         let d: WithdrawData = serde_json::from_str(json).unwrap();
         assert_eq!(d.extra.items[0].quantity, 10);
         assert_eq!(d.extra.bank[0].quantity, 90);
+    }
+
+    #[test]
+    fn deserializes_character_with_combat_stats() {
+        let json = r#"{
+            "name": "Aeloria", "level": 5, "hp": 80, "max_hp": 100, "x": 0, "y": 0,
+            "attack_fire": 12, "attack_earth": 0, "attack_water": 3, "attack_air": 0,
+            "res_fire": 5, "res_earth": 0, "res_water": 10, "res_air": 0
+        }"#;
+        let c: Character = serde_json::from_str(json).unwrap();
+        let s = c.combat_stats();
+        assert_eq!(s.attack, [12, 0, 3, 0]);
+        assert_eq!(s.res, [5, 0, 10, 0]);
+        assert_eq!(s.hp, 80); // HP ATUAL, não max_hp
+    }
+
+    #[test]
+    fn character_without_combat_stats_defaults_to_zero() {
+        // Regressão serde(default): o shape antigo (sem stats elementais) ainda
+        // desserializa — todos os attack/res caem para 0 → CombatStats "não vence nada".
+        let json = r#"{ "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }"#;
+        let c: Character = serde_json::from_str(json).unwrap();
+        let s = c.combat_stats();
+        assert_eq!(s.attack, [0, 0, 0, 0]);
+        assert_eq!(s.res, [0, 0, 0, 0]);
+        assert_eq!(s.hp, 10);
     }
 
     #[test]
