@@ -1,6 +1,6 @@
 use std::path::Path;
 use serde::{Serialize, Deserialize};
-use crate::world::models::{Resource, MapTile};
+use crate::world::models::{Resource, MapTile, Monster};
 
 // O "instantâneo" persistido do mundo estático: o que buscamos da API + a versão
 // do servidor sob a qual foi capturado. No boot comparamos a versão salva com a
@@ -14,6 +14,7 @@ pub struct CachedWorld {
     pub version: String,
     pub resources: Vec<Resource>,
     pub maps: Vec<MapTile>,
+    pub monsters: Vec<Monster>,
 }
 
 // Carrega o cache. Qualquer falha (arquivo ausente, ilegível, JSON inválido) vira
@@ -44,6 +45,7 @@ mod tests {
             version: "v1".to_string(),
             resources: vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1 }],
             maps: vec![MapTile { x: 2, y: 0, interactions: MapInteractions { content: None } }],
+            monsters: vec![],
         }
     }
 

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::world::models::{Resource, MapTile};
+use crate::world::models::{Resource, MapTile, Monster};
 
 // `Knowledge` é o "mundo estático já digerido": em vez de guardar as respostas
 // cruas da API e varrer tudo a cada pergunta, pré-computamos dois índices no
@@ -14,6 +14,8 @@ pub struct Knowledge {
     resources: HashMap<String, Resource>,
     resource_tiles: HashMap<String, Vec<(i32, i32)>>,
     bank_tiles: Vec<(i32, i32)>, // "onde deposito": todos os tiles com content bank
+    monster_tiles: HashMap<String, Vec<(i32, i32)>>, // "onde": tiles com content monster
+    monsters: HashMap<String, Monster>,              // "stats": catálogo de combate
 }
 
 impl Knowledge {
@@ -26,7 +28,7 @@ impl Knowledge {
     // O(n) é pago no boot e amortizado por milhares de consultas — e o bot é
     // I/O-bound pelo cooldown (project_cpu_budget_cooldown), então esse trabalho
     // de CPU no boot é essencialmente de graça.
-    pub fn build(resources: Vec<Resource>, maps: Vec<MapTile>) -> Knowledge {
+    pub fn build(resources: Vec<Resource>, maps: Vec<MapTile>, monsters: Vec<Monster>) -> Knowledge {
         // HashMap `resources` (code → Resource) consumindo o Vec.
         // PERF: `r.code.clone()` — uma cópia de heap do String da chave por recurso.
         // É obrigatória, não desperdício: não dá para escrever `(r.code, r)` porque
@@ -36,6 +38,8 @@ impl Knowledge {
         // referência à string e ao objeto coexistem; Rust torna a posse explícita.
         // Custo pago 1x no boot, amortizado a ~zero (bot I/O-bound; ver PERF do build).
         let resources: HashMap<String, Resource> = resources.into_iter().map(|r| (r.code.clone(), r)).collect();
+        // PERF: mesmo clone-da-chave do índice de recursos; boot-time, amortiza a ~zero.
+        let monsters: HashMap<String, Monster> = monsters.into_iter().map(|m| (m.code.clone(), m)).collect();
 
         // para cada tile cujo `interactions.content`
         //       existe E tem type_ == "resource", empurrar (x,y) em
@@ -44,6 +48,7 @@ impl Knowledge {
         // Também indexamos os tiles de banco (type_ == "bank") no mesmo laço —
         // são dois índices, mas um único passe sobre `maps`.
         let mut resource_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+        let mut monster_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         let mut bank_tiles: Vec<(i32, i32)> = Vec::new();
         for tile in maps {
             if let Some(content) = &tile.interactions.content {
@@ -52,15 +57,18 @@ impl Knowledge {
                     // é emprestado; não dá p/ mover um campo p/ fora de um &). Cold
                     // path (boot). Igual ao clone já documentado no índice de recursos.
                     "resource" => { resource_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y)); }
+                    // Espelha exatamente o braço "resource" — o `_ => {}` que ignorava
+                    // monstros virou este braço ativo. (x,y) i32 Copy; clone só da chave.
+                    "monster" => { monster_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y)); }
                     // Banco: só a coordenada importa (não há "code" útil p/ depósito).
                     // (x,y) são i32 Copy → push sem alocação.
                     "bank" => bank_tiles.push((tile.x, tile.y)),
-                    _ => {} // monstros, workshops, etc. — fora de escopo desta fatia
+                    _ => {} // workshops, etc. — fora de escopo desta fatia
                 }
             }
         }
 
-        Knowledge { resources, resource_tiles, bank_tiles }
+        Knowledge { resources, resource_tiles, bank_tiles, monster_tiles, monsters }
     }
 
     // Devolve &Resource (empréstimo): o dono continua sendo o Knowledge; quem
@@ -73,6 +81,17 @@ impl Knowledge {
     // um slice vazio, não um Option, para o chamador iterar sem ramificar.
     pub fn resource_tiles(&self, code: &str) -> &[(i32, i32)] {
         self.resource_tiles.get(code).map_or(&[][..], |v| v.as_slice())
+    }
+
+    // Stats de um monstro conhecido (empréstimo; o dono é o Knowledge). None se desconhecido.
+    pub fn monster(&self, code: &str) -> Option<&Monster> {
+        self.monsters.get(code)
+    }
+
+    // Tiles onde `code` aparece; fatia vazia (não Option) para iterar sem ramificar,
+    // espelhando resource_tiles.
+    pub fn monster_tiles(&self, code: &str) -> &[(i32, i32)] {
+        self.monster_tiles.get(code).map_or(&[][..], |v| v.as_slice())
     }
 
     // Banco mais perto de `pos` (Manhattan). Option porque o mundo pode não ter
@@ -132,19 +151,20 @@ mod tests {
         let k = Knowledge::build(
             vec![res("copper_rocks")],
             vec![tile(2, 0, Some("copper_rocks")), tile(3, 1, Some("copper_rocks")), tile(9, 9, None)],
+            vec![],
         );
         assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0), (3, 1)]);
     }
 
     #[test]
     fn resource_tiles_empty_for_unknown_code() {
-        let k = Knowledge::build(vec![], vec![]);
+        let k = Knowledge::build(vec![], vec![], vec![]);
         assert_eq!(k.resource_tiles("nope"), &[] as &[(i32, i32)]);
     }
 
     #[test]
     fn resource_looks_up_definition() {
-        let k = Knowledge::build(vec![res("iron_rocks")], vec![]);
+        let k = Knowledge::build(vec![res("iron_rocks")], vec![], vec![]);
         assert_eq!(k.resource("iron_rocks").unwrap().skill, "mining");
         assert!(k.resource("nope").is_none());
     }
@@ -154,7 +174,7 @@ mod tests {
         // um tile de monstro com o mesmo code não deve entrar no índice de recursos
         let mut t = tile(1, 1, Some("copper_rocks"));
         if let Some(c) = t.interactions.content.as_mut() { c.type_ = "monster".to_string(); }
-        let k = Knowledge::build(vec![res("copper_rocks")], vec![t]);
+        let k = Knowledge::build(vec![res("copper_rocks")], vec![t], vec![]);
         assert_eq!(k.resource_tiles("copper_rocks"), &[] as &[(i32, i32)]);
     }
 
@@ -169,13 +189,13 @@ mod tests {
 
     #[test]
     fn nearest_bank_picks_closest_by_manhattan() {
-        let k = Knowledge::build(vec![], vec![bank_tile(4, 4), bank_tile(1, 0)]);
+        let k = Knowledge::build(vec![], vec![bank_tile(4, 4), bank_tile(1, 0)], vec![]);
         assert_eq!(k.nearest_bank((0, 0)), Some((1, 0))); // dist 1 vs 8
     }
 
     #[test]
     fn nearest_bank_none_when_no_bank() {
-        let k = Knowledge::build(vec![res_lvl("copper_rocks", 1)], vec![]);
+        let k = Knowledge::build(vec![res_lvl("copper_rocks", 1)], vec![], vec![]);
         assert_eq!(k.nearest_bank((0, 0)), None);
     }
 
@@ -189,6 +209,7 @@ mod tests {
                 MapTile { x: 9, y: 9, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "coal_rocks".to_string() }) } },
                 MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) } },
             ],
+            vec![],
         );
         let (code, tile) = k.best_gatherable(5, (0, 0)).unwrap();
         assert_eq!(code, "coal_rocks"); // maior level <= 5
@@ -204,6 +225,7 @@ mod tests {
                 MapTile { x: 6, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } },
                 MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "ash_tree".to_string() }) } },
             ],
+            vec![],
         );
         let (code, tile) = k.best_gatherable(1, (0, 0)).unwrap();
         assert_eq!(code, "ash_tree");
@@ -215,7 +237,36 @@ mod tests {
         let k = Knowledge::build(
             vec![res_lvl("mithril_rocks", 20)],
             vec![MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) } }],
+            vec![],
         );
         assert_eq!(k.best_gatherable(5, (0, 0)), None);
+    }
+
+    fn mon(code: &str, level: i32, hp: i32) -> crate::world::models::Monster {
+        crate::world::models::Monster {
+            code: code.to_string(), name: code.to_string(), level, hp,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![],
+        }
+    }
+    fn monster_tile(x: i32, y: i32, code: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions {
+            content: Some(MapContent { type_: "monster".to_string(), code: code.to_string() }),
+        } }
+    }
+
+    #[test]
+    fn indexes_monster_tiles_without_polluting_resource_tiles() {
+        let k = Knowledge::build(
+            vec![res("copper_rocks")],
+            vec![tile(2, 0, Some("copper_rocks")), monster_tile(4, 4, "chicken"), monster_tile(5, 5, "chicken")],
+            vec![mon("chicken", 1, 60)],
+        );
+        assert_eq!(k.monster_tiles("chicken"), &[(4, 4), (5, 5)]);
+        assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0)]); // recurso intacto
+        assert_eq!(k.monster("chicken").unwrap().hp, 60);
+        assert!(k.monster("nope").is_none());
+        assert_eq!(k.monster_tiles("nope"), &[] as &[(i32, i32)]);
     }
 }

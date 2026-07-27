@@ -251,6 +251,7 @@ mod tests {
         let k = Knowledge::build(
             vec![res("copper_rocks")],
             vec![rtile(2, 0, "copper_rocks"), rtile(5, 5, "copper_rocks")],
+            vec![],
         );
         let steps = plan_gather(&k, "copper_rocks", 3, (0, 0)).unwrap();
         assert_eq!(steps, vec![Step::Move { x: 2, y: 0 }, Step::Gather, Step::Gather, Step::Gather]);
@@ -258,20 +259,20 @@ mod tests {
 
     #[test]
     fn plan_gather_count_zero_e_plano_vazio() {
-        let k = Knowledge::build(vec![res("copper_rocks")], vec![rtile(2, 0, "copper_rocks")]);
+        let k = Knowledge::build(vec![res("copper_rocks")], vec![rtile(2, 0, "copper_rocks")], vec![]);
         assert_eq!(plan_gather(&k, "copper_rocks", 0, (0, 0)).unwrap(), vec![]);
     }
 
     #[test]
     fn plan_gather_recurso_desconhecido_e_erro() {
-        let k = Knowledge::build(vec![], vec![]);
+        let k = Knowledge::build(vec![], vec![], vec![]);
         assert_eq!(plan_gather(&k, "nope", 1, (0, 0)), Err(PlanError::UnknownResource("nope".to_string())));
     }
 
     #[test]
     fn plan_gather_recurso_sem_tiles_e_erro() {
         // recurso existe na definição, mas nenhum tile no mapa
-        let k = Knowledge::build(vec![res("copper_rocks")], vec![]);
+        let k = Knowledge::build(vec![res("copper_rocks")], vec![], vec![]);
         assert_eq!(plan_gather(&k, "copper_rocks", 1, (0, 0)), Err(PlanError::NoTiles("copper_rocks".to_string())));
     }
 }

@@ -139,6 +139,7 @@ mod tests {
         let k = Knowledge::build(
             vec![res("copper_rocks")],
             vec![tile(2, 0, Some("copper_rocks")), tile(5, 5, Some("copper_rocks"))],
+            vec![],
         );
         let acoes = generate_actions(&k, "copper_rocks");
         // 2 tiles -> 2 MoveTo + 2 Gather = 4 ações
@@ -151,7 +152,7 @@ mod tests {
 
     #[test]
     fn generate_actions_vazio_para_recurso_sem_tiles() {
-        let k = Knowledge::build(vec![], vec![]);
+        let k = Knowledge::build(vec![], vec![], vec![]);
         assert!(generate_actions(&k, "nope").is_empty());
     }
 }

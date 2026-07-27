@@ -22,6 +22,13 @@ async fn boots_world_knowledge_from_mock_server() {
             "data": [{ "x": 2, "y": 0, "layer": "overworld", "interactions": { "content": { "type": "resource", "code": "copper_rocks" }, "transition": null } }], "total": 1, "page": 1, "size": 100, "pages": 1
         }))).mount(&server).await;
 
+    // Task 2: o loader agora busca também o catálogo de monstros no cache-miss.
+    // Vazio é suficiente aqui — este teste só verifica o índice de recursos.
+    Mock::given(method("GET")).and(path("/monsters"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [], "total": 0, "page": 1, "size": 100, "pages": 1
+        }))).mount(&server).await;
+
     let client = HttpGameClient::new(server.uri(), "test-token");
     let dir = tempfile::tempdir().unwrap();
     let k = loader::load(&client, &dir.path().join("world.json")).await.unwrap();

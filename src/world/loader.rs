@@ -13,13 +13,14 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     if let Some(cached) = cache::load(cache_path)
         && cached.version == version
     {
-        return Ok(Knowledge::build(cached.resources, cached.maps));
+        return Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters));
     }
 
     // Miss/stale: busca fresca e regrava.
     let resources = client.get_resources().await?;
     let maps = client.get_maps().await?;
-    let world = CachedWorld { version, resources, maps };
+    let monsters = client.get_monsters().await?;
+    let world = CachedWorld { version, resources, maps, monsters };
     // PERF: `cache::save` recebe `&world` (empréstimo) e roda ANTES do `Knowledge::build`
     // abaixo, que consome `world.resources`/`world.maps` POR VALOR (move). Como o save
     // só toma emprestado, ele não impede o move seguinte — então nada aqui é clonado.
@@ -30,7 +31,7 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     // "consumo" dele coexistem livremente (GC cuida da vida útil); em Rust ownership é
     // explícito, e a ORDEM das operações é o que decide se algo precisa ser clonado.
     let _ = cache::save(cache_path, &world); // falha ao gravar não impede jogar
-    Ok(Knowledge::build(world.resources, world.maps))
+    Ok(Knowledge::build(world.resources, world.maps, world.monsters))
 }
 
 #[cfg(test)]
@@ -44,6 +45,13 @@ mod tests {
         m.set_version("v1");
         m.add_resource(Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1 });
         m.add_map(MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } });
+        m.add_map(MapTile { x: 4, y: 4, interactions: MapInteractions { content: Some(MapContent { type_: "monster".to_string(), code: "chicken".to_string() }) } });
+        m.add_monster(crate::world::models::Monster {
+            code: "chicken".to_string(), name: "Chicken".to_string(), level: 1, hp: 60,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 5, drops: vec![],
+        });
         m
     }
 
@@ -75,6 +83,16 @@ mod tests {
         assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0)]);
         assert!(!mock2.calls().contains(&"get_resources".to_string()));
         assert!(mock2.calls().contains(&"get_server_version".to_string()));
+    }
+
+    #[tokio::test]
+    async fn cache_miss_fetches_and_indexes_monsters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json");
+        let k = load(&setup_mock(), &path).await.unwrap();
+        // objetivo do teste: o ciclo busca→cacheia→indexa também cobre monstros.
+        assert_eq!(k.monster_tiles("chicken"), &[(4, 4)]);
+        assert_eq!(k.monster("chicken").unwrap().hp, 60);
     }
 
     #[tokio::test]
