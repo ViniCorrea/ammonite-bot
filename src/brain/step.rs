@@ -13,4 +13,5 @@ pub enum Step {
     Gather,
     Rest,   // descansa no tile atual: restaura HP, gasta cooldown (L1 Utility)
     Deposit, // deposita TODO o inventário no banco do tile atual (L1 Utility)
+    Fight,  // luta no monstro do tile atual (resolve server-side; L1 Utility / L2 GOAP)
 }

@@ -20,6 +20,15 @@ pub(crate) async fn execute_step<C: ActionClient>(
         Step::Gather => game::gather(client, name).await,
         Step::Rest => game::rest(client, name).await,
         Step::Deposit => game::deposit(client, name).await,
+        Step::Fight => {
+            // game::fight espera o cooldown e devolve FightData (multi-personagem).
+            // Extraímos o Character deste bot por nome (robusto a party; solo → 1 elem).
+            // Derrota (result=="loss") NÃO é erro: volta um Character vivo com HP baixo,
+            // e a L1 no próximo tick vê o HP e descansa.
+            let data = game::fight(client, name).await?;
+            data.characters.into_iter().find(|c| c.name == name)
+                .ok_or(GameError::CharacterNotFound)
+        }
     }
 }
 
@@ -391,5 +400,48 @@ mod tests {
                 "gather()".to_string(),
             ]
         );
+    }
+
+    fn fight_data(chars: Vec<crate::models::Character>) -> crate::models::FightData {
+        crate::models::FightData {
+            cooldown: crate::models::Cooldown {
+                total_seconds: 0, remaining_seconds: 0,
+                expiration: "2000-01-01T00:00:00Z".to_string(), reason: "fight".to_string(),
+            },
+            fight: crate::models::FightResult {
+                result: "win".to_string(), turns: 1, opponent: "chicken".to_string(),
+                logs: vec![], characters: vec![],
+            },
+            characters: chars,
+        }
+    }
+
+    #[tokio::test]
+    async fn fight_step_extracts_own_character_by_name() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_fight(Ok(fight_data(vec![character_at(3, 0)]))); // 1 personagem, nome "hero"
+        let c = execute_step(&mock, "hero", &Step::Fight).await.unwrap();
+        assert_eq!((c.x, c.y), (3, 0));
+        assert!(mock.calls().iter().any(|c| c == "fight(hero)"));
+    }
+
+    #[tokio::test]
+    async fn fight_step_picks_the_right_character_in_a_party() {
+        let mut other = character_at(9, 9);
+        other.name = "ally".to_string();
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_fight(Ok(fight_data(vec![other, character_at(3, 0)]))); // "ally" + "hero"
+        let c = execute_step(&mock, "hero", &Step::Fight).await.unwrap();
+        assert_eq!((c.x, c.y), (3, 0)); // extraiu o "hero", não o "ally"
+    }
+
+    #[tokio::test]
+    async fn fight_step_missing_name_is_character_not_found() {
+        let mut other = character_at(9, 9);
+        other.name = "ally".to_string();
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_fight(Ok(fight_data(vec![other]))); // sem "hero"
+        let res = execute_step(&mock, "hero", &Step::Fight).await;
+        assert!(matches!(res, Err(GameError::CharacterNotFound)));
     }
 }

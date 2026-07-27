@@ -151,6 +151,7 @@ async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledg
             pos: (character.x, character.y),
             inv_count: character.inv_count(),
             inv_max: character.inventory_max_items.max(0) as u32,
+            stats: character.combat_stats(),
             knowledge,
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {

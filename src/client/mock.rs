@@ -22,6 +22,7 @@ pub(crate) struct MockGameClient {
     gathers: Mutex<VecDeque<Result<GatherData, GameError>>>,
     rests: Mutex<VecDeque<Result<RestData, GameError>>>,
     deposits: Mutex<VecDeque<Result<DepositData, GameError>>>,
+    fights: Mutex<VecDeque<Result<FightData, GameError>>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -33,6 +34,7 @@ impl MockGameClient {
             gathers: Mutex::new(VecDeque::new()),
             rests: Mutex::new(VecDeque::new()),
             deposits: Mutex::new(VecDeque::new()),
+            fights: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -51,6 +53,10 @@ impl MockGameClient {
 
     pub(crate) fn push_deposit(&self, r: Result<DepositData, GameError>) {
         self.deposits.lock().unwrap().push_back(r);
+    }
+
+    pub(crate) fn push_fight(&self, r: Result<FightData, GameError>) {
+        self.fights.lock().unwrap().push_back(r);
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -121,21 +127,21 @@ impl ActionClient for MockGameClient {
         r
     }
 
-    // fight/craft/withdraw/recycle: SEM fila — devolvem um valor fixo
-    // determinístico direto (diferente do padrão pop_front dos métodos acima).
-    // Motivo: um teste futuro (Task 7) chama estas ações sem enfileirar nada
-    // primeiro, e não pode panicar por fila vazia.
+    // craft/withdraw/recycle: SEM fila — devolvem um valor fixo determinístico
+    // direto (diferente do padrão pop_front dos métodos acima). Motivo: um teste
+    // futuro (Task 7) chama estas ações sem enfileirar nada primeiro, e não pode
+    // panicar por fila vazia. `fight`, abaixo, ganhou fila própria na Task 5
+    // (o executor precisa controlar o FightData — resultado/personagens — por teste).
     async fn fight(&self, name: &str) -> Result<FightData, GameError> {
         self.calls.lock().unwrap().push(format!("fight({name})"));
+        // Fila opcional: se um teste enfileirou uma resposta, usa-a; senão, o fallback
+        // fixo determinístico (win contra "dummy") que os testes de largura de API usam.
+        if let Some(r) = self.fights.lock().unwrap().pop_front() {
+            return r;
+        }
         Ok(FightData {
             cooldown: past_cooldown("fight"),
-            fight: FightResult {
-                result: "win".into(),
-                turns: 1,
-                opponent: "dummy".into(),
-                logs: vec![],
-                characters: vec![],
-            },
+            fight: FightResult { result: "win".into(), turns: 1, opponent: "dummy".into(), logs: vec![], characters: vec![] },
             characters: vec![self.character.lock().unwrap().clone()],
         })
     }
