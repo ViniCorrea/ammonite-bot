@@ -14,6 +14,7 @@ pub enum Command {
     Where { code: String }, // imprime os tiles de um recurso (demo do conhecimento de mundo)
     GatherResource { code: String, n: u32 }, // planeja (A*) E executa: coleta n de code
     Plan { code: String, n: u32 }, // dry-run: planeja e mostra o Vec<Step>, sem executar
+    PlanFight { code: String, n: u32 }, // dry-run: planeja lutas e mostra o Vec<Step>
     Help,                    // unit: lista os comandos disponíveis
     Fight,                   // unit: luta contra o monstro no tile atual
     Craft { code: String, quantity: i32 },    // fabrica quantity unidades de code
@@ -32,6 +33,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("gather",            "coleta uma vez no tile atual"),
     ("gather <code> <n>", "planeja e coleta n unidades de um recurso"),
     ("plan <code> <n>",   "dry-run: mostra o plano sem executar"),
+    ("plan-fight <code> <n>", "dry-run: planeja lutar n vezes um monstro, sem executar"),
     ("auto [n]",          "roda o plano fixo n vezes (ou pra sempre se omitido)"),
     ("live [n]",          "L1 utility: decide e age sozinho por n ticks (ou até idle/erro)"),
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
@@ -115,6 +117,10 @@ fn parse_command(input: &str) -> Result<Command, String> {
         ["plan", code, n] => {
             let n = n.parse::<u32>().map_err(|_| format!("Invalid count: {}", n))?;
             Ok(Command::Plan { code: code.to_string(), n })
+        }
+        ["plan-fight", code, n] => {
+            let n = n.parse::<u32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::PlanFight { code: code.to_string(), n })
         }
         ["help"] => Ok(Command::Help),
         // qualquer outra coisa (inclui a lista vazia []) cai aqui. A dica pro `help`
@@ -290,6 +296,24 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                             Ok(steps) => {
                                 // PERF: monta Strings só para exibir; cold path (comando manual).
                                 println!("Plano ({} steps) a partir de ({},{}):", steps.len(), character.x, character.y);
+                                for (i, step) in steps.iter().enumerate() {
+                                    println!("  {}. {:?}", i + 1, step);
+                                }
+                            }
+                            Err(e) => eprintln!("Não foi possível planejar: {:?}", e),
+                        }
+                    }
+                    Err(e) => eprintln!("Error fetching status: {}", e),
+                }
+            }
+            Ok(Command::PlanFight { code, n }) => {
+                match crate::game::status(client, character_name).await {
+                    Ok(character) => {
+                        let start_pos = (character.x, character.y);
+                        match crate::brain::planner::plan_fight(knowledge, &code, n, start_pos) {
+                            Ok(steps) => {
+                                // PERF: monta Strings só para exibir; cold path (comando manual).
+                                println!("Plano de combate ({} steps) a partir de ({},{}):", steps.len(), character.x, character.y);
                                 for (i, step) in steps.iter().enumerate() {
                                     println!("  {}. {:?}", i + 1, step);
                                 }
@@ -689,5 +713,18 @@ mod tests {
     #[test]
     fn rejects_recycle_with_non_numeric_count() {
         assert!(parse_command("recycle x y").is_err());
+    }
+
+    #[test]
+    fn parses_plan_fight_command() {
+        assert_eq!(
+            parse_command("plan-fight chicken 3"),
+            Ok(Command::PlanFight { code: "chicken".to_string(), n: 3 })
+        );
+    }
+
+    #[test]
+    fn rejects_plan_fight_with_non_numeric_count() {
+        assert!(parse_command("plan-fight chicken x").is_err());
     }
 }

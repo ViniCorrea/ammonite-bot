@@ -34,7 +34,7 @@ pub struct Gather { pub x: i32, pub y: i32 }
 
 impl Action for MoveTo {
     fn precondition(&self, state: &PlanState) -> bool { state.pos != (self.x, self.y) } // só gera move se não estiver lá
-    fn apply(&self, state: PlanState) -> PlanState { PlanState { pos: (self.x, self.y), gathered: state.gathered } }
+    fn apply(&self, state: PlanState) -> PlanState { PlanState { pos: (self.x, self.y), ..state } }
     fn cost(&self, state: &PlanState) -> u32 { state.pos.0.abs_diff(self.x) + state.pos.1.abs_diff(self.y) } // distância Manhattan; independente de gathered
     fn lower(&self) -> Step { Step::Move { x: self.x, y: self.y } }
     fn name(&self) -> &str { "MoveTo" }
@@ -43,7 +43,7 @@ impl Action for MoveTo {
 impl Action for Gather {
     // precondition exige estar no tile certo; apply incrementa gathered, preserva pos
     fn precondition(&self, state: &PlanState) -> bool { state.pos == (self.x, self.y) }
-    fn apply(&self, state: PlanState) -> PlanState { PlanState { pos: state.pos, gathered: state.gathered + 1 } }
+    fn apply(&self, state: PlanState) -> PlanState { PlanState { gathered: state.gathered + 1, ..state } }
     fn cost(&self, _state: &PlanState) -> u32 { GATHER_COST }
     fn lower(&self) -> Step { Step::Gather }
     fn name(&self) -> &str { "Gather" }
@@ -64,6 +64,33 @@ pub fn generate_actions(knowledge: &Knowledge, code: &str) -> Vec<Box<dyn Action
     acoes
 }
 
+// Custo abstrato de uma luta (cooldown-proxy). Usado por Fight::cost E pela heurística
+// do A* em plan_fight — precisam do MESMO valor para a heurística ficar admissível.
+pub const FIGHT_COST: u32 = 30;
+
+// Lutar NO tile (x,y). Uma struct por tile de monstro; precondition exige estar lá.
+pub struct Fight { pub x: i32, pub y: i32 }
+
+impl Action for Fight {
+    fn precondition(&self, state: &PlanState) -> bool { state.pos == (self.x, self.y) }
+    fn apply(&self, state: PlanState) -> PlanState { PlanState { defeated: state.defeated + 1, ..state } }
+    fn cost(&self, _state: &PlanState) -> u32 { FIGHT_COST }
+    fn lower(&self) -> Step { Step::Fight }
+    fn name(&self) -> &str { "Fight" }
+}
+
+// Ações candidatas para lutar `code` N vezes: um MoveTo + um Fight por tile do monstro.
+// PERF: Box<dyn Action> aloca no heap (vtable); cold path (1x por planejamento),
+// irrelevante — bot I/O-bound pelo cooldown. Espelha generate_actions do Gather.
+pub fn generate_fight_actions(knowledge: &Knowledge, code: &str) -> Vec<Box<dyn Action>> {
+    let mut acoes: Vec<Box<dyn Action>> = Vec::new();
+    for &(x, y) in knowledge.monster_tiles(code) {
+        acoes.push(Box::new(MoveTo { x, y }));
+        acoes.push(Box::new(Fight { x, y }));
+    }
+    acoes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,7 +98,7 @@ mod tests {
     use crate::world::models::{Resource, MapTile, MapInteractions, MapContent};
     use crate::brain::step::Step;
 
-    fn st(x: i32, y: i32, g: u32) -> PlanState { PlanState { pos: (x, y), gathered: g } }
+    fn st(x: i32, y: i32, g: u32) -> PlanState { PlanState { pos: (x, y), gathered: g, defeated: 0 } }
 
     #[test]
     fn moveto_apply_troca_pos_preserva_gathered() {
@@ -154,5 +181,57 @@ mod tests {
     fn generate_actions_vazio_para_recurso_sem_tiles() {
         let k = Knowledge::build(vec![], vec![], vec![]);
         assert!(generate_actions(&k, "nope").is_empty());
+    }
+
+    // --- Task 6: Fight action ---
+
+    fn mon_a(code: &str, level: i32, hp: i32) -> crate::world::models::Monster {
+        crate::world::models::Monster {
+            code: code.to_string(), name: code.to_string(), level, hp,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![],
+        }
+    }
+    fn monster_tile_a(x: i32, y: i32, code: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions {
+            content: Some(MapContent { type_: "monster".to_string(), code: code.to_string() }),
+        } }
+    }
+
+    #[test]
+    fn fight_apply_incrementa_defeated_preserva_pos_e_gathered() {
+        let f = Fight { x: 3, y: 0 };
+        let antes = PlanState { pos: (3, 0), gathered: 2, defeated: 1 };
+        let depois = f.apply(antes);
+        assert_eq!(depois, PlanState { pos: (3, 0), gathered: 2, defeated: 2 });
+    }
+
+    #[test]
+    fn fight_precondition_so_no_tile_certo() {
+        let f = Fight { x: 3, y: 0 };
+        assert!(f.precondition(&PlanState { pos: (3, 0), gathered: 0, defeated: 0 }));
+        assert!(!f.precondition(&PlanState { pos: (2, 0), gathered: 0, defeated: 0 }));
+    }
+
+    #[test]
+    fn fight_cost_e_constante_e_lower_e_step_fight() {
+        let f = Fight { x: 3, y: 0 };
+        assert_eq!(f.cost(&PlanState { pos: (3, 0), gathered: 0, defeated: 0 }), FIGHT_COST);
+        assert_eq!(f.lower(), Step::Fight);
+    }
+
+    #[test]
+    fn generate_fight_actions_cria_moveto_e_fight_por_tile() {
+        let k = Knowledge::build(
+            vec![],
+            vec![monster_tile_a(3, 0, "chicken"), monster_tile_a(6, 6, "chicken")],
+            vec![mon_a("chicken", 1, 30)],
+        );
+        let acoes = generate_fight_actions(&k, "chicken");
+        assert_eq!(acoes.len(), 4); // 2 tiles → 2 MoveTo + 2 Fight
+        let steps: Vec<Step> = acoes.iter().map(|a| a.lower()).collect();
+        assert!(steps.contains(&Step::Fight));
+        assert!(steps.contains(&Step::Move { x: 3, y: 0 }));
     }
 }

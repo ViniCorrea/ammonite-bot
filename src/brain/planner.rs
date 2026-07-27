@@ -5,7 +5,7 @@ use std::collections::{BinaryHeap};
 // O HashMap padrão do Rust é lento (SipHash). FxHashMap é a escolha certa para A*.
 use rustc_hash::FxHashMap;
 
-use crate::brain::action::{generate_actions, Action, GATHER_COST};
+use crate::brain::action::{generate_actions, generate_fight_actions, Action, GATHER_COST, FIGHT_COST};
 use crate::brain::plan_state::PlanState;
 use crate::brain::step::Step;
 use crate::world::knowledge::Knowledge;
@@ -21,6 +21,7 @@ pub const MAX_NODES: usize = 100_000;
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanError {
     UnknownResource(String), // o code não existe no Knowledge
+    UnknownMonster(String),  // o code não existe no catálogo de monstros do Knowledge
     NoTiles(String),         // o recurso existe mas nenhum tile o dropa
     NoPlan,                  // A* esgotou a busca sem satisfazer o goal
 }
@@ -152,13 +153,45 @@ pub fn plan_gather(
     }
 
     let actions = generate_actions(knowledge, resource_code);
-    let start = PlanState { pos: start_pos, gathered: 0 };
+    let start = PlanState { pos: start_pos, gathered: 0, defeated: 0 };
     let goal = |s: &PlanState| s.gathered >= count;
     // `min(count)` protege a subtração u32 da heurística contra underflow quando
     // um estado já passou de `count` (u32 em debug entra em pânico ao subtrair
     // além de 0). PERF: min de dois u32 — trivial. A heurística usa o MESMO
     // GATHER_COST das ações, logo continua admissível (nunca superestima).
     let heuristic = |s: &PlanState| (count - s.gathered.min(count)) * GATHER_COST;
+
+    match plan(start, &actions, &goal, &heuristic, MAX_NODES) {
+        Some(plano) => Ok(plano.iter().map(|a| a.lower()).collect()),
+        None => Err(PlanError::NoPlan),
+    }
+}
+
+// Planeja "derrotar `count` monstros `monster_code`" → Steps para o Executor L0.
+// Puro/síncrono (só consulta o Knowledge + roda o A*). Naïveté deliberada (paridade
+// com o Gather planner): NÃO modela HP entre lutas — assume cada luta vencível
+// (validada pelo estimador na escolha do monstro na L1) e deixa a L1 reativa/resiliência
+// cuidar do descanso. Mesmo seam do Gather planner não modelar o inventário enchendo.
+pub fn plan_fight(
+    knowledge: &Knowledge,
+    monster_code: &str,
+    count: u32,
+    start_pos: (i32, i32),
+) -> Result<Vec<Step>, PlanError> {
+    // Erro mais específico primeiro: monstro inexistente vs sem tiles conhecidos.
+    if knowledge.monster(monster_code).is_none() {
+        return Err(PlanError::UnknownMonster(monster_code.to_string()));
+    }
+    if knowledge.monster_tiles(monster_code).is_empty() {
+        return Err(PlanError::NoTiles(monster_code.to_string()));
+    }
+
+    let actions = generate_fight_actions(knowledge, monster_code);
+    let start = PlanState { pos: start_pos, gathered: 0, defeated: 0 };
+    let goal = |s: &PlanState| s.defeated >= count;
+    // Heurística admissível: usa o MESMO FIGHT_COST das ações (nunca superestima);
+    // min(count) guarda o underflow do u32 quando defeated já passou de count.
+    let heuristic = |s: &PlanState| (count - s.defeated.min(count)) * FIGHT_COST;
 
     match plan(start, &actions, &goal, &heuristic, MAX_NODES) {
         Some(plano) => Ok(plano.iter().map(|a| a.lower()).collect()),
@@ -173,7 +206,7 @@ mod tests {
     use crate::brain::plan_state::PlanState;
     use crate::brain::step::Step;
 
-    fn start(x: i32, y: i32) -> PlanState { PlanState { pos: (x, y), gathered: 0 } }
+    fn start(x: i32, y: i32) -> PlanState { PlanState { pos: (x, y), gathered: 0, defeated: 0 } }
 
     // Constrói ações "à mão" para um conjunto de tiles (sem passar por Knowledge).
     fn acoes_para(tiles: &[(i32, i32)]) -> Vec<Box<dyn Action>> {
@@ -194,7 +227,7 @@ mod tests {
     #[test]
     fn goal_ja_satisfeito_devolve_plano_vazio() {
         let acoes = acoes_para(&[(2, 0)]);
-        let s = PlanState { pos: (0, 0), gathered: 5 };
+        let s = PlanState { pos: (0, 0), gathered: 5, defeated: 0 };
         let plano = plan(s, &acoes, &goal_n(3), &heur_n(3), MAX_NODES).unwrap();
         assert!(plano.is_empty());
     }
@@ -274,5 +307,47 @@ mod tests {
         // recurso existe na definição, mas nenhum tile no mapa
         let k = Knowledge::build(vec![res("copper_rocks")], vec![], vec![]);
         assert_eq!(plan_gather(&k, "copper_rocks", 1, (0, 0)), Err(PlanError::NoTiles("copper_rocks".to_string())));
+    }
+
+    // --- Task 6: plan_fight (ponte para Vec<Step>) ---
+
+    fn mon_p(code: &str, level: i32, hp: i32) -> crate::world::models::Monster {
+        crate::world::models::Monster {
+            code: code.to_string(), name: code.to_string(), level, hp,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![],
+        }
+    }
+    fn mtile(x: i32, y: i32, code: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions {
+            content: Some(MapContent { type_: "monster".to_string(), code: code.to_string() }),
+        } }
+    }
+
+    #[test]
+    fn plan_fight_produz_move_mais_fights_do_tile_mais_perto() {
+        let k = Knowledge::build(vec![], vec![mtile(3, 0, "chicken"), mtile(6, 6, "chicken")], vec![mon_p("chicken", 1, 30)]);
+        let steps = plan_fight(&k, "chicken", 2, (0, 0)).unwrap();
+        assert_eq!(steps, vec![Step::Move { x: 3, y: 0 }, Step::Fight, Step::Fight]);
+    }
+
+    #[test]
+    fn plan_fight_count_zero_e_plano_vazio() {
+        let k = Knowledge::build(vec![], vec![mtile(3, 0, "chicken")], vec![mon_p("chicken", 1, 30)]);
+        assert_eq!(plan_fight(&k, "chicken", 0, (0, 0)).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn plan_fight_monstro_desconhecido_e_erro() {
+        let k = Knowledge::build(vec![], vec![], vec![]);
+        assert_eq!(plan_fight(&k, "nope", 1, (0, 0)), Err(PlanError::UnknownMonster("nope".to_string())));
+    }
+
+    #[test]
+    fn plan_fight_monstro_sem_tiles_e_erro() {
+        // monstro existe no catálogo, mas nenhum tile no mapa.
+        let k = Knowledge::build(vec![], vec![], vec![mon_p("chicken", 1, 30)]);
+        assert_eq!(plan_fight(&k, "chicken", 1, (0, 0)), Err(PlanError::NoTiles("chicken".to_string())));
     }
 }
