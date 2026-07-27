@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use crate::world::models::{Resource, MapTile, Monster};
+use crate::world::combat::estimate_fight;
+use crate::models::CombatStats;
 
 // `Knowledge` é o "mundo estático já digerido": em vez de guardar as respostas
 // cruas da API e varrer tudo a cada pergunta, pré-computamos dois índices no
@@ -129,6 +131,27 @@ impl Knowledge {
                 Some((r.level, tile, r.code.clone()))
             })
             // maior tier vence; empate → menor distância do tile escolhido
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| dist(&b.1).cmp(&dist(&a.1))))
+            .map(|(_lvl, tile, code)| (code, tile))
+    }
+
+    // Melhor monstro vencível AGORA: maior `level` entre os que o estimador prevê
+    // vitória; empate → tile mais perto de `pos`. Espelha best_gatherable, mas o
+    // filtro `level <= cap` cru é substituído pelo gate `estimate_fight(..).win`.
+    //
+    // PERF: O(monstros conhecidos) chamadas ao estimador (cada uma O(1)) + O(tiles do
+    // escolhido) p/ o mais perto. Cold path por tick; cooldown domina. Aloca 1 String
+    // (o code do vencedor) — inevitável, retorno owned.
+    pub fn best_fightable(&self, me: &CombatStats, pos: (i32, i32)) -> Option<(String, (i32, i32))> {
+        let dist = |t: &(i32, i32)| (t.0 - pos.0).unsigned_abs() as i64 + (t.1 - pos.1).unsigned_abs() as i64;
+        self.monster_tiles
+            .keys()
+            .filter_map(|code| {
+                let mob = self.monsters.get(code)?;          // pula tiles sem stats conhecidos
+                if !estimate_fight(me, mob).win { return None; } // gate de vitória
+                let tile = self.monster_tiles(code).iter().copied().min_by_key(|t| dist(t))?;
+                Some((mob.level, tile, code.clone()))
+            })
             .max_by(|a, b| a.0.cmp(&b.0).then_with(|| dist(&b.1).cmp(&dist(&a.1))))
             .map(|(_lvl, tile, code)| (code, tile))
     }
@@ -268,5 +291,56 @@ mod tests {
         assert_eq!(k.monster("chicken").unwrap().hp, 60);
         assert!(k.monster("nope").is_none());
         assert_eq!(k.monster_tiles("nope"), &[] as &[(i32, i32)]);
+    }
+
+    fn fighter() -> crate::models::CombatStats {
+        // 50 de fogo, 100 HP, sem resistência: vence qualquer monstro fraco dos testes.
+        crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp: 100 }
+    }
+
+    #[test]
+    fn best_fightable_picks_highest_level_winnable() {
+        let k = Knowledge::build(
+            vec![],
+            vec![monster_tile(2, 0, "chicken"), monster_tile(9, 9, "wolf")],
+            vec![mon("chicken", 1, 30), mon("wolf", 5, 60)], // ambos venciveis por fighter()
+        );
+        let (code, tile) = k.best_fightable(&fighter(), (0, 0)).unwrap();
+        assert_eq!(code, "wolf"); // maior level entre os venciveis
+        assert_eq!(tile, (9, 9));
+    }
+
+    #[test]
+    fn best_fightable_ignores_unwinnable_even_if_closer() {
+        // "tank" tem 100% de resistência a fogo → dano_meu=0 → invencível para fighter(),
+        // mesmo estando mais perto. "chicken" (longe, vencível) deve ser escolhido.
+        let mut tank = mon("tank", 9, 40);
+        tank.res_fire = 100;
+        let k = Knowledge::build(
+            vec![],
+            vec![monster_tile(1, 0, "tank"), monster_tile(8, 0, "chicken")],
+            vec![tank, mon("chicken", 1, 30)],
+        );
+        let (code, _) = k.best_fightable(&fighter(), (0, 0)).unwrap();
+        assert_eq!(code, "chicken");
+    }
+
+    #[test]
+    fn best_fightable_none_when_nothing_winnable() {
+        let weak = crate::models::CombatStats::default(); // não vence nada
+        let k = Knowledge::build(vec![], vec![monster_tile(1, 0, "chicken")], vec![mon("chicken", 1, 30)]);
+        assert_eq!(k.best_fightable(&weak, (0, 0)), None);
+    }
+
+    #[test]
+    fn best_fightable_breaks_level_ties_by_nearest_tile() {
+        let k = Knowledge::build(
+            vec![],
+            vec![monster_tile(6, 0, "chicken"), monster_tile(2, 0, "duck")],
+            vec![mon("chicken", 1, 30), mon("duck", 1, 30)], // mesmo level
+        );
+        let (code, tile) = k.best_fightable(&fighter(), (0, 0)).unwrap();
+        assert_eq!(code, "duck"); // tile mais perto
+        assert_eq!(tile, (2, 0));
     }
 }
