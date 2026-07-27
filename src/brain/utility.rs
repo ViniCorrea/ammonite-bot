@@ -63,10 +63,10 @@ pub fn fullness(s: &WorldState) -> f64 {
 // Gera o pool de candidatos deste tick como um Iterator (sem alocar um Vec).
 // Rest sempre; Deposit só se há banco; Gather só se há recurso coletável.
 // Ordem Rest → Deposit → Gather: o desempate do decide depende dela.
-// PERF: cada Candidate::Gather move a String que best_gatherable já clonou — 1
-// alloc pequena por tick. Caminho I/O-bound pelo cooldown (project_cpu_budget_
-// cooldown), então é irrelevante; um &str evitaria a alloc mas exigiria mudar a
-// assinatura de best_gatherable p/ emprestar do Knowledge (mudança maior, adiada).
+// PERF: cada Candidate::Gather e Candidate::Fight move a String que best_gatherable/
+// best_fightable já clonou — até 2 allocs pequenas por tick. Caminho I/O-bound pelo
+// cooldown (project_cpu_budget_cooldown), então é irrelevante; um &str evitaria as
+// allocs mas exigiria emprestar o code do Knowledge (mudança de assinatura, adiada).
 pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
     let rest = Some(Candidate::Rest);
     let deposit = s.knowledge.nearest_bank(s.pos).map(|_| Candidate::Deposit);

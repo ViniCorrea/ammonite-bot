@@ -243,8 +243,8 @@ impl MockDataClient {
     // teste, então é irrelevante — em C# seria um `string` (sempre heap) de
     // qualquer forma; em Python/JS não há distinção owned/borrowed pra notar.
     pub(crate) fn set_version(&self, v: &str) { *self.version.lock().unwrap() = v.to_string(); }
-    // PERF: sem alocação extra aqui — `r`/`t` já chegam por valor (owned), então
-    // push() só move pro Vec (sem clone/copy adicional). Diferente do
+    // PERF: sem alocação extra aqui — `r`/`t`/`m` já chegam por valor (owned),
+    // então push() só move pro Vec (sem clone/copy adicional). Diferente do
     // set_version acima, que recebe emprestado e precisa alocar pra virar owned.
     pub(crate) fn add_resource(&self, r: crate::world::models::Resource) { self.resources.lock().unwrap().push(r); }
     pub(crate) fn add_map(&self, t: crate::world::models::MapTile) { self.maps.lock().unwrap().push(t); }

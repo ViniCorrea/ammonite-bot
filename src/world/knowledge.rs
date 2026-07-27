@@ -4,14 +4,16 @@ use crate::world::combat::estimate_fight;
 use crate::models::CombatStats;
 
 // `Knowledge` é o "mundo estático já digerido": em vez de guardar as respostas
-// cruas da API e varrer tudo a cada pergunta, pré-computamos dois índices no
-// boot e respondemos consultas em O(1).
+// cruas da API e varrer tudo a cada pergunta, pré-computamos índices no
+// boot e respondemos consultas em O(1). O par catálogo/tiles se repete por
+// domínio (recursos e monstros), mais o índice de bancos:
 //
-//   resources:       code -> Resource        ("o QUÊ existe": skill/level do nó)
-//   resource_tiles:  code -> Vec<(x,y)>       ("ONDE está": todas as coords)
+//   resources:      code -> Resource   /  resource_tiles: code -> Vec<(x,y)>
+//   monsters:       code -> Monster    /  monster_tiles:  code -> Vec<(x,y)>
+//   bank_tiles:     Vec<(x,y)>         (sem catálogo — banco não tem stats)
 //
-// O `where` do REPL e (depois) o GOAP perguntam "onde coleto copper_rocks?" —
-// isso vira um lookup no HashMap, não uma varredura do mapa inteiro.
+// O `where` do REPL e o GOAP perguntam "onde coleto copper_rocks?" / "onde luto
+// chicken?" — isso vira um lookup no HashMap, não uma varredura do mapa inteiro.
 pub struct Knowledge {
     resources: HashMap<String, Resource>,
     resource_tiles: HashMap<String, Vec<(i32, i32)>>,
