@@ -7,7 +7,18 @@ use crate::world::knowledge::Knowledge;
 // existe e a versão bate, carrega do disco (zero requests de dados). Senão,
 // busca tudo via DataClient, grava o cache, e devolve o Knowledge.
 pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowledge, GameError> {
-    let version = client.get_server_version().await?;
+    let version = match client.get_server_version().await {
+        Ok(v) => v,
+        Err(e) => {
+            // Falha de rede ao checar a versão: se já existe cache em disco, usa-o
+            // (qualquer versão — sem a versão atual não há como comparar) e segue o
+            // boot. Só propaga o erro original se não houver cache algum.
+            return match cache::load(cache_path) {
+                Some(cached) => Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters)),
+                None => Err(e),
+            };
+        }
+    };
 
     // Cache válido? (existe E versão bate). Qualquer falha de leitura → None → re-busca.
     if let Some(cached) = cache::load(cache_path)
@@ -21,15 +32,6 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     let maps = client.get_maps().await?;
     let monsters = client.get_monsters().await?;
     let world = CachedWorld { version, resources, maps, monsters };
-    // PERF: `cache::save` recebe `&world` (empréstimo) e roda ANTES do `Knowledge::build`
-    // abaixo, que consome `world.resources`/`world.maps` POR VALOR (move). Como o save
-    // só toma emprestado, ele não impede o move seguinte — então nada aqui é clonado.
-    // Se a ordem fosse invertida (build primeiro), `world` já teria sido esvaziado pelo
-    // move e o save não teria o que gravar; a saída fácil seria clonar os Vecs só para
-    // o save, pagando 2x a alocação. Salvar-antes-de-construir é o que evita esse clone.
-    // Em C#/Python/JS não existiria essa armadilha: uma referência ao objeto e o
-    // "consumo" dele coexistem livremente (GC cuida da vida útil); em Rust ownership é
-    // explícito, e a ORDEM das operações é o que decide se algo precisa ser clonado.
     let _ = cache::save(cache_path, &world); // falha ao gravar não impede jogar
     Ok(Knowledge::build(world.resources, world.maps, world.monsters))
 }
@@ -107,5 +109,34 @@ mod tests {
 
         assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0)]);
         assert!(mock2.calls().contains(&"get_resources".to_string())); // re-buscou
+    }
+
+    #[tokio::test]
+    async fn version_check_fails_falls_back_to_cache_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json");
+        // 1º boot saudável: popula o cache em disco.
+        load(&setup_mock(), &path).await.unwrap();
+
+        // 2º boot: get_server_version falha, mas o cache do passo anterior existe.
+        let failing = setup_mock();
+        failing.fail_version();
+        let k = load(&failing, &path).await.unwrap();
+
+        assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0)]);
+        // Não deveria ter tentado buscar dados frescos — usou o cache.
+        assert!(!failing.calls().contains(&"get_resources".to_string()));
+    }
+
+    #[tokio::test]
+    async fn version_check_fails_and_no_cache_propagates_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json"); // nunca gravado — sem cache algum
+        let failing = setup_mock();
+        failing.fail_version();
+
+        let res = load(&failing, &path).await;
+
+        assert!(res.is_err());
     }
 }

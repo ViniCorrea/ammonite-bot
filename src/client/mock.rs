@@ -226,6 +226,7 @@ pub(crate) struct MockDataClient {
     monsters: std::sync::Mutex<Vec<crate::world::models::Monster>>,
     version: std::sync::Mutex<String>,
     calls: std::sync::Mutex<Vec<String>>,
+    version_error: std::sync::Mutex<bool>,
 }
 
 impl MockDataClient {
@@ -236,6 +237,7 @@ impl MockDataClient {
             monsters: std::sync::Mutex::new(Vec::new()),
             version: std::sync::Mutex::new("v1".to_string()),
             calls: std::sync::Mutex::new(Vec::new()),
+            version_error: std::sync::Mutex::new(false),
         }
     }
     // PERF: v.to_string() aloca uma String nova a partir do &str recebido (cópia
@@ -243,6 +245,11 @@ impl MockDataClient {
     // teste, então é irrelevante — em C# seria um `string` (sempre heap) de
     // qualquer forma; em Python/JS não há distinção owned/borrowed pra notar.
     pub(crate) fn set_version(&self, v: &str) { *self.version.lock().unwrap() = v.to_string(); }
+    // Faz get_server_version falhar na próxima (e em toda) chamada — simula um
+    // blip de rede no GET de versão, sem afetar get_resources/get_maps/etc.
+    pub(crate) fn fail_version(&self) {
+        *self.version_error.lock().unwrap() = true;
+    }
     // PERF: sem alocação extra aqui — `r`/`t`/`m` já chegam por valor (owned),
     // então push() só move pro Vec (sem clone/copy adicional). Diferente do
     // set_version acima, que recebe emprestado e precisa alocar pra virar owned.
@@ -277,10 +284,12 @@ impl crate::client::DataClient for MockDataClient {
         Ok(self.maps.lock().unwrap().clone())
     }
     async fn get_server_version(&self) -> Result<String, crate::client::GameError> {
-        // PERF: idem acima — alocação de String só pro log, irrelevante em teste.
         self.calls.lock().unwrap().push("get_server_version".to_string());
-        // PERF: clone() de uma única String (bem mais barato que os Vecs acima,
-        // mas mesmo padrão de clone-on-read sob Mutex); custo desprezível em teste.
+        if *self.version_error.lock().unwrap() {
+            // Qualquer variante de GameError serve para o teste: loader::load só
+            // reage a "foi Err", não ao tipo específico do erro.
+            return Err(crate::client::GameError::CharacterNotFound);
+        }
         Ok(self.version.lock().unwrap().clone())
     }
 
