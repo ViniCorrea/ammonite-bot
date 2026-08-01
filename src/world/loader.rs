@@ -32,6 +32,15 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     let maps = client.get_maps().await?;
     let monsters = client.get_monsters().await?;
     let world = CachedWorld { version, resources, maps, monsters };
+    // PERF: `cache::save` recebe `&world` (empréstimo) e roda ANTES do `Knowledge::build`
+    // abaixo, que consome `world.resources`/`world.maps` POR VALOR (move). Como o save
+    // só toma emprestado, ele não impede o move seguinte — então nada aqui é clonado.
+    // Se a ordem fosse invertida (build primeiro), `world` já teria sido esvaziado pelo
+    // move e o save não teria o que gravar; a saída fácil seria clonar os Vecs só para
+    // o save, pagando 2x a alocação. Salvar-antes-de-construir é o que evita esse clone.
+    // Em C#/Python/JS não existiria essa armadilha: uma referência ao objeto e o
+    // "consumo" dele coexistem livremente (GC cuida da vida útil); em Rust ownership é
+    // explícito, e a ORDEM das operações é o que decide se algo precisa ser clonado.
     let _ = cache::save(cache_path, &world); // falha ao gravar não impede jogar
     Ok(Knowledge::build(world.resources, world.maps, world.monsters))
 }
