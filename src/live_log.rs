@@ -1,0 +1,67 @@
+use std::io::Write;
+use std::path::Path;
+
+pub(crate) const LOG_PATH: &str = "logs/live.log";
+
+// Escreve uma linha com timestamp em logs/live.log (append) E espelha em stdout.
+// Falha de I/O ao gravar o arquivo NÃO propaga — é observabilidade, não
+// funcionalidade crítica (mesmo espírito de `cache::save`, que também engole
+// falha de gravação em `loader::load`).
+pub(crate) fn log_line(msg: &str) {
+    log_line_to(msg, Path::new(LOG_PATH));
+}
+
+fn log_line_to(msg: &str, path: &Path) {
+    let ts = chrono::Utc::now().to_rfc3339();
+    let line = format!("[{}] {}\n", ts, msg);
+    print!("{}", line);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_line_to_appends_timestamped_lines_to_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("live.log");
+
+        log_line_to("primeira", &path);
+        log_line_to("segunda", &path);
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("primeira"));
+        assert!(contents.contains("segunda"));
+        assert_eq!(contents.lines().count(), 2);
+    }
+
+    #[test]
+    fn log_line_to_creates_missing_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("dir").join("live.log");
+
+        log_line_to("x", &path);
+
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn log_line_to_prefixes_each_line_with_an_rfc3339_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.log");
+
+        log_line_to("mensagem", &path);
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        // RFC3339 sempre tem "T" separando data/hora — checagem simples de forma,
+        // sem acoplar o teste a um timestamp exato.
+        assert!(contents.contains('T'));
+        assert!(contents.trim_end().ends_with("mensagem"));
+    }
+}
