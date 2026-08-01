@@ -130,24 +130,124 @@ fn parse_command(input: &str) -> Result<Command, String> {
     }
 }
 
-// L1 utility: decide+age a cada tick até max_ticks/idle/erro. Extraído do braço
-// Ok(Command::Live) do `run` abaixo para ser testável com MockGameClient (o
-// `run` real lê stdin, o que não dá pra dirigir num teste). Extração PURA — a
-// única mudança de comportamento é o `continue` do braço de status inicial,
-// que virou `return` (fora do loop do REPL, `continue` não faz sentido aqui).
-async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledge, max_ticks: Option<usize>) {
-    // Estado inicial: 1 leitura de crenças. Depois, cada ação devolve o
-    // Character atualizado — reusamos (zero get_character por tick).
-    // PERF: essa reutilização é o mesmo hábito de aproveitar o objeto que
-    // um POST devolve em vez de refazer um GET (ver run_gather_loop).
+// Constantes de supervisão do live_loop. Números escolhidos como ponto de
+// partida (knobs de tuning, ajustáveis sem mudar a lógica):
+// - Idle: esperar não muda o cenário (sem uma ação, o estado é o mesmo no
+//   próximo tick) — então IDLE_MAX_RETRIES é só uma margem contra um "idle"
+//   pego bem na borda de uma transição, não uma aposta em que o mundo mude
+//   sozinho.
+// - Falha: backoff crescente dá chance a um solavanco isolado (ex.: condição
+//   de corrida no servidor) sem matar o processo; o circuit-breaker existe
+//   para os casos em que não é isolado.
+const IDLE_RETRY_SECS: u64 = 30;
+const IDLE_MAX_RETRIES: u32 = 3;
+const FAIL_BACKOFF_SECS: u64 = 10;
+const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+
+// Contagem de quantos Step de cada tipo o loop executou com sucesso — vira
+// parte do resumo final. Conta o STEP executado, não o Candidate escolhido:
+// um Candidate::Gather/Fight pode resolver em vários ticks de Step::Move antes
+// do Step::Gather/Fight propriamente dito.
+#[derive(Default)]
+struct StepCounts {
+    move_: u32,
+    gather: u32,
+    rest: u32,
+    deposit: u32,
+    fight: u32,
+}
+
+impl StepCounts {
+    // `Step` (src/brain/step.rs) não está importado no topo de repl.rs — o
+    // arquivo prefere caminhos totalmente qualificados a `use` avulso para
+    // tipos usados numa única função (mesmo estilo de `crate::brain::utility::WorldState`
+    // logo abaixo). `use` local dentro da função traz `Step` pro escopo só aqui,
+    // sem tocar nos imports do arquivo.
+    fn record(&mut self, step: &crate::brain::step::Step) {
+        use crate::brain::step::Step;
+        match step {
+            Step::Move { .. } => self.move_ += 1,
+            Step::Gather => self.gather += 1,
+            Step::Rest => self.rest += 1,
+            Step::Deposit => self.deposit += 1,
+            Step::Fight => self.fight += 1,
+        }
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "move={} gather={} rest={} deposit={} fight={}",
+            self.move_, self.gather, self.rest, self.deposit, self.fight
+        )
+    }
+}
+
+// Os três motivos pelos quais o loop supervisionado para sozinho. Cada um vira
+// uma frase de log distinta no resumo final — não há um 4º motivo "silencioso".
+enum StopReason {
+    MaxTicks(usize),
+    IdleExhausted,
+    CircuitBreaker { last_error: String },
+}
+
+impl StopReason {
+    fn describe(&self) -> String {
+        match self {
+            StopReason::MaxTicks(n) => format!("atingiu o limite de {} ticks", n),
+            StopReason::IdleExhausted => format!(
+                "idle esgotado após {} tentativas — nada a fazer, esperar não muda o cenário",
+                IDLE_MAX_RETRIES
+            ),
+            StopReason::CircuitBreaker { last_error } => format!(
+                "circuit-breaker: {} falhas consecutivas — último erro: {}",
+                MAX_CONSECUTIVE_FAILURES, last_error
+            ),
+        }
+    }
+}
+
+// Ponto ÚNICO de log ao sair do loop, para qualquer um dos três motivos —
+// antes desta fatia cada `break` logava sua própria mensagem solta; agora todo
+// motivo de parada conta a mesma história: por quê, quanto rodou, e em que
+// estado o personagem ficou (o que o usuário precisa saber ao voltar depois).
+fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character: &crate::models::Character) {
+    crate::live_log::log_line(&format!(
+        "live: parando — {}. ticks={} ações=[{}] estado: hp={}/{} nivel={} pos=({},{}) inventario={}",
+        reason.describe(),
+        tick,
+        counts.summary(),
+        character.hp, character.max_hp, character.level,
+        character.x, character.y,
+        character.inv_count(),
+    ));
+}
+
+// L1 utility: decide+age a cada tick até max_ticks/idle-esgotado/circuit-breaker.
+// Extraído do braço Ok(Command::Live) do `run` abaixo para ser testável com
+// MockGameClient (o `run` real lê stdin, o que não dá pra dirigir num teste).
+// Endurecido (Task 3 do plano de supervisão): idle finito com retry, falhas
+// consecutivas com backoff crescente até um circuit-breaker, e resumo
+// estruturado logado em qualquer um dos três motivos de parada — pra rodar
+// sem supervisão humana (ver Task 4, que chama isso de main.rs).
+pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledge, max_ticks: Option<usize>) {
     let mut character = match crate::game::status(client, name).await {
         Ok(c) => c,
-        Err(e) => { eprintln!("live: erro lendo estado inicial: {}", e); return; }
+        Err(e) => {
+            crate::live_log::log_line(&format!("live: erro lendo estado inicial: {}", e));
+            return;
+        }
     };
     let mut tick: usize = 0;
+    let mut counts = StepCounts::default();
+    let mut idle_attempts: u32 = 0;
+    let mut consecutive_failures: u32 = 0;
+
     loop {
         if let Some(max) = max_ticks {
-            if tick >= max { println!("live: atingiu {} ticks.", max); break; }
+            if tick >= max {
+                log_summary(&StopReason::MaxTicks(max), tick, &counts, &character);
+                break;
+            }
         }
         // Snapshot puro que a L1 lê.
         let state = crate::brain::utility::WorldState {
@@ -161,21 +261,53 @@ async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledg
             knowledge,
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {
-            println!("live: nada a fazer (idle). Parando.");
-            break;
+            idle_attempts += 1;
+            if idle_attempts >= IDLE_MAX_RETRIES {
+                log_summary(&StopReason::IdleExhausted, tick, &counts, &character);
+                break;
+            }
+            crate::live_log::log_line(&format!(
+                "live: idle ({}/{}) — reavaliando em {}s",
+                idle_attempts, IDLE_MAX_RETRIES, IDLE_RETRY_SECS
+            ));
+            tokio::time::sleep(std::time::Duration::from_secs(IDLE_RETRY_SECS)).await;
+            continue;
         };
+        idle_attempts = 0; // reseta: só conta tentativas de idle CONSECUTIVAS
+
         let step = crate::brain::utility::next_step(&candidate, &state);
         match crate::brain::executor::execute_step_resilient(client, name, &step).await {
             Ok(c) => {
-                println!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step);
+                crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step));
+                counts.record(&step);
                 character = c;
+                consecutive_failures = 0;
+                tick += 1;
             }
             Err(e) => {
-                eprintln!("[{}] {:?} → {:?} ✗ — {}", tick + 1, candidate, step, e);
-                break; // erro fatal aborta o laço (L1 reativa não re-tenta além do resilient)
+                consecutive_failures += 1;
+                crate::live_log::log_line(&format!(
+                    "[{}] {:?} → {:?} ✗ ({}/{}) — {}",
+                    tick + 1, candidate, step, consecutive_failures, MAX_CONSECUTIVE_FAILURES, e
+                ));
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                    log_summary(
+                        &StopReason::CircuitBreaker { last_error: e.to_string() },
+                        tick, &counts, &character,
+                    );
+                    break;
+                }
+                let backoff = FAIL_BACKOFF_SECS * consecutive_failures as u64;
+                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                // Relê o estado antes de tentar de novo — pode ter mudado por
+                // fora (ex.: cooldown real). Falha na releitura não é fatal
+                // aqui: mantém o `character` anterior e tenta de novo no
+                // próximo tick com o mesmo snapshot.
+                if let Ok(c) = crate::game::status(client, name).await {
+                    character = c;
+                }
             }
         }
-        tick += 1;
     }
 }
 
@@ -464,7 +596,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn live_loop_breaks_idle_when_decide_returns_none() {
         // level: 0 → candidates() omite Gather; hp cheio → Rest pontua 0;
         // inventário vazio → Deposit pontua 0. decide() == None → idle imediato,
@@ -518,21 +650,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn live_loop_stops_after_one_failed_action() {
+    async fn live_loop_trips_circuit_breaker_after_consecutive_failures() {
         // Personagem já no tile de gather: decide() escolhe Gather → Step::Gather
-        // direto (sem Move antes). O primeiro gather() falha com um erro FATAL
+        // direto. Todo gather() enfileirado falha com um erro FATAL
         // (CharacterNotFound não é transitório — execute_step_resilient não
-        // retenta), então o loop deve parar após exatamente essa 1 tentativa.
+        // retenta). O circuit-breaker deve parar exatamente após
+        // MAX_CONSECUTIVE_FAILURES tentativas, relendo o estado entre cada uma.
         let k = world();
         let mock = MockGameClient::new(character_full_hp(2, 0));
-        mock.push_gather(Err(GameError::CharacterNotFound));
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            mock.push_gather(Err(GameError::CharacterNotFound));
+        }
 
         live_loop(&mock, "hero", &k, None).await;
 
-        assert_eq!(
-            mock.calls(),
-            vec!["get_character(hero)".to_string(), "gather()".to_string()]
-        );
+        let mut expected = Vec::new();
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            expected.push("get_character(hero)".to_string());
+            expected.push("gather()".to_string());
+        }
+        assert_eq!(mock.calls(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_resets_failure_streak_on_success() {
+        // 2 falhas, 1 sucesso, e o teto (max_ticks=1) interrompe antes do
+        // circuit-breaker disparar — prova que o sucesso no meio zerou a
+        // contagem de falhas CONSECUTIVAS (2 falhas isoladas não são
+        // MAX_CONSECUTIVE_FAILURES seguidas).
+        let k = world();
+        let mock = MockGameClient::new(character_full_hp(2, 0));
+        mock.push_gather(Err(GameError::CharacterNotFound));
+        mock.push_gather(Err(GameError::CharacterNotFound));
+        mock.push_gather(Ok(gather_ok()));
+
+        live_loop(&mock, "hero", &k, Some(1)).await;
+
+        let gathers = mock.calls().iter().filter(|c| *c == "gather()").count();
+        assert_eq!(gathers, 3); // 2 falhas + 1 sucesso, sem disparar o breaker
     }
 
     #[test]
