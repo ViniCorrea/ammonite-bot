@@ -303,6 +303,12 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                 // fora (ex.: cooldown real). Falha na releitura não é fatal
                 // aqui: mantém o `character` anterior e tenta de novo no
                 // próximo tick com o mesmo snapshot.
+                // PERF: 1 GET extra por tentativa falhada (teto: MAX_CONSECUTIVE_FAILURES
+                // por sequência de falhas, não por tick). Custo real é desprezível: o
+                // bot já é I/O-bound pelo cooldown mandatório (ADR-0004) — o backoff
+                // acima (>=10s) já domina o tempo desse ramo, então uma chamada HTTP a
+                // mais não muda a cadência observável. Não vale complicar a lógica para
+                // evitar essa releitura.
                 if let Ok(c) = crate::game::status(client, name).await {
                     character = c;
                 }
