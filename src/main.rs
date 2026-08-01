@@ -1,4 +1,5 @@
 use artifactsmmo_bot::client::HttpGameClient;
+use artifactsmmo_bot::live_log;
 use artifactsmmo_bot::repl;
 use artifactsmmo_bot::world::loader;
 use std::path::Path;
@@ -8,14 +9,36 @@ const API_BASE_URL: &str = "https://api.artifactsmmo.com";
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
-    let token = std::env::var("ARTIFACTSMMO_TOKEN").expect("ARTIFACTSMMO_TOKEN environment variable not set");
-    let character_name = std::env::var("ARTIFACTSMMO_CHARACTER").expect("ARTIFACTSMMO_CHARACTER environment variable not set");
+
+    // Boot desatendido (`nohup cargo run -- live &`): qualquer falha aqui, antes
+    // do primeiro tick do live_loop, precisa cair em logs/live.log — é o único
+    // lugar que o operador vai olhar ao voltar depois. Um `.expect()` cru
+    // panicaria pro stderr, que pode nem estar redirecionado. Mesmo espírito do
+    // tratamento de erro já usado no início do `live_loop` (ver src/repl.rs).
+    let token = match std::env::var("ARTIFACTSMMO_TOKEN") {
+        Ok(t) => t,
+        Err(_) => {
+            live_log::log_line("live: erro de boot — variável de ambiente ARTIFACTSMMO_TOKEN não definida");
+            std::process::exit(1);
+        }
+    };
+    let character_name = match std::env::var("ARTIFACTSMMO_CHARACTER") {
+        Ok(c) => c,
+        Err(_) => {
+            live_log::log_line("live: erro de boot — variável de ambiente ARTIFACTSMMO_CHARACTER não definida");
+            std::process::exit(1);
+        }
+    };
     let client = HttpGameClient::new(API_BASE_URL, token);
 
     // PERF: boot cold path — blocking load once at startup is fine.
-    let knowledge = loader::load(&client, Path::new("cache/world.json"))
-        .await
-        .expect("failed to load world knowledge");
+    let knowledge = match loader::load(&client, Path::new("cache/world.json")).await {
+        Ok(k) => k,
+        Err(e) => {
+            live_log::log_line(&format!("live: erro de boot — falha ao carregar world knowledge: {}", e));
+            std::process::exit(1);
+        }
+    };
 
     let args: Vec<String> = std::env::args().collect();
     match parse_boot_mode(&args) {

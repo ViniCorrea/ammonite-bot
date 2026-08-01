@@ -7,15 +7,16 @@ pub(crate) const LOG_PATH: &str = "logs/live.log";
 // Falha de I/O ao gravar o arquivo NÃO propaga — é observabilidade, não
 // funcionalidade crítica (mesmo espírito de `cache::save`, que também engole
 // falha de gravação em `loader::load`).
-pub(crate) fn log_line(msg: &str) {
+pub fn log_line(msg: &str) {
     log_line_to(msg, Path::new(LOG_PATH));
 }
 
-// PERF: `log_line_to` opens the file and re-runs `create_dir_all` on every call
-// rather than caching a file handle. This is acceptable because the bot is I/O-bound
-// end-to-end — the mandatory action cooldown dominates any per-call syscall cost.
-// Per ADR-0004, CPU time between actions is effectively free, so handle caching
-// is not worth the added complexity here.
+// PERF: `log_line_to` abre o arquivo e roda `create_dir_all` de novo a cada
+// chamada, em vez de cachear um handle. Isso é aceitável porque o bot é
+// I/O-bound de ponta a ponta — o cooldown obrigatório entre ações domina
+// qualquer custo de syscall por chamada. Pela ADR-0004, tempo de CPU entre
+// ações é efetivamente grátis, então cachear o handle não compensa a
+// complexidade adicional aqui.
 fn log_line_to(msg: &str, path: &Path) {
     let ts = chrono::Utc::now().to_rfc3339();
     let line = format!("[{}] {}\n", ts, msg);
