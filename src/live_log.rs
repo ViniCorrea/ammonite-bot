@@ -11,6 +11,11 @@ pub(crate) fn log_line(msg: &str) {
     log_line_to(msg, Path::new(LOG_PATH));
 }
 
+// PERF: `log_line_to` opens the file and re-runs `create_dir_all` on every call
+// rather than caching a file handle. This is acceptable because the bot is I/O-bound
+// end-to-end — the mandatory action cooldown dominates any per-call syscall cost.
+// Per ADR-0004, CPU time between actions is effectively free, so handle caching
+// is not worth the added complexity here.
 fn log_line_to(msg: &str, path: &Path) {
     let ts = chrono::Utc::now().to_rfc3339();
     let line = format!("[{}] {}\n", ts, msg);
