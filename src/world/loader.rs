@@ -14,7 +14,7 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
             // (qualquer versão — sem a versão atual não há como comparar) e segue o
             // boot. Só propaga o erro original se não houver cache algum.
             return match cache::load(cache_path) {
-                Some(cached) => Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters, vec![])),
+                Some(cached) => Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters, cached.items)),
                 None => Err(e),
             };
         }
@@ -24,14 +24,15 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     if let Some(cached) = cache::load(cache_path)
         && cached.version == version
     {
-        return Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters, vec![]));
+        return Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters, cached.items));
     }
 
     // Miss/stale: busca fresca e regrava.
     let resources = client.get_resources().await?;
     let maps = client.get_maps().await?;
     let monsters = client.get_monsters().await?;
-    let world = CachedWorld { version, resources, maps, monsters };
+    let items = client.get_items().await?;
+    let world = CachedWorld { version, resources, maps, monsters, items };
     // PERF: `cache::save` recebe `&world` (empréstimo) e roda ANTES do `Knowledge::build`
     // abaixo, que consome `world.resources`/`world.maps` POR VALOR (move). Como o save
     // só toma emprestado, ele não impede o move seguinte — então nada aqui é clonado.
@@ -42,7 +43,7 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     // "consumo" dele coexistem livremente (GC cuida da vida útil); em Rust ownership é
     // explícito, e a ORDEM das operações é o que decide se algo precisa ser clonado.
     let _ = cache::save(cache_path, &world); // falha ao gravar não impede jogar
-    Ok(Knowledge::build(world.resources, world.maps, world.monsters, vec![]))
+    Ok(Knowledge::build(world.resources, world.maps, world.monsters, world.items))
 }
 
 #[cfg(test)]
@@ -104,6 +105,27 @@ mod tests {
         // objetivo do teste: o ciclo busca→cacheia→indexa também cobre monstros.
         assert_eq!(k.monster_tiles("chicken"), &[(4, 4)]);
         assert_eq!(k.monster("chicken").unwrap().hp, 60);
+    }
+
+    #[tokio::test]
+    async fn cache_miss_fetches_and_caches_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json");
+        let mock = setup_mock();
+        mock.add_item(crate::world::models::Item {
+            code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
+            type_: "weapon".to_string(), subtype: "dagger".to_string(), craft: None,
+        });
+
+        let k = load(&mock, &path).await.unwrap();
+        assert!(k.recipe("copper_dagger").is_none()); // craft: None neste item de teste
+        assert!(mock.calls().contains(&"get_items".to_string()));
+
+        // 2º boot, mesma versão: não deve rechamar get_items (cache-hit).
+        let mock2 = MockDataClient::new();
+        mock2.set_version("v1");
+        load(&mock2, &path).await.unwrap();
+        assert!(!mock2.calls().contains(&"get_items".to_string()));
     }
 
     #[tokio::test]

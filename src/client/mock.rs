@@ -242,6 +242,7 @@ pub(crate) struct MockDataClient {
     resources: std::sync::Mutex<Vec<crate::world::models::Resource>>,
     maps: std::sync::Mutex<Vec<crate::world::models::MapTile>>,
     monsters: std::sync::Mutex<Vec<crate::world::models::Monster>>,
+    items: std::sync::Mutex<Vec<crate::world::models::Item>>,
     version: std::sync::Mutex<String>,
     calls: std::sync::Mutex<Vec<String>>,
     version_error: std::sync::Mutex<bool>,
@@ -253,6 +254,7 @@ impl MockDataClient {
             resources: std::sync::Mutex::new(Vec::new()),
             maps: std::sync::Mutex::new(Vec::new()),
             monsters: std::sync::Mutex::new(Vec::new()),
+            items: std::sync::Mutex::new(Vec::new()),
             version: std::sync::Mutex::new("v1".to_string()),
             calls: std::sync::Mutex::new(Vec::new()),
             version_error: std::sync::Mutex::new(false),
@@ -274,6 +276,7 @@ impl MockDataClient {
     pub(crate) fn add_resource(&self, r: crate::world::models::Resource) { self.resources.lock().unwrap().push(r); }
     pub(crate) fn add_map(&self, t: crate::world::models::MapTile) { self.maps.lock().unwrap().push(t); }
     pub(crate) fn add_monster(&self, m: crate::world::models::Monster) { self.monsters.lock().unwrap().push(m); }
+    pub(crate) fn add_item(&self, i: crate::world::models::Item) { self.items.lock().unwrap().push(i); }
     // PERF: clone() do Vec<String> inteiro (log de chamadas) — igual ao
     // MockGameClient, custo desprezível em teste. Só existe pra devolver por
     // valor sem manter o lock do Mutex emprestado além do escopo da chamada.
@@ -311,11 +314,9 @@ impl crate::client::DataClient for MockDataClient {
         Ok(self.version.lock().unwrap().clone())
     }
 
-    // Catálogo `items`: nenhum consumidor de teste precisa de dados ainda,
-    // então devolvemos vazio determinístico — só o call-log importa por ora.
     async fn get_items(&self) -> Result<Vec<crate::world::models::Item>, crate::client::GameError> {
         self.calls.lock().unwrap().push("get_items".to_string());
-        Ok(Vec::new())
+        Ok(self.items.lock().unwrap().clone())
     }
     async fn get_monsters(&self) -> Result<Vec<crate::world::models::Monster>, crate::client::GameError> {
         self.calls.lock().unwrap().push("get_monsters".to_string());

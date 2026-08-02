@@ -1,6 +1,6 @@
 use std::path::Path;
 use serde::{Serialize, Deserialize};
-use crate::world::models::{Resource, MapTile, Monster};
+use crate::world::models::{Resource, MapTile, Monster, Item};
 
 // O "instantâneo" persistido do mundo estático: o que buscamos da API + a versão
 // do servidor sob a qual foi capturado. No boot comparamos a versão salva com a
@@ -15,6 +15,8 @@ pub struct CachedWorld {
     pub resources: Vec<Resource>,
     pub maps: Vec<MapTile>,
     pub monsters: Vec<Monster>,
+    #[serde(default)]
+    pub items: Vec<Item>,
 }
 
 // Carrega o cache. Qualquer falha (arquivo ausente, ilegível, JSON inválido) vira
@@ -46,6 +48,7 @@ mod tests {
             resources: vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1 }],
             maps: vec![MapTile { x: 2, y: 0, interactions: MapInteractions { content: None } }],
             monsters: vec![],
+            items: vec![],
         }
     }
 
@@ -79,5 +82,19 @@ mod tests {
         let path = dir.path().join("sub").join("world.json");
         save(&path, &sample()).unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn load_missing_items_field_defaults_to_empty() {
+        // Simula um cache gravado ANTES deste campo existir — deploy caveat
+        // documentado no spec (seção E): não deve quebrar, só ficar vazio.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json");
+        let json = serde_json::json!({ "version": "v1", "resources": [], "maps": [], "monsters": [] });
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let loaded = load(&path).unwrap();
+
+        assert!(loaded.items.is_empty());
     }
 }
