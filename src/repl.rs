@@ -155,6 +155,8 @@ struct StepCounts {
     rest: u32,
     deposit: u32,
     fight: u32,
+    craft: u32,
+    withdraw: u32,
 }
 
 impl StepCounts {
@@ -171,15 +173,15 @@ impl StepCounts {
             Step::Rest => self.rest += 1,
             Step::Deposit => self.deposit += 1,
             Step::Fight => self.fight += 1,
-            Step::Craft { .. } => self.move_ += 1,
-            Step::Withdraw { .. } => self.move_ += 1,
+            Step::Craft { .. } => self.craft += 1,
+            Step::Withdraw { .. } => self.withdraw += 1,
         }
     }
 
     fn summary(&self) -> String {
         format!(
-            "move={} gather={} rest={} deposit={} fight={}",
-            self.move_, self.gather, self.rest, self.deposit, self.fight
+            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={}",
+            self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw
         )
     }
 }
@@ -251,6 +253,25 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                 break;
             }
         }
+        // Pré-checagem PURA (sem I/O): só busca bank_items se realmente falta
+        // material — evita 1+ request de rede por tick na maioria dos ticks
+        // (memória de projeto: rede é o custo real, CPU entre ações é de graça).
+        let deficit = knowledge.recipe(crate::brain::utility::CRAFT_TARGET)
+            .map(|r| crate::brain::utility::recipe_deficit(r, &character.inventory))
+            .unwrap_or_default();
+
+        let bank_items: Vec<crate::models::ItemStack> = if deficit.is_empty() {
+            Vec::new()
+        } else {
+            let mut acc = Vec::new();
+            for (code, _) in &deficit {
+                if let Ok(items) = crate::game::bank_items(client, code).await {
+                    acc.extend(items);
+                }
+            }
+            acc
+        };
+
         // Snapshot puro que a L1 lê.
         let state = crate::brain::utility::WorldState {
             hp: character.hp,
@@ -261,8 +282,8 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             inv_max: character.inventory_max_items.max(0) as u32,
             stats: character.combat_stats(),
             knowledge,
-            inventory: &[], // TODO(Task 8): character.inventory real
-            bank_items: &[], // TODO(Task 8): bank_items reais
+            inventory: &character.inventory,
+            bank_items: &bank_items,
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
@@ -699,6 +720,91 @@ mod tests {
 
         let gathers = mock.calls().iter().filter(|c| *c == "gather()").count();
         assert_eq!(gathers, 3); // 2 falhas + 1 sucesso, sem disparar o breaker
+    }
+
+    fn craft_world_for_repl() -> Knowledge {
+        let item = crate::world::models::Item {
+            code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
+            type_: "weapon".to_string(), subtype: "dagger".to_string(),
+            craft: Some(crate::world::models::CraftInfo {
+                skill: "weaponcrafting".to_string(), level: 1,
+                items: vec![crate::world::models::RecipeItem { code: "copper".to_string(), quantity: 6 }],
+                quantity: 1,
+            }),
+        };
+        Knowledge::build(
+            vec![],
+            vec![
+                MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) } },
+                MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "workshop".to_string(), code: "weaponcrafting".to_string() }) } },
+            ],
+            vec![],
+            vec![item],
+        )
+    }
+
+    fn character_with_inventory_and_pos(slots: &[(&str, i32)], x: i32, y: i32) -> Character {
+        Character {
+            name: "hero".to_string(), level: 1, hp: 100, max_hp: 100, x, y,
+            inventory: slots.iter().enumerate().map(|(i, (code, qty))| crate::models::InventorySlot {
+                slot: i as i32, code: code.to_string(), quantity: *qty,
+            }).collect(),
+            inventory_max_items: 100,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn live_loop_crafts_when_materials_in_hand_and_workshop_known() {
+        let k = craft_world_for_repl();
+        let character = character_with_inventory_and_pos(&[("copper", 6)], 7, 7);
+        let mock = MockGameClient::new(character);
+
+        live_loop(&mock, "hero", &k, Some(1)).await;
+
+        assert_eq!(
+            mock.calls(),
+            vec!["get_character(hero)".to_string(), "craft(hero)".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_loop_withdraws_when_bank_covers_deficit() {
+        let k = craft_world_for_repl();
+        let mock = MockGameClient::new(character_at(0, 0)); // inventário vazio
+        mock.set_bank_items(vec![crate::models::ItemStack { code: "copper".to_string(), quantity: 10 }]);
+        mock.push_move(Ok(move_ok(5, 5)));
+
+        live_loop(&mock, "hero", &k, Some(2)).await;
+
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "get_character(hero)".to_string(),
+                "get_bank_items(copper)".to_string(),
+                "move_character(5,5)".to_string(),
+                "get_bank_items(copper)".to_string(),
+                // game::withdraw_many (Task 6, já commitado) relê o personagem
+                // antes de sacar cada item — ver game::withdraw_many e seu teste
+                // withdraw_many_le_personagem_uma_vez_e_saca_cada_item. Não é
+                // I/O introduzido por esta task; é comportamento pré-existente
+                // do Step::Withdraw que o brief original desta task não previu.
+                "get_character(hero)".to_string(),
+                "withdraw(hero)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn step_counts_records_craft_and_withdraw() {
+        let mut counts = StepCounts::default();
+        counts.record(&crate::brain::step::Step::Craft { code: "copper_dagger".to_string() });
+        counts.record(&crate::brain::step::Step::Withdraw { items: vec![("copper".to_string(), 6)] });
+        assert_eq!(counts.craft, 1);
+        assert_eq!(counts.withdraw, 1);
+        assert!(counts.summary().contains("craft=1"));
+        assert!(counts.summary().contains("withdraw=1"));
     }
 
     #[test]
