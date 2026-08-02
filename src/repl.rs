@@ -560,6 +560,7 @@ mod tests {
                 MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) } },
             ],
             vec![],
+            vec![],
         )
     }
 

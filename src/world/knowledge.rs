@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::world::models::{Resource, MapTile, Monster};
+use crate::world::models::{Resource, MapTile, Monster, Item, CraftInfo};
 use crate::world::combat::estimate_fight;
 use crate::models::CombatStats;
 
@@ -20,6 +20,8 @@ pub struct Knowledge {
     bank_tiles: Vec<(i32, i32)>, // "onde deposito": todos os tiles com content bank
     monster_tiles: HashMap<String, Vec<(i32, i32)>>, // "onde": tiles com content monster
     monsters: HashMap<String, Monster>,              // "stats": catálogo de combate
+    items: HashMap<String, Item>,                    // catálogo de itens (receitas de craft)
+    workshop_tiles: HashMap<String, Vec<(i32, i32)>>, // "onde": tiles com content workshop, por skill
 }
 
 impl Knowledge {
@@ -32,7 +34,7 @@ impl Knowledge {
     // O(n) é pago no boot e amortizado por milhares de consultas — e o bot é
     // I/O-bound pelo cooldown (project_cpu_budget_cooldown), então esse trabalho
     // de CPU no boot é essencialmente de graça.
-    pub fn build(resources: Vec<Resource>, maps: Vec<MapTile>, monsters: Vec<Monster>) -> Knowledge {
+    pub fn build(resources: Vec<Resource>, maps: Vec<MapTile>, monsters: Vec<Monster>, items: Vec<Item>) -> Knowledge {
         // HashMap `resources` (code → Resource) consumindo o Vec.
         // PERF: `r.code.clone()` — uma cópia de heap do String da chave por recurso.
         // É obrigatória, não desperdício: não dá para escrever `(r.code, r)` porque
@@ -44,6 +46,8 @@ impl Knowledge {
         let resources: HashMap<String, Resource> = resources.into_iter().map(|r| (r.code.clone(), r)).collect();
         // PERF: mesmo clone-da-chave do índice de recursos; boot-time, amortiza a ~zero.
         let monsters: HashMap<String, Monster> = monsters.into_iter().map(|m| (m.code.clone(), m)).collect();
+        // PERF: mesmo clone-da-chave; catálogo de itens (receitas), boot-time, amortiza a ~zero.
+        let items: HashMap<String, Item> = items.into_iter().map(|i| (i.code.clone(), i)).collect();
 
         // para cada tile cujo `interactions.content`
         //       existe E tem type_ == "resource", empurrar (x,y) em
@@ -53,6 +57,7 @@ impl Knowledge {
         // são dois índices, mas um único passe sobre `maps`.
         let mut resource_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         let mut monster_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+        let mut workshop_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         let mut bank_tiles: Vec<(i32, i32)> = Vec::new();
         for tile in maps {
             if let Some(content) = &tile.interactions.content {
@@ -67,12 +72,15 @@ impl Knowledge {
                     // Banco: só a coordenada importa (não há "code" útil p/ depósito).
                     // (x,y) são i32 Copy → push sem alocação.
                     "bank" => bank_tiles.push((tile.x, tile.y)),
-                    _ => {} // workshops, etc. — fora de escopo desta fatia
+                    // Workshop: espelha "monster"/"resource" — o code é a skill (ex.:
+                    // "weaponcrafting"), não um item; um workshop pode processar várias.
+                    "workshop" => { workshop_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y)); }
+                    _ => {} // outros tipos de conteúdo — fora de escopo
                 }
             }
         }
 
-        Knowledge { resources, resource_tiles, bank_tiles, monster_tiles, monsters }
+        Knowledge { resources, resource_tiles, bank_tiles, monster_tiles, monsters, items, workshop_tiles }
     }
 
     // Devolve &Resource (empréstimo): o dono continua sendo o Knowledge; quem
@@ -96,6 +104,18 @@ impl Knowledge {
     // espelhando resource_tiles.
     pub fn monster_tiles(&self, code: &str) -> &[(i32, i32)] {
         self.monster_tiles.get(code).map_or(&[][..], |v| v.as_slice())
+    }
+
+    // Receita de um item conhecido, se houver. None se o item não existe no
+    // catálogo OU existe mas não é craftável (craft: None, ex.: matéria-prima).
+    pub fn recipe(&self, code: &str) -> Option<&CraftInfo> {
+        self.items.get(code).and_then(|i| i.craft.as_ref())
+    }
+
+    // Tiles de workshop da skill dada. Fatia vazia (não Option) — mesma
+    // convenção de resource_tiles/monster_tiles.
+    pub fn workshop_tiles(&self, skill: &str) -> &[(i32, i32)] {
+        self.workshop_tiles.get(skill).map_or(&[][..], |v| v.as_slice())
     }
 
     // Banco mais perto de `pos` (Manhattan). Option porque o mundo pode não ter
@@ -177,19 +197,20 @@ mod tests {
             vec![res("copper_rocks")],
             vec![tile(2, 0, Some("copper_rocks")), tile(3, 1, Some("copper_rocks")), tile(9, 9, None)],
             vec![],
+            vec![],
         );
         assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0), (3, 1)]);
     }
 
     #[test]
     fn resource_tiles_empty_for_unknown_code() {
-        let k = Knowledge::build(vec![], vec![], vec![]);
+        let k = Knowledge::build(vec![], vec![], vec![], vec![]);
         assert_eq!(k.resource_tiles("nope"), &[] as &[(i32, i32)]);
     }
 
     #[test]
     fn resource_looks_up_definition() {
-        let k = Knowledge::build(vec![res("iron_rocks")], vec![], vec![]);
+        let k = Knowledge::build(vec![res("iron_rocks")], vec![], vec![], vec![]);
         assert_eq!(k.resource("iron_rocks").unwrap().skill, "mining");
         assert!(k.resource("nope").is_none());
     }
@@ -199,7 +220,7 @@ mod tests {
         // um tile de monstro com o mesmo code não deve entrar no índice de recursos
         let mut t = tile(1, 1, Some("copper_rocks"));
         if let Some(c) = t.interactions.content.as_mut() { c.type_ = "monster".to_string(); }
-        let k = Knowledge::build(vec![res("copper_rocks")], vec![t], vec![]);
+        let k = Knowledge::build(vec![res("copper_rocks")], vec![t], vec![], vec![]);
         assert_eq!(k.resource_tiles("copper_rocks"), &[] as &[(i32, i32)]);
     }
 
@@ -214,13 +235,13 @@ mod tests {
 
     #[test]
     fn nearest_bank_picks_closest_by_manhattan() {
-        let k = Knowledge::build(vec![], vec![bank_tile(4, 4), bank_tile(1, 0)], vec![]);
+        let k = Knowledge::build(vec![], vec![bank_tile(4, 4), bank_tile(1, 0)], vec![], vec![]);
         assert_eq!(k.nearest_bank((0, 0)), Some((1, 0))); // dist 1 vs 8
     }
 
     #[test]
     fn nearest_bank_none_when_no_bank() {
-        let k = Knowledge::build(vec![res_lvl("copper_rocks", 1)], vec![], vec![]);
+        let k = Knowledge::build(vec![res_lvl("copper_rocks", 1)], vec![], vec![], vec![]);
         assert_eq!(k.nearest_bank((0, 0)), None);
     }
 
@@ -234,6 +255,7 @@ mod tests {
                 MapTile { x: 9, y: 9, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "coal_rocks".to_string() }) } },
                 MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) } },
             ],
+            vec![],
             vec![],
         );
         let (code, tile) = k.best_gatherable(5, (0, 0)).unwrap();
@@ -251,6 +273,7 @@ mod tests {
                 MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "ash_tree".to_string() }) } },
             ],
             vec![],
+            vec![],
         );
         let (code, tile) = k.best_gatherable(1, (0, 0)).unwrap();
         assert_eq!(code, "ash_tree");
@@ -262,6 +285,7 @@ mod tests {
         let k = Knowledge::build(
             vec![res_lvl("mithril_rocks", 20)],
             vec![MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) } }],
+            vec![],
             vec![],
         );
         assert_eq!(k.best_gatherable(5, (0, 0)), None);
@@ -287,6 +311,7 @@ mod tests {
             vec![res("copper_rocks")],
             vec![tile(2, 0, Some("copper_rocks")), monster_tile(4, 4, "chicken"), monster_tile(5, 5, "chicken")],
             vec![mon("chicken", 1, 60)],
+            vec![],
         );
         assert_eq!(k.monster_tiles("chicken"), &[(4, 4), (5, 5)]);
         assert_eq!(k.resource_tiles("copper_rocks"), &[(2, 0)]); // recurso intacto
@@ -306,6 +331,7 @@ mod tests {
             vec![],
             vec![monster_tile(2, 0, "chicken"), monster_tile(9, 9, "wolf")],
             vec![mon("chicken", 1, 30), mon("wolf", 5, 60)], // ambos venciveis por fighter()
+            vec![],
         );
         let (code, tile) = k.best_fightable(&fighter(), (0, 0)).unwrap();
         assert_eq!(code, "wolf"); // maior level entre os venciveis
@@ -322,6 +348,7 @@ mod tests {
             vec![],
             vec![monster_tile(1, 0, "tank"), monster_tile(8, 0, "chicken")],
             vec![tank, mon("chicken", 1, 30)],
+            vec![],
         );
         let (code, _) = k.best_fightable(&fighter(), (0, 0)).unwrap();
         assert_eq!(code, "chicken");
@@ -330,7 +357,7 @@ mod tests {
     #[test]
     fn best_fightable_none_when_nothing_winnable() {
         let weak = crate::models::CombatStats::default(); // não vence nada
-        let k = Knowledge::build(vec![], vec![monster_tile(1, 0, "chicken")], vec![mon("chicken", 1, 30)]);
+        let k = Knowledge::build(vec![], vec![monster_tile(1, 0, "chicken")], vec![mon("chicken", 1, 30)], vec![]);
         assert_eq!(k.best_fightable(&weak, (0, 0)), None);
     }
 
@@ -340,9 +367,52 @@ mod tests {
             vec![],
             vec![monster_tile(6, 0, "chicken"), monster_tile(2, 0, "duck")],
             vec![mon("chicken", 1, 30), mon("duck", 1, 30)], // mesmo level
+            vec![],
         );
         let (code, tile) = k.best_fightable(&fighter(), (0, 0)).unwrap();
         assert_eq!(code, "duck"); // tile mais perto
         assert_eq!(tile, (2, 0));
+    }
+
+    #[test]
+    fn workshop_tiles_returns_matching_coords() {
+        let workshop_tile = MapTile { x: 6, y: 6, interactions: MapInteractions {
+            content: Some(MapContent { type_: "workshop".to_string(), code: "weaponcrafting".to_string() }),
+        } };
+        let k = Knowledge::build(vec![], vec![workshop_tile], vec![], vec![]);
+        assert_eq!(k.workshop_tiles("weaponcrafting"), &[(6, 6)]);
+        assert_eq!(k.workshop_tiles("nope"), &[] as &[(i32, i32)]);
+    }
+
+    fn item_with_recipe() -> crate::world::models::Item {
+        crate::world::models::Item {
+            code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
+            type_: "weapon".to_string(), subtype: "dagger".to_string(),
+            craft: Some(crate::world::models::CraftInfo {
+                skill: "weaponcrafting".to_string(), level: 1,
+                items: vec![crate::world::models::RecipeItem { code: "copper".to_string(), quantity: 6 }],
+                quantity: 1,
+            }),
+        }
+    }
+
+    #[test]
+    fn recipe_looks_up_craft_info_from_item_catalog() {
+        let k = Knowledge::build(vec![], vec![], vec![], vec![item_with_recipe()]);
+        let recipe = k.recipe("copper_dagger").unwrap();
+        assert_eq!(recipe.skill, "weaponcrafting");
+        assert_eq!(recipe.items[0].code, "copper");
+        assert_eq!(recipe.items[0].quantity, 6);
+    }
+
+    #[test]
+    fn recipe_none_for_item_without_craft_or_unknown_code() {
+        let item = crate::world::models::Item {
+            code: "copper_ore".to_string(), name: "Copper Ore".to_string(), level: 1,
+            type_: "resource".to_string(), subtype: "mining".to_string(), craft: None,
+        };
+        let k = Knowledge::build(vec![], vec![], vec![], vec![item]);
+        assert!(k.recipe("copper_ore").is_none());
+        assert!(k.recipe("nope").is_none());
     }
 }

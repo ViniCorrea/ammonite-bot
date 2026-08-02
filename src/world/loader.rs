@@ -14,7 +14,7 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
             // (qualquer versão — sem a versão atual não há como comparar) e segue o
             // boot. Só propaga o erro original se não houver cache algum.
             return match cache::load(cache_path) {
-                Some(cached) => Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters)),
+                Some(cached) => Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters, vec![])),
                 None => Err(e),
             };
         }
@@ -24,7 +24,7 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     if let Some(cached) = cache::load(cache_path)
         && cached.version == version
     {
-        return Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters));
+        return Ok(Knowledge::build(cached.resources, cached.maps, cached.monsters, vec![]));
     }
 
     // Miss/stale: busca fresca e regrava.
@@ -42,7 +42,7 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     // "consumo" dele coexistem livremente (GC cuida da vida útil); em Rust ownership é
     // explícito, e a ORDEM das operações é o que decide se algo precisa ser clonado.
     let _ = cache::save(cache_path, &world); // falha ao gravar não impede jogar
-    Ok(Knowledge::build(world.resources, world.maps, world.monsters))
+    Ok(Knowledge::build(world.resources, world.maps, world.monsters, vec![]))
 }
 
 #[cfg(test)]

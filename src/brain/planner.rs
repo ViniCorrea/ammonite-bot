@@ -285,6 +285,7 @@ mod tests {
             vec![res("copper_rocks")],
             vec![rtile(2, 0, "copper_rocks"), rtile(5, 5, "copper_rocks")],
             vec![],
+            vec![],
         );
         let steps = plan_gather(&k, "copper_rocks", 3, (0, 0)).unwrap();
         assert_eq!(steps, vec![Step::Move { x: 2, y: 0 }, Step::Gather, Step::Gather, Step::Gather]);
@@ -292,20 +293,20 @@ mod tests {
 
     #[test]
     fn plan_gather_count_zero_e_plano_vazio() {
-        let k = Knowledge::build(vec![res("copper_rocks")], vec![rtile(2, 0, "copper_rocks")], vec![]);
+        let k = Knowledge::build(vec![res("copper_rocks")], vec![rtile(2, 0, "copper_rocks")], vec![], vec![]);
         assert_eq!(plan_gather(&k, "copper_rocks", 0, (0, 0)).unwrap(), vec![]);
     }
 
     #[test]
     fn plan_gather_recurso_desconhecido_e_erro() {
-        let k = Knowledge::build(vec![], vec![], vec![]);
+        let k = Knowledge::build(vec![], vec![], vec![], vec![]);
         assert_eq!(plan_gather(&k, "nope", 1, (0, 0)), Err(PlanError::UnknownResource("nope".to_string())));
     }
 
     #[test]
     fn plan_gather_recurso_sem_tiles_e_erro() {
         // recurso existe na definição, mas nenhum tile no mapa
-        let k = Knowledge::build(vec![res("copper_rocks")], vec![], vec![]);
+        let k = Knowledge::build(vec![res("copper_rocks")], vec![], vec![], vec![]);
         assert_eq!(plan_gather(&k, "copper_rocks", 1, (0, 0)), Err(PlanError::NoTiles("copper_rocks".to_string())));
     }
 
@@ -327,27 +328,27 @@ mod tests {
 
     #[test]
     fn plan_fight_produz_move_mais_fights_do_tile_mais_perto() {
-        let k = Knowledge::build(vec![], vec![mtile(3, 0, "chicken"), mtile(6, 6, "chicken")], vec![mon_p("chicken", 1, 30)]);
+        let k = Knowledge::build(vec![], vec![mtile(3, 0, "chicken"), mtile(6, 6, "chicken")], vec![mon_p("chicken", 1, 30)], vec![]);
         let steps = plan_fight(&k, "chicken", 2, (0, 0)).unwrap();
         assert_eq!(steps, vec![Step::Move { x: 3, y: 0 }, Step::Fight, Step::Fight]);
     }
 
     #[test]
     fn plan_fight_count_zero_e_plano_vazio() {
-        let k = Knowledge::build(vec![], vec![mtile(3, 0, "chicken")], vec![mon_p("chicken", 1, 30)]);
+        let k = Knowledge::build(vec![], vec![mtile(3, 0, "chicken")], vec![mon_p("chicken", 1, 30)], vec![]);
         assert_eq!(plan_fight(&k, "chicken", 0, (0, 0)).unwrap(), vec![]);
     }
 
     #[test]
     fn plan_fight_monstro_desconhecido_e_erro() {
-        let k = Knowledge::build(vec![], vec![], vec![]);
+        let k = Knowledge::build(vec![], vec![], vec![], vec![]);
         assert_eq!(plan_fight(&k, "nope", 1, (0, 0)), Err(PlanError::UnknownMonster("nope".to_string())));
     }
 
     #[test]
     fn plan_fight_monstro_sem_tiles_e_erro() {
         // monstro existe no catálogo, mas nenhum tile no mapa.
-        let k = Knowledge::build(vec![], vec![], vec![mon_p("chicken", 1, 30)]);
+        let k = Knowledge::build(vec![], vec![], vec![mon_p("chicken", 1, 30)], vec![]);
         assert_eq!(plan_fight(&k, "chicken", 1, (0, 0)), Err(PlanError::NoTiles("chicken".to_string())));
     }
 }

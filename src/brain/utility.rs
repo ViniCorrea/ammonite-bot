@@ -151,6 +151,7 @@ mod tests {
                 res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
                 min_gold: 0, max_gold: 5, drops: vec![],
             }],
+            vec![],
         )
     }
 

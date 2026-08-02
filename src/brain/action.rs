@@ -167,6 +167,7 @@ mod tests {
             vec![res("copper_rocks")],
             vec![tile(2, 0, Some("copper_rocks")), tile(5, 5, Some("copper_rocks"))],
             vec![],
+            vec![],
         );
         let acoes = generate_actions(&k, "copper_rocks");
         // 2 tiles -> 2 MoveTo + 2 Gather = 4 ações
@@ -179,7 +180,7 @@ mod tests {
 
     #[test]
     fn generate_actions_vazio_para_recurso_sem_tiles() {
-        let k = Knowledge::build(vec![], vec![], vec![]);
+        let k = Knowledge::build(vec![], vec![], vec![], vec![]);
         assert!(generate_actions(&k, "nope").is_empty());
     }
 
@@ -227,6 +228,7 @@ mod tests {
             vec![],
             vec![monster_tile_a(3, 0, "chicken"), monster_tile_a(6, 6, "chicken")],
             vec![mon_a("chicken", 1, 30)],
+            vec![],
         );
         let acoes = generate_fight_actions(&k, "chicken");
         assert_eq!(acoes.len(), 4); // 2 tiles → 2 MoveTo + 2 Fight
