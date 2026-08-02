@@ -66,6 +66,11 @@ impl Character {
         self.inventory.iter().map(|s| s.quantity.max(0) as u32).sum()
     }
 
+    // Espelha inv_count(): soma um único code em vez de todos.
+    pub fn quantity_of(&self, code: &str) -> i32 {
+        self.inventory.iter().find(|s| s.code == code).map_or(0, |s| s.quantity)
+    }
+
     // Extrai os stats de combate na ordem canônica [fire,earth,water,air]. hp = HP atual.
     // PERF: constrói um CombatStats Copy (arrays inline) — zero alocação, O(1).
     pub fn combat_stats(&self) -> CombatStats {
@@ -323,6 +328,21 @@ mod tests {
         let c: Character = serde_json::from_str(json).unwrap();
         assert_eq!(c.inv_count(), 0);
         assert_eq!(c.inventory_max_items, 0);
+    }
+
+    #[test]
+    fn quantity_of_soma_apenas_o_code_pedido() {
+        let json = r#"{
+            "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0,
+            "inventory": [
+                { "slot": 1, "code": "copper_ore", "quantity": 12 },
+                { "slot": 2, "code": "ash_wood", "quantity": 8 }
+            ]
+        }"#;
+        let c: Character = serde_json::from_str(json).unwrap();
+        assert_eq!(c.quantity_of("copper_ore"), 12);
+        assert_eq!(c.quantity_of("ash_wood"), 8);
+        assert_eq!(c.quantity_of("nope"), 0);
     }
 
     #[test]
