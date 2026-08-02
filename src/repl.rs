@@ -261,6 +261,8 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             inv_max: character.inventory_max_items.max(0) as u32,
             stats: character.combat_stats(),
             knowledge,
+            inventory: &[], // TODO(Task 8): character.inventory real
+            bank_items: &[], // TODO(Task 8): bank_items reais
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;

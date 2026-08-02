@@ -1,6 +1,7 @@
 use crate::brain::step::Step;
-use crate::models::CombatStats;
+use crate::models::{CombatStats, InventorySlot, ItemStack};
 use crate::world::knowledge::Knowledge;
+use crate::world::models::CraftInfo;
 
 pub struct WorldState<'a> {
     pub hp: i32,
@@ -11,6 +12,8 @@ pub struct WorldState<'a> {
     pub inv_max: u32,
     pub stats: CombatStats, // stats de combate (a L1 os passa ao estimador via best_fightable)
     pub knowledge: &'a Knowledge,
+    pub inventory: &'a [InventorySlot],
+    pub bank_items: &'a [ItemStack],
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -22,14 +25,18 @@ pub enum Candidate {
     Rest,
     Deposit,
     Fight { code: String, tile: (i32, i32) }, // String dona, como Gather
+    Craft { code: String, tile: (i32, i32) },
+    Withdraw { items: Vec<(String, i32)> },
 }
 
 impl Candidate {
-    // Helper para o tie-break: Rest (4) > Deposit (3) > Fight (2) > Gather (1).
+    // Rest (5) > Deposit (4) > Craft/Withdraw (3) > Fight (2) > Gather (1).
     fn tiebreak_priority(&self) -> u8 {
         match self {
-            Candidate::Rest => 4,
-            Candidate::Deposit => 3,
+            Candidate::Rest => 5,
+            Candidate::Deposit => 4,
+            Candidate::Craft { .. } => 3,
+            Candidate::Withdraw { .. } => 3,
             Candidate::Fight { .. } => 2,
             Candidate::Gather { .. } => 1,
         }
@@ -43,6 +50,10 @@ pub const FIGHT_SCORE: f64 = 0.5;      // baseline, análogo a GATHER_SCORE (kno
 // Gate de segurança: nunca INICIAMOS luta abaixo desta fração de HP. Acima da margem
 // do estimador (que já usa HP atual), é uma folga extra. Knob — histerese é follow-up.
 pub const FIGHT_HP_FLOOR: f64 = 0.5;
+// Alvo de craft hardcoded desta fatia — sem seleção dinâmica de alvo (adiado).
+pub const CRAFT_TARGET: &str = "copper_dagger";
+pub const CRAFT_SCORE: f64 = 0.6;
+pub const WITHDRAW_SCORE: f64 = 0.6;
 
 pub fn ramp_below(x: f64, t: f64) -> f64 {
     0.5 + 0.5 * ((t - x) / t).clamp(-1.0, 1.0)
@@ -60,6 +71,18 @@ pub fn fullness(s: &WorldState) -> f64 {
     if s.inv_max == 0 { 0.0 } else { s.inv_count as f64 / s.inv_max as f64 }
 }
 
+// Pura: quanto falta de cada material da receita, dado o inventário atual.
+// Só entram materiais com deficit > 0 (o que já basta não aparece na lista).
+pub fn recipe_deficit(recipe: &CraftInfo, inventory: &[InventorySlot]) -> Vec<(String, i32)> {
+    recipe.items.iter()
+        .filter_map(|req| {
+            let have = inventory.iter().find(|s| s.code == req.code).map_or(0, |s| s.quantity);
+            let missing = req.quantity - have;
+            (missing > 0).then(|| (req.code.clone(), missing))
+        })
+        .collect()
+}
+
 // Gera o pool de candidatos deste tick como um Iterator (sem alocar um Vec).
 // Rest sempre; Deposit só se há banco; Gather só se há recurso coletável.
 // Ordem Rest → Deposit → Gather: o desempate do decide depende dela.
@@ -67,6 +90,12 @@ pub fn fullness(s: &WorldState) -> f64 {
 // best_fightable já clonou — até 2 allocs pequenas por tick. Caminho I/O-bound pelo
 // cooldown (project_cpu_budget_cooldown), então é irrelevante; um &str evitaria as
 // allocs mas exigiria emprestar o code do Knowledge (mudança de assinatura, adiada).
+// Helper de distância (mesma lógica de nearest_bank/best_gatherable em knowledge.rs).
+fn nearest_tile(tiles: &[(i32, i32)], pos: (i32, i32)) -> Option<(i32, i32)> {
+    tiles.iter().copied()
+        .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64)
+}
+
 pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
     let rest = Some(Candidate::Rest);
     let deposit = s.knowledge.nearest_bank(s.pos).map(|_| Candidate::Deposit);
@@ -79,7 +108,22 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         None
     };
 
-    rest.into_iter().chain(deposit).chain(gather).chain(fight)
+    let recipe = s.knowledge.recipe(CRAFT_TARGET);
+    let deficit = recipe.map(|r| recipe_deficit(r, s.inventory)).unwrap_or_default();
+
+    let craft = recipe
+        .filter(|r| r.level <= s.level && deficit.is_empty())
+        .and_then(|r| nearest_tile(s.knowledge.workshop_tiles(&r.skill), s.pos))
+        .map(|tile| Candidate::Craft { code: CRAFT_TARGET.to_string(), tile });
+
+    let withdraw = (!deficit.is_empty()
+        && deficit.iter().all(|(code, missing)| {
+            s.bank_items.iter().find(|b| &b.code == code).map_or(0, |b| b.quantity) >= *missing
+        })
+        && s.knowledge.nearest_bank(s.pos).is_some())
+        .then(|| Candidate::Withdraw { items: deficit.clone() });
+
+    rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -100,6 +144,14 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         Candidate::Fight { tile, .. } => {
             if s.pos == *tile { Step::Fight } else { Step::Move { x: tile.0, y: tile.1 } }
         }
+        Candidate::Craft { code, tile } => {
+            if s.pos == *tile { Step::Craft { code: code.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::Withdraw { items } => {
+            let bank = s.knowledge.nearest_bank(s.pos)
+                .expect("next_step(Withdraw) sem banco: candidates() não deveria ter emitido Withdraw");
+            if s.pos == bank { Step::Withdraw { items: items.clone() } } else { Step::Move { x: bank.0, y: bank.1 } }
+        }
     }
 }
 
@@ -110,6 +162,8 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
         Candidate::Rest => ramp_below(hp_frac(s), REST_HP),
         Candidate::Deposit => ramp_above(fullness(s), DEPOSIT_FULL),
         Candidate::Fight { .. } => FIGHT_SCORE,
+        Candidate::Craft { .. } => CRAFT_SCORE,
+        Candidate::Withdraw { .. } => WITHDRAW_SCORE,
     }
 }
 
@@ -156,7 +210,7 @@ mod tests {
     }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[] }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -164,8 +218,68 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
-            knowledge: k,
+            knowledge: k, inventory: &[], bank_items: &[],
         }
+    }
+
+    fn craft_world() -> Knowledge {
+        let item = crate::world::models::Item {
+            code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
+            type_: "weapon".to_string(), subtype: "dagger".to_string(),
+            craft: Some(crate::world::models::CraftInfo {
+                skill: "weaponcrafting".to_string(), level: 1,
+                items: vec![crate::world::models::RecipeItem { code: "copper".to_string(), quantity: 6 }],
+                quantity: 1,
+            }),
+        };
+        Knowledge::build(
+            vec![],
+            vec![
+                MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) } },
+                MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "workshop".to_string(), code: "weaponcrafting".to_string() }) } },
+            ],
+            vec![],
+            vec![item],
+        )
+    }
+
+    fn inv(slots: &[(&str, i32)]) -> Vec<crate::models::InventorySlot> {
+        slots.iter().enumerate().map(|(i, (code, qty))| crate::models::InventorySlot {
+            slot: i as i32, code: code.to_string(), quantity: *qty,
+        }).collect()
+    }
+
+    fn state_with_inv<'a>(
+        k: &'a Knowledge, pos: (i32, i32),
+        inventory: &'a [crate::models::InventorySlot], bank_items: &'a [crate::models::ItemStack],
+    ) -> WorldState<'a> {
+        WorldState {
+            hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
+            stats: CombatStats::default(), knowledge: k, inventory, bank_items,
+        }
+    }
+
+    #[test]
+    fn recipe_deficit_empty_when_inventory_covers_recipe() {
+        let k = craft_world();
+        let recipe = k.recipe("copper_dagger").unwrap();
+        let inventory = inv(&[("copper", 6)]);
+        assert_eq!(recipe_deficit(recipe, &inventory), vec![]);
+    }
+
+    #[test]
+    fn recipe_deficit_lists_missing_quantity_when_partially_covered() {
+        let k = craft_world();
+        let recipe = k.recipe("copper_dagger").unwrap();
+        let inventory = inv(&[("copper", 2)]);
+        assert_eq!(recipe_deficit(recipe, &inventory), vec![("copper".to_string(), 4)]);
+    }
+
+    #[test]
+    fn recipe_deficit_is_full_recipe_when_inventory_empty() {
+        let k = craft_world();
+        let recipe = k.recipe("copper_dagger").unwrap();
+        assert_eq!(recipe_deficit(recipe, &[]), vec![("copper".to_string(), 6)]);
     }
 
     #[test]
@@ -230,7 +344,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[] };
         assert_eq!(decide(&s), None);
     }
 
@@ -247,7 +361,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[] };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -331,5 +445,97 @@ mod tests {
         let k = world();
         let s = armed_state(&k, 100, (0, 0));
         assert!(matches!(decide(&s), Some(Candidate::Fight { .. })));
+    }
+
+    #[test]
+    fn candidates_includes_craft_when_materials_in_hand_and_workshop_known() {
+        let k = craft_world();
+        let inventory = inv(&[("copper", 6)]);
+        let s = state_with_inv(&k, (0, 0), &inventory, &[]);
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(cs.iter().any(|c| matches!(c, Candidate::Craft { code, .. } if code == "copper_dagger")));
+    }
+
+    #[test]
+    fn candidates_omits_craft_when_materials_missing() {
+        let k = craft_world();
+        let s = state_with_inv(&k, (0, 0), &[], &[]);
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::Craft { .. })));
+    }
+
+    #[test]
+    fn candidates_omits_craft_when_workshop_unknown() {
+        let item = crate::world::models::Item {
+            code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
+            type_: "weapon".to_string(), subtype: "dagger".to_string(),
+            craft: Some(crate::world::models::CraftInfo {
+                skill: "weaponcrafting".to_string(), level: 1,
+                items: vec![crate::world::models::RecipeItem { code: "copper".to_string(), quantity: 6 }],
+                quantity: 1,
+            }),
+        };
+        let k = Knowledge::build(vec![], vec![], vec![], vec![item]); // sem tile de workshop
+        let inventory = inv(&[("copper", 6)]);
+        let s = state_with_inv(&k, (0, 0), &inventory, &[]);
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::Craft { .. })));
+    }
+
+    #[test]
+    fn candidates_includes_withdraw_when_bank_covers_deficit() {
+        let k = craft_world();
+        let bank_items = vec![crate::models::ItemStack { code: "copper".to_string(), quantity: 10 }];
+        let s = state_with_inv(&k, (0, 0), &[], &bank_items);
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(cs.iter().any(|c| matches!(c, Candidate::Withdraw { items } if items == &vec![("copper".to_string(), 6)])));
+    }
+
+    #[test]
+    fn candidates_omits_withdraw_when_bank_insufficient() {
+        let k = craft_world();
+        let bank_items = vec![crate::models::ItemStack { code: "copper".to_string(), quantity: 2 }];
+        let s = state_with_inv(&k, (0, 0), &[], &bank_items);
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::Withdraw { .. })));
+    }
+
+    #[test]
+    fn next_step_craft_moves_then_crafts() {
+        let k = craft_world();
+        let c = Candidate::Craft { code: "copper_dagger".to_string(), tile: (7, 7) };
+        let inventory = inv(&[("copper", 6)]);
+        assert_eq!(next_step(&c, &state_with_inv(&k, (0, 0), &inventory, &[])), Step::Move { x: 7, y: 7 });
+        assert_eq!(next_step(&c, &state_with_inv(&k, (7, 7), &inventory, &[])), Step::Craft { code: "copper_dagger".to_string() });
+    }
+
+    #[test]
+    fn next_step_withdraw_moves_then_withdraws() {
+        let k = craft_world();
+        let items = vec![("copper".to_string(), 6)];
+        let c = Candidate::Withdraw { items: items.clone() };
+        assert_eq!(next_step(&c, &state_with_inv(&k, (0, 0), &[], &[])), Step::Move { x: 5, y: 5 });
+        assert_eq!(next_step(&c, &state_with_inv(&k, (5, 5), &[], &[])), Step::Withdraw { items });
+    }
+
+    #[test]
+    fn score_craft_and_withdraw_are_fixed_baseline() {
+        let k = craft_world();
+        let s = state_with_inv(&k, (0, 0), &[], &[]);
+        let craft = Candidate::Craft { code: "copper_dagger".to_string(), tile: (7, 7) };
+        let withdraw = Candidate::Withdraw { items: vec![("copper".to_string(), 6)] };
+        assert!((score(&craft, &s) - CRAFT_SCORE).abs() < 1e-9);
+        assert!((score(&withdraw, &s) - WITHDRAW_SCORE).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decide_prefers_craft_over_gather_rest_deposit_fight() {
+        // CRAFT_SCORE (0.6) > GATHER_SCORE/FIGHT_SCORE (0.5) e > Rest/Deposit
+        // filtrados a 0 neste estado — craft_world() não tem recurso/monstro
+        // indexado, então só Craft sobra com score > 0.
+        let k = craft_world();
+        let inventory = inv(&[("copper", 6)]);
+        let s = state_with_inv(&k, (7, 7), &inventory, &[]);
+        assert_eq!(decide(&s), Some(Candidate::Craft { code: "copper_dagger".to_string(), tile: (7, 7) }));
     }
 }
