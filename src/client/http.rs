@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack};
 use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task};
 
 pub struct HttpGameClient {
@@ -227,6 +227,20 @@ impl ActionClient for HttpGameClient {
         let envelope: Envelope<RecycleData> = handle_response(resp).await?;
         Ok(envelope.data)
     }
+
+    async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
+        let mut all = Vec::new();
+        let mut page = 1;
+        loop {
+            let url = format!("{}/my/bank/items?item_code={}&page={}&size=100", self.base_url, item_code, page);
+            let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
+            let env: PagedEnvelope<ItemStack> = handle_response(resp).await?;
+            all.extend(env.data);
+            if page >= env.pages { break; }
+            page += 1;
+        }
+        Ok(all)
+    }
 }
 
 impl DataClient for HttpGameClient {
@@ -348,7 +362,7 @@ mod retry_tests {
 mod tests {
     use super::*;
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use wiremock::matchers::{method, path, body_json};
+    use wiremock::matchers::{method, path, body_json, query_param};
 
     #[tokio::test]
     async fn fight_desserializa_resposta() {
@@ -472,5 +486,19 @@ mod tests {
         let tasks = client.get_tasks().await.unwrap();
         assert_eq!(tasks[0].code, "kill_chickens");
         assert!(tasks[0].skill.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_bank_items_filtra_por_item_code_e_pagina() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ { "code": "copper_ore", "quantity": 42 } ], "total":1,"page":1,"size":100,"pages":1 });
+        Mock::given(method("GET")).and(path("/my/bank/items"))
+            .and(query_param("item_code", "copper_ore"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let items = client.get_bank_items("copper_ore").await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].code, "copper_ore");
+        assert_eq!(items[0].quantity, 42);
     }
 }

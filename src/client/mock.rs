@@ -5,7 +5,7 @@ use crate::client::{ActionClient, GameError};
 use crate::models::{
     Character, Cooldown, Empty, GatherData, MoveData, RestData, RestPayload, DepositData,
     FightData, FightResult, CraftData, WithdrawData, RecycleData,
-    SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems,
+    SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems, ItemStack,
 };
 
 // Respostas são consumidas da frente de uma fila (VecDeque = Queue<T> do C# /
@@ -23,6 +23,7 @@ pub(crate) struct MockGameClient {
     rests: Mutex<VecDeque<Result<RestData, GameError>>>,
     deposits: Mutex<VecDeque<Result<DepositData, GameError>>>,
     fights: Mutex<VecDeque<Result<FightData, GameError>>>,
+    bank_items: Mutex<Vec<ItemStack>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -35,6 +36,7 @@ impl MockGameClient {
             rests: Mutex::new(VecDeque::new()),
             deposits: Mutex::new(VecDeque::new()),
             fights: Mutex::new(VecDeque::new()),
+            bank_items: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -57,6 +59,10 @@ impl MockGameClient {
 
     pub(crate) fn push_fight(&self, r: Result<FightData, GameError>) {
         self.fights.lock().unwrap().push_back(r);
+    }
+
+    pub(crate) fn set_bank_items(&self, items: Vec<ItemStack>) {
+        *self.bank_items.lock().unwrap() = items;
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -172,6 +178,14 @@ impl ActionClient for MockGameClient {
             character: self.character.lock().unwrap().clone(),
             extra: RecyclePayload { details: RecyclingItems { items: vec![], enhanced: false, gold: 0 } },
         })
+    }
+
+    // Filtra por item_code, simulando o filtro real do servidor — sem fila
+    // (fixo/determinístico como craft/withdraw/recycle): o teste configura o
+    // estado do banco via set_bank_items ANTES de chamar live_loop/decide.
+    async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
+        self.calls.lock().unwrap().push(format!("get_bank_items({item_code})"));
+        Ok(self.bank_items.lock().unwrap().iter().filter(|i| i.code == item_code).cloned().collect())
     }
 }
 
@@ -331,5 +345,21 @@ mod tests {
 
         assert_eq!(data.character.x, 1);
         assert_eq!(mock.calls(), vec!["move_character(1,0)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn get_bank_items_filters_by_code_and_records_call() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.set_bank_items(vec![
+            ItemStack { code: "copper".to_string(), quantity: 50 },
+            ItemStack { code: "ash_wood".to_string(), quantity: 10 },
+        ]);
+
+        let items = mock.get_bank_items("copper").await.unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].code, "copper");
+        assert_eq!(items[0].quantity, 50);
+        assert_eq!(mock.calls(), vec!["get_bank_items(copper)".to_string()]);
     }
 }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown, FightData, CraftData, WithdrawData, RecycleData}};
+use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown, FightData, CraftData, WithdrawData, RecycleData, ItemStack}};
 use tokio::time::Instant;
 
 // Quanto esperar por um cooldown. Fonte da verdade da DURAÇÃO: `total_seconds` do
@@ -141,6 +141,11 @@ pub async fn recycle<C: ActionClient>(client: &C, name: &str, code: &str, quanti
     let rtt = sent.elapsed();
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data)
+}
+
+// Leitura pura do banco (sem cooldown — espelha `status`, não `move_to`/`gather`/etc.).
+pub async fn bank_items<C: ActionClient>(client: &C, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
+    client.get_bank_items(item_code).await
 }
 
 #[cfg(test)]
