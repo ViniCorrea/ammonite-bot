@@ -135,6 +135,24 @@ pub async fn withdraw<C: ActionClient>(client: &C, name: &str, code: &str, quant
     Ok(data)
 }
 
+// Mesmo padrão de deposit(): um loop de chamadas sequenciais, uma por
+// material, cada uma pagando seu próprio cooldown. Sem "sweep automático"
+// (ao contrário de deposit, que varre TODO o inventário) — a lista já vem
+// resolvida pela L1 (Candidate::Withdraw carrega exatamente o deficit).
+pub async fn withdraw_many<C: ActionClient>(
+    client: &C, name: &str, items: &[(String, i32)],
+) -> Result<Character, GameError> {
+    let mut character = client.get_character(name).await?;
+    for (code, quantity) in items {
+        let sent = Instant::now();
+        let data = client.withdraw(name, code, *quantity).await?;
+        let rtt = sent.elapsed();
+        wait_for_cooldown(&data.cooldown, rtt).await;
+        character = data.character;
+    }
+    Ok(character)
+}
+
 pub async fn recycle<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<RecycleData, GameError> {
     let sent = Instant::now();
     let data = client.recycle(name, code, quantity).await?;
@@ -230,5 +248,22 @@ mod tests {
         let d = craft(&mock, "hero", "copper_dagger", 1).await.unwrap();
         assert!(mock.calls().iter().any(|c| c == "craft(hero)"));
         let _ = d.extra.details.xp; // compila → tipo certo
+    }
+
+    #[tokio::test]
+    async fn withdraw_many_le_personagem_uma_vez_e_saca_cada_item() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        let items = vec![("copper_ore".to_string(), 10), ("ash_wood".to_string(), 5)];
+
+        withdraw_many(&mock, "hero", &items).await.unwrap();
+
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "get_character(hero)".to_string(),
+                "withdraw(hero)".to_string(),
+                "withdraw(hero)".to_string(),
+            ]
+        );
     }
 }

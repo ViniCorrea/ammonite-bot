@@ -29,6 +29,8 @@ pub(crate) async fn execute_step<C: ActionClient>(
             data.characters.into_iter().find(|c| c.name == name)
                 .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })
         }
+        Step::Craft { code } => game::craft(client, name, code, 1).await.map(|d| d.character),
+        Step::Withdraw { items } => game::withdraw_many(client, name, items).await,
     }
 }
 
@@ -443,5 +445,26 @@ mod tests {
         mock.push_fight(Ok(fight_data(vec![other]))); // sem "hero"
         let res = execute_step(&mock, "hero", &Step::Fight).await;
         assert!(matches!(res, Err(GameError::CharacterMissingFromFight { name }) if name == "hero"));
+    }
+
+    #[tokio::test]
+    async fn craft_step_calls_craft_and_returns_character() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        let c = execute_step(&mock, "hero", &Step::Craft { code: "copper_dagger".to_string() }).await.unwrap();
+        assert_eq!((c.x, c.y), (0, 0));
+        assert!(mock.calls().iter().any(|c| c == "craft(hero)"));
+    }
+
+    #[tokio::test]
+    async fn withdraw_step_calls_withdraw_many() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        let items = vec![("copper_ore".to_string(), 10)];
+
+        execute_step(&mock, "hero", &Step::Withdraw { items }).await.unwrap();
+
+        assert_eq!(
+            mock.calls(),
+            vec!["get_character(hero)".to_string(), "withdraw(hero)".to_string()]
+        );
     }
 }

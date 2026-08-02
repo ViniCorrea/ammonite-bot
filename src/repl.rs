@@ -171,6 +171,8 @@ impl StepCounts {
             Step::Rest => self.rest += 1,
             Step::Deposit => self.deposit += 1,
             Step::Fight => self.fight += 1,
+            Step::Craft { .. } => self.move_ += 1,
+            Step::Withdraw { .. } => self.move_ += 1,
         }
     }
 
