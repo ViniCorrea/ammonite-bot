@@ -70,6 +70,7 @@ async fn gather_also_waits_for_its_cooldown() {
                     "total_seconds": 2, "remaining_seconds": 2,
                     "expiration": expiration, "reason": "gathering"
                 },
+                "details": { "xp": 5, "items": [] },
                 "character": { "name": "Aeloria", "level": 5, "hp": 80, "max_hp": 100, "x": 1, "y": 2 }
             }
         })))

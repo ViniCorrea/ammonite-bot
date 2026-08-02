@@ -20,6 +20,17 @@ fn action_json(reason: &str, x: i32, y: i32) -> serde_json::Value {
     })
 }
 
+// Gather usa SkillDataSchema (igual a craft): `details{xp, items}` é obrigatório.
+fn gather_action_json(x: i32, y: i32) -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "cooldown": { "total_seconds": 0, "remaining_seconds": 0, "expiration": PAST, "reason": "gathering" },
+            "details": { "xp": 5, "items": [] },
+            "character": character_json(x, y)
+        }
+    })
+}
+
 #[tokio::test]
 async fn run_cycles_moves_then_gathers_against_a_mock_server() {
     let server = MockServer::start().await;
@@ -38,7 +49,7 @@ async fn run_cycles_moves_then_gathers_against_a_mock_server() {
 
     Mock::given(method("POST"))
         .and(path("/my/hero/action/gathering"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(action_json("gathering", 2, 0)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(gather_action_json(2, 0)))
         .mount(&server)
         .await;
 

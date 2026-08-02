@@ -27,7 +27,7 @@ pub(crate) async fn execute_step<C: ActionClient>(
             // e a L1 no próximo tick vê o HP e descansa.
             let data = game::fight(client, name).await?;
             data.characters.into_iter().find(|c| c.name == name)
-                .ok_or(GameError::CharacterNotFound)
+                .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })
         }
     }
 }
@@ -436,12 +436,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fight_step_missing_name_is_character_not_found() {
+    async fn fight_step_missing_name_is_character_missing_from_fight() {
         let mut other = character_at(9, 9);
         other.name = "ally".to_string();
         let mock = MockGameClient::new(character_at(0, 0));
         mock.push_fight(Ok(fight_data(vec![other]))); // sem "hero"
         let res = execute_step(&mock, "hero", &Step::Fight).await;
-        assert!(matches!(res, Err(GameError::CharacterNotFound)));
+        assert!(matches!(res, Err(GameError::CharacterMissingFromFight { name }) if name == "hero"));
     }
 }

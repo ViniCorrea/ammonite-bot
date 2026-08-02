@@ -58,8 +58,6 @@ impl HttpGameClient {
         &self,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, GameError> {
-        const MAX_ATTEMPTS: u32 = 3;
-        const BASE_BACKOFF_MS: u64 = 200;
         let mut attempt: u32 = 0;
         loop {
             let resp = build().send().await?;
@@ -68,22 +66,45 @@ impl HttpGameClient {
             }
             attempt += 1;
             if attempt >= MAX_ATTEMPTS {
-                return Err(GameError::RateLimited {
-                    message: format!("429 after {MAX_ATTEMPTS} attempts"),
-                });
+                // Propaga a mensagem REAL do corpo do 429 (a API manda um ErrorBody
+                // igual a qualquer outro erro) em vez de sintetizar um texto genérico —
+                // preserva o detalhe de diagnóstico (ex.: qual rota exata rate-limitou).
+                // Se o corpo não vier ou não for o shape esperado, cai no texto genérico.
+                let message = resp
+                    .bytes()
+                    .await
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<ErrorEnvelope>(&b).ok())
+                    .map(|env| env.error.message)
+                    .unwrap_or_else(|| format!("429 after {MAX_ATTEMPTS} attempts"));
+                return Err(GameError::RateLimited { message });
             }
-            // Honra Retry-After (segundos) se presente; senão exponencial 200/400ms.
-            // PERF: parse do header é trivial; << (attempt-1) é shift de bit.
-            let backoff = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .unwrap_or_else(|| Duration::from_millis(BASE_BACKOFF_MS << (attempt - 1)));
+            // Honra Retry-After (segundos, com teto) se presente; senão exponencial 200/400ms.
+            let backoff = backoff_for(
+                resp.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+                attempt,
+            );
             tokio::time::sleep(backoff).await;
         }
     }
+}
+
+const MAX_ATTEMPTS: u32 = 3;
+const BASE_BACKOFF_MS: u64 = 200;
+// Teto pro Retry-After que o SERVIDOR manda: é um valor vindo de fora (bug de
+// proxy, resposta corrompida, ou o próprio servidor pedindo uma espera enorme)
+// que não deveríamos confiar sem limite — sem teto, uma única tentativa do retry
+// "rápido" de 3 poderia dormir uma duração arbitrária.
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+
+// Calcula o backoff antes do próximo retry. Função livre (sem &self) pra ser
+// testável sem subir servidor nem dormir de verdade — só aritmética pura.
+// PERF: parse do header é trivial; << (attempt-1) é shift de bit.
+fn backoff_for(retry_after_header: Option<&str>, attempt: u32) -> Duration {
+    retry_after_header
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
+        .unwrap_or_else(|| Duration::from_millis(BASE_BACKOFF_MS << (attempt - 1)))
 }
 
 async fn handle_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, GameError> {
@@ -284,6 +305,43 @@ mod retry_tests {
         let err = client.get_character("A").await.unwrap_err();
         assert!(matches!(err, GameError::RateLimited { .. }));
     }
+
+    #[tokio::test]
+    async fn retry_esgotado_propaga_mensagem_real_do_corpo_429() {
+        // Antes: a mensagem era sempre sintética ("429 after N attempts"), perdendo
+        // qualquer detalhe que a API tivesse mandado no corpo do 429.
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "error": { "code": 429, "message": "Rate limit exceeded for /characters/A." } });
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(body)).mount(&server).await;
+
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let err = client.get_character("A").await.unwrap_err();
+        assert!(matches!(err, GameError::RateLimited { message } if message == "Rate limit exceeded for /characters/A."));
+    }
+
+    #[test]
+    fn backoff_sem_retry_after_usa_exponencial() {
+        assert_eq!(backoff_for(None, 1), Duration::from_millis(200));
+        assert_eq!(backoff_for(None, 2), Duration::from_millis(400));
+    }
+
+    #[test]
+    fn backoff_respeita_retry_after_pequeno() {
+        assert_eq!(backoff_for(Some("3"), 1), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn backoff_limita_retry_after_grande_ao_teto() {
+        // Um Retry-After absurdo (bug de proxy, resposta corrompida, ou o próprio
+        // servidor) não deveria travar o personagem por essa duração inteira.
+        assert_eq!(backoff_for(Some("999999"), 1), Duration::from_secs(MAX_RETRY_AFTER_SECS));
+    }
+
+    #[test]
+    fn backoff_com_header_nao_numerico_cai_no_exponencial() {
+        assert_eq!(backoff_for(Some("not-a-number"), 1), Duration::from_millis(200));
+    }
 }
 
 #[cfg(test)]
@@ -368,5 +426,51 @@ mod tests {
         let client = HttpGameClient::new(server.uri(), "tok");
         let items = client.get_items().await.unwrap();
         assert_eq!(items[0].code, "copper");
+    }
+
+    #[tokio::test]
+    async fn get_monsters_pagina() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ {
+            "code": "chicken", "name": "Chicken", "level": 1, "hp": 60,
+            "attack_fire": 0, "attack_earth": 0, "attack_water": 0, "attack_air": 4,
+            "res_fire": 0, "res_earth": 0, "res_water": 0, "res_air": 0,
+            "min_gold": 0, "max_gold": 1,
+            "drops": [ { "code": "feather", "rate": 8, "min_quantity": 1, "max_quantity": 2 } ]
+        } ], "total":1,"page":1,"size":100,"pages":1 });
+        Mock::given(method("GET")).and(path("/monsters"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let monsters = client.get_monsters().await.unwrap();
+        assert_eq!(monsters[0].code, "chicken");
+        assert_eq!(monsters[0].drops[0].code, "feather");
+    }
+
+    #[tokio::test]
+    async fn get_npcs_pagina_usa_rota_details() {
+        // Rota real verificada ao vivo: `npcs` bare 404, a correta é `npcs/details`.
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ { "code": "wandering_merchant", "name": "Wandering Merchant", "type": "merchant" } ], "total":1,"page":1,"size":100,"pages":1 });
+        Mock::given(method("GET")).and(path("/npcs/details"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let npcs = client.get_npcs().await.unwrap();
+        assert_eq!(npcs[0].code, "wandering_merchant");
+    }
+
+    #[tokio::test]
+    async fn get_tasks_pagina_usa_rota_list() {
+        // Rota real verificada ao vivo: `tasks` bare 404, a correta é `tasks/list`.
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ {
+            "code": "kill_chickens", "level": 1, "type": "monsters",
+            "min_quantity": 5, "max_quantity": 10, "skill": null
+        } ], "total":1,"page":1,"size":100,"pages":1 });
+        Mock::given(method("GET")).and(path("/tasks/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let tasks = client.get_tasks().await.unwrap();
+        assert_eq!(tasks[0].code, "kill_chickens");
+        assert!(tasks[0].skill.is_none());
     }
 }

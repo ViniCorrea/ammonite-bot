@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use crate::client::{ActionClient, GameError};
 use crate::models::{
-    Character, Cooldown, Empty, GatherData, MoveData, RestData, DepositData,
+    Character, Cooldown, Empty, GatherData, MoveData, RestData, RestPayload, DepositData,
     FightData, FightResult, CraftData, WithdrawData, RecycleData,
     SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems,
 };
@@ -204,11 +204,15 @@ pub(crate) fn move_ok(x: i32, y: i32) -> MoveData {
 }
 
 pub(crate) fn gather_ok() -> GatherData {
-    GatherData { cooldown: past_cooldown("gathering"), character: character_at(0, 0), extra: Empty {} }
+    GatherData {
+        cooldown: past_cooldown("gathering"),
+        character: character_at(0, 0),
+        extra: SkillPayload { details: SkillInfo { xp: 0, items: vec![] } },
+    }
 }
 
 pub(crate) fn rest_ok() -> RestData {
-    RestData { cooldown: past_cooldown("rest"), character: character_at(0, 0), extra: Empty {} }
+    RestData { cooldown: past_cooldown("rest"), character: character_at(0, 0), extra: RestPayload { hp_restored: 0 } }
 }
 
 pub(crate) fn deposit_ok() -> DepositData {
@@ -293,10 +297,8 @@ impl crate::client::DataClient for MockDataClient {
         Ok(self.version.lock().unwrap().clone())
     }
 
-    // Catálogos novos (Task 6): nenhum consumidor de teste precisa de dados
-    // ainda, então devolvemos vazio determinístico — só o call-log importa
-    // por ora. Mesmo padrão de clone-on-read + log dos métodos acima.
-    // (get_monsters, abaixo, ganhou fila própria na Task 2 — Knowledge já indexa monstros.)
+    // Catálogo `items`: nenhum consumidor de teste precisa de dados ainda,
+    // então devolvemos vazio determinístico — só o call-log importa por ora.
     async fn get_items(&self) -> Result<Vec<crate::world::models::Item>, crate::client::GameError> {
         self.calls.lock().unwrap().push("get_items".to_string());
         Ok(Vec::new())

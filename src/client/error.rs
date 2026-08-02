@@ -26,6 +26,12 @@ pub enum GameError {
     #[error("Character not found")]
     CharacterNotFound,
 
+    // Distinta de CharacterNotFound (erro 498 da API, "personagem não existe no
+    // servidor"): esta é um bug interno de extração — o próprio nome do bot não
+    // apareceu em FightData.characters. Ver src/brain/executor.rs::Step::Fight.
+    #[error("Own character missing from fight response: {name}")]
+    CharacterMissingFromFight { name: String },
+
     #[error("Already at destination")]
     AlreadyAtDestination,
 
@@ -34,6 +40,15 @@ pub enum GameError {
 
     #[error("Rate limited: {message}")]
     RateLimited { message: String },
+
+    #[error("Character's skill level is too low: {message}")]
+    SkillLevelTooLow { message: String },
+
+    #[error("Missing required item(s): {message}")]
+    MissingItems { message: String },
+
+    #[error("Bank is full: {message}")]
+    BankFull { message: String },
 
     #[error("API Error {code}: {message}")]
     Api { code: i32, message: String },
@@ -46,6 +61,9 @@ pub(crate) fn map_error_code(code: i32, message: String) -> GameError {
         498 => GameError::CharacterNotFound,
         490 => GameError::AlreadyAtDestination,
         497 => GameError::InventoryFull,
+        493 => GameError::SkillLevelTooLow { message },
+        478 => GameError::MissingItems { message },
+        462 => GameError::BankFull { message },
         _ => GameError::Api { code, message },
     }
 }
@@ -88,5 +106,23 @@ mod tests {
     fn maps_429_to_rate_limited() {
         let err = map_error_code(429, "Too many requests.".to_string());
         assert!(matches!(err, GameError::RateLimited { message } if message == "Too many requests."));
+    }
+
+    #[test]
+    fn maps_493_to_skill_level_too_low() {
+        let err = map_error_code(493, "The character's skill level is too low.".to_string());
+        assert!(matches!(err, GameError::SkillLevelTooLow { message } if message == "The character's skill level is too low."));
+    }
+
+    #[test]
+    fn maps_478_to_missing_items() {
+        let err = map_error_code(478, "Missing required item(s).".to_string());
+        assert!(matches!(err, GameError::MissingItems { message } if message == "Missing required item(s)."));
+    }
+
+    #[test]
+    fn maps_462_to_bank_full() {
+        let err = map_error_code(462, "Your bank is full.".to_string());
+        assert!(matches!(err, GameError::BankFull { message } if message == "Your bank is full."));
     }
 }

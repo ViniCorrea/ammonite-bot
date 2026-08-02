@@ -106,7 +106,9 @@ pub struct ActionData<T> {
 pub struct Empty {}
 
 // {code, quantity} — aparece em vários payloads (DropSchema e SimpleItemSchema da
-// API são estruturalmente idênticos). Unificado aqui por DRY.
+// API são estruturalmente idênticas). Unificado aqui por DRY.
+// PERF: `code` aloca uma String na desserialização — cold path (1 por item por
+// resposta de ação), amortiza a ~zero (ADR-0004).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ItemStack {
     pub code: String,
@@ -114,17 +116,30 @@ pub struct ItemStack {
 }
 
 pub type MoveData    = ActionData<Empty>;
-pub type GatherData  = ActionData<Empty>;
-pub type RestData    = ActionData<Empty>;
+// Gather usa o MESMO SkillDataSchema que craft (details{xp, items}) — antes
+// descartava xp/items via ActionData<Empty>, silenciosamente (o flatten num
+// struct vazio ignora chaves extras). Passa a capturar, como CraftData já fazia.
+pub type GatherData  = ActionData<SkillPayload>;
+pub type RestData    = ActionData<RestPayload>;
 pub type DepositData = ActionData<Empty>;
 
 // --- craft (SkillDataSchema) ---
+// PERF: `details` e os campos de SkillInfo alocam (String dentro de ItemStack,
+// Vec) na desserialização — cold path (1 resposta por ação), amortiza a ~zero
+// (ADR-0004).
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillPayload { pub details: SkillInfo }
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillInfo { pub xp: i32, pub items: Vec<ItemStack> }
 
+// --- rest (CharacterRestDataSchema) --- hp_restored é obrigatório e fica no
+// nível raiz da resposta (não aninhado em `details` como craft/gather).
+#[derive(Debug, Clone, Deserialize)]
+pub struct RestPayload { pub hp_restored: i32 }
+
 // --- recycle (RecyclingDataSchema) ---
+// PERF: `details` aloca (Vec<ItemStack>) na desserialização — cold path (1 por
+// ação), amortiza a ~zero (ADR-0004).
 #[derive(Debug, Clone, Deserialize)]
 pub struct RecyclePayload { pub details: RecyclingItems }
 // openapi marca só `items` como required; enhanced/gold são #[serde(default)] pela
@@ -140,6 +155,8 @@ pub struct RecyclingItems {
 }
 
 // --- withdraw (BankItemTransactionSchema, simétrico ao deposit) ---
+// PERF: dois Vec<ItemStack> por resposta — cold path (1 por ação), amortiza a
+// ~zero (ADR-0004).
 #[derive(Debug, Clone, Deserialize)]
 pub struct BankPayload { pub items: Vec<ItemStack>, pub bank: Vec<ItemStack> }
 
@@ -154,6 +171,8 @@ pub struct FightData {
     pub fight: FightResult,
     pub characters: Vec<Character>, // party; bot solo → 1 elemento
 }
+// PERF: `result`/`opponent` (String) e `logs`/`characters` (Vec) alocam na
+// desserialização — cold path (1 por fight), amortiza a ~zero (ADR-0004).
 #[derive(Debug, Clone, Deserialize)]
 pub struct FightResult {
     pub result: String,            // "win" | "loss"
@@ -162,6 +181,8 @@ pub struct FightResult {
     pub logs: Vec<String>,
     pub characters: Vec<FightCharResult>,
 }
+// PERF: `character_name` (String) e `drops` (Vec<ItemStack>) alocam na
+// desserialização — cold path, amortiza a ~zero (ADR-0004).
 #[derive(Debug, Clone, Deserialize)]
 pub struct FightCharResult {
     pub character_name: String,
@@ -229,6 +250,8 @@ mod tests {
 
     #[test]
     fn deserializes_gather_data_with_nested_cooldown_and_character() {
+        // Gather usa o mesmo SkillDataSchema que craft: `details{xp, items}` é
+        // obrigatório na resposta real da API (verificado no openapi.json).
         let json = r#"{
             "cooldown": {
                 "total_seconds": 31,
@@ -236,6 +259,7 @@ mod tests {
                 "expiration": "2026-07-20T21:05:00.000Z",
                 "reason": "gathering"
             },
+            "details": { "xp": 12, "items": [ { "code": "ash_wood", "quantity": 1 } ] },
             "character": {
                 "name": "Aeloria",
                 "level": 5,
@@ -248,6 +272,22 @@ mod tests {
         let gather_data: GatherData = serde_json::from_str(json).unwrap();
         assert_eq!(gather_data.cooldown.reason, "gathering");
         assert_eq!(gather_data.character.name, "Aeloria");
+        assert_eq!(gather_data.extra.details.xp, 12);
+        assert_eq!(gather_data.extra.details.items[0].code, "ash_wood");
+    }
+
+    #[test]
+    fn desserializa_rest_data() {
+        // CharacterRestDataSchema: hp_restored é obrigatório e fica no nível raiz
+        // (não aninhado em `details` como craft/gather) — verificado no openapi.json.
+        let json = r#"{
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "rest" },
+            "hp_restored": 80,
+            "character": { "name": "A", "level": 1, "hp": 100, "max_hp": 100, "x": 0, "y": 0 }
+        }"#;
+        let d: RestData = serde_json::from_str(json).unwrap();
+        assert_eq!(d.extra.hp_restored, 80);
+        assert_eq!(d.character.hp, 100);
     }
 
     #[test]
