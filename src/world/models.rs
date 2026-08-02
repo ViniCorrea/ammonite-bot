@@ -63,7 +63,24 @@ pub struct PagedEnvelope<T> {
     pub pages: i32,
 }
 
-// Catálogo GET /items (ItemSchema) — enxuto (serde ignora conditions/effects/craft
+// Receita de crafting de um item (parte do ItemSchema, campo `craft`).
+// PERF: Strings/Vec alocam na desserialização — catálogo boot-time, amortiza a
+// ~zero (ADR-0004), mesma troca já documentada nos structs vizinhos.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraftInfo {
+    pub skill: String,
+    pub level: i32,
+    pub items: Vec<RecipeItem>,
+    pub quantity: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeItem {
+    pub code: String,
+    pub quantity: i32,
+}
+
+// Catálogo GET /items (ItemSchema) — enxuto (serde ignora conditions/effects
 // por ora). PERF: Strings alocam na desserialização; catálogo é boot-time p/ cache
 // futuro, alocação amortiza a ~zero (ADR-0004).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +91,10 @@ pub struct Item {
     #[serde(rename = "type")]
     pub type_: String,
     pub subtype: String,
+    // Matéria-prima (ex.: copper_ore) não tem `craft` na resposta da API —
+    // serde(default) desserializa isso como None em vez de falhar.
+    #[serde(default)]
+    pub craft: Option<CraftInfo>,
 }
 
 // Catálogo GET /monsters (MonsterSchema) — subset de combate (escalares coesos).
@@ -186,6 +207,20 @@ mod tests {
         let it: Item = serde_json::from_str(json).unwrap();
         assert_eq!(it.code, "copper_dagger");
         assert_eq!(it.type_, "weapon");
+    }
+
+    #[test]
+    fn desserializa_item_com_receita() {
+        let json = r#"{ "name": "Copper Dagger", "code": "copper_dagger", "level": 1, "type": "weapon",
+            "subtype": "dagger", "description": "d", "tradeable": true, "recyclable": true,
+            "craft": { "skill": "weaponcrafting", "level": 1, "quantity": 1,
+                       "items": [ { "code": "copper", "quantity": 6 } ] } }"#;
+        let it: Item = serde_json::from_str(json).unwrap();
+        let craft = it.craft.unwrap();
+        assert_eq!(craft.skill, "weaponcrafting");
+        assert_eq!(craft.level, 1);
+        assert_eq!(craft.items[0].code, "copper");
+        assert_eq!(craft.items[0].quantity, 6);
     }
 
     #[test]
