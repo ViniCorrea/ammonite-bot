@@ -142,15 +142,18 @@ pub async fn withdraw<C: ActionClient>(client: &C, name: &str, code: &str, quant
 pub async fn withdraw_many<C: ActionClient>(
     client: &C, name: &str, items: &[(String, i32)],
 ) -> Result<Character, GameError> {
-    let mut character = client.get_character(name).await?;
+    if items.is_empty() {
+        return client.get_character(name).await;
+    }
+    let mut character = None;
     for (code, quantity) in items {
         let sent = Instant::now();
         let data = client.withdraw(name, code, *quantity).await?;
         let rtt = sent.elapsed();
         wait_for_cooldown(&data.cooldown, rtt).await;
-        character = data.character;
+        character = Some(data.character);
     }
-    Ok(character)
+    Ok(character.expect("items is non-empty, loop runs at least once"))
 }
 
 pub async fn recycle<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<RecycleData, GameError> {
@@ -259,11 +262,7 @@ mod tests {
 
         assert_eq!(
             mock.calls(),
-            vec![
-                "get_character(hero)".to_string(),
-                "withdraw(hero)".to_string(),
-                "withdraw(hero)".to_string(),
-            ]
+            vec!["withdraw(hero)".to_string(), "withdraw(hero)".to_string()]
         );
     }
 }

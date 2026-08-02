@@ -462,9 +462,6 @@ mod tests {
 
         execute_step(&mock, "hero", &Step::Withdraw { items }).await.unwrap();
 
-        assert_eq!(
-            mock.calls(),
-            vec!["get_character(hero)".to_string(), "withdraw(hero)".to_string()]
-        );
+        assert_eq!(mock.calls(), vec!["withdraw(hero)".to_string()]);
     }
 }

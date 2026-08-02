@@ -785,12 +785,6 @@ mod tests {
                 "get_bank_items(copper)".to_string(),
                 "move_character(5,5)".to_string(),
                 "get_bank_items(copper)".to_string(),
-                // game::withdraw_many (Task 6, já commitado) relê o personagem
-                // antes de sacar cada item — ver game::withdraw_many e seu teste
-                // withdraw_many_le_personagem_uma_vez_e_saca_cada_item. Não é
-                // I/O introduzido por esta task; é comportamento pré-existente
-                // do Step::Withdraw que o brief original desta task não previu.
-                "get_character(hero)".to_string(),
                 "withdraw(hero)".to_string(),
             ]
         );
