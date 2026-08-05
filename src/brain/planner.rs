@@ -32,6 +32,11 @@ pub enum PlanError {
     ChainTooDeep(String),    // o ingrediente encadeável não é "folha": tem receita própria
                               // de 2º nível (fora do escopo de 1 nível desta fatia)
     NoTiles(String),         // o recurso/skill existe mas nenhum tile o oferece
+    // A heurística de plan_craft assume produce=1 por craft em ambos os níveis
+    // (verdade para copper_bar/copper_dagger, mas NÃO para maple_syrup, que
+    // produz 2 por craft). String é o code da receita (intermediário ou alvo)
+    // cujo craft.quantity != 1 — fora do escopo de 1 nível desta fatia.
+    UnsupportedProduceQuantity(String),
     NoPlan,                  // A* esgotou a busca sem satisfazer o goal
 }
 
@@ -268,11 +273,16 @@ pub fn plan_craft(
     }
 
     // Assume produce=1 por chamada de craft em ambos os níveis (verdadeiro para
-    // o dado real copper_bar/copper_dagger) — ver "Limitações conhecidas" do spec.
-    // A heurística abaixo só é admissível sob essa premissa; o guard pega
-    // regressão de dado (uma receita real com quantity != 1) em modo debug.
-    debug_assert_eq!(chain_recipe.quantity, 1, "plan_craft assume produce=1 por craft (intermediário)");
-    debug_assert_eq!(target_recipe.quantity, 1, "plan_craft assume produce=1 por craft (alvo)");
+    // o dado real copper_bar/copper_dagger, mas NÃO para maple_syrup, quantity=2)
+    // — ver "Limitações conhecidas" do spec. A heurística abaixo só é admissível
+    // sob essa premissa; um dado real com quantity != 1 vira erro de planejamento
+    // em vez de panic (debug) ou heurística inadmissível silenciosa (release).
+    if chain_recipe.quantity != 1 {
+        return Err(PlanError::UnsupportedProduceQuantity(chain_code));
+    }
+    if target_recipe.quantity != 1 {
+        return Err(PlanError::UnsupportedProduceQuantity(target_code.to_string()));
+    }
     let raw_per_chain = chain_recipe.items[0].quantity as u32;
     let chain_per_target = target_recipe.items[0].quantity as u32;
 
@@ -480,6 +490,15 @@ mod tests {
             }) }
     }
 
+    fn item_with_craft_produce(code: &str, skill: &str, ingredient: &str, qty: i32, produce: i32) -> Item {
+        Item { code: code.to_string(), name: code.to_string(), level: 1,
+            type_: "item".to_string(), subtype: "bar".to_string(),
+            craft: Some(CraftInfo {
+                skill: skill.to_string(), level: 1, quantity: produce,
+                items: vec![RecipeItem { code: ingredient.to_string(), quantity: qty }],
+            }) }
+    }
+
     fn item_with_craft_n_ingredients(code: &str, skill: &str, ingredients: Vec<(&str, i32)>) -> Item {
         Item { code: code.to_string(), name: code.to_string(), level: 1,
             type_: "item".to_string(), subtype: "bar".to_string(),
@@ -598,6 +617,34 @@ mod tests {
             item_with_craft("copper_ore", "mining", "raw_copper", 1),
         ]);
         assert_eq!(plan_craft(&k, "copper_dagger", 1, (0, 0)), Err(PlanError::ChainTooDeep("copper_ore".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_alvo_com_produce_maior_que_1_e_unsupported_produce_quantity() {
+        // Dado real existente: maple_syrup produz 2 por craft (craft.quantity=2).
+        // plan_craft não sabe modelar isso (heurística assume produce=1) — deve
+        // falhar com um erro de planejamento, não panicar (debug) nem silenciosamente
+        // gerar uma heurística inadmissível (release).
+        let k = Knowledge::build(vec![res_with_drop("copper_rocks", "copper_ore")], vec![
+            rtile(9, 9, "copper_rocks"), workshop_tile_c(1, 5, "mining"), workshop_tile_c(2, 1, "weaponcrafting"),
+        ], vec![], vec![
+            item_no_craft("copper_ore"),
+            item_with_craft("copper_bar", "mining", "copper_ore", 10),
+            item_with_craft_produce("copper_dagger", "weaponcrafting", "copper_bar", 6, 2),
+        ]);
+        assert_eq!(plan_craft(&k, "copper_dagger", 1, (0, 0)), Err(PlanError::UnsupportedProduceQuantity("copper_dagger".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_intermediario_com_produce_maior_que_1_e_unsupported_produce_quantity() {
+        let k = Knowledge::build(vec![res_with_drop("copper_rocks", "copper_ore")], vec![
+            rtile(9, 9, "copper_rocks"), workshop_tile_c(1, 5, "mining"), workshop_tile_c(2, 1, "weaponcrafting"),
+        ], vec![], vec![
+            item_no_craft("copper_ore"),
+            item_with_craft_produce("copper_bar", "mining", "copper_ore", 10, 2),
+            item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
+        ]);
+        assert_eq!(plan_craft(&k, "copper_dagger", 1, (0, 0)), Err(PlanError::UnsupportedProduceQuantity("copper_bar".to_string())));
     }
 
     #[test]
