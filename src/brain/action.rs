@@ -131,6 +131,53 @@ impl Action for Craft {
     fn name(&self) -> &str { "Craft" }
 }
 
+use crate::world::models::CraftInfo;
+
+// Gera todas as ações candidatas para a cadeia de 1 nível: matéria-prima
+// (Move+Gather por tile de `raw_code`) -> intermediário (Move+CraftIntermediate
+// por tile de workshop da skill de `chain_recipe`) -> alvo (Move+Craft por tile
+// de workshop da skill de `target_recipe`). `consume`/`produce` vêm direto da
+// receita (`items[0].quantity` / `quantity`) — plan_craft já validou que cada
+// receita tem exatamente 1 RecipeItem antes de chamar esta função.
+//
+// PERF: Box<dyn Action> aloca no heap; cold path (1x por planejamento),
+// irrelevante — bot I/O-bound pelo cooldown. Espelha generate_actions/generate_fight_actions.
+pub fn generate_craft_actions(
+    knowledge: &Knowledge,
+    raw_code: &str,
+    chain_code: &str,
+    chain_recipe: &CraftInfo,
+    target_code: &str,
+    target_recipe: &CraftInfo,
+) -> Vec<Box<dyn Action>> {
+    let mut acoes: Vec<Box<dyn Action>> = Vec::new();
+
+    for &(x, y) in knowledge.resource_tiles(raw_code) {
+        acoes.push(Box::new(MoveTo { x, y }));
+        acoes.push(Box::new(Gather { x, y }));
+    }
+
+    let chain_consume = chain_recipe.items[0].quantity as u32;
+    let chain_produce = chain_recipe.quantity as u32;
+    for &(x, y) in knowledge.workshop_tiles(&chain_recipe.skill) {
+        acoes.push(Box::new(MoveTo { x, y }));
+        acoes.push(Box::new(CraftIntermediate {
+            x, y, code: chain_code.to_string(), consume: chain_consume, produce: chain_produce,
+        }));
+    }
+
+    let target_consume = target_recipe.items[0].quantity as u32;
+    let target_produce = target_recipe.quantity as u32;
+    for &(x, y) in knowledge.workshop_tiles(&target_recipe.skill) {
+        acoes.push(Box::new(MoveTo { x, y }));
+        acoes.push(Box::new(Craft {
+            x, y, code: target_code.to_string(), consume: target_consume, produce: target_produce,
+        }));
+    }
+
+    acoes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +374,60 @@ mod tests {
         assert_eq!(a.cost(&cst(2, 1, 0, 6, 0)), CRAFT_COST);
         assert_eq!(a.lower(), Step::Craft { code: "copper_dagger".to_string() });
         assert_eq!(a.name(), "Craft");
+    }
+
+    // --- generate_craft_actions ---
+
+    use crate::world::models::{CraftInfo, RecipeItem};
+
+    fn workshop_tile_a(x: i32, y: i32, skill: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions {
+            content: Some(MapContent { type_: "workshop".to_string(), code: skill.to_string() }),
+        } }
+    }
+
+    fn bar_recipe() -> CraftInfo {
+        CraftInfo { skill: "mining".to_string(), level: 1, quantity: 1,
+            items: vec![RecipeItem { code: "copper_ore".to_string(), quantity: 10 }] }
+    }
+
+    fn dagger_recipe() -> CraftInfo {
+        CraftInfo { skill: "weaponcrafting".to_string(), level: 1, quantity: 1,
+            items: vec![RecipeItem { code: "copper_bar".to_string(), quantity: 6 }] }
+    }
+
+    #[test]
+    fn generate_craft_actions_cria_moveto_gather_craftintermediate_craft_por_tile() {
+        let k = Knowledge::build(
+            vec![res("copper_ore")],
+            vec![
+                tile(9, 9, Some("copper_ore")),
+                workshop_tile_a(1, 5, "mining"),
+                workshop_tile_a(2, 1, "weaponcrafting"),
+            ],
+            vec![],
+            vec![],
+        );
+        let bar = bar_recipe();
+        let dagger = dagger_recipe();
+        let acoes = generate_craft_actions(&k, "copper_ore", "copper_bar", &bar, "copper_dagger", &dagger);
+        // 1 tile de ore (Move+Gather) + 1 tile de mining (Move+CraftIntermediate)
+        // + 1 tile de weaponcrafting (Move+Craft) = 6 ações
+        assert_eq!(acoes.len(), 6);
+        let steps: Vec<Step> = acoes.iter().map(|a| a.lower()).collect();
+        assert!(steps.contains(&Step::Gather));
+        assert!(steps.contains(&Step::Move { x: 9, y: 9 }));
+        assert!(steps.contains(&Step::Craft { code: "copper_bar".to_string() }));
+        assert!(steps.contains(&Step::Move { x: 1, y: 5 }));
+        assert!(steps.contains(&Step::Craft { code: "copper_dagger".to_string() }));
+        assert!(steps.contains(&Step::Move { x: 2, y: 1 }));
+    }
+
+    #[test]
+    fn generate_craft_actions_vazio_quando_nada_conhecido() {
+        let k = Knowledge::build(vec![], vec![], vec![], vec![]);
+        let bar = bar_recipe();
+        let dagger = dagger_recipe();
+        assert!(generate_craft_actions(&k, "copper_ore", "copper_bar", &bar, "copper_dagger", &dagger).is_empty());
     }
 }
