@@ -5,7 +5,7 @@ use std::collections::{BinaryHeap};
 // O HashMap padrão do Rust é lento (SipHash). FxHashMap é a escolha certa para A*.
 use rustc_hash::FxHashMap;
 
-use crate::brain::action::{generate_actions, generate_fight_actions, Action, GATHER_COST, FIGHT_COST};
+use crate::brain::action::{generate_actions, generate_craft_actions, generate_fight_actions, Action, GATHER_COST, FIGHT_COST, CRAFT_COST};
 use crate::brain::plan_state::PlanState;
 use crate::brain::step::Step;
 use crate::world::knowledge::Knowledge;
@@ -22,7 +22,12 @@ pub const MAX_NODES: usize = 100_000;
 pub enum PlanError {
     UnknownResource(String), // o code não existe no Knowledge
     UnknownMonster(String),  // o code não existe no catálogo de monstros do Knowledge
-    NoTiles(String),         // o recurso existe mas nenhum tile o dropa
+    UnknownRecipe(String),   // o code não tem craft na receita (Knowledge::recipe = None)
+    NotChainable(String),    // 0 ou 2+ ingredientes encadeáveis, ou mais de 1 ingrediente
+                              // total num dos dois níveis (ver plan_craft)
+    ChainTooDeep(String),    // o ingrediente encadeável não é "folha": tem receita própria
+                              // de 2º nível (fora do escopo de 1 nível desta fatia)
+    NoTiles(String),         // o recurso/skill existe mas nenhum tile o oferece
     NoPlan,                  // A* esgotou a busca sem satisfazer o goal
 }
 
@@ -199,6 +204,90 @@ pub fn plan_fight(
     }
 }
 
+// Planeja "craftar `n` unidades de `target_code`" quando o alvo depende de UM
+// material intermediário craftável a partir de UMA matéria-prima coletável
+// (encadeamento de exatamente 1 nível — ver design). Devolve Steps prontos para
+// o Executor L0, na mesma família de plan_gather/plan_fight.
+//
+// Ordem dos erros (mais específico primeiro):
+//   1. UnknownRecipe(target)    — target_code não tem craft na receita
+//   2. NotChainable(...)        — a receita do alvo (ou do intermediário) não tem
+//                                 exatamente 1 RecipeItem, ou esse ingrediente não
+//                                 tem receita própria
+//   3. ChainTooDeep(raw_code)   — a matéria-prima também teria receita própria
+//                                 (cadeia de profundidade > 1, fora de escopo)
+//   4. NoTiles(raw_code|skill)  — recurso bruto ou algum dos dois workshops
+//                                 desconhecidos no mundo já explorado
+pub fn plan_craft(
+    knowledge: &Knowledge,
+    target_code: &str,
+    n: u32,
+    start_pos: (i32, i32),
+) -> Result<Vec<Step>, PlanError> {
+    let target_recipe = knowledge.recipe(target_code)
+        .ok_or_else(|| PlanError::UnknownRecipe(target_code.to_string()))?;
+
+    // Exatamente 1 ingrediente TOTAL na receita do alvo, e esse ingrediente
+    // precisa ter receita própria (ser "encadeável"). Isso cobre tanto "0 ou 2+
+    // ingredientes encadeáveis" quanto "ingredientes extras não-encadeáveis que
+    // este modelo de 1 cadeia não sabe planejar" com o MESMO erro.
+    if target_recipe.items.len() != 1 {
+        return Err(PlanError::NotChainable(target_code.to_string()));
+    }
+    let chain_code = target_recipe.items[0].code.clone();
+    let chain_recipe = match knowledge.recipe(&chain_code) {
+        Some(r) => r,
+        None => return Err(PlanError::NotChainable(target_code.to_string())),
+    };
+
+    // A receita do intermediário também precisa ter exatamente 1 ingrediente (a
+    // matéria-prima) — mesma simplificação um nível abaixo.
+    if chain_recipe.items.len() != 1 {
+        return Err(PlanError::NotChainable(chain_code));
+    }
+    let raw_code = chain_recipe.items[0].code.clone();
+
+    // Se a matéria-prima TAMBÉM tiver receita própria, a cadeia tem profundidade
+    // > 1 — fora de escopo desta fatia.
+    if knowledge.recipe(&raw_code).is_some() {
+        return Err(PlanError::ChainTooDeep(raw_code));
+    }
+
+    if knowledge.resource_tiles(&raw_code).is_empty() {
+        return Err(PlanError::NoTiles(raw_code));
+    }
+    if knowledge.workshop_tiles(&chain_recipe.skill).is_empty() {
+        return Err(PlanError::NoTiles(chain_recipe.skill.clone()));
+    }
+    if knowledge.workshop_tiles(&target_recipe.skill).is_empty() {
+        return Err(PlanError::NoTiles(target_recipe.skill.clone()));
+    }
+
+    // Assume produce=1 por chamada de craft em ambos os níveis (verdadeiro para
+    // o dado real copper_bar/copper_dagger) — ver "Limitações conhecidas" do spec.
+    let ore_per_bar = chain_recipe.items[0].quantity as u32;
+    let bars_per_target = target_recipe.items[0].quantity as u32;
+
+    let actions = generate_craft_actions(
+        knowledge, &raw_code, &chain_code, chain_recipe, target_code, target_recipe,
+    );
+    let start = PlanState { pos: start_pos, gathered: 0, intermediate: 0, crafted: 0, defeated: 0 };
+    let goal = |s: &PlanState| s.crafted >= n;
+    // Admissível: usa os MESMOS CRAFT_COST/GATHER_COST das ações; saturating_sub
+    // guarda o underflow do u32 quando um contador já passou do necessário.
+    let heuristic = |s: &PlanState| {
+        let rem_crafted = n.saturating_sub(s.crafted);
+        let rem_bars = (rem_crafted * bars_per_target).saturating_sub(s.intermediate);
+        let rem_ore = (rem_bars * ore_per_bar).saturating_sub(s.gathered);
+        rem_crafted * CRAFT_COST + rem_bars * CRAFT_COST + rem_ore * GATHER_COST
+    };
+
+    match plan(start, &actions, &goal, &heuristic, MAX_NODES) {
+        Some(plano) => Ok(plano.iter().map(|a| a.lower()).collect()),
+        None => Err(PlanError::NoPlan),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +439,176 @@ mod tests {
         // monstro existe no catálogo, mas nenhum tile no mapa.
         let k = Knowledge::build(vec![], vec![], vec![mon_p("chicken", 1, 30)], vec![]);
         assert_eq!(plan_fight(&k, "chicken", 1, (0, 0)), Err(PlanError::NoTiles("chicken".to_string())));
+    }
+
+    // --- Task: plan_craft (encadeamento de 1 nível) ---
+    // CRAFT_COST já chega via `use super::*;` (import de topo do módulo, ao lado
+    // de generate_craft_actions) — reimportar aqui seria redundante.
+    use crate::world::models::{CraftInfo, RecipeItem, Item};
+
+    fn workshop_tile_c(x: i32, y: i32, skill: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions {
+            content: Some(MapContent { type_: "workshop".to_string(), code: skill.to_string() }),
+        } }
+    }
+
+    fn item_no_craft(code: &str) -> Item {
+        Item { code: code.to_string(), name: code.to_string(), level: 1,
+            type_: "resource".to_string(), subtype: "mining".to_string(), craft: None }
+    }
+
+    fn item_with_craft(code: &str, skill: &str, ingredient: &str, qty: i32) -> Item {
+        Item { code: code.to_string(), name: code.to_string(), level: 1,
+            type_: "item".to_string(), subtype: "bar".to_string(),
+            craft: Some(CraftInfo {
+                skill: skill.to_string(), level: 1, quantity: 1,
+                items: vec![RecipeItem { code: ingredient.to_string(), quantity: qty }],
+            }) }
+    }
+
+    fn item_with_craft_n_ingredients(code: &str, skill: &str, ingredients: Vec<(&str, i32)>) -> Item {
+        Item { code: code.to_string(), name: code.to_string(), level: 1,
+            type_: "item".to_string(), subtype: "bar".to_string(),
+            craft: Some(CraftInfo {
+                skill: skill.to_string(), level: 1, quantity: 1,
+                items: ingredients.into_iter()
+                    .map(|(c, q)| RecipeItem { code: c.to_string(), quantity: q })
+                    .collect(),
+            }) }
+    }
+
+    fn full_chain_world() -> Knowledge {
+        Knowledge::build(
+            vec![res("copper_ore")],
+            vec![
+                rtile(9, 9, "copper_ore"),
+                workshop_tile_c(1, 5, "mining"),
+                workshop_tile_c(2, 1, "weaponcrafting"),
+            ],
+            vec![],
+            vec![
+                item_no_craft("copper_ore"),
+                item_with_craft("copper_bar", "mining", "copper_ore", 10),
+                item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
+            ],
+        )
+    }
+
+    #[test]
+    fn plan_craft_gera_gather_craftintermediate_craft_na_ordem_certa() {
+        let k = full_chain_world();
+        let steps = plan_craft(&k, "copper_dagger", 1, (0, 0)).unwrap();
+        // 1 dagger: 1 Craft(dagger), 1 CraftIntermediate(bar) [pois 1 bar cobre o
+        // consumo de 1 dagger via 6 unidades... na verdade precisa de 6 bars pra 1
+        // dagger] — 6 bars, cada bar precisa de 10 ore = 60 ore.
+        let crafts_dagger = steps.iter().filter(|s| **s == Step::Craft { code: "copper_dagger".to_string() }).count();
+        let crafts_bar = steps.iter().filter(|s| **s == Step::Craft { code: "copper_bar".to_string() }).count();
+        let gathers = steps.iter().filter(|s| **s == Step::Gather).count();
+        assert_eq!(crafts_dagger, 1);
+        assert_eq!(crafts_bar, 6);
+        assert_eq!(gathers, 60);
+        // a ordem final tem que terminar no craft do alvo
+        assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_dagger".to_string() }));
+    }
+
+    #[test]
+    fn plan_craft_n_zero_e_plano_vazio() {
+        let k = full_chain_world();
+        assert_eq!(plan_craft(&k, "copper_dagger", 0, (0, 0)).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn plan_craft_alvo_sem_receita_e_unknown_recipe() {
+        let k = Knowledge::build(vec![], vec![], vec![], vec![item_no_craft("copper_ore")]);
+        assert_eq!(plan_craft(&k, "copper_ore", 1, (0, 0)), Err(PlanError::UnknownRecipe("copper_ore".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_receita_com_zero_ingredientes_e_not_chainable() {
+        let item = Item { code: "widget".to_string(), name: "widget".to_string(), level: 1,
+            type_: "item".to_string(), subtype: "x".to_string(),
+            craft: Some(CraftInfo { skill: "weaponcrafting".to_string(), level: 1, quantity: 1, items: vec![] }) };
+        let k = Knowledge::build(vec![], vec![], vec![], vec![item]);
+        assert_eq!(plan_craft(&k, "widget", 1, (0, 0)), Err(PlanError::NotChainable("widget".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_receita_com_dois_ingredientes_e_not_chainable() {
+        let item = item_with_craft_n_ingredients("widget", "weaponcrafting", vec![("copper_bar", 6), ("iron_bar", 3)]);
+        let k = Knowledge::build(vec![], vec![], vec![], vec![
+            item,
+            item_with_craft("copper_bar", "mining", "copper_ore", 10),
+            item_with_craft("iron_bar", "mining", "iron_ore", 10),
+        ]);
+        assert_eq!(plan_craft(&k, "widget", 1, (0, 0)), Err(PlanError::NotChainable("widget".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_ingrediente_nao_craftavel_e_not_chainable() {
+        // "widget" pede "copper_ore" — copper_ore NÃO tem receita própria, então
+        // não há nada pra encadear.
+        let k = Knowledge::build(vec![], vec![], vec![], vec![
+            item_with_craft("widget", "weaponcrafting", "copper_ore", 1),
+            item_no_craft("copper_ore"),
+        ]);
+        assert_eq!(plan_craft(&k, "widget", 1, (0, 0)), Err(PlanError::NotChainable("widget".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_intermediario_com_dois_ingredientes_e_not_chainable() {
+        let bar = item_with_craft_n_ingredients("copper_bar", "mining", vec![("copper_ore", 10), ("coal", 5)]);
+        let k = Knowledge::build(vec![], vec![], vec![], vec![
+            item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
+            bar,
+        ]);
+        assert_eq!(plan_craft(&k, "copper_dagger", 1, (0, 0)), Err(PlanError::NotChainable("copper_bar".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_cadeia_com_profundidade_2_e_chain_too_deep() {
+        // copper_bar (intermediário) pede "copper_ore", que POR SUA VEZ tem receita
+        // própria — cadeia de profundidade > 1, fora de escopo.
+        let k = Knowledge::build(vec![], vec![], vec![], vec![
+            item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
+            item_with_craft("copper_bar", "mining", "copper_ore", 10),
+            item_with_craft("copper_ore", "mining", "raw_copper", 1),
+        ]);
+        assert_eq!(plan_craft(&k, "copper_dagger", 1, (0, 0)), Err(PlanError::ChainTooDeep("copper_ore".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_sem_tile_de_recurso_bruto_e_no_tiles() {
+        let k = Knowledge::build(vec![], vec![
+            workshop_tile_c(1, 5, "mining"), workshop_tile_c(2, 1, "weaponcrafting"),
+        ], vec![], vec![
+            item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
+            item_with_craft("copper_bar", "mining", "copper_ore", 10),
+            item_no_craft("copper_ore"),
+        ]);
+        assert_eq!(plan_craft(&k, "copper_dagger", 1, (0, 0)), Err(PlanError::NoTiles("copper_ore".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_sem_workshop_do_intermediario_e_no_tiles() {
+        let k = Knowledge::build(vec![res("copper_ore")], vec![
+            rtile(9, 9, "copper_ore"), workshop_tile_c(2, 1, "weaponcrafting"),
+        ], vec![], vec![
+            item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
+            item_with_craft("copper_bar", "mining", "copper_ore", 10),
+            item_no_craft("copper_ore"),
+        ]);
+        assert_eq!(plan_craft(&k, "copper_dagger", 1, (0, 0)), Err(PlanError::NoTiles("mining".to_string())));
+    }
+
+    #[test]
+    fn plan_craft_sem_workshop_do_alvo_e_no_tiles() {
+        let k = Knowledge::build(vec![res("copper_ore")], vec![
+            rtile(9, 9, "copper_ore"), workshop_tile_c(1, 5, "mining"),
+        ], vec![], vec![
+            item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
+            item_with_craft("copper_bar", "mining", "copper_ore", 10),
+            item_no_craft("copper_ore"),
+        ]);
+        assert_eq!(plan_craft(&k, "copper_dagger", 1, (0, 0)), Err(PlanError::NoTiles("weaponcrafting".to_string())));
     }
 }
