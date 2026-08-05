@@ -728,7 +728,7 @@ mod tests {
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
                 skill: "weaponcrafting".to_string(), level: 1,
-                items: vec![crate::world::models::RecipeItem { code: "copper".to_string(), quantity: 6 }],
+                items: vec![crate::world::models::RecipeItem { code: "copper_bar".to_string(), quantity: 6 }],
                 quantity: 1,
             }),
         };
@@ -758,7 +758,7 @@ mod tests {
     #[tokio::test]
     async fn live_loop_crafts_when_materials_in_hand_and_workshop_known() {
         let k = craft_world_for_repl();
-        let character = character_with_inventory_and_pos(&[("copper", 6)], 7, 7);
+        let character = character_with_inventory_and_pos(&[("copper_bar", 6)], 7, 7);
         let mock = MockGameClient::new(character);
 
         live_loop(&mock, "hero", &k, Some(1)).await;
@@ -773,7 +773,7 @@ mod tests {
     async fn live_loop_withdraws_when_bank_covers_deficit() {
         let k = craft_world_for_repl();
         let mock = MockGameClient::new(character_at(0, 0)); // inventário vazio
-        mock.set_bank_items(vec![crate::models::ItemStack { code: "copper".to_string(), quantity: 10 }]);
+        mock.set_bank_items(vec![crate::models::ItemStack { code: "copper_bar".to_string(), quantity: 10 }]);
         mock.push_move(Ok(move_ok(5, 5)));
 
         live_loop(&mock, "hero", &k, Some(2)).await;
@@ -782,9 +782,9 @@ mod tests {
             mock.calls(),
             vec![
                 "get_character(hero)".to_string(),
-                "get_bank_items(copper)".to_string(),
+                "get_bank_items(copper_bar)".to_string(),
                 "move_character(5,5)".to_string(),
-                "get_bank_items(copper)".to_string(),
+                "get_bank_items(copper_bar)".to_string(),
                 "withdraw(hero)".to_string(),
             ]
         );

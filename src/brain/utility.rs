@@ -228,7 +228,7 @@ mod tests {
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
                 skill: "weaponcrafting".to_string(), level: 1,
-                items: vec![crate::world::models::RecipeItem { code: "copper".to_string(), quantity: 6 }],
+                items: vec![crate::world::models::RecipeItem { code: "copper_bar".to_string(), quantity: 6 }],
                 quantity: 1,
             }),
         };
@@ -263,7 +263,7 @@ mod tests {
     fn recipe_deficit_empty_when_inventory_covers_recipe() {
         let k = craft_world();
         let recipe = k.recipe("copper_dagger").unwrap();
-        let inventory = inv(&[("copper", 6)]);
+        let inventory = inv(&[("copper_bar", 6)]);
         assert_eq!(recipe_deficit(recipe, &inventory), vec![]);
     }
 
@@ -271,15 +271,15 @@ mod tests {
     fn recipe_deficit_lists_missing_quantity_when_partially_covered() {
         let k = craft_world();
         let recipe = k.recipe("copper_dagger").unwrap();
-        let inventory = inv(&[("copper", 2)]);
-        assert_eq!(recipe_deficit(recipe, &inventory), vec![("copper".to_string(), 4)]);
+        let inventory = inv(&[("copper_bar", 2)]);
+        assert_eq!(recipe_deficit(recipe, &inventory), vec![("copper_bar".to_string(), 4)]);
     }
 
     #[test]
     fn recipe_deficit_is_full_recipe_when_inventory_empty() {
         let k = craft_world();
         let recipe = k.recipe("copper_dagger").unwrap();
-        assert_eq!(recipe_deficit(recipe, &[]), vec![("copper".to_string(), 6)]);
+        assert_eq!(recipe_deficit(recipe, &[]), vec![("copper_bar".to_string(), 6)]);
     }
 
     #[test]
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn candidates_includes_craft_when_materials_in_hand_and_workshop_known() {
         let k = craft_world();
-        let inventory = inv(&[("copper", 6)]);
+        let inventory = inv(&[("copper_bar", 6)]);
         let s = state_with_inv(&k, (0, 0), &inventory, &[]);
         let cs: Vec<_> = candidates(&s).collect();
         assert!(cs.iter().any(|c| matches!(c, Candidate::Craft { code, .. } if code == "copper_dagger")));
@@ -471,12 +471,12 @@ mod tests {
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
                 skill: "weaponcrafting".to_string(), level: 1,
-                items: vec![crate::world::models::RecipeItem { code: "copper".to_string(), quantity: 6 }],
+                items: vec![crate::world::models::RecipeItem { code: "copper_bar".to_string(), quantity: 6 }],
                 quantity: 1,
             }),
         };
         let k = Knowledge::build(vec![], vec![], vec![], vec![item]); // sem tile de workshop
-        let inventory = inv(&[("copper", 6)]);
+        let inventory = inv(&[("copper_bar", 6)]);
         let s = state_with_inv(&k, (0, 0), &inventory, &[]);
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Craft { .. })));
@@ -485,16 +485,16 @@ mod tests {
     #[test]
     fn candidates_includes_withdraw_when_bank_covers_deficit() {
         let k = craft_world();
-        let bank_items = vec![crate::models::ItemStack { code: "copper".to_string(), quantity: 10 }];
+        let bank_items = vec![crate::models::ItemStack { code: "copper_bar".to_string(), quantity: 10 }];
         let s = state_with_inv(&k, (0, 0), &[], &bank_items);
         let cs: Vec<_> = candidates(&s).collect();
-        assert!(cs.iter().any(|c| matches!(c, Candidate::Withdraw { items } if items == &vec![("copper".to_string(), 6)])));
+        assert!(cs.iter().any(|c| matches!(c, Candidate::Withdraw { items } if items == &vec![("copper_bar".to_string(), 6)])));
     }
 
     #[test]
     fn candidates_omits_withdraw_when_bank_insufficient() {
         let k = craft_world();
-        let bank_items = vec![crate::models::ItemStack { code: "copper".to_string(), quantity: 2 }];
+        let bank_items = vec![crate::models::ItemStack { code: "copper_bar".to_string(), quantity: 2 }];
         let s = state_with_inv(&k, (0, 0), &[], &bank_items);
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Withdraw { .. })));
@@ -504,7 +504,7 @@ mod tests {
     fn next_step_craft_moves_then_crafts() {
         let k = craft_world();
         let c = Candidate::Craft { code: "copper_dagger".to_string(), tile: (7, 7) };
-        let inventory = inv(&[("copper", 6)]);
+        let inventory = inv(&[("copper_bar", 6)]);
         assert_eq!(next_step(&c, &state_with_inv(&k, (0, 0), &inventory, &[])), Step::Move { x: 7, y: 7 });
         assert_eq!(next_step(&c, &state_with_inv(&k, (7, 7), &inventory, &[])), Step::Craft { code: "copper_dagger".to_string() });
     }
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn next_step_withdraw_moves_then_withdraws() {
         let k = craft_world();
-        let items = vec![("copper".to_string(), 6)];
+        let items = vec![("copper_bar".to_string(), 6)];
         let c = Candidate::Withdraw { items: items.clone() };
         assert_eq!(next_step(&c, &state_with_inv(&k, (0, 0), &[], &[])), Step::Move { x: 5, y: 5 });
         assert_eq!(next_step(&c, &state_with_inv(&k, (5, 5), &[], &[])), Step::Withdraw { items });
@@ -523,7 +523,7 @@ mod tests {
         let k = craft_world();
         let s = state_with_inv(&k, (0, 0), &[], &[]);
         let craft = Candidate::Craft { code: "copper_dagger".to_string(), tile: (7, 7) };
-        let withdraw = Candidate::Withdraw { items: vec![("copper".to_string(), 6)] };
+        let withdraw = Candidate::Withdraw { items: vec![("copper_bar".to_string(), 6)] };
         assert!((score(&craft, &s) - CRAFT_SCORE).abs() < 1e-9);
         assert!((score(&withdraw, &s) - WITHDRAW_SCORE).abs() < 1e-9);
     }
@@ -534,7 +534,7 @@ mod tests {
         // filtrados a 0 neste estado — craft_world() não tem recurso/monstro
         // indexado, então só Craft sobra com score > 0.
         let k = craft_world();
-        let inventory = inv(&[("copper", 6)]);
+        let inventory = inv(&[("copper_bar", 6)]);
         let s = state_with_inv(&k, (7, 7), &inventory, &[]);
         assert_eq!(decide(&s), Some(Candidate::Craft { code: "copper_dagger".to_string(), tile: (7, 7) }));
     }

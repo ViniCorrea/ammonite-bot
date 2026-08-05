@@ -390,7 +390,7 @@ mod tests {
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
                 skill: "weaponcrafting".to_string(), level: 1,
-                items: vec![crate::world::models::RecipeItem { code: "copper".to_string(), quantity: 6 }],
+                items: vec![crate::world::models::RecipeItem { code: "copper_bar".to_string(), quantity: 6 }],
                 quantity: 1,
             }),
         }
@@ -401,7 +401,7 @@ mod tests {
         let k = Knowledge::build(vec![], vec![], vec![], vec![item_with_recipe()]);
         let recipe = k.recipe("copper_dagger").unwrap();
         assert_eq!(recipe.skill, "weaponcrafting");
-        assert_eq!(recipe.items[0].code, "copper");
+        assert_eq!(recipe.items[0].code, "copper_bar");
         assert_eq!(recipe.items[0].quantity, 6);
     }
 
