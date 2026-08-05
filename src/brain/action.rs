@@ -98,7 +98,7 @@ mod tests {
     use crate::world::models::{Resource, MapTile, MapInteractions, MapContent};
     use crate::brain::step::Step;
 
-    fn st(x: i32, y: i32, g: u32) -> PlanState { PlanState { pos: (x, y), gathered: g, defeated: 0 } }
+    fn st(x: i32, y: i32, g: u32) -> PlanState { PlanState { pos: (x, y), gathered: g, intermediate: 0, crafted: 0, defeated: 0 } }
 
     #[test]
     fn moveto_apply_troca_pos_preserva_gathered() {
@@ -203,22 +203,22 @@ mod tests {
     #[test]
     fn fight_apply_incrementa_defeated_preserva_pos_e_gathered() {
         let f = Fight { x: 3, y: 0 };
-        let antes = PlanState { pos: (3, 0), gathered: 2, defeated: 1 };
+        let antes = PlanState { pos: (3, 0), gathered: 2, intermediate: 0, crafted: 0, defeated: 1 };
         let depois = f.apply(antes);
-        assert_eq!(depois, PlanState { pos: (3, 0), gathered: 2, defeated: 2 });
+        assert_eq!(depois, PlanState { pos: (3, 0), gathered: 2, intermediate: 0, crafted: 0, defeated: 2 });
     }
 
     #[test]
     fn fight_precondition_so_no_tile_certo() {
         let f = Fight { x: 3, y: 0 };
-        assert!(f.precondition(&PlanState { pos: (3, 0), gathered: 0, defeated: 0 }));
-        assert!(!f.precondition(&PlanState { pos: (2, 0), gathered: 0, defeated: 0 }));
+        assert!(f.precondition(&PlanState { pos: (3, 0), gathered: 0, intermediate: 0, crafted: 0, defeated: 0 }));
+        assert!(!f.precondition(&PlanState { pos: (2, 0), gathered: 0, intermediate: 0, crafted: 0, defeated: 0 }));
     }
 
     #[test]
     fn fight_cost_e_constante_e_lower_e_step_fight() {
         let f = Fight { x: 3, y: 0 };
-        assert_eq!(f.cost(&PlanState { pos: (3, 0), gathered: 0, defeated: 0 }), FIGHT_COST);
+        assert_eq!(f.cost(&PlanState { pos: (3, 0), gathered: 0, intermediate: 0, crafted: 0, defeated: 0 }), FIGHT_COST);
         assert_eq!(f.lower(), Step::Fight);
     }
 

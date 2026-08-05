@@ -15,6 +15,8 @@
 pub struct PlanState {
     pub pos: (i32, i32), // onde o personagem está no grid
     pub gathered: u32,   // quantas unidades de R já coletamos
+    pub intermediate: u32, // unidades do material encadeado já craftadas (plan_craft)
+    pub crafted: u32,      // unidades do alvo final já craftadas (plan_craft)
     pub defeated: u32,   // quantos monstros do alvo já derrotamos no plano
 }
 
@@ -25,7 +27,7 @@ mod tests {
 
     #[test]
     fn plan_state_e_copy_e_igualdade_por_valor() {
-        let a = PlanState { pos: (2, 0), gathered: 3, defeated: 0 };
+        let a = PlanState { pos: (2, 0), gathered: 3, intermediate: 0, crafted: 0, defeated: 0 };
         let b = a; // Copy: `a` continua válido após esta linha
         assert_eq!(a, b);
         assert_eq!(a.pos, (2, 0));
@@ -36,8 +38,8 @@ mod tests {
     fn plan_state_serve_de_chave_em_hashset() {
         // O A* dedup estados num HashSet/HashMap; isto prova Hash+Eq coerentes.
         let mut vistos = HashSet::new();
-        assert!(vistos.insert(PlanState { pos: (0, 0), gathered: 0, defeated: 0 }));
-        assert!(!vistos.insert(PlanState { pos: (0, 0), gathered: 0, defeated: 0 })); // duplicata não entra
-        assert!(vistos.insert(PlanState { pos: (0, 0), gathered: 1, defeated: 0 })); // gathered diferente = estado diferente
+        assert!(vistos.insert(PlanState { pos: (0, 0), gathered: 0, intermediate: 0, crafted: 0, defeated: 0 }));
+        assert!(!vistos.insert(PlanState { pos: (0, 0), gathered: 0, intermediate: 0, crafted: 0, defeated: 0 })); // duplicata não entra
+        assert!(vistos.insert(PlanState { pos: (0, 0), gathered: 1, intermediate: 0, crafted: 0, defeated: 0 })); // gathered diferente = estado diferente
     }
 }

@@ -153,7 +153,7 @@ pub fn plan_gather(
     }
 
     let actions = generate_actions(knowledge, resource_code);
-    let start = PlanState { pos: start_pos, gathered: 0, defeated: 0 };
+    let start = PlanState { pos: start_pos, gathered: 0, intermediate: 0, crafted: 0, defeated: 0 };
     let goal = |s: &PlanState| s.gathered >= count;
     // `min(count)` protege a subtração u32 da heurística contra underflow quando
     // um estado já passou de `count` (u32 em debug entra em pânico ao subtrair
@@ -187,7 +187,7 @@ pub fn plan_fight(
     }
 
     let actions = generate_fight_actions(knowledge, monster_code);
-    let start = PlanState { pos: start_pos, gathered: 0, defeated: 0 };
+    let start = PlanState { pos: start_pos, gathered: 0, intermediate: 0, crafted: 0, defeated: 0 };
     let goal = |s: &PlanState| s.defeated >= count;
     // Heurística admissível: usa o MESMO FIGHT_COST das ações (nunca superestima);
     // min(count) guarda o underflow do u32 quando defeated já passou de count.
@@ -206,7 +206,7 @@ mod tests {
     use crate::brain::plan_state::PlanState;
     use crate::brain::step::Step;
 
-    fn start(x: i32, y: i32) -> PlanState { PlanState { pos: (x, y), gathered: 0, defeated: 0 } }
+    fn start(x: i32, y: i32) -> PlanState { PlanState { pos: (x, y), gathered: 0, intermediate: 0, crafted: 0, defeated: 0 } }
 
     // Constrói ações "à mão" para um conjunto de tiles (sem passar por Knowledge).
     fn acoes_para(tiles: &[(i32, i32)]) -> Vec<Box<dyn Action>> {
@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn goal_ja_satisfeito_devolve_plano_vazio() {
         let acoes = acoes_para(&[(2, 0)]);
-        let s = PlanState { pos: (0, 0), gathered: 5, defeated: 0 };
+        let s = PlanState { pos: (0, 0), gathered: 5, intermediate: 0, crafted: 0, defeated: 0 };
         let plano = plan(s, &acoes, &goal_n(3), &heur_n(3), MAX_NODES).unwrap();
         assert!(plano.is_empty());
     }
