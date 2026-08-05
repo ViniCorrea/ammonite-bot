@@ -20,6 +20,7 @@ pub enum Command {
     Craft { code: String, quantity: i32 },    // fabrica quantity unidades de code
     Withdraw { code: String, quantity: i32 }, // saca quantity unidades de code do banco
     Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
+    CraftChain { code: String, n: u32 }, // planeja (A*, encadeamento 1 nivel) E executa
 }
 
 // Fonte ÚNICA de verdade dos comandos: (sintaxe, descrição). Tanto `help` quanto o
@@ -39,6 +40,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("fight",             "luta contra o monstro no tile atual"),
     ("craft <code> <n>",  "fabrica n unidades de um item"),
+    ("craft-chain <code> <n>", "planeja (coleta+craft intermediario+craft) e executa n unidades do alvo"),
     ("withdraw <code> <n>", "saca n unidades do banco"),
     ("recycle <code> <n>", "recicla n unidades de um item"),
     ("help",              "mostra esta ajuda"),
@@ -121,6 +123,10 @@ fn parse_command(input: &str) -> Result<Command, String> {
         ["plan-fight", code, n] => {
             let n = n.parse::<u32>().map_err(|_| format!("Invalid count: {}", n))?;
             Ok(Command::PlanFight { code: code.to_string(), n })
+        }
+        ["craft-chain", code, n] => {
+            let n = n.parse::<u32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::CraftChain { code: code.to_string(), n })
         }
         ["help"] => Ok(Command::Help),
         // qualquer outra coisa (inclui a lista vazia []) cai aqui. A dica pro `help`
@@ -342,6 +348,43 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     }
 }
 
+// Planeja (A*, encadeamento de 1 nível) E executa `n` unidades de `code`.
+// Extraído do braço Ok(Command::CraftChain { .. }) do `run` abaixo para ser
+// testável com MockGameClient (o `run` real lê stdin, não dá pra dirigir num teste).
+pub async fn run_craft_chain<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledge, code: &str, n: u32) {
+    // Mesmo padrão de Command::GatherResource: planeja (offline, A*) e já
+    // executa passo a passo, abortando no primeiro erro de execução.
+    match crate::game::status(client, name).await {
+        Ok(character) => {
+            let start_pos = (character.x, character.y);
+            match crate::brain::planner::plan_craft(knowledge, code, n, start_pos) {
+                Err(e) => eprintln!("Não foi possível planejar: {:?}", e),
+                Ok(steps) if steps.is_empty() => {
+                    println!("Nada a craftar (n={} ou objetivo já satisfeito).", n);
+                }
+                Ok(steps) => {
+                    println!(
+                        "Plano: {} steps a partir de ({},{}). Executando...",
+                        steps.len(), character.x, character.y
+                    );
+                    for (i, step) in steps.iter().enumerate() {
+                        match crate::brain::executor::execute_step_resilient(
+                            client, name, step,
+                        ).await {
+                            Ok(_) => println!("[{}/{}] {:?} ✓", i + 1, steps.len(), step),
+                            Err(e) => {
+                                eprintln!("[{}/{}] {:?} ✗ — {}", i + 1, steps.len(), step, e);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => eprintln!("Error fetching status: {}", e),
+    }
+}
+
 pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &Knowledge) {
     use std::io::{self, Write};
 
@@ -486,6 +529,9 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                     }
                     Err(e) => eprintln!("Error fetching status: {}", e),
                 }
+            }
+            Ok(Command::CraftChain { code, n }) => {
+                run_craft_chain(client, character_name, knowledge, &code, n).await;
             }
             Ok(Command::Fight) => {
                 match crate::game::fight(client, character_name).await {
@@ -801,6 +847,67 @@ mod tests {
         assert!(counts.summary().contains("withdraw=1"));
     }
 
+    fn full_chain_world_for_repl() -> Knowledge {
+        let bar = crate::world::models::Item {
+            code: "copper_bar".to_string(), name: "Copper Bar".to_string(), level: 1,
+            type_: "resource".to_string(), subtype: "bar".to_string(),
+            craft: Some(crate::world::models::CraftInfo {
+                skill: "mining".to_string(), level: 1, quantity: 1,
+                items: vec![crate::world::models::RecipeItem { code: "copper_ore".to_string(), quantity: 1 }],
+            }),
+        };
+        let dagger = crate::world::models::Item {
+            code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
+            type_: "weapon".to_string(), subtype: "dagger".to_string(),
+            craft: Some(crate::world::models::CraftInfo {
+                skill: "weaponcrafting".to_string(), level: 1, quantity: 1,
+                items: vec![crate::world::models::RecipeItem { code: "copper_bar".to_string(), quantity: 1 }],
+            }),
+        };
+        Knowledge::build(
+            vec![crate::world::models::Resource { code: "copper_ore".to_string(), skill: "mining".to_string(), level: 1 }],
+            vec![
+                MapTile { x: 0, y: 0, interactions: MapInteractions {
+                    content: Some(MapContent { type_: "resource".to_string(), code: "copper_ore".to_string() }),
+                } },
+                MapTile { x: 1, y: 0, interactions: MapInteractions {
+                    content: Some(MapContent { type_: "workshop".to_string(), code: "mining".to_string() }),
+                } },
+                MapTile { x: 2, y: 0, interactions: MapInteractions {
+                    content: Some(MapContent { type_: "workshop".to_string(), code: "weaponcrafting".to_string() }),
+                } },
+            ],
+            vec![],
+            vec![bar, dagger],
+        )
+    }
+
+    #[tokio::test]
+    async fn craft_chain_plans_and_executes_full_chain_against_mock() {
+        // Receitas 1:1 (quantity=1 em cada nível) pra manter o plano pequeno e a
+        // asserção legível: 1 dagger precisa de 1 bar, que precisa de 1 ore.
+        let k = full_chain_world_for_repl();
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_gather(Ok(gather_ok()));
+        mock.push_move(Ok(move_ok(1, 0)));
+        mock.push_move(Ok(move_ok(2, 0)));
+
+        run_craft_chain(&mock, "hero", &k, "copper_dagger", 1).await;
+
+        let calls = mock.calls();
+        assert_eq!(
+            calls,
+            vec![
+                "get_character(hero)".to_string(),
+                "gather()".to_string(),
+                "move_character(1,0)".to_string(),
+                "craft(hero)".to_string(),
+                "move_character(2,0)".to_string(),
+                "craft(hero)".to_string(),
+            ]
+        );
+    }
+
     #[test]
     fn parses_status_command() {
         assert_eq!(parse_command("status"), Ok(Command::Status));
@@ -992,5 +1099,28 @@ mod tests {
     #[test]
     fn rejects_plan_fight_with_non_numeric_count() {
         assert!(parse_command("plan-fight chicken x").is_err());
+    }
+
+    #[test]
+    fn parses_craft_chain_command() {
+        assert_eq!(
+            parse_command("craft-chain copper_dagger 3"),
+            Ok(Command::CraftChain { code: "copper_dagger".to_string(), n: 3 })
+        );
+    }
+
+    #[test]
+    fn rejects_craft_chain_with_non_numeric_count() {
+        assert!(parse_command("craft-chain copper_dagger abc").is_err());
+    }
+
+    #[test]
+    fn existing_craft_command_unaffected_by_craft_chain() {
+        // "craft" sozinho (2 args) continua o Command::Craft manual de sempre —
+        // craft-chain não colide com essa sintaxe (nomes distintos).
+        assert_eq!(
+            parse_command("craft copper_dagger 2"),
+            Ok(Command::Craft { code: "copper_dagger".to_string(), quantity: 2 })
+        );
     }
 }
