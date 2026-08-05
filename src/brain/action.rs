@@ -1,6 +1,7 @@
 use crate::brain::plan_state::PlanState;
 use crate::brain::step::Step;
 use crate::world::knowledge::Knowledge;
+use crate::world::models::CraftInfo;
 
 // Custo abstrato (cooldown-segundos, proxy) de um gather. Usado tanto por
 // Gather::cost quanto pela heurística do A* (planner.rs) — precisam do MESMO
@@ -109,6 +110,9 @@ impl Action for CraftIntermediate {
         PlanState { gathered: state.gathered - self.consume, intermediate: state.intermediate + self.produce, ..state }
     }
     fn cost(&self, _state: &PlanState) -> u32 { CRAFT_COST }
+    // PERF: String clone — Step é devolvido por valor (dono próprio), a Action
+    // continua viva no plano. Cold path (1x por Step executado; bot I/O-bound
+    // pelo cooldown) — mesma troca já documentada em generate_actions/Item.
     fn lower(&self) -> Step { Step::Craft { code: self.code.clone() } }
     fn name(&self) -> &str { "CraftIntermediate" }
 }
@@ -127,11 +131,12 @@ impl Action for Craft {
         PlanState { intermediate: state.intermediate - self.consume, crafted: state.crafted + self.produce, ..state }
     }
     fn cost(&self, _state: &PlanState) -> u32 { CRAFT_COST }
+    // PERF: String clone — Step é devolvido por valor (dono próprio), a Action
+    // continua viva no plano. Cold path (1x por Step executado; bot I/O-bound
+    // pelo cooldown) — mesma troca já documentada em generate_actions/Item.
     fn lower(&self) -> Step { Step::Craft { code: self.code.clone() } }
     fn name(&self) -> &str { "Craft" }
 }
-
-use crate::world::models::CraftInfo;
 
 // Gera todas as ações candidatas para a cadeia de 1 nível: matéria-prima
 // (Move+Gather por tile de `raw_code`) -> intermediário (Move+CraftIntermediate
@@ -152,7 +157,7 @@ pub fn generate_craft_actions(
 ) -> Vec<Box<dyn Action>> {
     let mut acoes: Vec<Box<dyn Action>> = Vec::new();
 
-    for &(x, y) in knowledge.resource_tiles(raw_code) {
+    for &(x, y) in knowledge.tiles_for_item_drop(raw_code) {
         acoes.push(Box::new(MoveTo { x, y }));
         acoes.push(Box::new(Gather { x, y }));
     }
@@ -241,11 +246,15 @@ mod tests {
     }
 
     // Helpers de Knowledge (espelham os testes de knowledge.rs)
-    fn res(code: &str) -> Resource { Resource { code: code.to_string(), skill: "mining".to_string(), level: 1 } }
+    fn res(code: &str) -> Resource { Resource { code: code.to_string(), skill: "mining".to_string(), level: 1, drops: vec![] } }
     fn tile(x: i32, y: i32, code: Option<&str>) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: code.map(|c| MapContent { type_: "resource".to_string(), code: c.to_string() }),
         } }
+    }
+    fn res_with_drop(code: &str, drop_code: &str) -> Resource {
+        Resource { code: code.to_string(), skill: "mining".to_string(), level: 1,
+            drops: vec![crate::world::models::DropRate { code: drop_code.to_string(), rate: 1, min_quantity: 1, max_quantity: 1 }] }
     }
 
     #[test]
@@ -399,9 +408,9 @@ mod tests {
     #[test]
     fn generate_craft_actions_cria_moveto_gather_craftintermediate_craft_por_tile() {
         let k = Knowledge::build(
-            vec![res("copper_ore")],
+            vec![res_with_drop("copper_rocks", "copper_ore")],
             vec![
-                tile(9, 9, Some("copper_ore")),
+                tile(9, 9, Some("copper_rocks")),
                 workshop_tile_a(1, 5, "mining"),
                 workshop_tile_a(2, 1, "weaponcrafting"),
             ],

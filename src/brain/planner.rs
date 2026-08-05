@@ -24,7 +24,11 @@ pub enum PlanError {
     UnknownMonster(String),  // o code não existe no catálogo de monstros do Knowledge
     UnknownRecipe(String),   // o code não tem craft na receita (Knowledge::recipe = None)
     NotChainable(String),    // 0 ou 2+ ingredientes encadeáveis, ou mais de 1 ingrediente
-                              // total num dos dois níveis (ver plan_craft)
+                              // total num dos dois níveis (ver plan_craft). Payload
+                              // ASSIMÉTRICO de propósito: code do ALVO quando a receita
+                              // do alvo falha a checagem; code do INTERMEDIÁRIO quando é
+                              // a receita DELE que falha a mesma checagem um nível abaixo
+                              // — sempre aponta pro nível que efetivamente falhou.
     ChainTooDeep(String),    // o ingrediente encadeável não é "folha": tem receita própria
                               // de 2º nível (fora do escopo de 1 nível desta fatia)
     NoTiles(String),         // o recurso/skill existe mas nenhum tile o oferece
@@ -253,7 +257,7 @@ pub fn plan_craft(
         return Err(PlanError::ChainTooDeep(raw_code));
     }
 
-    if knowledge.resource_tiles(&raw_code).is_empty() {
+    if knowledge.tiles_for_item_drop(&raw_code).is_empty() {
         return Err(PlanError::NoTiles(raw_code));
     }
     if knowledge.workshop_tiles(&chain_recipe.skill).is_empty() {
@@ -265,8 +269,12 @@ pub fn plan_craft(
 
     // Assume produce=1 por chamada de craft em ambos os níveis (verdadeiro para
     // o dado real copper_bar/copper_dagger) — ver "Limitações conhecidas" do spec.
-    let ore_per_bar = chain_recipe.items[0].quantity as u32;
-    let bars_per_target = target_recipe.items[0].quantity as u32;
+    // A heurística abaixo só é admissível sob essa premissa; o guard pega
+    // regressão de dado (uma receita real com quantity != 1) em modo debug.
+    debug_assert_eq!(chain_recipe.quantity, 1, "plan_craft assume produce=1 por craft (intermediário)");
+    debug_assert_eq!(target_recipe.quantity, 1, "plan_craft assume produce=1 por craft (alvo)");
+    let raw_per_chain = chain_recipe.items[0].quantity as u32;
+    let chain_per_target = target_recipe.items[0].quantity as u32;
 
     let actions = generate_craft_actions(
         knowledge, &raw_code, &chain_code, chain_recipe, target_code, target_recipe,
@@ -277,9 +285,11 @@ pub fn plan_craft(
     // guarda o underflow do u32 quando um contador já passou do necessário.
     let heuristic = |s: &PlanState| {
         let rem_crafted = n.saturating_sub(s.crafted);
-        let rem_bars = (rem_crafted * bars_per_target).saturating_sub(s.intermediate);
-        let rem_ore = (rem_bars * ore_per_bar).saturating_sub(s.gathered);
-        rem_crafted * CRAFT_COST + rem_bars * CRAFT_COST + rem_ore * GATHER_COST
+        let rem_chain = rem_crafted.saturating_mul(chain_per_target).saturating_sub(s.intermediate);
+        let rem_raw = rem_chain.saturating_mul(raw_per_chain).saturating_sub(s.gathered);
+        rem_crafted.saturating_mul(CRAFT_COST)
+            .saturating_add(rem_chain.saturating_mul(CRAFT_COST))
+            .saturating_add(rem_raw.saturating_mul(GATHER_COST))
     };
 
     match plan(start, &actions, &goal, &heuristic, MAX_NODES) {
@@ -361,11 +371,15 @@ mod tests {
     use crate::world::knowledge::Knowledge;
     use crate::world::models::{Resource, MapTile, MapInteractions, MapContent};
 
-    fn res(code: &str) -> Resource { Resource { code: code.to_string(), skill: "mining".to_string(), level: 1 } }
+    fn res(code: &str) -> Resource { Resource { code: code.to_string(), skill: "mining".to_string(), level: 1, drops: vec![] } }
     fn rtile(x: i32, y: i32, code: &str) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: Some(MapContent { type_: "resource".to_string(), code: code.to_string() }),
         } }
+    }
+    fn res_with_drop(code: &str, drop_code: &str) -> Resource {
+        Resource { code: code.to_string(), skill: "mining".to_string(), level: 1,
+            drops: vec![crate::world::models::DropRate { code: drop_code.to_string(), rate: 1, min_quantity: 1, max_quantity: 1 }] }
     }
 
     #[test]
@@ -479,9 +493,9 @@ mod tests {
 
     fn full_chain_world() -> Knowledge {
         Knowledge::build(
-            vec![res("copper_ore")],
+            vec![res_with_drop("copper_rocks", "copper_ore")],
             vec![
-                rtile(9, 9, "copper_ore"),
+                rtile(9, 9, "copper_rocks"),
                 workshop_tile_c(1, 5, "mining"),
                 workshop_tile_c(2, 1, "weaponcrafting"),
             ],
@@ -498,15 +512,25 @@ mod tests {
     fn plan_craft_gera_gather_craftintermediate_craft_na_ordem_certa() {
         let k = full_chain_world();
         let steps = plan_craft(&k, "copper_dagger", 1, (0, 0)).unwrap();
-        // 1 dagger: 1 Craft(dagger), 1 CraftIntermediate(bar) [pois 1 bar cobre o
-        // consumo de 1 dagger via 6 unidades... na verdade precisa de 6 bars pra 1
-        // dagger] — 6 bars, cada bar precisa de 10 ore = 60 ore.
+        // 1 dagger consome 6 bars (receita: quantity=6 de copper_bar); cada bar
+        // consome 10 ore (receita: quantity=10 de copper_ore) -> 6 crafts de bar,
+        // 60 gathers de ore, 1 craft de dagger.
         let crafts_dagger = steps.iter().filter(|s| **s == Step::Craft { code: "copper_dagger".to_string() }).count();
         let crafts_bar = steps.iter().filter(|s| **s == Step::Craft { code: "copper_bar".to_string() }).count();
         let gathers = steps.iter().filter(|s| **s == Step::Gather).count();
         assert_eq!(crafts_dagger, 1);
         assert_eq!(crafts_bar, 6);
         assert_eq!(gathers, 60);
+        // Pino o plano INTEIRO, não só as contagens por tipo: com 1 tile por
+        // recurso/workshop na fixture, o A* nunca tem escolha de rota — o único
+        // plano possível visita (9,9) uma vez, depois (1,5), depois (2,1),
+        // então são exatamente 3 moves (um por destino, na primeira vez que o
+        // plano chega lá). Isso pega uma regressão na heurística que ainda
+        // acerte as contagens por tipo mas quebre a ordem ou insira moves
+        // redundantes.
+        let moves = steps.iter().filter(|s| matches!(s, Step::Move { .. })).count();
+        assert_eq!(moves, 3);
+        assert_eq!(steps.len(), 60 + 6 + 1 + 3);
         // a ordem final tem que terminar no craft do alvo
         assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_dagger".to_string() }));
     }
@@ -590,8 +614,8 @@ mod tests {
 
     #[test]
     fn plan_craft_sem_workshop_do_intermediario_e_no_tiles() {
-        let k = Knowledge::build(vec![res("copper_ore")], vec![
-            rtile(9, 9, "copper_ore"), workshop_tile_c(2, 1, "weaponcrafting"),
+        let k = Knowledge::build(vec![res_with_drop("copper_rocks", "copper_ore")], vec![
+            rtile(9, 9, "copper_rocks"), workshop_tile_c(2, 1, "weaponcrafting"),
         ], vec![], vec![
             item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
             item_with_craft("copper_bar", "mining", "copper_ore", 10),
@@ -602,8 +626,8 @@ mod tests {
 
     #[test]
     fn plan_craft_sem_workshop_do_alvo_e_no_tiles() {
-        let k = Knowledge::build(vec![res("copper_ore")], vec![
-            rtile(9, 9, "copper_ore"), workshop_tile_c(1, 5, "mining"),
+        let k = Knowledge::build(vec![res_with_drop("copper_rocks", "copper_ore")], vec![
+            rtile(9, 9, "copper_rocks"), workshop_tile_c(1, 5, "mining"),
         ], vec![], vec![
             item_with_craft("copper_dagger", "weaponcrafting", "copper_bar", 6),
             item_with_craft("copper_bar", "mining", "copper_ore", 10),

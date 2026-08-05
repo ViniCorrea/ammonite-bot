@@ -17,6 +17,8 @@ use crate::models::CombatStats;
 pub struct Knowledge {
     resources: HashMap<String, Resource>,
     resource_tiles: HashMap<String, Vec<(i32, i32)>>,
+    // item code -> tiles do(s) recurso(s) que o dropam
+    resource_by_drop: HashMap<String, Vec<(i32, i32)>>,
     bank_tiles: Vec<(i32, i32)>, // "onde deposito": todos os tiles com content bank
     monster_tiles: HashMap<String, Vec<(i32, i32)>>, // "onde": tiles com content monster
     monsters: HashMap<String, Monster>,              // "stats": catálogo de combate
@@ -80,7 +82,22 @@ impl Knowledge {
             }
         }
 
-        Knowledge { resources, resource_tiles, bank_tiles, monster_tiles, monsters, items, workshop_tiles }
+        // Índice reverso: item code -> tiles dos recursos que o dropam. Um
+        // mesmo item pode ser dropado por mais de um recurso (ex.: dois
+        // "veios" diferentes dropando copper_ore) — unimos os tiles de todos.
+        // PERF: O(recursos x drops por recurso), boot-time; amortiza a ~zero
+        // (bot I/O-bound pelo cooldown). (x,y) é Copy — só copiamos tuplas,
+        // não clonamos os Vec de tiles.
+        let mut resource_by_drop: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+        for resource in resources.values() {
+            if resource.drops.is_empty() { continue; }
+            let tiles: &[(i32, i32)] = resource_tiles.get(&resource.code).map_or(&[][..], |v| v.as_slice());
+            for drop in &resource.drops {
+                resource_by_drop.entry(drop.code.clone()).or_default().extend(tiles.iter().copied());
+            }
+        }
+
+        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles }
     }
 
     // Devolve &Resource (empréstimo): o dono continua sendo o Knowledge; quem
@@ -93,6 +110,15 @@ impl Knowledge {
     // um slice vazio, não um Option, para o chamador iterar sem ramificar.
     pub fn resource_tiles(&self, code: &str) -> &[(i32, i32)] {
         self.resource_tiles.get(code).map_or(&[][..], |v| v.as_slice())
+    }
+
+    // Tiles de recursos que DROPAM `item_code` (índice reverso de
+    // Resource.drops). Distinto de resource_tiles: aquele é indexado por CODE
+    // DE RECURSO (ex.: copper_rocks); este por CODE DE ITEM (ex.: copper_ore)
+    // — um recurso "dropa" um item, são namespaces diferentes. Fatia vazia
+    // (não Option), mesma convenção de resource_tiles/monster_tiles/workshop_tiles.
+    pub fn tiles_for_item_drop(&self, item_code: &str) -> &[(i32, i32)] {
+        self.resource_by_drop.get(item_code).map_or(&[][..], |v| v.as_slice())
     }
 
     // Stats de um monstro conhecido (empréstimo; o dono é o Knowledge). None se desconhecido.
@@ -182,9 +208,9 @@ impl Knowledge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::models::{Resource, MapTile, MapInteractions, MapContent};
+    use crate::world::models::{Resource, MapTile, MapInteractions, MapContent, DropRate};
 
-    fn res(code: &str) -> Resource { Resource { code: code.to_string(), skill: "mining".to_string(), level: 1 } }
+    fn res(code: &str) -> Resource { Resource { code: code.to_string(), skill: "mining".to_string(), level: 1, drops: vec![] } }
     fn tile(x: i32, y: i32, code: Option<&str>) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: code.map(|c| MapContent { type_: "resource".to_string(), code: c.to_string() }),
@@ -230,7 +256,7 @@ mod tests {
         } }
     }
     fn res_lvl(code: &str, level: i32) -> Resource {
-        Resource { code: code.to_string(), skill: "mining".to_string(), level }
+        Resource { code: code.to_string(), skill: "mining".to_string(), level, drops: vec![] }
     }
 
     #[test]
@@ -414,5 +440,52 @@ mod tests {
         let k = Knowledge::build(vec![], vec![], vec![], vec![item]);
         assert!(k.recipe("copper_ore").is_none());
         assert!(k.recipe("nope").is_none());
+    }
+
+    fn res_with_drop(code: &str, drop_code: &str) -> Resource {
+        Resource { code: code.to_string(), skill: "mining".to_string(), level: 1,
+            drops: vec![DropRate { code: drop_code.to_string(), rate: 1, min_quantity: 1, max_quantity: 1 }] }
+    }
+
+    #[test]
+    fn tiles_for_item_drop_returns_tiles_of_resource_that_drops_it() {
+        let k = Knowledge::build(
+            vec![res_with_drop("copper_rocks", "copper_ore")],
+            vec![tile(2, 0, Some("copper_rocks")), tile(3, 1, Some("copper_rocks"))],
+            vec![], vec![],
+        );
+        assert_eq!(k.tiles_for_item_drop("copper_ore"), &[(2, 0), (3, 1)]);
+    }
+
+    #[test]
+    fn tiles_for_item_drop_empty_for_unknown_item() {
+        let k = Knowledge::build(vec![], vec![], vec![], vec![]);
+        assert_eq!(k.tiles_for_item_drop("nope"), &[] as &[(i32, i32)]);
+    }
+
+    #[test]
+    fn tiles_for_item_drop_unions_tiles_from_multiple_resources_dropping_same_item() {
+        let k = Knowledge::build(
+            vec![res_with_drop("copper_rocks", "copper_ore"), res_with_drop("copper_vein", "copper_ore")],
+            vec![tile(2, 0, Some("copper_rocks")), tile(9, 9, Some("copper_vein"))],
+            vec![], vec![],
+        );
+        let mut got = k.tiles_for_item_drop("copper_ore").to_vec();
+        got.sort();
+        assert_eq!(got, vec![(2, 0), (9, 9)]);
+    }
+
+    #[test]
+    fn tiles_for_item_drop_distinct_from_resource_tiles_for_same_code() {
+        // "copper_ore" nunca é code de recurso nos dados reais — só de item.
+        // Prova que os dois índices não se confundem quando o code é o mesmo
+        // valor usado em papéis diferentes.
+        let k = Knowledge::build(
+            vec![res_with_drop("copper_rocks", "copper_ore")],
+            vec![tile(2, 0, Some("copper_rocks"))],
+            vec![], vec![],
+        );
+        assert_eq!(k.resource_tiles("copper_ore"), &[] as &[(i32, i32)]);
+        assert_eq!(k.tiles_for_item_drop("copper_ore"), &[(2, 0)]);
     }
 }

@@ -625,7 +625,7 @@ mod tests {
     // aquele `world()` é privado ao módulo de testes de utility.rs.
     fn world() -> Knowledge {
         Knowledge::build(
-            vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1 }],
+            vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1, drops: vec![] }],
             vec![
                 MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } },
                 MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) } },
@@ -865,10 +865,15 @@ mod tests {
             }),
         };
         Knowledge::build(
-            vec![crate::world::models::Resource { code: "copper_ore".to_string(), skill: "mining".to_string(), level: 1 }],
+            vec![crate::world::models::Resource {
+                code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1,
+                drops: vec![crate::world::models::DropRate {
+                    code: "copper_ore".to_string(), rate: 1, min_quantity: 1, max_quantity: 1,
+                }],
+            }],
             vec![
                 MapTile { x: 0, y: 0, interactions: MapInteractions {
-                    content: Some(MapContent { type_: "resource".to_string(), code: "copper_ore".to_string() }),
+                    content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }),
                 } },
                 MapTile { x: 1, y: 0, interactions: MapInteractions {
                     content: Some(MapContent { type_: "workshop".to_string(), code: "mining".to_string() }),

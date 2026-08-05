@@ -55,7 +55,7 @@ mod tests {
     fn setup_mock() -> MockDataClient {
         let m = MockDataClient::new();
         m.set_version("v1");
-        m.add_resource(Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1 });
+        m.add_resource(Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1, drops: vec![] });
         m.add_map(MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } });
         m.add_map(MapTile { x: 4, y: 4, interactions: MapInteractions { content: Some(MapContent { type_: "monster".to_string(), code: "chicken".to_string() }) } });
         m.add_monster(crate::world::models::Monster {

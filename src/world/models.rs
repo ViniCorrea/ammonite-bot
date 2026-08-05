@@ -2,7 +2,6 @@ use serde::{Serialize, Deserialize};
 
 // Definição ESTÁTICA de um recurso (GET /resources): "o quê" existe.
 // Enxuto de propósito — só o que o GOAP consome nesta fatia (o "onde" vem do mapa).
-// serde ignora campos não-mapeados (name, drops...) por padrão.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Resource {
     // PERF: String aloca + copia os bytes do JSON na desserialização (um zero-copy
@@ -14,6 +13,10 @@ pub struct Resource {
     pub code: String,
     pub skill: String,
     pub level: i32,
+    // Quais itens este recurso pode devolver ao ser coletado (ex.: copper_rocks
+    // dropa copper_ore). Reutiliza DropRate — mesmo shape do Monster.drops.
+    #[serde(default)]
+    pub drops: Vec<DropRate>,
 }
 
 // Um tile do mapa (GET /maps): "onde". O conteúdo relevante (recurso/monstro/
@@ -170,6 +173,14 @@ mod tests {
         assert_eq!(r.code, "copper_rocks");
         assert_eq!(r.skill, "mining");
         assert_eq!(r.level, 1);
+    }
+
+    #[test]
+    fn deserializes_resource_with_drops() {
+        let json = r#"{ "code": "copper_rocks", "name": "Copper Rocks", "skill": "mining", "level": 1,
+            "drops": [{"code":"copper_ore","rate":1,"min_quantity":1,"max_quantity":1}] }"#;
+        let r: Resource = serde_json::from_str(json).unwrap();
+        assert_eq!(r.drops[0].code, "copper_ore");
     }
 
     #[test]

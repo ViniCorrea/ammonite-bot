@@ -45,7 +45,7 @@ mod tests {
     fn sample() -> CachedWorld {
         CachedWorld {
             version: "v1".to_string(),
-            resources: vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1 }],
+            resources: vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1, drops: vec![] }],
             maps: vec![MapTile { x: 2, y: 0, interactions: MapInteractions { content: None } }],
             monsters: vec![],
             items: vec![],
