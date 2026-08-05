@@ -91,6 +91,46 @@ pub fn generate_fight_actions(knowledge: &Knowledge, code: &str) -> Vec<Box<dyn 
     acoes
 }
 
+// Custo abstrato de uma chamada de craft. Usado por CraftIntermediate::cost/Craft::cost
+// E pela heurística de plan_craft — precisam do MESMO valor para a heurística ficar admissível.
+pub const CRAFT_COST: u32 = 20;
+
+// Craftar UMA unidade do material intermediário (nível 2 da cadeia), NO tile
+// (x,y) do workshop da skill do intermediário. `consume` = quantas unidades da
+// matéria-prima (já em `gathered`) uma chamada de craft real consome; `produce`
+// = quantas unidades do intermediário essa chamada devolve (recipe.quantity).
+pub struct CraftIntermediate { pub x: i32, pub y: i32, pub code: String, pub consume: u32, pub produce: u32 }
+
+impl Action for CraftIntermediate {
+    fn precondition(&self, state: &PlanState) -> bool {
+        state.pos == (self.x, self.y) && state.gathered >= self.consume
+    }
+    fn apply(&self, state: PlanState) -> PlanState {
+        PlanState { gathered: state.gathered - self.consume, intermediate: state.intermediate + self.produce, ..state }
+    }
+    fn cost(&self, _state: &PlanState) -> u32 { CRAFT_COST }
+    fn lower(&self) -> Step { Step::Craft { code: self.code.clone() } }
+    fn name(&self) -> &str { "CraftIntermediate" }
+}
+
+// Craftar UMA unidade do alvo final (nível 1 da cadeia), NO tile (x,y) do
+// workshop da skill do alvo. `consume` = quantas unidades do intermediário
+// (já em `intermediate`) uma chamada de craft real consome; `produce` = quantas
+// unidades do alvo essa chamada devolve (recipe.quantity).
+pub struct Craft { pub x: i32, pub y: i32, pub code: String, pub consume: u32, pub produce: u32 }
+
+impl Action for Craft {
+    fn precondition(&self, state: &PlanState) -> bool {
+        state.pos == (self.x, self.y) && state.intermediate >= self.consume
+    }
+    fn apply(&self, state: PlanState) -> PlanState {
+        PlanState { intermediate: state.intermediate - self.consume, crafted: state.crafted + self.produce, ..state }
+    }
+    fn cost(&self, _state: &PlanState) -> u32 { CRAFT_COST }
+    fn lower(&self) -> Step { Step::Craft { code: self.code.clone() } }
+    fn name(&self) -> &str { "Craft" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +275,57 @@ mod tests {
         let steps: Vec<Step> = acoes.iter().map(|a| a.lower()).collect();
         assert!(steps.contains(&Step::Fight));
         assert!(steps.contains(&Step::Move { x: 3, y: 0 }));
+    }
+
+    // --- Recipe chaining: CraftIntermediate / Craft ---
+
+    fn cst(x: i32, y: i32, gathered: u32, intermediate: u32, crafted: u32) -> PlanState {
+        PlanState { pos: (x, y), gathered, intermediate, crafted, defeated: 0 }
+    }
+
+    #[test]
+    fn craft_intermediate_apply_consome_gathered_produz_intermediate() {
+        let a = CraftIntermediate { x: 1, y: 5, code: "copper_bar".to_string(), consume: 10, produce: 1 };
+        let depois = a.apply(cst(1, 5, 10, 0, 0));
+        assert_eq!(depois, cst(1, 5, 0, 1, 0));
+    }
+
+    #[test]
+    fn craft_intermediate_precondition_exige_tile_e_gathered_suficiente() {
+        let a = CraftIntermediate { x: 1, y: 5, code: "copper_bar".to_string(), consume: 10, produce: 1 };
+        assert!(a.precondition(&cst(1, 5, 10, 0, 0)));   // no tile, gathered suficiente
+        assert!(!a.precondition(&cst(1, 5, 9, 0, 0)));   // no tile, gathered insuficiente
+        assert!(!a.precondition(&cst(0, 0, 10, 0, 0)));  // gathered suficiente, tile errado
+    }
+
+    #[test]
+    fn craft_intermediate_cost_e_constante_e_lower_e_step_craft() {
+        let a = CraftIntermediate { x: 1, y: 5, code: "copper_bar".to_string(), consume: 10, produce: 1 };
+        assert_eq!(a.cost(&cst(1, 5, 10, 0, 0)), CRAFT_COST);
+        assert_eq!(a.lower(), Step::Craft { code: "copper_bar".to_string() });
+        assert_eq!(a.name(), "CraftIntermediate");
+    }
+
+    #[test]
+    fn craft_apply_consome_intermediate_produz_crafted() {
+        let a = Craft { x: 2, y: 1, code: "copper_dagger".to_string(), consume: 6, produce: 1 };
+        let depois = a.apply(cst(2, 1, 0, 6, 0));
+        assert_eq!(depois, cst(2, 1, 0, 0, 1));
+    }
+
+    #[test]
+    fn craft_precondition_exige_tile_e_intermediate_suficiente() {
+        let a = Craft { x: 2, y: 1, code: "copper_dagger".to_string(), consume: 6, produce: 1 };
+        assert!(a.precondition(&cst(2, 1, 0, 6, 0)));   // no tile, intermediate suficiente
+        assert!(!a.precondition(&cst(2, 1, 0, 5, 0)));  // no tile, intermediate insuficiente
+        assert!(!a.precondition(&cst(0, 0, 0, 6, 0)));  // intermediate suficiente, tile errado
+    }
+
+    #[test]
+    fn craft_cost_e_constante_e_lower_e_step_craft() {
+        let a = Craft { x: 2, y: 1, code: "copper_dagger".to_string(), consume: 6, produce: 1 };
+        assert_eq!(a.cost(&cst(2, 1, 0, 6, 0)), CRAFT_COST);
+        assert_eq!(a.lower(), Step::Craft { code: "copper_dagger".to_string() });
+        assert_eq!(a.name(), "Craft");
     }
 }
