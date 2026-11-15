@@ -1,8 +1,9 @@
 use crate::models::CombatStats;
 use crate::world::models::Monster;
 
-// Previsão de uma luta (função pura, sem RNG, sem rede). v1 conservador:
-// ignora crítico/haste/iniciativa exata (subestima meu dano → erra para o seguro).
+// Previsão de uma luta (função pura, sem RNG, sem rede). Usa o dano ESPERADO por golpe
+// (crítico entra como valor esperado, arredondado) e a ordem de ação por iniciativa;
+// ignora haste/efeitos. `turns` aqui = golpes MEUS até matar (não ações totais).
 pub struct Outcome {
     pub win: bool,
     pub hp_final: i32, // HP previsto ao fim (0 se perco)
@@ -18,7 +19,9 @@ fn hit_damage(attack: i32, bonus: i32, res: i32) -> i32 {
     (attack as f64 * (1.0 + bonus as f64 / 100.0) * (1.0 - res as f64 / 100.0)).round().max(0.0) as i32
 }
 
-// Dano de um golpe crítico a partir do dano base (log real: 8 → 12, ×1.5).
+// Dano de um golpe crítico a partir do dano base. Calibrado (Task 4): todo crítico real
+// logado foi 8 → 12 ("dealt 12 damage (Critical strike)"), ×1.5. Arredondamento do ×1.5
+// sobre base ímpar NÃO é fixado pelos dados (8×1.5 é exato) — round é hipótese.
 fn crit_damage(base: i32) -> i32 {
     (base as f64 * CRIT_MULT).round() as i32
 }
@@ -32,6 +35,8 @@ fn strike(attack: [i32; 4], dmg: i32, dmg_el: [i32; 4], res: [i32; 4]) -> i32 {
     (0..4).map(|e| hit_damage(attack[e], dmg + dmg_el[e], res[e])).sum()
 }
 
+// Calibração: nas 32 lutas reais (init 100 vs Chicken 50) eu sempre agi no Turn 1.
+// O desempate por HP máximo NÃO foi observado (nenhuma luta com iniciativa igual).
 // Quem age primeiro: maior iniciativa; empate → maior HP máximo; empate total → eu.
 // max_hp 0 (stats legados/default) é tratado como "desconhecido" → usa hp.
 fn i_act_first(me: &CombatStats, mob: &Monster) -> bool {
@@ -52,8 +57,14 @@ fn expected(base: i32, crit: i32) -> i32 {
 pub struct Rng(u64);
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        // xorshift trava em 0 → semente 0 vira constante não-nula.
-        Rng(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+        // Um passo de splitmix64 espalha sementes pequenas (1, 2, 7...) por todos os bits;
+        // sem isso o 1º next_f64() de semente pequena sai ≈ 0 (bits altos zerados).
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        // xorshift trava em 0 → estado 0 vira constante não-nula.
+        Rng(if z == 0 { 0x9E37_79B9_7F4A_7C15 } else { z })
     }
     fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
@@ -73,6 +84,8 @@ impl Rng {
 }
 
 // Resultado de UMA luta simulada (para calibração e Monte Carlo).
+// ATENÇÃO: `SimLog.turns` conta ações TOTAIS (dos dois lados) — igual ao `fight.turns`
+// da API (calibrado: = nº de linhas "Turn N:"). Já `Outcome.turns` conta só golpes MEUS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimLog {
     pub turns: i32,
@@ -80,24 +93,43 @@ pub struct SimLog {
     pub win: bool,
 }
 
+// Dano de UM golpe (meu se `mine`, senão do monstro em mim), com ou sem crítico.
+// Fonte única do dano por golpe: o simulador e o teste de calibração (que compara com
+// cada "dealt N damage" dos logs reais) usam esta mesma função.
+// PERF: O(1), 4 elementos fixos; o simulador pré-computa os 4 valores uma vez por luta.
+pub fn strike_damage(me: &CombatStats, mob: &Monster, mine: bool, crit: bool) -> i32 {
+    let base = if mine {
+        strike(me.attack, me.dmg, me.dmg_el, [mob.res_fire, mob.res_earth, mob.res_water, mob.res_air])
+    } else {
+        strike([mob.attack_fire, mob.attack_earth, mob.attack_water, mob.attack_air], 0, [0; 4], me.res)
+    };
+    if crit { crit_damage(base) } else { base }
+}
+
 // Simula uma luta sorteando crítico dos dois lados. Cada ação = 1 turno; cap de 100.
 // Estourar o cap = não vence.
 pub fn simulate_log(me: &CombatStats, mob: &Monster, rng: &mut Rng) -> SimLog {
-    let mob_attack = [mob.attack_fire, mob.attack_earth, mob.attack_water, mob.attack_air];
-    let mob_res = [mob.res_fire, mob.res_earth, mob.res_water, mob.res_air];
-    let mine = strike(me.attack, me.dmg, me.dmg_el, mob_res);
-    let his = strike(mob_attack, 0, [0; 4], me.res);
+    simulate_with(me, mob, |mine| rng.roll(if mine { me.crit } else { mob.critical_strike }))
+}
+
+// Núcleo do simulador com a decisão de crítico injetada: `is_crit(mine)` é chamado
+// exatamente UMA vez por ação, em ordem (turno 1, 2, ...). simulate_log passa o RNG;
+// a calibração passa um replay dos turnos marcados "(Critical strike)" no log real.
+// Calibrado contra 32 lutas reais: turn order, contagem de turnos (ações dos dois lados),
+// dano base e crítico batem exatamente. HP do monstro no log satura em 0 (overkill some).
+// PERF: genérico (impl FnMut) → monomorfizado, closure inlinada; zero alocação.
+pub fn simulate_with(me: &CombatStats, mob: &Monster, mut is_crit: impl FnMut(bool) -> bool) -> SimLog {
+    let (mine, mine_crit) = (strike_damage(me, mob, true, false), strike_damage(me, mob, true, true));
+    let (his, his_crit) = (strike_damage(me, mob, false, false), strike_damage(me, mob, false, true));
     let (mut my_hp, mut his_hp) = (me.hp, mob.hp);
     let mut my_turn = i_act_first(me, mob);
     let mut turns = 0;
     while turns < MAX_TURNS && my_hp > 0 && his_hp > 0 {
         turns += 1;
         if my_turn {
-            let d = if rng.roll(me.crit) { crit_damage(mine) } else { mine };
-            his_hp -= d;
+            his_hp -= if is_crit(true) { mine_crit } else { mine };
         } else {
-            let d = if rng.roll(mob.critical_strike) { crit_damage(his) } else { his };
-            my_hp -= d;
+            my_hp -= if is_crit(false) { his_crit } else { his };
         }
         my_turn = !my_turn;
     }
@@ -288,6 +320,22 @@ mod tests {
         let (m, b) = crit_duel();
         let p = win_probability(&m, &b, 2000, 42);
         assert!(p > 0.0 && p < 1.0, "p = {p}");
+    }
+
+    #[test]
+    fn rng_small_seeds_do_not_start_near_zero() {
+        // Sem o passo splitmix64, Rng::new(1) dava 1º next_f64() ≈ 0 (crítico "garantido").
+        for seed in 1..=8 {
+            let x = Rng::new(seed).next_f64();
+            assert!(x > 1e-3, "seed {seed}: 1º sorteio = {x}");
+        }
+    }
+
+    #[test]
+    fn different_seeds_can_give_different_win_probability() {
+        let (m, b) = crit_duel();
+        let ps: Vec<f64> = (1..=5).map(|s| win_probability(&m, &b, 50, s)).collect();
+        assert!(ps.iter().any(|p| *p != ps[0]), "todas as sementes iguais: {ps:?}");
     }
 
     #[test]
