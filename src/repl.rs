@@ -300,6 +300,9 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     // banco): no pior caso um Withdraw falha e cai no caminho normal de falha.
     let mut bank_gear: Vec<crate::models::ItemStack> = Vec::new();
     let mut bank_gear_read_at: Option<usize> = None;
+    // Códigos cujo saque de gear falhou (code, tick): ficam fora do pool por
+    // BANK_GEAR_REFRESH_TICKS ticks, para o mesmo plano não ser repetido em seguida.
+    let mut skip_withdraw: Vec<(String, usize)> = Vec::new();
     let gear_matters = knowledge.nearest_bank((0, 0)).is_some()
         && !knowledge.monsters_by_priority((0, 0)).is_empty();
 
@@ -337,7 +340,12 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             bank_gear_read_at = Some(tick); // falha também conta: não martela a API a cada tick
         }
         let loadout = character.loadout();
-        let gear_pool = crate::brain::loadout::build_pool(knowledge, &character, &bank_gear);
+        skip_withdraw.retain(|(_, t)| tick < t + BANK_GEAR_REFRESH_TICKS);
+        // PERF: clona o cache do banco por tick (dezenas de ItemStack) só para filtrar; cold path.
+        let bank_for_pool: Vec<crate::models::ItemStack> = bank_gear.iter()
+            .filter(|b| !skip_withdraw.iter().any(|(c, _)| *c == b.code))
+            .cloned().collect();
+        let gear_pool = crate::brain::loadout::build_pool(knowledge, &character, &bank_for_pool);
         let base = character.base_stats(&|code| knowledge.item(code));
 
         // Snapshot puro que a L1 lê.
@@ -397,6 +405,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                     _ => None,
                 };
                 if let Some((code, slot)) = refused
+                    && e.is_gear_refusal()
                     && let Some(slot) = crate::gear::Slot::from_api(slot)
                 {
                     crate::live_log::log_line(&format!(
@@ -404,6 +413,13 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                     ));
                     skip_equip.push((code, slot));
                     continue;
+                }
+                // Saque de gear falhou (cache do banco velho, inventário...): relê o banco no
+                // próximo tick e tira esses códigos do pool por um tempo — o mesmo plano não
+                // volta, então isto conta no máximo UMA falha para o circuit-breaker.
+                if let (crate::brain::utility::Candidate::EquipLoadout { .. }, crate::brain::step::Step::Withdraw { items }) = (&candidate, &step) {
+                    skip_withdraw.extend(items.iter().map(|(c, _)| (c.clone(), tick)));
+                    bank_gear_read_at = None;
                 }
                 consecutive_failures += 1;
                 crate::live_log::log_line(&format!(
@@ -993,6 +1009,48 @@ mod tests {
         assert_eq!(mock.calls(), vec![
             "get_character(hero)".to_string(),
             "equip(hero,iron_dagger,weapon,1)".to_string(),
+            "move_character(3,0)".to_string(),
+        ]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_equip_error_is_not_blacklisted() {
+        // Erro não-recusa (5xx do servidor): caminho normal de falha (relê o estado, backoff)
+        // e o MESMO equip é tentado de novo — não vai para o skip-list.
+        let k = gear_world_for_repl(false);
+        let mock = MockGameClient::new(stick_character(&[("iron_dagger", 1)]));
+        mock.push_equip(Err(GameError::Api { code: 500, message: "boom".into() }));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "equip(hero,iron_dagger,weapon,1)".to_string(),
+            "get_character(hero)".to_string(),
+            "equip(hero,iron_dagger,weapon,1)".to_string(),
+        ]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_withdraw_invalidates_bank_cache_and_does_not_repeat_same_plan() {
+        // Cache do banco velho: o saque falha. O tick seguinte relê o banco e NÃO repete o
+        // mesmo saque (código no skip de saque) — segue para a luta com o gear atual.
+        let k = gear_world_for_repl(true);
+        let mut at_bank = stick_character(&[]);
+        (at_bank.x, at_bank.y) = (5, 5);
+        let mock = MockGameClient::new(at_bank);
+        mock.set_bank_items(vec![crate::models::ItemStack { code: "iron_dagger".into(), quantity: 1 }]);
+        mock.push_withdraw(Err(GameError::MissingItems { message: "not in bank".into() }));
+        mock.push_move(Ok(move_ok(3, 0)));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "get_bank_items()".to_string(),
+            "withdraw(hero)".to_string(),
+            "get_character(hero)".to_string(),
+            "get_bank_items()".to_string(),
             "move_character(3,0)".to_string(),
         ]);
     }

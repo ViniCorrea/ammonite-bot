@@ -94,6 +94,10 @@ pub const COMPLETE_TASK_SCORE: f64 = 0.7;
 // Equipar loadout melhor: barato (3s/item) e melhora todo o combate seguinte → acima de
 // Craft/Accept e de Fight (equipa ANTES de lutar). Rest urgente/Deposit cheio/tasks vencem.
 pub const EQUIP_LOADOUT_SCORE: f64 = 0.65;
+// Teto de ocupação do inventário DEPOIS de um saque de gear. Abaixo de DEPOSIT_FULL (0.80)
+// com folga: o Deposit (que esvazia TUDO, inclusive a gear sacada) não pode vencer o
+// EquipLoadout no tick seguinte — senão saque → depósito → saque em livelock.
+pub const GEAR_WITHDRAW_MAX_FULL: f64 = 0.75;
 // Tasks de item: entregar > craftar > cancelar... Altos de propósito: o `deposit` varre o
 // inventário inteiro e levaria os materiais da task embora. Rest crítico (até 1.0) ainda vence.
 pub const TRADE_TASK_SCORE: f64 = 0.9;
@@ -251,13 +255,35 @@ fn equip_loadout_candidate(s: &WorldState) -> Option<Candidate> {
         }
     }
     if target == *s.loadout { return None; }
-    let plan = plan_swap(s.loadout, &target, s.gear_pool);
+    let mut plan = plan_swap(s.loadout, &target, s.gear_pool);
+    let free = (GEAR_WITHDRAW_MAX_FULL * s.inv_max as f64).floor() as i64 - s.inv_count as i64;
+    cap_withdraw(&mut plan, free.clamp(0, i32::MAX as i64) as i32);
     let actionable = if plan.withdraw.is_empty() {
         !plan.equip.is_empty() || plan.unequip.iter().any(|sl| unequip_fits(s, *sl))
     } else {
         s.knowledge.nearest_bank(s.pos).is_some()
     };
     actionable.then_some(Candidate::EquipLoadout { plan, target: pt.code })
+}
+
+// Limita o TOTAL sacado a `free` unidades (na ordem do plano). O corte sai também dos
+// equips do mesmo código (o equip pede só o que de fato estará no inventário); equips que
+// ficam com 0 e saques zerados somem do plano. Sem espaço nenhum → plano sem saque.
+// PERF: O(saques × equips), ambos ≤ 16; cold path.
+fn cap_withdraw(plan: &mut LoadoutPlan, mut free: i32) {
+    for (code, q) in plan.withdraw.iter_mut() {
+        let keep = (*q).min(free);
+        let mut cut = *q - keep;
+        free -= keep;
+        *q = keep;
+        for e in plan.equip.iter_mut().rev().filter(|e| e.1 == *code) {
+            let d = cut.min(e.2);
+            e.2 -= d;
+            cut -= d;
+        }
+    }
+    plan.withdraw.retain(|w| w.1 > 0);
+    plan.equip.retain(|e| e.2 > 0);
 }
 
 // Um passo por tick: saque do banco primeiro (ir até ele), depois unequips que cabem no
@@ -857,7 +883,8 @@ mod tests {
             vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
             vec![gi("wooden_stick", "weapon", &[("attack_earth", 4)]), gi("copper_dagger", "weapon", &[("attack_earth", 6)]),
                  gi("sword", "weapon", &[("attack_earth", 20)]), gi("sword_b", "weapon", &[("attack_earth", 21)]),
-                 gi("helm", "helmet", &[("hp", 30)]), gi("cursed_helm", "helmet", &[("hp", -50)])])
+                 gi("helm", "helmet", &[("hp", 30)]), gi("cursed_helm", "helmet", &[("hp", -50)]),
+                 gi("pot", "utility", &[("hp", 20)])])
     }
 
     fn worn(pairs: &[(Slot, &str)]) -> &'static Loadout {
@@ -975,6 +1002,44 @@ mod tests {
         let mut full = gear_state(&k, l, pool, (0, 0));
         full.inv_count = full.inv_max;
         assert_eq!(equip_loadout(&full), None, "inventário cheio: unequip não cabe");
+    }
+
+    #[test]
+    fn withdraw_utility_stack_is_capped_to_free_space() {
+        // 100 poções no banco, inventário 60/100: só cabem 15 (teto 75% < DEPOSIT_FULL).
+        let k = gear_world();
+        let l = worn(&[(Slot::Weapon, "wooden_stick")]);
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("pot", 100, Source::Bank)]);
+        let mut s = gear_state(&k, l, pool, (5, 5));
+        s.inv_count = 60;
+        let Some(Candidate::EquipLoadout { plan, .. }) = equip_loadout(&s) else { panic!("sem EquipLoadout") };
+        assert_eq!(plan.withdraw, vec![("pot".to_string(), 15)]);
+        assert_eq!(plan.equip, vec![(Slot::Utility1, "pot".to_string(), 15)], "equip casa com o que foi sacado");
+        assert_eq!(next_step(&equip_loadout(&s).unwrap(), &s), Step::Withdraw { items: vec![("pot".to_string(), 15)] });
+    }
+
+    #[test]
+    fn no_withdraw_when_nothing_fits() {
+        let k = gear_world();
+        let mut s = gear_state(&k, worn(&[(Slot::Weapon, "wooden_stick")]),
+            gpool(&[("wooden_stick", 1, Source::Worn), ("sword", 1, Source::Bank)]), (5, 5));
+        s.inv_count = 75; // 75% = teto: nem 1 unidade cabe
+        assert_eq!(equip_loadout(&s), None);
+    }
+
+    #[test]
+    fn deposit_does_not_undo_gear_withdraw_next_tick() {
+        // Tick seguinte ao saque capado (60 + 15 = 75/100): Deposit pontua abaixo do
+        // EquipLoadout, que agora equipa as 15 poções (sem novo saque: nada mais cabe).
+        let k = gear_world();
+        let l = worn(&[(Slot::Weapon, "wooden_stick")]);
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("pot", 15, Source::Inventory), ("pot", 85, Source::Bank)]);
+        let mut s = gear_state(&k, l, pool, (5, 5));
+        s.inv_count = 75;
+        assert!(score(&Candidate::Deposit, &s) < EQUIP_LOADOUT_SCORE);
+        let c = decide(&s).unwrap();
+        assert!(matches!(c, Candidate::EquipLoadout { .. }));
+        assert_eq!(next_step(&c, &s), Step::Equip { code: "pot".into(), slot: "utility1".into(), quantity: 15 });
     }
 
     #[test]

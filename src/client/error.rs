@@ -68,8 +68,35 @@ pub(crate) fn map_error_code(code: i32, message: String) -> GameError {
     }
 }
 
+impl GameError {
+    // A API RECUSOU o equip/unequip por regra do jogo (slot, condição, nível, item ausente
+    // ou não equipável): repetir não adianta → skip-list. Todo o resto (rede, 5xx, rate
+    // limit, cooldown, inventário cheio, parse...) é transitório ou de estado e segue o
+    // caminho normal de falha com backoff. 478 chega como MissingItems e 493 como
+    // SkillLevelTooLow (ver map_error_code); os demais códigos ficam em Api.
+    pub fn is_gear_refusal(&self) -> bool {
+        match self {
+            GameError::MissingItems { .. } | GameError::SkillLevelTooLow { .. } => true,
+            // 404 item não encontrado, 422 payload inválido, 484 máx. de utilities,
+            // 485 já equipado, 491 erro de slot, 496 condição não atendida.
+            GameError::Api { code, .. } => matches!(code, 404 | 422 | 484 | 485 | 491 | 496),
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gear_refusal_only_for_rule_errors() {
+        for code in [404, 422, 478, 484, 485, 491, 493, 496] {
+            assert!(map_error_code(code, String::new()).is_gear_refusal(), "{code} é recusa");
+        }
+        for code in [429, 486, 497, 498, 499, 500, 503] {
+            assert!(!map_error_code(code, String::new()).is_gear_refusal(), "{code} não é recusa");
+        }
+    }
+
     use super::*;
 
     #[test]

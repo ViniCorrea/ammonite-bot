@@ -25,6 +25,7 @@ pub(crate) struct MockGameClient {
     fights: Mutex<VecDeque<Result<FightData, GameError>>>,
     task_news: Mutex<VecDeque<Result<TaskData, GameError>>>,
     equips: Mutex<VecDeque<Result<EquipData, GameError>>>,
+    withdraws: Mutex<VecDeque<Result<WithdrawData, GameError>>>,
     bank_items: Mutex<Vec<ItemStack>>,
     calls: Mutex<Vec<String>>,
 }
@@ -40,6 +41,7 @@ impl MockGameClient {
             fights: Mutex::new(VecDeque::new()),
             task_news: Mutex::new(VecDeque::new()),
             equips: Mutex::new(VecDeque::new()),
+            withdraws: Mutex::new(VecDeque::new()),
             bank_items: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
         }
@@ -73,6 +75,11 @@ impl MockGameClient {
     // atualiza slot + inventário.
     pub(crate) fn push_equip(&self, r: Result<EquipData, GameError>) {
         self.equips.lock().unwrap().push_back(r);
+    }
+
+    // Fila opcional de withdraw (ex.: erro por cache de banco velho). Sem fila: sucesso fixo.
+    pub(crate) fn push_withdraw(&self, r: Result<WithdrawData, GameError>) {
+        self.withdraws.lock().unwrap().push_back(r);
     }
 
     pub(crate) fn set_bank_items(&self, items: Vec<ItemStack>) {
@@ -178,6 +185,9 @@ impl ActionClient for MockGameClient {
 
     async fn withdraw(&self, name: &str, _code: &str, _quantity: i32) -> Result<WithdrawData, GameError> {
         self.calls.lock().unwrap().push(format!("withdraw({name})"));
+        if let Some(r) = self.withdraws.lock().unwrap().pop_front() {
+            return r;
+        }
         Ok(WithdrawData {
             cooldown: past_cooldown("withdraw"),
             character: self.character.lock().unwrap().clone(),
