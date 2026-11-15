@@ -1,0 +1,251 @@
+{
+ "data": {
+  "character": {
+   "account": "Vangorime",
+   "alchemy_level": 1,
+   "alchemy_max_xp": 150,
+   "alchemy_xp": 0,
+   "amulet_slot": "",
+   "artifact1_slot": "",
+   "artifact2_slot": "",
+   "artifact3_slot": "",
+   "attack_air": 5,
+   "attack_earth": 0,
+   "attack_fire": 0,
+   "attack_water": 0,
+   "bag_slot": "",
+   "body_armor_slot": "",
+   "boots_slot": "",
+   "cooking_level": 1,
+   "cooking_max_xp": 150,
+   "cooking_xp": 38,
+   "cooldown": 3,
+   "cooldown_expiration": "2026-11-15T19:41:40.920Z",
+   "critical_strike": 0,
+   "dmg": 0,
+   "dmg_air": 0,
+   "dmg_earth": 0,
+   "dmg_fire": 0,
+   "dmg_water": 0,
+   "effects": [
+    {
+     "code": "alchemy_gathering",
+     "value": -10
+    },
+    {
+     "code": "alchemy_crafting",
+     "value": -10
+    }
+   ],
+   "fishing_level": 1,
+   "fishing_max_xp": 150,
+   "fishing_xp": 13,
+   "gearcrafting_level": 1,
+   "gearcrafting_max_xp": 150,
+   "gearcrafting_xp": 0,
+   "gold": 395,
+   "haste": 0,
+   "helmet_slot": "",
+   "hp": 83,
+   "initiative": 100,
+   "inventory": [
+    {
+     "code": "raw_chicken",
+     "quantity": 52,
+     "slot": 1
+    },
+    {
+     "code": "egg",
+     "quantity": 9,
+     "slot": 2
+    },
+    {
+     "code": "feather",
+     "quantity": 1,
+     "slot": 3
+    },
+    {
+     "code": "tasks_coin",
+     "quantity": 1,
+     "slot": 4
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 5
+    },
+    {
+     "code": "sap",
+     "quantity": 1,
+     "slot": 6
+    },
+    {
+     "code": "apple",
+     "quantity": 1,
+     "slot": 7
+    },
+    {
+     "code": "wooden_staff",
+     "quantity": 1,
+     "slot": 8
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 9
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 10
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 11
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 12
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 13
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 14
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 15
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 16
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 17
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 18
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 19
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 20
+    }
+   ],
+   "inventory_max_items": 106,
+   "jewelrycrafting_level": 1,
+   "jewelrycrafting_max_xp": 150,
+   "jewelrycrafting_xp": 0,
+   "layer": "overworld",
+   "leg_armor_slot": "",
+   "level": 4,
+   "map_id": 328,
+   "max_hp": 135,
+   "max_xp": 450,
+   "mining_level": 1,
+   "mining_max_xp": 150,
+   "mining_xp": 0,
+   "name": "Vangorime",
+   "prospecting": 0,
+   "res_air": 0,
+   "res_earth": 0,
+   "res_fire": 0,
+   "res_water": 0,
+   "ring1_slot": "",
+   "ring2_slot": "",
+   "rune_slot": "",
+   "shield_slot": "",
+   "skin": "men1",
+   "speed": 100,
+   "task": "",
+   "task_progress": 0,
+   "task_total": 0,
+   "task_type": "",
+   "threat": 0,
+   "utility1_slot": "",
+   "utility1_slot_quantity": 0,
+   "utility2_slot": "",
+   "utility2_slot_quantity": 0,
+   "weapon_slot": "apprentice_gloves",
+   "weaponcrafting_level": 2,
+   "weaponcrafting_max_xp": 250,
+   "weaponcrafting_xp": 30,
+   "wisdom": 0,
+   "woodcutting_level": 1,
+   "woodcutting_max_xp": 150,
+   "woodcutting_xp": 52,
+   "x": 2,
+   "xp": 357,
+   "y": 1
+  },
+  "cooldown": {
+   "expiration": "2026-11-15T19:41:40.920788Z",
+   "reason": "equip",
+   "remaining_seconds": 3,
+   "started_at": "2026-11-15T19:41:37.942857Z",
+   "total_seconds": 3
+  },
+  "items": [
+   {
+    "item": {
+     "code": "apprentice_gloves",
+     "conditions": [],
+     "craft": {
+      "items": [
+       {
+        "code": "feather",
+        "quantity": 6
+       }
+      ],
+      "level": 1,
+      "quantity": 1,
+      "skill": "weaponcrafting"
+     },
+     "description": "Simple cloth gloves worn by beginner alchemists. They provide a small boost to harvesting efficiency.",
+     "effects": [
+      {
+       "code": "attack_air",
+       "description": "Adds 5 Air Attack to its stats when equipped.",
+       "value": 5
+      },
+      {
+       "code": "alchemy_gathering",
+       "description": "Reduces cooldown by -10% when a character harvest a plant.",
+       "value": -10
+      },
+      {
+       "code": "alchemy_crafting",
+       "description": "Reduces total alchemy crafting time by -10%.",
+       "value": -10
+      }
+     ],
+     "level": 1,
+     "name": "Apprentice Gloves",
+     "recyclable": true,
+     "subtype": "tool",
+     "tradeable": true,
+     "type": "weapon"
+    },
+    "slot": "weapon"
+   }
+  ]
+ }
+}

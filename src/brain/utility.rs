@@ -291,7 +291,8 @@ fn equip_loadout_candidate(s: &WorldState, pt: Option<PotentialTarget>) -> Optio
     let free = (GEAR_WITHDRAW_MAX_FULL * s.inv_max as f64).floor() as i64 - s.inv_count as i64;
     cap_withdraw(&mut plan, free.clamp(0, i32::MAX as i64) as i32);
     let actionable = if plan.withdraw.is_empty() {
-        !plan.equip.is_empty() || plan.unequip.iter().any(|sl| unequip_fits(s, *sl))
+        plan.equip.iter().any(|(sl, code, _)| equip_fits(s, *sl, code))
+            || plan.unequip.iter().any(|sl| unequip_fits(s, *sl))
     } else {
         s.knowledge.nearest_bank(s.pos).is_some()
     };
@@ -318,6 +319,20 @@ fn cap_withdraw(plan: &mut LoadoutPlan, mut free: i32) {
     plan.equip.retain(|e| e.2 > 0);
 }
 
+// Cabe vestir `code` em `slot` agora? Calibrado ao vivo (Task 9): com o inventário cheio a
+// API devolve 497 ao equip, mesmo numa troca neutra em quantidade. Slot ocupado por OUTRO
+// item → o antigo volta ao inventário e precisa de espaço (como unequip_fits); slot vazio
+// ou mesma pilha → basta o inventário não estar 100% cheio (conservador: o caso slot-vazio
+// com inventário cheio não foi observado isoladamente).
+fn equip_fits(s: &WorldState, slot: Slot, code: &str) -> bool {
+    let worn = s.loadout.get(slot);
+    if !worn.is_empty() && worn != code {
+        unequip_fits(s, slot)
+    } else {
+        s.inv_count < s.inv_max
+    }
+}
+
 // Um passo por tick: saque do banco primeiro (ir até ele), depois unequips que cabem no
 // inventário, depois equips na ordem do plano. Unequip sem espaço é pulado neste tick.
 fn equip_loadout_step(plan: &LoadoutPlan, s: &WorldState) -> Step {
@@ -329,7 +344,8 @@ fn equip_loadout_step(plan: &LoadoutPlan, s: &WorldState) -> Step {
     if let Some(slot) = plan.unequip.iter().copied().find(|sl| unequip_fits(s, *sl)) {
         return Step::Unequip { slot: slot.api_name().to_string(), quantity: worn_qty(s.loadout, slot) };
     }
-    let (slot, code, quantity) = plan.equip.first()
+    // Equip que não cabe (troca sem espaço para o item antigo) é pulado neste tick.
+    let (slot, code, quantity) = plan.equip.iter().find(|(sl, code, _)| equip_fits(s, *sl, code))
         .expect("next_step(EquipLoadout) sem passo executável: candidates() não deveria ter emitido");
     Step::Equip { code: code.clone(), slot: slot.api_name().to_string(), quantity: *quantity }
 }
@@ -1085,6 +1101,40 @@ mod tests {
         let mut full = gear_state(&k, l, pool, (0, 0));
         full.inv_count = full.inv_max;
         assert_eq!(equip_loadout(&full), None, "inventário cheio: unequip não cabe");
+    }
+
+    #[test]
+    fn swap_equip_waits_for_room_for_the_old_item() {
+        // Ao vivo (Task 9): com o inventário cheio (108/108), `equip apprentice_gloves weapon`
+        // com wooden_staff vestido → 497 "inventory is full", mesmo a troca sendo neutra em
+        // quantidade. Trocar exige espaço para o item que sai do slot.
+        let k = gear_world();
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("sword", 1, Source::Inventory)]);
+        let l = worn(&[(Slot::Weapon, "wooden_stick")]);
+        let mut full = gear_state(&k, l, pool, (0, 0));
+        full.inv_count = full.inv_max;
+        assert_eq!(equip_loadout(&full), None, "troca sem espaço para o item antigo daria 497");
+        let mut room = gear_state(&k, l, pool, (0, 0));
+        room.inv_count = room.inv_max - 1;
+        let c = equip_loadout(&room).expect("com 1 vaga a troca cabe");
+        assert_eq!(next_step(&c, &room), Step::Equip { code: "sword".into(), slot: "weapon".into(), quantity: 1 });
+    }
+
+    #[test]
+    fn full_inventory_equips_nothing() {
+        // Plano com troca de arma + elmo em slot vazio. Com o inventário 100% cheio a API
+        // devolveu 497 a todo equip tentado ao vivo (inclusive de item que nem estava no
+        // inventário: a checagem de espaço vem antes). Conservador: cheio → nenhum equip.
+        let k = gear_world();
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("sword", 1, Source::Inventory), ("helm", 1, Source::Inventory)]);
+        let l = worn(&[(Slot::Weapon, "wooden_stick")]);
+        let mut full = gear_state(&k, l, pool, (0, 0));
+        full.inv_count = full.inv_max;
+        assert_eq!(equip_loadout(&full), None);
+        // 1 vaga: a troca cabe e vem primeiro (ordem do plano).
+        let mut one = gear_state(&k, l, pool, (0, 0));
+        one.inv_count = one.inv_max - 1;
+        assert_eq!(next_step(&equip_loadout(&one).unwrap(), &one), Step::Equip { code: "sword".into(), slot: "weapon".into(), quantity: 1 });
     }
 
     #[test]
