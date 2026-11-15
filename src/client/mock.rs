@@ -211,8 +211,8 @@ impl ActionClient for MockGameClient {
     }
 
     // equip: sem fila — grava `code` no weapon_slot do mock (estado coerente).
-    async fn equip(&self, name: &str, code: &str, slot: &str, _quantity: i32) -> Result<EquipData, GameError> {
-        self.calls.lock().unwrap().push(format!("equip({name},{code},{slot})"));
+    async fn equip(&self, name: &str, code: &str, slot: &str, quantity: i32) -> Result<EquipData, GameError> {
+        self.calls.lock().unwrap().push(format!("equip({name},{code},{slot},{quantity})"));
         let mut c = self.character.lock().unwrap().clone();
         if slot == "weapon" { c.weapon_slot = code.to_string(); }
         *self.character.lock().unwrap() = c.clone();

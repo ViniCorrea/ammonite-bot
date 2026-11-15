@@ -908,7 +908,7 @@ mod tests {
         live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
 
         // 1 tick basta: o equip é o candidato vencedor (EQUIP_SCORE 0.65 > Rest/Gather).
-        assert!(mock.calls().contains(&"equip(hero,copper_dagger,weapon)".to_string()));
+        assert!(mock.calls().contains(&"equip(hero,copper_dagger,weapon,1)".to_string()));
     }
 
     #[tokio::test]

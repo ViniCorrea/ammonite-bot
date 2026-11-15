@@ -231,7 +231,15 @@ mod tests {
         let step = Step::Equip { code: "copper_dagger".into(), slot: "weapon".into(), quantity: 1 };
         let c = execute_step(&mock, "hero", &step).await.unwrap();
         assert_eq!(c.weapon_slot, "copper_dagger");
-        assert_eq!(mock.calls(), vec!["equip(hero,copper_dagger,weapon)".to_string()]);
+        assert_eq!(mock.calls(), vec!["equip(hero,copper_dagger,weapon,1)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn executor_step_equip_utility_propaga_quantity() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        let step = Step::Equip { code: "small_health_potion".into(), slot: "utility1".into(), quantity: 5 };
+        execute_step(&mock, "hero", &step).await.unwrap();
+        assert_eq!(mock.calls(), vec!["equip(hero,small_health_potion,utility1,5)".to_string()]);
     }
 
     #[tokio::test]
