@@ -58,7 +58,7 @@ mod tests {
         m.add_resource(Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1, drops: vec![] });
         m.add_map(MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } });
         m.add_map(MapTile { x: 4, y: 4, interactions: MapInteractions { content: Some(MapContent { type_: "monster".to_string(), code: "chicken".to_string() }) } });
-        m.add_monster(crate::world::models::Monster {
+        m.add_monster(crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![], 
             code: "chicken".to_string(), name: "Chicken".to_string(), level: 1, hp: 60,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
@@ -112,7 +112,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("world.json");
         let mock = setup_mock();
-        mock.add_item(crate::world::models::Item { effects: vec![],
+        mock.add_item(crate::world::models::Item { conditions: vec![],  effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(), craft: None,
         });

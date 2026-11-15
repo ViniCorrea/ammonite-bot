@@ -852,7 +852,7 @@ mod tests {
     }
 
     fn craft_world_for_repl() -> Knowledge {
-        let item = crate::world::models::Item { effects: vec![],
+        let item = crate::world::models::Item { conditions: vec![],  effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -887,7 +887,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_loop_equips_better_weapon_from_inventory() {
-        let weapon = |code: &str, attack: i32| crate::world::models::Item {
+        let weapon = |code: &str, attack: i32| crate::world::models::Item { conditions: vec![], 
             effects: vec![crate::world::models::Effect { code: "attack_air".into(), value: attack }],
             code: code.into(), name: code.into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None,
         };
@@ -949,7 +949,7 @@ mod tests {
     }
 
     fn full_chain_world_for_repl() -> Knowledge {
-        let bar = crate::world::models::Item { effects: vec![],
+        let bar = crate::world::models::Item { conditions: vec![],  effects: vec![],
             code: "copper_bar".to_string(), name: "Copper Bar".to_string(), level: 1,
             type_: "resource".to_string(), subtype: "bar".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -957,7 +957,7 @@ mod tests {
                 items: vec![crate::world::models::RecipeItem { code: "copper_ore".to_string(), quantity: 1 }],
             }),
         };
-        let dagger = crate::world::models::Item { effects: vec![],
+        let dagger = crate::world::models::Item { conditions: vec![],  effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {

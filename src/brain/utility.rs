@@ -371,7 +371,7 @@ mod tests {
                 MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) } },
                 MapTile { x: 3, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".to_string(), code: "chicken".to_string() }) } },
             ],
-            vec![crate::world::models::Monster {
+            vec![crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![], 
                 code: "chicken".to_string(), name: "Chicken".to_string(), level: 1, hp: 30,
                 attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
                 res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
@@ -398,7 +398,7 @@ mod tests {
     }
 
     fn craft_world() -> Knowledge {
-        let item = crate::world::models::Item { effects: vec![],
+        let item = crate::world::models::Item { conditions: vec![],  effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn candidates_omits_craft_when_workshop_unknown() {
-        let item = crate::world::models::Item { effects: vec![],
+        let item = crate::world::models::Item { conditions: vec![],  effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -745,7 +745,7 @@ mod tests {
             MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "monster".to_string(), code: "wolf".to_string() }) } },
         ];
         k_tiles.push(MapTile { x: 4, y: 13, interactions: MapInteractions { content: Some(MapContent { type_: "tasks_master".to_string(), code: "items".to_string() }) } });
-        let mon = |code: &str, level: i32| crate::world::models::Monster {
+        let mon = |code: &str, level: i32| crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![], 
             code: code.to_string(), name: code.to_string(), level, hp: 30,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
@@ -767,7 +767,7 @@ mod tests {
     }
 
     fn weapon_item(code: &str, attack: i32) -> crate::world::models::Item {
-        crate::world::models::Item {
+        crate::world::models::Item { conditions: vec![], 
             effects: vec![crate::world::models::Effect { code: "attack_air".into(), value: attack }],
             code: code.into(), name: code.into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None,
         }
@@ -895,7 +895,7 @@ mod tests {
         let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
         let node = |code: &str, skill: &str, drop: &str| Resource { code: code.into(), skill: skill.into(), level: 1,
             drops: vec![DropRate { code: drop.into(), rate: 1, min_quantity: 1, max_quantity: 1 }] };
-        let recipe = |code: &str, skill: &str, level: i32, ing: &str, q: i32| Item {
+        let recipe = |code: &str, skill: &str, level: i32, ing: &str, q: i32| Item { conditions: vec![], 
             effects: vec![], code: code.into(), name: code.into(), level, type_: "resource".into(), subtype: String::new(),
             craft: Some(CraftInfo { skill: skill.into(), level, quantity: 1, items: vec![RecipeItem { code: ing.into(), quantity: q }] }),
         };

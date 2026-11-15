@@ -426,7 +426,7 @@ mod tests {
     // --- Task 6: plan_fight (ponte para Vec<Step>) ---
 
     fn mon_p(code: &str, level: i32, hp: i32) -> crate::world::models::Monster {
-        crate::world::models::Monster {
+        crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![], 
             code: code.to_string(), name: code.to_string(), level, hp,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
@@ -477,12 +477,12 @@ mod tests {
     }
 
     fn item_no_craft(code: &str) -> Item {
-        Item { effects: vec![], code: code.to_string(), name: code.to_string(), level: 1,
+        Item { conditions: vec![],  effects: vec![], code: code.to_string(), name: code.to_string(), level: 1,
             type_: "resource".to_string(), subtype: "mining".to_string(), craft: None }
     }
 
     fn item_with_craft(code: &str, skill: &str, ingredient: &str, qty: i32) -> Item {
-        Item { effects: vec![], code: code.to_string(), name: code.to_string(), level: 1,
+        Item { conditions: vec![],  effects: vec![], code: code.to_string(), name: code.to_string(), level: 1,
             type_: "item".to_string(), subtype: "bar".to_string(),
             craft: Some(CraftInfo {
                 skill: skill.to_string(), level: 1, quantity: 1,
@@ -491,7 +491,7 @@ mod tests {
     }
 
     fn item_with_craft_produce(code: &str, skill: &str, ingredient: &str, qty: i32, produce: i32) -> Item {
-        Item { effects: vec![], code: code.to_string(), name: code.to_string(), level: 1,
+        Item { conditions: vec![],  effects: vec![], code: code.to_string(), name: code.to_string(), level: 1,
             type_: "item".to_string(), subtype: "bar".to_string(),
             craft: Some(CraftInfo {
                 skill: skill.to_string(), level: 1, quantity: produce,
@@ -500,7 +500,7 @@ mod tests {
     }
 
     fn item_with_craft_n_ingredients(code: &str, skill: &str, ingredients: Vec<(&str, i32)>) -> Item {
-        Item { effects: vec![], code: code.to_string(), name: code.to_string(), level: 1,
+        Item { conditions: vec![],  effects: vec![], code: code.to_string(), name: code.to_string(), level: 1,
             type_: "item".to_string(), subtype: "bar".to_string(),
             craft: Some(CraftInfo {
                 skill: skill.to_string(), level: 1, quantity: 1,
@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn plan_craft_receita_com_zero_ingredientes_e_not_chainable() {
-        let item = Item { effects: vec![], code: "widget".to_string(), name: "widget".to_string(), level: 1,
+        let item = Item { conditions: vec![],  effects: vec![], code: "widget".to_string(), name: "widget".to_string(), level: 1,
             type_: "item".to_string(), subtype: "x".to_string(),
             craft: Some(CraftInfo { skill: "weaponcrafting".to_string(), level: 1, quantity: 1, items: vec![] }) };
         let k = Knowledge::build(vec![], vec![], vec![], vec![item]);

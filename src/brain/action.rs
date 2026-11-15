@@ -283,7 +283,7 @@ mod tests {
     // --- Task 6: Fight action ---
 
     fn mon_a(code: &str, level: i32, hp: i32) -> crate::world::models::Monster {
-        crate::world::models::Monster {
+        crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![], 
             code: code.to_string(), name: code.to_string(), level, hp,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,

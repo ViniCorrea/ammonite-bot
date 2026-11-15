@@ -397,7 +397,7 @@ mod tests {
     }
 
     fn mon(code: &str, level: i32, hp: i32) -> crate::world::models::Monster {
-        crate::world::models::Monster {
+        crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![], 
             code: code.to_string(), name: code.to_string(), level, hp,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
@@ -472,7 +472,7 @@ mod tests {
     }
 
     fn weapon(code: &str, level: i32, attack: i32) -> crate::world::models::Item {
-        crate::world::models::Item {
+        crate::world::models::Item { conditions: vec![], 
             effects: vec![crate::world::models::Effect { code: "attack_air".into(), value: attack }],
             code: code.into(), name: code.into(), level, type_: "weapon".into(), subtype: String::new(), craft: None,
         }
@@ -512,7 +512,7 @@ mod tests {
             drops: vec![DropRate { code: drop.into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }
     }
     fn recipe_item(code: &str, skill: &str, level: i32, ings: &[(&str, i32)]) -> crate::world::models::Item {
-        crate::world::models::Item {
+        crate::world::models::Item { conditions: vec![], 
             effects: vec![], code: code.into(), name: code.into(), level, type_: "resource".into(), subtype: String::new(),
             craft: Some(CraftInfo { skill: skill.into(), level, quantity: 1,
                 items: ings.iter().map(|(c, q)| crate::world::models::RecipeItem { code: c.to_string(), quantity: *q }).collect() }),
@@ -632,7 +632,7 @@ mod tests {
     }
 
     fn item_with_recipe() -> crate::world::models::Item {
-        crate::world::models::Item { effects: vec![],
+        crate::world::models::Item { conditions: vec![],  effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn recipe_none_for_item_without_craft_or_unknown_code() {
-        let item = crate::world::models::Item { effects: vec![],
+        let item = crate::world::models::Item { conditions: vec![],  effects: vec![],
             code: "copper_ore".to_string(), name: "Copper Ore".to_string(), level: 1,
             type_: "resource".to_string(), subtype: "mining".to_string(), craft: None,
         };

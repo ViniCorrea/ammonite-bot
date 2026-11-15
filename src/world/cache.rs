@@ -11,7 +11,7 @@ use crate::world::models::{Resource, MapTile, Monster, Item};
 // usaríamos BufReader/BufWriter para fazer streaming e não materializar tudo.
 // Bump quando o FORMATO do que cacheamos ganha campos (ex.: Item.effects): caches de
 // schema anterior viram miss e são re-buscados, em vez de servir dados incompletos.
-pub const CACHE_SCHEMA: u32 = 2;
+pub const CACHE_SCHEMA: u32 = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CachedWorld {

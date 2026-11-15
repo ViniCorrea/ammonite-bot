@@ -101,6 +101,9 @@ pub struct Item {
     // Efeitos ao equipar (ex.: attack_air 6). serde(default): cache antigo sem o campo → vazio.
     #[serde(default)]
     pub effects: Vec<Effect>,
+    // Condições para equipar (nível, skill, conquista). serde(default): cache/mocks antigos → vazio.
+    #[serde(default)]
+    pub conditions: Vec<crate::gear::Condition>,
 }
 
 // {code, value} de um efeito de item (EffectSchema, enxuto).
@@ -139,6 +142,10 @@ pub struct Monster {
     pub min_gold: i32,
     pub max_gold: i32,
     pub drops: Vec<DropRate>,
+    // Stats extras de combate do monstro. serde(default): shapes/caches antigos → 0 / vazio.
+    #[serde(default)] pub critical_strike: i32,
+    #[serde(default)] pub initiative: i32,
+    #[serde(default)] pub effects: Vec<Effect>,
 }
 
 // Taxa de drop de um monstro (DropRateSchema).
@@ -286,6 +293,19 @@ mod tests {
             "effects":[{"code":"attack_air","value":6,"description":"x"},{"code":"critical_strike","value":35,"description":"y"}]}"#;
         let i: Item = serde_json::from_str(j).unwrap();
         assert_eq!(i.attack_total(), 6); // crítico não entra na métrica v1
+    }
+
+    #[test]
+    fn item_parses_conditions_from_real_shape() {
+        // Shape real de GET /items (conditions: code/operator/value).
+        let j = r#"{"code":"iron_helmet","name":"Iron Helmet","level":10,"type":"helmet","subtype":"",
+            "conditions":[{"code":"level","operator":"gt","value":9}],
+            "effects":[{"code":"hp","value":30,"description":"x"}]}"#;
+        let i: Item = serde_json::from_str(j).unwrap();
+        assert_eq!(i.conditions.len(), 1);
+        assert!(i.equippable(10, &crate::models::Skills::default()));
+        assert!(!i.equippable(9, &crate::models::Skills::default()));
+        assert_eq!(i.gear_stats().hp, 30);
     }
 
     #[test]

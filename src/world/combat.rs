@@ -53,7 +53,7 @@ mod tests {
     use crate::models::CombatStats;
 
     fn mob(hp: i32, atk: [i32; 4], res: [i32; 4]) -> Monster {
-        Monster {
+        Monster { critical_strike: 0, initiative: 0, effects: vec![], 
             code: "m".into(), name: "m".into(), level: 1, hp,
             attack_fire: atk[0], attack_earth: atk[1], attack_water: atk[2], attack_air: atk[3],
             res_fire: res[0], res_earth: res[1], res_water: res[2], res_air: res[3],

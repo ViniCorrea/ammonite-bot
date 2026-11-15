@@ -38,8 +38,37 @@ pub struct Character {
     #[serde(default)] pub task_type: String,
     #[serde(default)] pub task_progress: i32,
     #[serde(default)] pub task_total: i32,
-    // Código da arma equipada ("" = nenhuma).
+    // Slots de equipamento ("" = vazio). serde(default) preserva os shapes legados.
     #[serde(default)] pub weapon_slot: String,
+    #[serde(default)] pub shield_slot: String,
+    #[serde(default)] pub helmet_slot: String,
+    #[serde(default)] pub body_armor_slot: String,
+    #[serde(default)] pub leg_armor_slot: String,
+    #[serde(default)] pub boots_slot: String,
+    #[serde(default)] pub ring1_slot: String,
+    #[serde(default)] pub ring2_slot: String,
+    #[serde(default)] pub amulet_slot: String,
+    #[serde(default)] pub artifact1_slot: String,
+    #[serde(default)] pub artifact2_slot: String,
+    #[serde(default)] pub artifact3_slot: String,
+    #[serde(default)] pub utility1_slot: String,
+    #[serde(default)] pub utility1_slot_quantity: i32,
+    #[serde(default)] pub utility2_slot: String,
+    #[serde(default)] pub utility2_slot_quantity: i32,
+    #[serde(default)] pub bag_slot: String,
+    #[serde(default)] pub rune_slot: String,
+    // Totais de combate (INCLUEM o gear vestido).
+    #[serde(default)] pub dmg: i32,
+    #[serde(default)] pub dmg_fire: i32,
+    #[serde(default)] pub dmg_earth: i32,
+    #[serde(default)] pub dmg_water: i32,
+    #[serde(default)] pub dmg_air: i32,
+    #[serde(default)] pub critical_strike: i32,
+    #[serde(default)] pub initiative: i32,
+    #[serde(default)] pub haste: i32,
+    #[serde(default)] pub prospecting: i32,
+    #[serde(default)] pub wisdom: i32,
+    #[serde(default)] pub threat: i32,
     // Nível por skill (a API manda `<skill>_level`). serde(default) → 0 nos shapes legados.
     #[serde(default)] pub mining_level: i32,
     #[serde(default)] pub woodcutting_level: i32,
@@ -61,6 +90,10 @@ pub struct Skills {
 
 impl Skills {
     // Skill desconhecida → 0 (nunca satisfaz um requisito de nível >= 1).
+    // Nomes de skill reconhecidos por `level` (distingue "skill desconhecida" de "nível 0").
+    pub const KNOWN: [&'static str; 8] = ["mining", "woodcutting", "fishing", "cooking",
+        "alchemy", "weaponcrafting", "gearcrafting", "jewelrycrafting"];
+
     pub fn level(&self, skill: &str) -> i32 {
         match skill {
             "mining" => self.mining, "woodcutting" => self.woodcutting, "fishing" => self.fishing,
@@ -157,6 +190,53 @@ impl Character {
             weaponcrafting: self.weaponcrafting_level, gearcrafting: self.gearcrafting_level,
             jewelrycrafting: self.jewelrycrafting_level,
         }
+    }
+
+    // Loadout atual montado a partir dos campos *_slot.
+    // PERF: clona 16 Strings (a maioria vazia → sem alocação); cold path.
+    pub fn loadout(&self) -> crate::gear::Loadout {
+        use crate::gear::Slot;
+        let mut l = crate::gear::Loadout::default();
+        for (slot, code) in [
+            (Slot::Weapon, &self.weapon_slot), (Slot::Shield, &self.shield_slot),
+            (Slot::Helmet, &self.helmet_slot), (Slot::BodyArmor, &self.body_armor_slot),
+            (Slot::LegArmor, &self.leg_armor_slot), (Slot::Boots, &self.boots_slot),
+            (Slot::Ring1, &self.ring1_slot), (Slot::Ring2, &self.ring2_slot),
+            (Slot::Amulet, &self.amulet_slot), (Slot::Artifact1, &self.artifact1_slot),
+            (Slot::Artifact2, &self.artifact2_slot), (Slot::Artifact3, &self.artifact3_slot),
+            (Slot::Utility1, &self.utility1_slot), (Slot::Utility2, &self.utility2_slot),
+            (Slot::Bag, &self.bag_slot), (Slot::Rune, &self.rune_slot),
+        ] {
+            l.set(slot, code.clone());
+        }
+        l.utility1_qty = self.utility1_slot_quantity;
+        l.utility2_qty = self.utility2_slot_quantity;
+        l
+    }
+
+    // Totais da payload (incluem gear). hp = max_hp.
+    pub fn gear_totals(&self) -> crate::gear::GearStats {
+        crate::gear::GearStats {
+            hp: self.max_hp,
+            attack: [self.attack_fire, self.attack_earth, self.attack_water, self.attack_air],
+            dmg: self.dmg,
+            dmg_el: [self.dmg_fire, self.dmg_earth, self.dmg_water, self.dmg_air],
+            res: [self.res_fire, self.res_earth, self.res_water, self.res_air],
+            crit: self.critical_strike, initiative: self.initiative, haste: self.haste,
+            prospecting: self.prospecting, wisdom: self.wisdom, threat: self.threat,
+        }
+    }
+
+    // Stats SEM gear: totais menos os efeitos dos itens vestidos (desconhecidos no
+    // catálogo são ignorados), truncado em >= 0.
+    pub fn base_stats<'k>(&self, k_items: &dyn Fn(&str) -> Option<&'k crate::world::models::Item>) -> crate::gear::GearStats {
+        let l = self.loadout();
+        let worn = crate::gear::Slot::ALL.iter()
+            .map(|s| l.get(*s))
+            .filter(|c| !c.is_empty())
+            .filter_map(|c| k_items(c))
+            .fold(crate::gear::GearStats::default(), |acc, it| acc + it.gear_stats());
+        (self.gear_totals() - worn).clamped_min0()
     }
 
     // None quando não há task ativa (`task` vazio).
@@ -327,6 +407,51 @@ mod tests {
 
     fn char_with_task(task: &str, kind: &str, progress: i32, total: i32) -> Character {
         Character { task: task.into(), task_type: kind.into(), task_progress: progress, task_total: total, ..Default::default() }
+    }
+
+    fn worn_item(code: &str, effects: Vec<crate::world::models::Effect>) -> crate::world::models::Item {
+        crate::world::models::Item {
+            code: code.into(), name: code.into(), level: 1, type_: "helmet".into(), subtype: "".into(),
+            craft: None, effects, conditions: vec![],
+        }
+    }
+
+    #[test]
+    fn character_deserializes_all_slots_and_loadout() {
+        let j = r#"{"name":"a","level":1,"hp":1,"max_hp":50,"x":0,"y":0,
+            "helmet_slot":"copper_helmet","utility1_slot":"small_health_potion","utility1_slot_quantity":5,
+            "ring2_slot":"iron_ring","dmg":3,"dmg_fire":2,"critical_strike":5,"initiative":100,
+            "haste":1,"prospecting":10,"wisdom":4,"threat":0}"#;
+        let c: Character = serde_json::from_str(j).unwrap();
+        let l = c.loadout();
+        use crate::gear::Slot;
+        assert_eq!(l.get(Slot::Helmet), "copper_helmet");
+        assert_eq!(l.get(Slot::Utility1), "small_health_potion");
+        assert_eq!((l.utility1_qty, l.utility2_qty), (5, 0));
+        assert_eq!(l.get(Slot::Ring2), "iron_ring");
+        assert_eq!(l.get(Slot::Weapon), "");
+        let t = c.gear_totals();
+        assert_eq!((t.hp, t.dmg, t.dmg_el[0], t.crit, t.initiative, t.prospecting), (50, 3, 2, 5, 100, 10));
+    }
+
+    #[test]
+    fn base_stats_subtract_worn_items_and_never_go_negative() {
+        use crate::world::models::Effect;
+        let helmet = worn_item("copper_helmet", vec![
+            Effect { code: "hp".into(), value: 20 }, Effect { code: "dmg".into(), value: 3 }]);
+        let c = Character { max_hp: 120, dmg: 2, helmet_slot: "copper_helmet".into(), ..Default::default() };
+        let items: std::collections::HashMap<String, crate::world::models::Item> =
+            [("copper_helmet".to_string(), helmet)].into_iter().collect();
+        let b = c.base_stats(&|code| items.get(code));
+        assert_eq!(b.hp, 100);
+        assert_eq!(b.dmg, 0); // 2 - 3 = -1 → 0
+    }
+
+    #[test]
+    fn base_stats_ignores_unknown_worn_item() {
+        let c = Character { max_hp: 120, helmet_slot: "mystery".into(), ..Default::default() };
+        let b = c.base_stats(&|_| None);
+        assert_eq!(b.hp, 120);
     }
 
     #[test]
