@@ -369,6 +369,20 @@ fn loadout_max_hp(k: &Knowledge, hp_base: i32, l: &Loadout) -> i32 {
     (hp_base + gear_hp).max(1)
 }
 
+// Stats de combate de um Loadout já materializado, a HP CHEIO (mesma conta de Search::stats:
+// `base.hp` ignorado, HP sem gear vem de `hp_base`). Alimenta o Monte Carlo do alvo potencial.
+// PERF: 16 lookups no catálogo + item_stats (aloca 1 Vec por item); 1x por candidato que já
+// passou no valor esperado — cold path.
+fn loadout_stats(k: &Knowledge, base: &GearStats, hp_base: i32, l: &Loadout) -> CombatStats {
+    let g = Slot::ALL.iter().filter_map(|s| k.item(l.get(*s))).fold(GearStats::default(), |acc, it| acc + item_stats(it));
+    let t = *base + g;
+    let max_hp = (hp_base + g.hp).max(1);
+    CombatStats {
+        attack: t.attack, res: t.res, hp: max_hp, dmg: t.dmg, dmg_el: t.dmg_el,
+        crit: t.crit, initiative: t.initiative, max_hp,
+    }
+}
+
 // Vitória com margem: mesma regra de Knowledge::best_fightable (SAFE_FINAL_HP_FRAC), mas
 // medida a HP CHEIO do loadout candidato (o gate de HP atual é do Fight, no L1).
 fn safe_win(k: &Knowledge, hp_base: i32, l: &Loadout, out: &Outcome) -> bool {
@@ -407,7 +421,9 @@ pub fn potential_target_excluding(
             let sig = crate::gear::gear_signature(&loadout);
             if lost.iter().any(|(c, s)| *c == mob.code && *s == sig) { return None; }
         }
-        safe_win(k, hp_base, &loadout, &outcome)
+        // Gate barato (valor esperado) antes; Monte Carlo + efeitos (fight_accepted) só se passou.
+        (safe_win(k, hp_base, &loadout, &outcome)
+            && crate::world::knowledge::fight_accepted(&loadout_stats(k, base, hp_base, &loadout), mob))
             .then(|| PotentialTarget { code: mob.code.clone(), tile, loadout, outcome })
     };
     if let Some(code) = task_monster
@@ -919,6 +935,35 @@ mod tests {
         // Nada vencível nem com o melhor gear → None.
         let weak = GearStats { hp: 1, ..Default::default() };
         assert!(potential_target(&k, &weak, &Loadout::default(), &pool(&[]), None, (0, 0)).is_none());
+    }
+
+    #[test]
+    fn potential_target_applies_monte_carlo_and_effects_gates() {
+        use crate::world::models::{MapContent, MapInteractions, MapTile};
+        let tile = |x, y, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: c.into() }) } };
+        // brute (nv 5): EV diz vitória segura com o machado (40 fogo, 50% crit → 50 esperado),
+        // mas sem crítico são 3 golpes e ele mata em 2 (50/golpe em 100 HP): P ≈ 0.75.
+        let mut brute = mob(100, 0, [0; 4]);
+        brute.code = "brute".into();
+        brute.level = 5;
+        brute.attack_fire = 50;
+        // vampire (nv 9): vitória trivial, mas tem lifesteal (efeito não simulado) → fora.
+        let mut vamp = mob(10, 0, [0; 4]);
+        vamp.code = "vampire".into();
+        vamp.level = 9;
+        vamp.effects = vec![Effect { code: "lifesteal".into(), value: 10 }];
+        let mut chicken = mob(30, 0, [0; 4]);
+        chicken.code = "chicken".into();
+        let k = Knowledge::build(vec![], vec![tile(1, 0, "brute"), tile(2, 0, "vampire"), tile(3, 0, "chicken")],
+            vec![brute, vamp, chicken], vec![gear("axe", "weapon", &[("attack_fire", 40), ("critical_strike", 50)])]);
+        let base = GearStats { hp: HP_BASE, ..Default::default() };
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "axe".into());
+        let p = pool(&[("axe", 1, Source::Worn)]);
+        let t = potential_target(&k, &base, &cur, &p, Some("brute"), (0, 0)).expect("chicken passa");
+        assert_eq!(t.code, "chicken");
+        // Sem task: o de maior nível (vampire) e o brute caem; sobra o chicken.
+        assert_eq!(potential_target(&k, &base, &cur, &p, None, (0, 0)).unwrap().code, "chicken");
     }
 
     // --- AcquireGear (Task 7) ---

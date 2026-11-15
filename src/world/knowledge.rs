@@ -5,6 +5,34 @@ use crate::models::{CombatStats, Skills, TaskKind};
 
 // Fração mínima do HP atual que a luta prevista deve deixar de pé. Knob (calibrável).
 pub const SAFE_FINAL_HP_FRAC: f64 = 0.3;
+// Gate final de luta (spec, resoluções do Builder-check): Monte Carlo SEMEADO de
+// FIGHT_MC_SAMPLES lutas; só aceita com P(vitória) ≥ FIGHT_ACCEPT_PROB. O valor esperado
+// (estimate_fight + SAFE_FINAL_HP_FRAC) continua como filtro barato ANTES: o Monte Carlo só
+// roda no candidato que já passou nele, na ordem de prioridade, até o 1º que passa nos dois.
+// Semente fixa → decisão determinística (mesmo estado, mesmo alvo; testável).
+pub const FIGHT_ACCEPT_PROB: f64 = 0.95;
+pub const FIGHT_MC_SAMPLES: u32 = 200;
+pub const FIGHT_MC_SEED: u64 = 0x5EED;
+
+// Monstro cujos efeitos o simulador modela. Hoje NENHUM efeito é simulado (lifesteal, burn,
+// poison, barrier, healing, reconstitution...), então qualquer `effects` não-vazio deixa o
+// monstro FORA da escolha de alvo — conservador: a previsão dele não é confiável. Quando um
+// efeito for modelado em world/combat.rs, ele entra numa lista de permitidos aqui.
+pub fn effects_modeled(mob: &Monster) -> bool { mob.effects.is_empty() }
+
+// Gate caro (Monte Carlo) + efeitos não modelados. Chamar só depois do gate de valor esperado.
+// PERF: FIGHT_MC_SAMPLES lutas × ≤100 turnos, sem alocação (~dezenas de µs); roda poucas vezes
+// por tick (só nos candidatos que já passaram no valor esperado). CPU entre ações é de graça.
+pub fn fight_accepted(me: &CombatStats, mob: &Monster) -> bool {
+    effects_modeled(mob)
+        && crate::world::combat::win_probability(me, mob, FIGHT_MC_SAMPLES, FIGHT_MC_SEED) >= FIGHT_ACCEPT_PROB
+}
+
+// Gate barato (valor esperado): vitória com hp_final ≥ SAFE_FINAL_HP_FRAC do HP atual.
+fn ev_safe(me: &CombatStats, mob: &Monster) -> bool {
+    let out = estimate_fight(me, mob);
+    out.win && (out.hp_final as f64) >= SAFE_FINAL_HP_FRAC * me.hp as f64
+}
 
 // `Knowledge` é o "mundo estático já digerido": em vez de guardar as respostas
 // cruas da API e varrer tudo a cada pergunta, pré-computamos índices no
@@ -274,9 +302,8 @@ impl Knowledge {
     pub fn fight_target_excluding(&self, me: &CombatStats, task_monster: Option<&str>, pos: (i32, i32), banned: &dyn Fn(&str) -> bool) -> Option<(String, (i32, i32))> {
         if let Some(code) = task_monster.filter(|c| !banned(c)) {
             if let Some(mob) = self.monsters.get(code) {
-                let out = estimate_fight(me, mob);
-                let safe = out.win && (out.hp_final as f64) >= SAFE_FINAL_HP_FRAC * me.hp as f64;
-                if safe {
+                // `&&` curto-circuita: o Monte Carlo só roda se o valor esperado já passou.
+                if ev_safe(me, mob) && fight_accepted(me, mob) {
                     let tile = self.monster_tiles(code).iter().copied()
                         .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64);
                     if let Some(tile) = tile { return Some((code.to_string(), tile)); }
@@ -316,23 +343,20 @@ impl Knowledge {
         self.best_fightable_excluding(me, pos, &|_| false)
     }
 
+    // Ordem de preferência = monsters_by_priority (maior nível, tile mais perto, code). Os
+    // gates: valor esperado (barato) em todos; Monte Carlo + efeitos (fight_accepted) só nos
+    // que passaram, na ordem, parando no 1º aceito.
+    // PERF: monsters_by_priority aloca 1 Vec + sort por chamada (m ~ dezenas); o Monte Carlo
+    // roda no máximo até o 1º aceito — no caso comum, 1 vez.
     pub fn best_fightable_excluding(&self, me: &CombatStats, pos: (i32, i32), banned: &dyn Fn(&str) -> bool) -> Option<(String, (i32, i32))> {
-        let dist = |t: &(i32, i32)| (t.0 - pos.0).unsigned_abs() as i64 + (t.1 - pos.1).unsigned_abs() as i64;
-        self.monster_tiles
-            .keys()
-            .filter_map(|code| {
-                if banned(code) { return None; }
-                let mob = self.monsters.get(code)?;          // pula tiles sem stats conhecidos
-                let out = estimate_fight(me, mob);
-                // Gate de vitória + margem de segurança: sobreviver "por pouco" não basta.
-                // Medido ao vivo: chicken custa ~47% do HP máx por luta; começando a 50%
-                // o personagem terminava a ~10%. Exigimos hp_final >= SAFE_FINAL_HP_FRAC do HP atual.
-                if !out.win || (out.hp_final as f64) < SAFE_FINAL_HP_FRAC * me.hp as f64 { return None; }
-                let tile = self.monster_tiles(code).iter().copied().min_by_key(|t| dist(t))?;
-                Some((mob.level, tile, code.clone()))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| dist(&b.1).cmp(&dist(&a.1))))
-            .map(|(_lvl, tile, code)| (code, tile))
+        self.monsters_by_priority(pos).into_iter()
+            .filter(|(mob, _)| !banned(&mob.code))
+            // Gate de vitória + margem de segurança: sobreviver "por pouco" não basta.
+            // Medido ao vivo: chicken custa ~47% do HP máx por luta; começando a 50%
+            // o personagem terminava a ~10%. Exigimos hp_final >= SAFE_FINAL_HP_FRAC do HP atual.
+            .filter(|(mob, _)| ev_safe(me, mob))
+            .find(|(mob, _)| fight_accepted(me, mob))
+            .map(|(mob, tile)| (mob.code.clone(), tile))
     }
 }
 
@@ -633,6 +657,53 @@ mod tests {
         let weak = crate::models::CombatStats::default(); // não vence nada
         let k = Knowledge::build(vec![], vec![monster_tile(1, 0, "chicken")], vec![mon("chicken", 1, 30)], vec![]);
         assert_eq!(k.best_fightable(&weak, (0, 0)), None);
+    }
+
+    // "brute" (nv 5): pelo valor esperado é vitória segura, mas sem crítico eu preciso de 3
+    // golpes e ele me mata no 2º dele. Eu: 40 fogo, 50% crítico (esperado 50/golpe), 100 HP.
+    // Ele: 100 HP, 50 fogo. EV: mato em 2, apanho 1 → hp_final 50 (≥ 30%). Real: só mato em 2
+    // com ≥ 1 crítico nos 2 golpes (P = 0.75) → P(vitória) ≈ 0.75 < FIGHT_ACCEPT_PROB.
+    fn gambler() -> crate::models::CombatStats {
+        crate::models::CombatStats { attack: [40, 0, 0, 0], crit: 50, hp: 100, max_hp: 100, ..Default::default() }
+    }
+    fn brute() -> crate::world::models::Monster {
+        let mut b = mon("brute", 5, 100);
+        b.attack_fire = 50;
+        b
+    }
+
+    #[test]
+    fn monte_carlo_gate_rejects_expected_value_win_with_low_probability() {
+        let me = gambler();
+        let out = estimate_fight(&me, &brute());
+        assert!(out.win && out.hp_final as f64 >= SAFE_FINAL_HP_FRAC * me.hp as f64, "pré-condição: EV diz vitória segura");
+        let p = crate::world::combat::win_probability(&me, &brute(), FIGHT_MC_SAMPLES, FIGHT_MC_SEED);
+        assert!(p < FIGHT_ACCEPT_PROB, "pré-condição: P = {p}");
+        assert!(!k_fight_accepts(&me, &brute()));
+        let k = Knowledge::build(vec![],
+            vec![monster_tile(1, 0, "brute"), monster_tile(8, 0, "chicken")],
+            vec![brute(), mon("chicken", 1, 30)], vec![]);
+        // Seleção cai para o próximo na prioridade que passa nos DOIS gates.
+        assert_eq!(k.best_fightable(&me, (0, 0)).unwrap().0, "chicken");
+        assert_eq!(k.fight_target(&me, Some("brute"), (0, 0)).unwrap().0, "chicken");
+    }
+
+    fn k_fight_accepts(me: &crate::models::CombatStats, mob: &crate::world::models::Monster) -> bool {
+        fight_accepted(me, mob)
+    }
+
+    #[test]
+    fn monster_with_effects_is_not_targeted() {
+        // Efeitos (lifesteal, burn, poison...) não são simulados: monstro com efeito fica fora
+        // da escolha mesmo sendo uma vitória fácil para o estimador.
+        let mut vamp = mon("vampire", 5, 30);
+        vamp.effects = vec![crate::world::models::Effect { code: "lifesteal".into(), value: 10 }];
+        let k = Knowledge::build(vec![],
+            vec![monster_tile(1, 0, "vampire"), monster_tile(8, 0, "chicken")],
+            vec![vamp, mon("chicken", 1, 30)], vec![]);
+        assert_eq!(k.best_fightable(&fighter(), (0, 0)).unwrap().0, "chicken");
+        assert_eq!(k.fight_target(&fighter(), Some("vampire"), (0, 0)).unwrap().0, "chicken");
+        assert!(!k.monsters_by_priority((0, 0)).is_empty());
     }
 
     #[test]
