@@ -23,7 +23,7 @@ O status do projeto se lê em **dois eixos independentes**. É importante não c
 1. **Camadas do cérebro** (L0→L3) — *quão inteligente* é a tomada de decisão.
 2. **Cobertura de mecânicas** (verbos do jogo) — *quantas coisas* o bot sabe fazer.
 
-Hoje o cérebro já subiu três camadas, e o repertório de verbos que elas decidem cresceu de **coletar** (+ descansar e depositar) para incluir também **combate**. O crafting, as tasks e a economia ainda não existem em nenhuma camada de decisão — o client já sabe *falar* essas ações, mas ninguém ainda *decide* usá-las.
+Hoje o cérebro já subiu três camadas, e o repertório de verbos que elas decidem cresceu de **coletar** (+ descansar e depositar) para incluir também **combate**, **crafting** (incluindo um nível de encadeamento de receita) e **saque do banco**. Tasks e a economia (Grand Exchange) ainda não existem em nenhuma camada de decisão — o client já sabe *falar* essas ações, mas ninguém ainda *decide* usá-las.
 
 ### Eixo 1 — Camadas do cérebro
 
@@ -33,7 +33,7 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 |--------|-------|------|--------|
 | **L0 — Executor** | Traduz cada `Step` (dado puro) em chamada async; respeita cooldown; resiliente a erro | `src/brain/executor.rs`, `src/brain/step.rs` | ✅ Feito |
 | **L2 — Planner (GOAP)** | A\* do zero: deriva um `Vec<Step>` a partir de um objetivo | `src/brain/planner.rs`, `plan_state.rs`, `action.rs` | ✅ Feito |
-| **L1 — Utility** | Pontua candidatos (Gather/Rest/Deposit) e escolhe *o que querer* por argmax | `src/brain/utility.rs` | ✅ Feito |
+| **L1 — Utility** | Pontua candidatos (Gather/Rest/Deposit/Fight/Craft/Withdraw) e escolhe *o que querer* por argmax | `src/brain/utility.rs` | ✅ Feito |
 | **L3a — Multi-personagem** | Vários personagens independentes dividindo o banco | — | ⬜ Não iniciado |
 | **L3b — Coordenador** | Atribui papéis à equipe | — | ⬜ Não iniciado |
 
@@ -45,17 +45,17 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Coletar (gather)** | `game::gather` | recursos + tiles + `best_gatherable` | `Candidate::Gather` | ✅ |
 | **Descansar (rest)** | `game::rest` | — | `Candidate::Rest` | ✅ |
 | **Depositar no banco** | `game::deposit` | `nearest_bank` | `Candidate::Deposit` | ✅ |
-| **Sacar do banco (withdraw)** | `game::withdraw` | ⬜ | ⬜ | 🟡 |
+| **Sacar do banco (withdraw)** | `game::withdraw`, `game::withdraw_many` | ⬜ (consulta ao vivo via `bank_items`) | `Candidate::Withdraw` | ✅ |
 | **Combate (fight)** | `game::fight` | monstros + `best_fightable` ([ADR-0019](docs/adr/0019-estimador-de-combate.md)) | `Candidate::Fight` (L1) + `Fight` action (L2) | ✅ |
-| **Crafting** | `game::craft` | ⬜ | ⬜ | 🟡 |
+| **Crafting** | `game::craft` | itens/receitas + `recipe`, `tiles_for_item_drop`, `workshop_tiles` | `Candidate::Craft` (L1) + `plan_craft`/`craft-chain` (L2, encadeamento de 1 nível: coleta → craft intermediário → craft alvo) | ✅ |
 | **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
 | **Equipamento** | — | gear | — | ⬜ |
-| **Tasks (Tasksmaster)** | — | quests | — | ⬜ |
+| **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (só **monstros**; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (monstros) |
 | **Grand Exchange (economia)** | — | preços/ordens | — | ⬜ |
 
 `🟡` = camada de client/`game` pronta (sabe falar com a API), mas ainda não modelada no `Knowledge` nem candidata na Utility.
 
-Os catálogos estáticos `items`/`monsters`/`npcs`/`tasks` já são **buscáveis** via `DataClient` (implementado na Task 6 da fatia de largura de API), mas ainda não estão indexados no `Knowledge` — por isso não mudam nenhum ⬜ das colunas Utility/Knowledge acima.
+Os catálogos `resources`/`monsters`/`items` já estão indexados no `Knowledge` (recursos e monstros desde o início; itens/receitas desde a fatia de crafting). `npcs`/`tasks` ainda são só **buscáveis** via `DataClient` (implementado na Task 6 da fatia de largura de API), sem índice próprio no `Knowledge` nem candidato na Utility.
 
 ---
 
@@ -67,27 +67,31 @@ src/
 ├── lib.rs            # re-exports
 ├── models.rs         # DTOs de personagem/cooldown/resposta de ação (serde)
 ├── game.rs           # ações de alto nível: status, move_to, gather, rest, deposit,
-│                     #   fight, craft, withdraw, recycle (+ wait_for_cooldown)
+│                     #   fight, craft, withdraw, withdraw_many, recycle, bank_items
+│                     #   (+ wait_for_cooldown)
 ├── repl.rs           # REPL interativo: parse de comandos + handlers
+├── live_log.rs       # log com timestamp de `live`/`craft-chain` (logs/live.log + stdout)
 ├── client/           # camada de rede
-│   ├── http.rs       #   HttpGameClient (reqwest) — implementa ActionClient
-│   ├── mock.rs       #   MockGameClient — client determinístico p/ testes
+│   ├── http.rs       #   HttpGameClient (reqwest) — implementa ActionClient + DataClient
+│   ├── mock.rs       #   MockGameClient/MockDataClient — clients determinísticos p/ testes
 │   ├── error.rs      #   GameError tipado (checa o campo `code`, não só o HTTP)
-│   └── mod.rs        #   trait ActionClient e re-exports
+│   └── mod.rs        #   traits ActionClient/DataClient e re-exports
 ├── world/            # conhecimento do mundo (dado estático cacheável)
-│   ├── knowledge.rs  #   Knowledge: índices de recursos/monstros/tiles/bancos;
-│   │                 #   best_gatherable, best_fightable, nearest_bank
+│   ├── knowledge.rs  #   Knowledge: índices de recursos/monstros/itens/tiles/bancos;
+│   │                 #   recipe, tiles_for_item_drop, workshop_tiles, best_gatherable,
+│   │                 #   best_fightable, nearest_bank
 │   ├── combat.rs     #   estimate_fight: estimador puro de combate (ADR-0019)
 │   ├── loader.rs     #   carrega do cache em disco / da API
 │   ├── cache.rs      #   persistência em disco (cache/world.json)
-│   └── models.rs     #   Resource, MapTile, Monster, ...
+│   └── models.rs     #   Resource (+ DropRate), MapTile, Monster, Item, CraftInfo, ...
 └── brain/            # camadas de decisão (ver eixo 1)
     ├── executor.rs   #   L0
-    ├── planner.rs, plan_state.rs, action.rs, step.rs   # L2 + primitivos
-    └── utility.rs    #   L1
+    ├── planner.rs, plan_state.rs, action.rs, step.rs   # L2: plan_gather/plan_fight/
+    │                 #   plan_craft (encadeamento de 1 nível) + primitivos
+    └── utility.rs    #   L1: Candidate::{Gather,Rest,Deposit,Fight,Craft,Withdraw}
 ```
 
-**Resumo em uma frase:** o bot é hoje um *coletor e lutador reativo* competente — sabe decidir entre coletar, descansar, depositar e lutar por utilidade (com um estimador que só aceita lutas vencíveis), planejar a rota até um recurso ou monstro com A\*, e executar respeitando o cooldown; o client e o REPL já sabem *falar* fabricar/sacar/reciclar com a API, mas nenhuma camada de cérebro ainda *decide* fazer isso — ainda não há tasks nem negociação em lugar nenhum.
+**Resumo em uma frase:** o bot é hoje um *coletor, lutador e fabricante reativo* competente — sabe decidir entre coletar, descansar, depositar, lutar (com um estimador que só aceita lutas vencíveis), fabricar e sacar do banco por utilidade; sabe planejar com A\* tanto a rota até um recurso/monstro quanto uma cadeia de 1 nível (coleta → craft intermediário → craft alvo), e executa tudo respeitando o cooldown; falta ainda reciclagem decidida por utilidade, tasks e negociação (Grand Exchange) em qualquer camada.
 
 ---
 
@@ -105,6 +109,7 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 
 - `ARTIFACTSMMO_TOKEN` — token Bearer da API.
 - `ARTIFACTSMMO_CHARACTER` — nome do personagem a controlar.
+- `ARTIFACTSMMO_TASK_TYPES` — (opcional) tipos de task que o personagem aceita, em ordem de preferência: `monsters` (padrão) ou `items,monsters`. Só `monsters` é executável hoje.
 
 ### Comandos do REPL
 
@@ -117,9 +122,11 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `plan <code> <n>` | dry-run: mostra o plano de coleta sem executar |
 | `plan-fight <code> <n>` | dry-run: mostra o plano (L2) para derrotar `n` monstros `<code>` |
 | `auto [n]` | roda o plano fixo `n` vezes (ou pra sempre) |
-| `live [n]` | **L1**: decide e age sozinho por `n` ticks — já considera lutar (ou até idle/erro) |
+| `live [n]` | **L1**: decide e age sozinho por `n` ticks — considera coletar/lutar/craftar/sacar do banco (ou idle/erro) |
 | `fight` | luta uma vez contra o monstro no tile atual |
+| `task-new` / `task-complete` | aceita / entrega uma task (precisa estar no Tasks Master do tipo certo) |
 | `craft <code> <n>` | fabrica `n` unidades do item `<code>` |
+| `craft-chain <code> <n>` | planeja (coleta + craft intermediário + craft) e executa `n` unidades do alvo `<code>` |
 | `withdraw <code> <n>` | saca `n` unidades do item `<code>` do banco |
 | `recycle <code> <n>` | recicla `n` unidades do item `<code>` |
 | `where <code>` | mostra os tiles conhecidos de um recurso |
@@ -157,7 +164,7 @@ As decisões de design estão registradas em [`docs/adr/`](docs/adr/) (formato N
 Rumo ao objetivo de season, a maior alavanca é **abrir mecânicas novas** (eixo 2) — um bot que só coleta e luta ainda não fecha o loop de progressão. Ordem sugerida, cada fatia destravando a seguinte:
 
 1. ~~**Combate**~~ — ✅ feito: `Step::Fight` + `Candidate::Fight` (com gate de HP) na L1, `Fight` action + `plan_fight`/`plan-fight` na L2 (ver [ADR-0019](docs/adr/0019-estimador-de-combate.md)). Falta calibrar a fórmula `dmg` de `estimate_fight` contra um `FightData` real e rodar a verificação ao vivo contra a API.
-2. **Crafting + withdraw** — transformar recursos em gear/valor.
-3. **Tasks (Tasksmaster)** — o loop de progressão que o jogo premia.
+2. ~~**Crafting + withdraw**~~ — ✅ feito: `Candidate::Craft`/`Candidate::Withdraw` na L1 (alvo hardcoded `copper_dagger`, sem seleção dinâmica); em seguida, `plan_craft`/`craft-chain` na L2 encadeia coleta → craft intermediário → craft alvo em **1 nível** (ex.: minério → `copper_bar` → `copper_dagger`). Falta: seleção dinâmica de alvo, encadeamento com profundidade > 1, modelar `DropRate.rate` (hoje todo drop é tratado como garantido), e rodar a verificação ao vivo contra a API (cache local em disco ainda não tem os campos `drops`/`items` — precisa ser renovado).
+3. ~~**Tasks de monstros**~~ — ✅ feito: aceita, cumpre (lutando) e entrega sozinho; perfil por personagem (`ARTIFACTSMMO_TASK_TYPES`, padrão `monsters`). Falta: `task/complete` ainda **não verificado ao vivo** (exige concluir uma task real), tasks de **item** (`trade`), cancelar/escolher por custo (opção C), `exchange` de coins.
 
 Follow-ups menores de consolidação do L1 (parkados): histerese anti-churn Gather↔Deposit↔Fight; override *life-first* (Rest sempre vence quando HP muito baixo); idle gracioso quando inventário cheio + sem banco no mapa; integrar o A\* (L2) dentro do modo reativo da L1; modelar níveis/XP **por skill** (hoje a Utility só olha o `level` geral); calibrar `estimate_fight` contra combate real.

@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use crate::world::models::{Resource, MapTile, Monster, Item, CraftInfo};
 use crate::world::combat::estimate_fight;
-use crate::models::CombatStats;
+use crate::models::{CombatStats, TaskKind};
+
+// Fração mínima do HP atual que a luta prevista deve deixar de pé. Knob (calibrável).
+pub const SAFE_FINAL_HP_FRAC: f64 = 0.3;
 
 // `Knowledge` é o "mundo estático já digerido": em vez de guardar as respostas
 // cruas da API e varrer tudo a cada pergunta, pré-computamos índices no
@@ -24,6 +27,7 @@ pub struct Knowledge {
     monsters: HashMap<String, Monster>,              // "stats": catálogo de combate
     items: HashMap<String, Item>,                    // catálogo de itens (receitas de craft)
     workshop_tiles: HashMap<String, Vec<(i32, i32)>>, // "onde": tiles com content workshop, por skill
+    task_master_tiles: HashMap<String, Vec<(i32, i32)>>, // tiles tasks_master, por code (monsters|items)
 }
 
 impl Knowledge {
@@ -60,6 +64,7 @@ impl Knowledge {
         let mut resource_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         let mut monster_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         let mut workshop_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+        let mut task_master_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         let mut bank_tiles: Vec<(i32, i32)> = Vec::new();
         for tile in maps {
             if let Some(content) = &tile.interactions.content {
@@ -77,6 +82,8 @@ impl Knowledge {
                     // Workshop: espelha "monster"/"resource" — o code é a skill (ex.:
                     // "weaponcrafting"), não um item; um workshop pode processar várias.
                     "workshop" => { workshop_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y)); }
+                    // Tasks Master: o code é o TIPO de task que ele emite (monsters|items).
+                    "tasks_master" => { task_master_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y)); }
                     _ => {} // outros tipos de conteúdo — fora de escopo
                 }
             }
@@ -97,7 +104,7 @@ impl Knowledge {
             }
         }
 
-        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles }
+        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles, task_master_tiles }
     }
 
     // Devolve &Resource (empréstimo): o dono continua sendo o Knowledge; quem
@@ -190,13 +197,42 @@ impl Knowledge {
     // PERF: O(monstros conhecidos) chamadas ao estimador (cada uma O(1)) + O(tiles do
     // escolhido) p/ o mais perto. Cold path por tick; cooldown domina. Aloca 1 String
     // (o code do vencedor) — inevitável, retorno owned.
+    // Mestre de tasks mais próximo (Manhattan) do `kind` pedido.
+    pub fn task_master_tile(&self, kind: TaskKind, pos: (i32, i32)) -> Option<(i32, i32)> {
+        self.task_master_tiles.get(kind.as_str())?
+            .iter().copied()
+            .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64)
+    }
+
+    // Alvo de luta: o monstro da task (se dado, conhecido e vencível com margem), senão o
+    // melhor vencível geral. Nunca força um monstro que o estimador não vence.
+    // PERF: no máx. 2 estimativas O(1) + 1 varredura dos monstros; desprezível (ADR-0004).
+    pub fn fight_target(&self, me: &CombatStats, task_monster: Option<&str>, pos: (i32, i32)) -> Option<(String, (i32, i32))> {
+        if let Some(code) = task_monster {
+            if let Some(mob) = self.monsters.get(code) {
+                let out = estimate_fight(me, mob);
+                let safe = out.win && (out.hp_final as f64) >= SAFE_FINAL_HP_FRAC * me.hp as f64;
+                if safe {
+                    let tile = self.monster_tiles(code).iter().copied()
+                        .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64);
+                    if let Some(tile) = tile { return Some((code.to_string(), tile)); }
+                }
+            }
+        }
+        self.best_fightable(me, pos)
+    }
+
     pub fn best_fightable(&self, me: &CombatStats, pos: (i32, i32)) -> Option<(String, (i32, i32))> {
         let dist = |t: &(i32, i32)| (t.0 - pos.0).unsigned_abs() as i64 + (t.1 - pos.1).unsigned_abs() as i64;
         self.monster_tiles
             .keys()
             .filter_map(|code| {
                 let mob = self.monsters.get(code)?;          // pula tiles sem stats conhecidos
-                if !estimate_fight(me, mob).win { return None; } // gate de vitória
+                let out = estimate_fight(me, mob);
+                // Gate de vitória + margem de segurança: sobreviver "por pouco" não basta.
+                // Medido ao vivo: chicken custa ~47% do HP máx por luta; começando a 50%
+                // o personagem terminava a ~10%. Exigimos hp_final >= SAFE_FINAL_HP_FRAC do HP atual.
+                if !out.win || (out.hp_final as f64) < SAFE_FINAL_HP_FRAC * me.hp as f64 { return None; }
                 let tile = self.monster_tiles(code).iter().copied().min_by_key(|t| dist(t))?;
                 Some((mob.level, tile, code.clone()))
             })
@@ -378,6 +414,60 @@ mod tests {
         );
         let (code, _) = k.best_fightable(&fighter(), (0, 0)).unwrap();
         assert_eq!(code, "chicken");
+    }
+
+    #[test]
+    fn best_fightable_rejects_win_that_leaves_too_little_hp() {
+        // Caso real: eu 120 HP, 4 de dano; mob 60 HP, 4 de dano → vence, mas termina com 64.
+        // Com só 60 HP no início a mesma luta termina a 4 (<30% de 60) → recusar.
+        let mut chicken = mon("chicken", 1, 60);
+        chicken.attack_water = 4;
+        let k = Knowledge::build(vec![], vec![monster_tile(0, 1, "chicken")], vec![chicken], vec![]);
+        let me = |hp| crate::models::CombatStats { attack: [0, 4, 0, 0], res: [0; 4], hp };
+        assert!(k.best_fightable(&me(120), (0, 0)).is_some());
+        assert_eq!(k.best_fightable(&me(60), (0, 0)), None);
+    }
+
+    fn master_tile(x: i32, y: i32, code: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions {
+            content: Some(MapContent { type_: "tasks_master".to_string(), code: code.to_string() }),
+        } }
+    }
+
+    #[test]
+    fn task_master_tile_picks_nearest_of_kind() {
+        let k = Knowledge::build(vec![],
+            vec![master_tile(1, 2, "monsters"), master_tile(4, 13, "items"), master_tile(9, 9, "monsters")],
+            vec![], vec![]);
+        assert_eq!(k.task_master_tile(TaskKind::Monsters, (0, 0)), Some((1, 2)));
+        assert_eq!(k.task_master_tile(TaskKind::Items, (0, 0)), Some((4, 13)));
+        assert_eq!(k.task_master_tile(TaskKind::Monsters, (9, 8)), Some((9, 9)));
+    }
+
+    #[test]
+    fn task_master_tile_none_when_unknown() {
+        let k = Knowledge::build(vec![], vec![master_tile(1, 2, "monsters")], vec![], vec![]);
+        assert_eq!(k.task_master_tile(TaskKind::Items, (0, 0)), None);
+    }
+
+    #[test]
+    fn fight_target_prefers_winnable_task_monster_over_best() {
+        let k = Knowledge::build(vec![],
+            vec![monster_tile(1, 0, "chicken"), monster_tile(9, 9, "wolf")],
+            vec![mon("chicken", 1, 30), mon("wolf", 5, 60)], vec![]);
+        // sem task: o de maior nível (wolf); com task chicken vencível: chicken.
+        assert_eq!(k.fight_target(&fighter(), None, (0, 0)).unwrap().0, "wolf");
+        assert_eq!(k.fight_target(&fighter(), Some("chicken"), (0, 0)).unwrap(), ("chicken".to_string(), (1, 0)));
+    }
+
+    #[test]
+    fn fight_target_ignores_unwinnable_task_monster() {
+        let mut tank = mon("tank", 9, 40);
+        tank.res_fire = 100; // dano_meu = 0 → invencível
+        let k = Knowledge::build(vec![],
+            vec![monster_tile(1, 0, "tank"), monster_tile(8, 0, "chicken")],
+            vec![tank, mon("chicken", 1, 30)], vec![]);
+        assert_eq!(k.fight_target(&fighter(), Some("tank"), (0, 0)).unwrap().0, "chicken");
     }
 
     #[test]

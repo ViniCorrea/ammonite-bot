@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData};
 use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task};
 
 pub struct HttpGameClient {
@@ -228,6 +228,20 @@ impl ActionClient for HttpGameClient {
         Ok(envelope.data)
     }
 
+    async fn task_new(&self, name: &str) -> Result<TaskData, GameError> {
+        let url = format!("{}/my/{}/action/task/new", self.base_url, name);
+        let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
+        let envelope: Envelope<TaskData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
+    async fn task_complete(&self, name: &str) -> Result<TaskCompleteData, GameError> {
+        let url = format!("{}/my/{}/action/task/complete", self.base_url, name);
+        let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
+        let envelope: Envelope<TaskCompleteData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
     async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
         let mut all = Vec::new();
         let mut page = 1;
@@ -363,6 +377,38 @@ mod tests {
     use super::*;
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::{method, path, body_json, query_param};
+
+    #[tokio::test]
+    async fn task_new_posta_sem_corpo_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "task" },
+            "task": { "code": "chicken", "type": "monsters", "total": 107, "rewards": { "items": [], "gold": 200 } },
+            "character": { "name": "A", "level": 2, "hp": 1, "max_hp": 1, "x": 1, "y": 2,
+                           "task": "chicken", "task_type": "monsters", "task_progress": 0, "task_total": 107 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/task/new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.task_new("A").await.unwrap();
+        assert_eq!(d.extra.task.total, 107);
+        assert_eq!(d.character.active_task().unwrap().code, "chicken");
+    }
+
+    #[tokio::test]
+    async fn task_complete_posta_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "task" },
+            "rewards": { "items": [ { "code": "tasks_coin", "quantity": 3 } ], "gold": 200 },
+            "character": { "name": "A", "level": 2, "hp": 1, "max_hp": 1, "x": 1, "y": 2 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/task/complete"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.task_complete("A").await.unwrap();
+        assert!(d.character.active_task().is_none());
+    }
 
     #[tokio::test]
     async fn fight_desserializa_resposta() {

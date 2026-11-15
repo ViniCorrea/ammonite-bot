@@ -21,6 +21,8 @@ pub enum Command {
     Withdraw { code: String, quantity: i32 }, // saca quantity unidades de code do banco
     Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
     CraftChain { code: String, n: u32 }, // planeja (A*, encadeamento 1 nivel) E executa
+    TaskNew,      // aceita uma task no Tasks Master do tile atual
+    TaskComplete, // entrega a task concluída no Tasks Master do tile atual
 }
 
 // Fonte ÚNICA de verdade dos comandos: (sintaxe, descrição). Tanto `help` quanto o
@@ -39,6 +41,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("live [n]",          "L1 utility: decide e age sozinho por n ticks (ou até idle/erro)"),
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("fight",             "luta contra o monstro no tile atual"),
+    ("task-new",          "aceita uma task (precisa estar no Tasks Master)"),
+    ("task-complete",     "entrega a task concluida (precisa estar no Tasks Master)"),
     ("craft <code> <n>",  "fabrica n unidades de um item"),
     ("craft-chain <code> <n>", "planeja (coleta+craft intermediario+craft) e executa n unidades do alvo"),
     ("withdraw <code> <n>", "saca n unidades do banco"),
@@ -97,6 +101,8 @@ fn parse_command(input: &str) -> Result<Command, String> {
         }
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
         ["fight"] => Ok(Command::Fight),
+        ["task-new"] => Ok(Command::TaskNew),
+        ["task-complete"] => Ok(Command::TaskComplete),
         ["craft", code, n] => {
             let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
             Ok(Command::Craft { code: code.to_string(), quantity })
@@ -163,6 +169,8 @@ struct StepCounts {
     fight: u32,
     craft: u32,
     withdraw: u32,
+    accept_task: u32,
+    complete_task: u32,
 }
 
 impl StepCounts {
@@ -181,13 +189,16 @@ impl StepCounts {
             Step::Fight => self.fight += 1,
             Step::Craft { .. } => self.craft += 1,
             Step::Withdraw { .. } => self.withdraw += 1,
+            Step::AcceptTask => self.accept_task += 1,
+            Step::CompleteTask => self.complete_task += 1,
         }
     }
 
     fn summary(&self) -> String {
         format!(
-            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={}",
-            self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw
+            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} accept_task={} complete_task={}",
+            self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw,
+            self.accept_task, self.complete_task
         )
     }
 }
@@ -239,7 +250,7 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
 // consecutivas com backoff crescente até um circuit-breaker, e resumo
 // estruturado logado em qualquer um dos três motivos de parada — pra rodar
 // sem supervisão humana (ver Task 4, que chama isso de main.rs).
-pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledge, max_ticks: Option<usize>) {
+pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile, max_ticks: Option<usize>) {
     let mut character = match crate::game::status(client, name).await {
         Ok(c) => c,
         Err(e) => {
@@ -290,6 +301,8 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             knowledge,
             inventory: &character.inventory,
             bank_items: &bank_items,
+            task: character.active_task(),
+            profile,
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
@@ -385,7 +398,7 @@ pub async fn run_craft_chain<C: ActionClient>(client: &C, name: &str, knowledge:
     }
 }
 
-pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &Knowledge) {
+pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile) {
     use std::io::{self, Write};
 
     // Banner de boas-vindas: contexto (quem você é) + o empurrão pro `help`.
@@ -406,7 +419,12 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
         match parse_command(&input) {
             Ok(Command::Status) => {
                 match crate::game::status(client, character_name).await {
-                    Ok(character) => println!("Character status: {:?}", character),
+                    Ok(character) => {
+                        println!("Character status: {:?}", character);
+                        if let Some(t) = character.active_task() {
+                            println!("Task: {} ({}) {}/{}", t.code, character.task_type, t.progress, t.total);
+                        }
+                    }
                     Err(e) => eprintln!("Error fetching status: {}", e),
                 }
             }
@@ -440,8 +458,23 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                     Err(e) => eprintln!("Auto stopped: {}", e),
                 }
             }
+            Ok(Command::TaskNew) => {
+                match crate::game::task_new(client, character_name).await {
+                    Ok(c) => match c.active_task() {
+                        Some(t) => println!("Task aceita: {} ({}) 0/{}", t.code, c.task_type, t.total),
+                        None => println!("Task aceita, mas o personagem não reporta task ativa: {:?}", c),
+                    },
+                    Err(e) => eprintln!("Error accepting task: {}", e),
+                }
+            }
+            Ok(Command::TaskComplete) => {
+                match crate::game::task_complete(client, character_name).await {
+                    Ok(c) => println!("Task entregue. gold={} (nivel {})", c.gold, c.level),
+                    Err(e) => eprintln!("Error completing task: {}", e),
+                }
+            }
             Ok(Command::Live { max_ticks }) => {
-                live_loop(client, character_name, knowledge, max_ticks).await;
+                live_loop(client, character_name, knowledge, profile, max_ticks).await;
             }
             Ok(Command::Where { code }) => {
                 let tiles = knowledge.resource_tiles(&code);
@@ -648,6 +681,7 @@ mod tests {
             inventory: Vec::new(), inventory_max_items: 100,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            ..Default::default() // task*: sem task ativa
         }
     }
 
@@ -662,7 +696,7 @@ mod tests {
         mock.push_move(Ok(move_ok(2, 0)));
         mock.push_gather(Ok(gather_ok()));
 
-        live_loop(&mock, "hero", &k, Some(2)).await;
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(2)).await;
 
         assert_eq!(
             mock.calls(),
@@ -685,10 +719,11 @@ mod tests {
             inventory: Vec::new(), inventory_max_items: 100,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            ..Default::default() // task*: sem task ativa
         };
         let mock = MockGameClient::new(idle_character);
 
-        live_loop(&mock, "hero", &k, None).await;
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), None).await;
 
         assert_eq!(mock.calls(), vec!["get_character(hero)".to_string()]);
     }
@@ -710,12 +745,13 @@ mod tests {
             inventory: Vec::new(), inventory_max_items: 100,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            ..Default::default() // task*: sem task ativa
         };
         let mock = MockGameClient::new(low_hp_on_tile);
         mock.push_rest(Ok(RestData { cooldown: expired("rest"), character: character_full_hp(2, 0), extra: RestPayload { hp_restored: 0 } }));
         mock.push_gather(Ok(gather_ok()));
 
-        live_loop(&mock, "hero", &k, Some(2)).await;
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(2)).await;
 
         assert_eq!(
             mock.calls(),
@@ -740,7 +776,7 @@ mod tests {
             mock.push_gather(Err(GameError::CharacterNotFound));
         }
 
-        live_loop(&mock, "hero", &k, None).await;
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), None).await;
 
         let mut expected = Vec::new();
         for _ in 0..MAX_CONSECUTIVE_FAILURES {
@@ -762,7 +798,7 @@ mod tests {
         mock.push_gather(Err(GameError::CharacterNotFound));
         mock.push_gather(Ok(gather_ok()));
 
-        live_loop(&mock, "hero", &k, Some(1)).await;
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
 
         let gathers = mock.calls().iter().filter(|c| *c == "gather()").count();
         assert_eq!(gathers, 3); // 2 falhas + 1 sucesso, sem disparar o breaker
@@ -798,6 +834,7 @@ mod tests {
             inventory_max_items: 100,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            ..Default::default() // task*: sem task ativa
         }
     }
 
@@ -807,7 +844,7 @@ mod tests {
         let character = character_with_inventory_and_pos(&[("copper_bar", 6)], 7, 7);
         let mock = MockGameClient::new(character);
 
-        live_loop(&mock, "hero", &k, Some(1)).await;
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
 
         assert_eq!(
             mock.calls(),
@@ -822,7 +859,7 @@ mod tests {
         mock.set_bank_items(vec![crate::models::ItemStack { code: "copper_bar".to_string(), quantity: 10 }]);
         mock.push_move(Ok(move_ok(5, 5)));
 
-        live_loop(&mock, "hero", &k, Some(2)).await;
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(2)).await;
 
         assert_eq!(
             mock.calls(),
@@ -1047,6 +1084,12 @@ mod tests {
     #[test]
     fn rejects_live_with_non_numeric_count() {
         assert!(parse_command("live x").is_err());
+    }
+
+    #[test]
+    fn parses_task_commands() {
+        assert_eq!(parse_command("task-new"), Ok(Command::TaskNew));
+        assert_eq!(parse_command("task-complete"), Ok(Command::TaskComplete));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use artifactsmmo_bot::brain::profile::CharacterProfile;
 use artifactsmmo_bot::client::HttpGameClient;
 use artifactsmmo_bot::live_log;
 use artifactsmmo_bot::repl;
@@ -29,6 +30,18 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // Especialidade do personagem: tipos de task aceitos (CSV, ordem = preferência).
+    // Ausente → só monsters (comportamento atual). Inválido → erro de boot logado.
+    let profile = match std::env::var("ARTIFACTSMMO_TASK_TYPES") {
+        Ok(csv) => match CharacterProfile::from_csv(&csv) {
+            Ok(p) => p,
+            Err(e) => {
+                live_log::log_line(&format!("live: erro de boot — ARTIFACTSMMO_TASK_TYPES inválido: {}", e));
+                std::process::exit(1);
+            }
+        },
+        Err(_) => CharacterProfile::default(),
+    };
     let client = HttpGameClient::new(API_BASE_URL, token);
 
     // PERF: boot cold path — blocking load once at startup is fine.
@@ -43,10 +56,10 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     match parse_boot_mode(&args) {
         BootMode::Live { max_ticks } => {
-            repl::live_loop(&client, &character_name, &knowledge, max_ticks).await;
+            repl::live_loop(&client, &character_name, &knowledge, &profile, max_ticks).await;
         }
         BootMode::Interactive => {
-            repl::run(&client, &character_name, &knowledge).await;
+            repl::run(&client, &character_name, &knowledge, &profile).await;
         }
     }
 }

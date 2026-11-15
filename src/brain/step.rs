@@ -16,4 +16,6 @@ pub enum Step {
     Fight,  // luta no monstro do tile atual (resolve server-side; L1 Utility / L2 GOAP)
     Craft { code: String },
     Withdraw { items: Vec<(String, i32)> },
+    AcceptTask,   // aceita task no Tasks Master do tile atual (L1)
+    CompleteTask, // entrega a task concluída no Tasks Master do tile atual (L1)
 }

@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Character {
     pub name: String,
     pub level: i32,
@@ -8,6 +8,8 @@ pub struct Character {
     pub max_hp: i32,
     pub x: i32,
     pub y: i32,
+    #[serde(default)]
+    pub gold: i32,
     // #[serde(default)]: a API sempre manda estes, mas o default deixa o struct
     // desserializar o shape ANTIGO (sem inventário) — os testes/mocks legados que
     // emitem só name/level/hp/... continuam válidos. Em C# seria um valor default
@@ -30,6 +32,48 @@ pub struct Character {
     #[serde(default)] pub res_earth: i32,
     #[serde(default)] pub res_water: i32,
     #[serde(default)] pub res_air: i32,
+    // Task ativa (Tasks Master). Sem task a API manda "" / "" / 0 / 0. serde(default)
+    // preserva os mocks/shapes legados que não trazem esses campos.
+    #[serde(default)] pub task: String,
+    #[serde(default)] pub task_type: String,
+    #[serde(default)] pub task_progress: i32,
+    #[serde(default)] pub task_total: i32,
+}
+
+// Tipo de task = qual Tasks Master a emite. Valores literais da API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind { Monsters, Items }
+
+impl TaskKind {
+    pub fn as_str(&self) -> &'static str {
+        match self { TaskKind::Monsters => "monsters", TaskKind::Items => "items" }
+    }
+}
+
+impl std::str::FromStr for TaskKind {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "monsters" => Ok(TaskKind::Monsters),
+            "items" => Ok(TaskKind::Items),
+            other => Err(format!("tipo de task desconhecido: '{}' (use monsters|items)", other)),
+        }
+    }
+}
+
+// Visão emprestada da task ativa do personagem (sem alocar).
+// PERF: só empresta &str do Character — zero cópia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveTask<'a> {
+    pub code: &'a str,
+    pub kind: Option<TaskKind>, // None se a API mandar um tipo que não conhecemos
+    pub progress: i32,
+    pub total: i32,
+}
+
+impl ActiveTask<'_> {
+    // total > 0: uma task sem total (estado vazio/legado) nunca conta como concluída.
+    pub fn is_done(&self) -> bool { self.total > 0 && self.progress >= self.total }
 }
 
 // Recorte enxuto dos stats que o estimador de combate precisa — desacopla a
@@ -69,6 +113,17 @@ impl Character {
     // Espelha inv_count(): soma um único code em vez de todos.
     pub fn quantity_of(&self, code: &str) -> i32 {
         self.inventory.iter().find(|s| s.code == code).map_or(0, |s| s.quantity)
+    }
+
+    // None quando não há task ativa (`task` vazio).
+    pub fn active_task(&self) -> Option<ActiveTask<'_>> {
+        if self.task.is_empty() { return None; }
+        Some(ActiveTask {
+            code: &self.task,
+            kind: self.task_type.parse().ok(),
+            progress: self.task_progress,
+            total: self.task_total,
+        })
     }
 
     // Extrai os stats de combate na ordem canônica [fire,earth,water,air]. hp = HP atual.
@@ -119,6 +174,15 @@ pub struct ItemStack {
     pub code: String,
     pub quantity: i32,
 }
+
+// task/new: `task` descreve a task sorteada; o character já vem com os campos task*.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskInfo { pub code: String, #[serde(rename = "type")] pub type_: String, pub total: i32 }
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskPayload { pub task: TaskInfo }
+pub type TaskData = ActionData<TaskPayload>;
+// task/complete: shape real ainda não verificado ao vivo → leniente (Empty ignora o resto).
+pub type TaskCompleteData = ActionData<Empty>;
 
 pub type MoveData    = ActionData<Empty>;
 // Gather usa o MESMO SkillDataSchema que craft (details{xp, items}) — antes
@@ -209,6 +273,57 @@ pub struct Envelope<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn char_with_task(task: &str, kind: &str, progress: i32, total: i32) -> Character {
+        Character { task: task.into(), task_type: kind.into(), task_progress: progress, task_total: total, ..Default::default() }
+    }
+
+    #[test]
+    fn active_task_none_when_task_empty() {
+        assert!(Character::default().active_task().is_none());
+    }
+
+    #[test]
+    fn active_task_reports_progress_and_kind() {
+        let c = char_with_task("chicken", "monsters", 3, 107);
+        let t = c.active_task().unwrap();
+        assert_eq!((t.code, t.kind, t.progress, t.total), ("chicken", Some(TaskKind::Monsters), 3, 107));
+        assert!(!t.is_done());
+    }
+
+    #[test]
+    fn active_task_done_when_progress_reaches_total() {
+        assert!(char_with_task("chicken", "monsters", 107, 107).active_task().unwrap().is_done());
+    }
+
+    #[test]
+    fn active_task_with_zero_total_is_never_done() {
+        assert!(!char_with_task("chicken", "monsters", 0, 0).active_task().unwrap().is_done());
+    }
+
+    #[test]
+    fn character_without_task_fields_deserializes_with_defaults() {
+        let c: Character = serde_json::from_str(r#"{"name":"a","level":1,"hp":1,"max_hp":1,"x":0,"y":0}"#).unwrap();
+        assert!(c.active_task().is_none());
+    }
+
+    #[test]
+    fn task_kind_parses_and_rejects_unknown() {
+        assert_eq!("monsters".parse::<TaskKind>(), Ok(TaskKind::Monsters));
+        assert_eq!(" items ".parse::<TaskKind>(), Ok(TaskKind::Items));
+        assert!("bogus".parse::<TaskKind>().is_err());
+        assert_eq!(TaskKind::Monsters.as_str(), "monsters");
+    }
+
+    #[test]
+    fn task_data_deserializes_real_task_new_shape() {
+        let json = r#"{"cooldown":{"total_seconds":3,"remaining_seconds":3,"started_at":"t","expiration":"t","reason":"task"},
+            "task":{"code":"chicken","type":"monsters","total":107,"rewards":{"items":[{"code":"tasks_coin","quantity":3}],"gold":200}},
+            "character":{"name":"A","level":2,"hp":1,"max_hp":1,"x":1,"y":2,"task":"chicken","task_type":"monsters","task_progress":0,"task_total":107}}"#;
+        let d: TaskData = serde_json::from_str(json).unwrap();
+        assert_eq!((d.extra.task.code.as_str(), d.extra.task.total), ("chicken", 107));
+        assert_eq!(d.character.active_task().unwrap().total, 107);
+    }
 
     #[test]
     fn deserializes_character_from_api_shape() {

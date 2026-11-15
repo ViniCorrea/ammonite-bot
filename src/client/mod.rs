@@ -4,7 +4,7 @@ mod http;
 pub use error::GameError;
 pub use http::HttpGameClient;
 
-use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack};
+use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData};
 
 // Decisão consciente: usamos `async fn` puro na trait. O lint alerta que o
 // Future gerado não é garantidamente `Send` — o que só importaria se fôssemos
@@ -36,6 +36,9 @@ pub trait ActionClient {
     // por isso fica em ActionClient, não em DataClient (ADR-0011). Um item_code
     // por chamada, espelhando o filtro real do endpoint (GET /my/bank/items?item_code=...).
     async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError>;
+    // Tasks Master: ambas sem corpo; o personagem precisa estar no tile do mestre certo.
+    async fn task_new(&self, name: &str) -> Result<TaskData, GameError>;
+    async fn task_complete(&self, name: &str) -> Result<TaskCompleteData, GameError>;
 }
 
 use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task};

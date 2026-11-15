@@ -31,6 +31,8 @@ pub(crate) async fn execute_step<C: ActionClient>(
         }
         Step::Craft { code } => game::craft(client, name, code, 1).await.map(|d| d.character),
         Step::Withdraw { items } => game::withdraw_many(client, name, items).await,
+        Step::AcceptTask => game::task_new(client, name).await,
+        Step::CompleteTask => game::task_complete(client, name).await,
     }
 }
 
@@ -193,7 +195,18 @@ mod tests {
             inventory_max_items: 100,
             attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            ..Default::default() // task*: sem task ativa
         }
+    }
+
+    #[tokio::test]
+    async fn accept_task_step_sets_task_and_complete_clears_it() {
+        let mock = MockGameClient::new(character_at(1, 2));
+        let c = execute_step(&mock, "hero", &Step::AcceptTask).await.unwrap();
+        assert_eq!(c.active_task().unwrap().code, "chicken");
+        let c = execute_step(&mock, "hero", &Step::CompleteTask).await.unwrap();
+        assert!(c.active_task().is_none());
+        assert_eq!(mock.calls(), vec!["task_new(hero)".to_string(), "task_complete(hero)".to_string()]);
     }
 
     #[tokio::test]

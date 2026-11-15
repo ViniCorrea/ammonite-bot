@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use crate::client::{ActionClient, GameError};
 use crate::models::{
     Character, Cooldown, Empty, GatherData, MoveData, RestData, RestPayload, DepositData,
-    FightData, FightResult, CraftData, WithdrawData, RecycleData,
+    FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload,
     SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems, ItemStack,
 };
 
@@ -23,6 +23,7 @@ pub(crate) struct MockGameClient {
     rests: Mutex<VecDeque<Result<RestData, GameError>>>,
     deposits: Mutex<VecDeque<Result<DepositData, GameError>>>,
     fights: Mutex<VecDeque<Result<FightData, GameError>>>,
+    task_news: Mutex<VecDeque<Result<TaskData, GameError>>>,
     bank_items: Mutex<Vec<ItemStack>>,
     calls: Mutex<Vec<String>>,
 }
@@ -36,6 +37,7 @@ impl MockGameClient {
             rests: Mutex::new(VecDeque::new()),
             deposits: Mutex::new(VecDeque::new()),
             fights: Mutex::new(VecDeque::new()),
+            task_news: Mutex::new(VecDeque::new()),
             bank_items: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
         }
@@ -59,6 +61,10 @@ impl MockGameClient {
 
     pub(crate) fn push_fight(&self, r: Result<FightData, GameError>) {
         self.fights.lock().unwrap().push_back(r);
+    }
+
+    pub(crate) fn push_task_new(&self, r: Result<TaskData, GameError>) {
+        self.task_news.lock().unwrap().push_back(r);
     }
 
     pub(crate) fn set_bank_items(&self, items: Vec<ItemStack>) {
@@ -180,6 +186,37 @@ impl ActionClient for MockGameClient {
         })
     }
 
+    // task_new: fila opcional; sem fila, sorteia determinístico "chicken" x10 e grava a
+    // task no personagem do mock. task_complete: devolve o personagem com a task zerada.
+    async fn task_new(&self, name: &str) -> Result<TaskData, GameError> {
+        self.calls.lock().unwrap().push(format!("task_new({name})"));
+        let r = match self.task_news.lock().unwrap().pop_front() {
+            Some(r) => r,
+            None => {
+                let mut c = self.character.lock().unwrap().clone();
+                c.task = "chicken".into(); c.task_type = "monsters".into();
+                c.task_progress = 0; c.task_total = 10;
+                Ok(TaskData {
+                    cooldown: past_cooldown("task"),
+                    character: c,
+                    extra: TaskPayload { task: TaskInfo { code: "chicken".into(), type_: "monsters".into(), total: 10 } },
+                })
+            }
+        };
+        if let Ok(ref data) = r {
+            *self.character.lock().unwrap() = data.character.clone();
+        }
+        r
+    }
+
+    async fn task_complete(&self, name: &str) -> Result<TaskCompleteData, GameError> {
+        self.calls.lock().unwrap().push(format!("task_complete({name})"));
+        let mut c = self.character.lock().unwrap().clone();
+        c.task.clear(); c.task_type.clear(); c.task_progress = 0; c.task_total = 0;
+        *self.character.lock().unwrap() = c.clone();
+        Ok(TaskCompleteData { cooldown: past_cooldown("task"), character: c, extra: Empty {} })
+    }
+
     // Filtra por item_code, simulando o filtro real do servidor — sem fila
     // (fixo/determinístico como craft/withdraw/recycle): o teste configura o
     // estado do banco via set_bank_items ANTES de chamar live_loop/decide.
@@ -199,6 +236,7 @@ pub(crate) fn character_at(x: i32, y: i32) -> Character {
         inventory: Vec::new(), inventory_max_items: 100,
         attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
         res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+        ..Default::default() // task*: sem task ativa
     }
 }
 

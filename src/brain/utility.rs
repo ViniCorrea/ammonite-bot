@@ -1,5 +1,6 @@
 use crate::brain::step::Step;
-use crate::models::{CombatStats, InventorySlot, ItemStack};
+use crate::brain::profile::CharacterProfile;
+use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, TaskKind};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::CraftInfo;
 
@@ -14,6 +15,8 @@ pub struct WorldState<'a> {
     pub knowledge: &'a Knowledge,
     pub inventory: &'a [InventorySlot],
     pub bank_items: &'a [ItemStack],
+    pub task: Option<ActiveTask<'a>>, // task ativa do personagem (None = sem task)
+    pub profile: &'a CharacterProfile, // especialidade: quais tipos de task aceitar
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -27,6 +30,9 @@ pub enum Candidate {
     Fight { code: String, tile: (i32, i32) }, // String dona, como Gather
     Craft { code: String, tile: (i32, i32) },
     Withdraw { items: Vec<(String, i32)> },
+    // Tasks Master: carregam o mestre JÁ resolvido (tipo + tile), como Gather/Craft.
+    AcceptTask { kind: TaskKind, tile: (i32, i32) },
+    CompleteTask { kind: TaskKind, tile: (i32, i32) },
 }
 
 impl Candidate {
@@ -35,6 +41,8 @@ impl Candidate {
         match self {
             Candidate::Rest => 5,
             Candidate::Deposit => 4,
+            Candidate::CompleteTask { .. } => 4,
+            Candidate::AcceptTask { .. } => 4,
             Candidate::Craft { .. } => 3,
             Candidate::Withdraw { .. } => 3,
             Candidate::Fight { .. } => 2,
@@ -50,10 +58,19 @@ pub const FIGHT_SCORE: f64 = 0.5;      // baseline, análogo a GATHER_SCORE (kno
 // Gate de segurança: nunca INICIAMOS luta abaixo desta fração de HP. Acima da margem
 // do estimador (que já usa HP atual), é uma folga extra. Knob — histerese é follow-up.
 pub const FIGHT_HP_FLOOR: f64 = 0.5;
+// "Descansar para poder lutar": se há luta vencível a HP cheio mas o gate de HP a bloqueia
+// agora, Rest vale isto — acima de Fight/Gather (0.5), abaixo de Craft/Withdraw (0.6) e de
+// um Deposit urgente. Sem isso o bot coletava com 35–50% de HP até regenerar sozinho.
+pub const REST_TO_FIGHT_SCORE: f64 = 0.55;
 // Alvo de craft hardcoded desta fatia — sem seleção dinâmica de alvo (adiado).
 pub const CRAFT_TARGET: &str = "copper_dagger";
 pub const CRAFT_SCORE: f64 = 0.6;
 pub const WITHDRAW_SCORE: f64 = 0.6;
+// Tasks (spec 2026-11-15): entregar > aceitar > lutar-pela-task > luta/coleta comuns.
+// Rest urgente e Deposit com inventário cheio continuam vencendo (scores até 1.0).
+pub const COMPLETE_TASK_SCORE: f64 = 0.7;
+pub const ACCEPT_TASK_SCORE: f64 = 0.6;
+pub const TASK_FIGHT_SCORE: f64 = 0.58;
 
 pub fn ramp_below(x: f64, t: f64) -> f64 {
     0.5 + 0.5 * ((t - x) / t).clamp(-1.0, 1.0)
@@ -96,6 +113,32 @@ fn nearest_tile(tiles: &[(i32, i32)], pos: (i32, i32)) -> Option<(i32, i32)> {
         .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64)
 }
 
+// Fight viável a HP cheio, mas bloqueado pelo estado atual (piso de HP ou margem do estimador).
+// PERF: roda best_fightable 2x por tick; custo desprezível frente ao cooldown (ver ADR-0004).
+fn fight_blocked_by_hp(s: &WorldState) -> bool {
+    let full = CombatStats { hp: s.max_hp, ..s.stats };
+    let task_monster = active_task_monster(s);
+    let viable_when_full = s.knowledge.fight_target(&full, task_monster, s.pos).is_some();
+    let viable_now = hp_frac(s) >= FIGHT_HP_FLOOR
+        && s.knowledge.fight_target(&s.stats, task_monster, s.pos).is_some();
+    viable_when_full && !viable_now && s.hp < s.max_hp
+}
+
+// Monstro da task ativa (tipo monsters, ainda não concluída), se houver.
+fn active_task_monster<'a>(s: &WorldState<'a>) -> Option<&'a str> {
+    s.task.filter(|t| t.kind == Some(TaskKind::Monsters) && !t.is_done()).map(|t| t.code)
+}
+
+// Só `Monsters` é executável nesta fatia (tasks de item = fatia futura).
+fn task_kind_executable(kind: TaskKind) -> bool { kind == TaskKind::Monsters }
+
+// SEAM da opção C: hoje constante (menos um desempate pela ordem do perfil); no produto
+// final vira custo/benefício (tempo esperado, recompensa, distância do mestre).
+pub fn accept_task_score(kind: TaskKind, s: &WorldState) -> f64 {
+    let idx = s.profile.task_kinds().iter().position(|k| *k == kind).unwrap_or(0);
+    ACCEPT_TASK_SCORE - 0.001 * idx as f64
+}
+
 pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
     let rest = Some(Candidate::Rest);
     let deposit = s.knowledge.nearest_bank(s.pos).map(|_| Candidate::Deposit);
@@ -103,7 +146,7 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         .map(|(code, tile)| Candidate::Gather { code, tile });
     // Fight só se HP acima do gate E há monstro vencível conhecido.
     let fight = if hp_frac(s) >= FIGHT_HP_FLOOR {
-        s.knowledge.best_fightable(&s.stats, s.pos).map(|(code, tile)| Candidate::Fight { code, tile })
+        s.knowledge.fight_target(&s.stats, active_task_monster(s), s.pos).map(|(code, tile)| Candidate::Fight { code, tile })
     } else {
         None
     };
@@ -123,7 +166,21 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         && s.knowledge.nearest_bank(s.pos).is_some())
         .then(|| Candidate::Withdraw { items: deficit.clone() });
 
+    // Sem task ativa: um AcceptTask por tipo do perfil (executável e com mestre conhecido).
+    let accepts: Vec<Candidate> = if s.task.is_none() {
+        s.profile.task_kinds().iter().copied()
+            .filter(|k| task_kind_executable(*k))
+            .filter_map(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::AcceptTask { kind: k, tile }))
+            .collect()
+    } else { Vec::new() };
+    // Task concluída de um tipo do perfil: entregar no mestre correspondente.
+    let complete = s.task.filter(|t| t.is_done())
+        .and_then(|t| t.kind)
+        .filter(|k| s.profile.accepts(*k) && task_kind_executable(*k))
+        .and_then(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::CompleteTask { kind: k, tile }));
+
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
+        .chain(accepts).chain(complete)
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -147,6 +204,12 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         Candidate::Craft { code, tile } => {
             if s.pos == *tile { Step::Craft { code: code.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
         }
+        Candidate::AcceptTask { tile, .. } => {
+            if s.pos == *tile { Step::AcceptTask } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::CompleteTask { tile, .. } => {
+            if s.pos == *tile { Step::CompleteTask } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
         Candidate::Withdraw { items } => {
             let bank = s.knowledge.nearest_bank(s.pos)
                 .expect("next_step(Withdraw) sem banco: candidates() não deveria ter emitido Withdraw");
@@ -159,11 +222,19 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
 pub fn score(c: &Candidate, s: &WorldState) -> f64 {
     match c {
         Candidate::Gather { .. } => GATHER_SCORE,
-        Candidate::Rest => ramp_below(hp_frac(s), REST_HP),
+        Candidate::Rest => {
+            let urgency = ramp_below(hp_frac(s), REST_HP);
+            if fight_blocked_by_hp(s) { urgency.max(REST_TO_FIGHT_SCORE) } else { urgency }
+        }
         Candidate::Deposit => ramp_above(fullness(s), DEPOSIT_FULL),
-        Candidate::Fight { .. } => FIGHT_SCORE,
+        Candidate::Fight { code, .. } => {
+            // Luta que avança a task ativa vale mais que uma luta comum.
+            if active_task_monster(s) == Some(code.as_str()) { TASK_FIGHT_SCORE } else { FIGHT_SCORE }
+        }
         Candidate::Craft { .. } => CRAFT_SCORE,
         Candidate::Withdraw { .. } => WITHDRAW_SCORE,
+        Candidate::AcceptTask { kind, .. } => accept_task_score(*kind, s),
+        Candidate::CompleteTask { .. } => COMPLETE_TASK_SCORE,
     }
 }
 
@@ -209,8 +280,11 @@ mod tests {
         )
     }
 
+    // Perfil padrão (monsters) com vida 'static: vaza 1 alocação por chamada — só em teste.
+    fn prof() -> &'static CharacterProfile { Box::leak(Box::new(CharacterProfile::default())) }
+
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[] }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof() }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -218,7 +292,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
-            knowledge: k, inventory: &[], bank_items: &[],
+            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(),
         }
     }
 
@@ -255,7 +329,7 @@ mod tests {
     ) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: CombatStats::default(), knowledge: k, inventory, bank_items,
+            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(),
         }
     }
 
@@ -344,7 +418,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[] };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof() };
         assert_eq!(decide(&s), None);
     }
 
@@ -361,7 +435,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[] };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof() };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -403,6 +477,29 @@ mod tests {
         let s = armed_state(&k, 40, (0, 0));
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Fight { .. })));
+    }
+
+    #[test]
+    fn decide_rests_to_fight_when_fight_is_blocked_only_by_hp() {
+        // HP 40% (acima de REST_HP=35%, abaixo do piso de luta): antes coletava; agora descansa.
+        let k = world();
+        let s = armed_state(&k, 40, (0, 0));
+        assert_eq!(decide(&s), Some(Candidate::Rest));
+    }
+
+    #[test]
+    fn no_rest_to_fight_when_there_is_nothing_to_fight() {
+        // Sem stats vencedores a luta nunca é viável: HP 40% não força Rest, coleta como antes.
+        let k = world();
+        let s = state(&k, 40, 10, (0, 0));
+        assert!(matches!(decide(&s), Some(Candidate::Gather { .. })));
+    }
+
+    #[test]
+    fn no_rest_to_fight_at_full_hp() {
+        let k = world();
+        let s = armed_state(&k, 100, (0, 0));
+        assert!(matches!(decide(&s), Some(Candidate::Fight { .. })));
     }
 
     #[test]
@@ -537,5 +634,120 @@ mod tests {
         let inventory = inv(&[("copper_bar", 6)]);
         let s = state_with_inv(&k, (7, 7), &inventory, &[]);
         assert_eq!(decide(&s), Some(Candidate::Craft { code: "copper_dagger".to_string(), tile: (7, 7) }));
+    }
+
+    // --- Tasks (spec 2026-11-15) ---
+    fn task_world() -> Knowledge {
+        let mut k_tiles = vec![
+            MapTile { x: 1, y: 2, interactions: MapInteractions { content: Some(MapContent { type_: "tasks_master".to_string(), code: "monsters".to_string() }) } },
+            MapTile { x: 0, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "monster".to_string(), code: "chicken".to_string() }) } },
+            MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "monster".to_string(), code: "wolf".to_string() }) } },
+        ];
+        k_tiles.push(MapTile { x: 4, y: 13, interactions: MapInteractions { content: Some(MapContent { type_: "tasks_master".to_string(), code: "items".to_string() }) } });
+        let mon = |code: &str, level: i32| crate::world::models::Monster {
+            code: code.to_string(), name: code.to_string(), level, hp: 30,
+            attack_fire: 0, attack_earth: 0, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        Knowledge::build(vec![], k_tiles, vec![mon("chicken", 1), mon("wolf", 5)], vec![])
+    }
+
+    fn task_state<'a>(k: &'a Knowledge, hp: i32, pos: (i32, i32), task: Option<ActiveTask<'a>>, profile: &'a CharacterProfile) -> WorldState<'a> {
+        WorldState {
+            hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
+            stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
+            knowledge: k, inventory: &[], bank_items: &[], task, profile,
+        }
+    }
+
+    fn at<'a>(code: &'a str, progress: i32, total: i32) -> Option<ActiveTask<'a>> {
+        Some(ActiveTask { code, kind: Some(TaskKind::Monsters), progress, total })
+    }
+
+    #[test]
+    fn accepts_task_only_when_none_active() {
+        let k = task_world();
+        let p = CharacterProfile::default();
+        let cs: Vec<_> = candidates(&task_state(&k, 100, (0, 0), None, &p)).collect();
+        assert!(cs.contains(&Candidate::AcceptTask { kind: TaskKind::Monsters, tile: (1, 2) }));
+        let cs: Vec<_> = candidates(&task_state(&k, 100, (0, 0), at("chicken", 3, 10), &p)).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::AcceptTask { .. })));
+    }
+
+    #[test]
+    fn completes_task_only_when_done() {
+        let k = task_world();
+        let p = CharacterProfile::default();
+        let cs: Vec<_> = candidates(&task_state(&k, 100, (0, 0), at("chicken", 10, 10), &p)).collect();
+        assert!(cs.contains(&Candidate::CompleteTask { kind: TaskKind::Monsters, tile: (1, 2) }));
+        let cs: Vec<_> = candidates(&task_state(&k, 100, (0, 0), at("chicken", 9, 10), &p)).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::CompleteTask { .. })));
+    }
+
+    #[test]
+    fn items_only_profile_yields_no_task_candidates_and_bot_still_fights() {
+        let k = task_world();
+        let p = CharacterProfile::new(vec![TaskKind::Items]);
+        let s = task_state(&k, 100, (0, 0), None, &p);
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::AcceptTask { .. } | Candidate::CompleteTask { .. })));
+        assert!(matches!(decide(&s), Some(Candidate::Fight { .. })));
+    }
+
+    #[test]
+    fn decide_accepts_task_before_fighting_and_completes_before_accepting() {
+        let k = task_world();
+        let p = CharacterProfile::default();
+        assert!(matches!(decide(&task_state(&k, 100, (0, 0), None, &p)), Some(Candidate::AcceptTask { .. })));
+        assert!(matches!(decide(&task_state(&k, 100, (0, 0), at("chicken", 10, 10), &p)), Some(Candidate::CompleteTask { .. })));
+    }
+
+    #[test]
+    fn fight_targets_task_monster_with_task_score() {
+        let k = task_world();
+        let p = CharacterProfile::default();
+        let s = task_state(&k, 100, (0, 0), at("chicken", 1, 10), &p);
+        // sem task o melhor seria o wolf (nível 5); com task, mira o chicken e vale 0.58.
+        let c = decide(&s).unwrap();
+        assert_eq!(c, Candidate::Fight { code: "chicken".to_string(), tile: (0, 1) });
+        assert!((score(&c, &s) - TASK_FIGHT_SCORE).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unwinnable_task_monster_is_not_forced() {
+        let k = task_world();
+        let p = CharacterProfile::default();
+        let mut s = task_state(&k, 100, (0, 0), at("chicken", 1, 10), &p);
+        s.stats = crate::models::CombatStats::default(); // não vence nada
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::Fight { .. })));
+    }
+
+    #[test]
+    fn urgent_rest_beats_complete_task() {
+        let k = task_world();
+        let p = CharacterProfile::default();
+        let s = task_state(&k, 5, (0, 0), at("chicken", 10, 10), &p);
+        assert_eq!(decide(&s), Some(Candidate::Rest));
+    }
+
+    #[test]
+    fn next_step_moves_to_master_then_accepts_and_completes() {
+        let k = task_world();
+        let p = CharacterProfile::default();
+        let a = Candidate::AcceptTask { kind: TaskKind::Monsters, tile: (1, 2) };
+        assert_eq!(next_step(&a, &task_state(&k, 100, (0, 0), None, &p)), Step::Move { x: 1, y: 2 });
+        assert_eq!(next_step(&a, &task_state(&k, 100, (1, 2), None, &p)), Step::AcceptTask);
+        let c = Candidate::CompleteTask { kind: TaskKind::Monsters, tile: (1, 2) };
+        assert_eq!(next_step(&c, &task_state(&k, 100, (1, 2), at("chicken", 10, 10), &p)), Step::CompleteTask);
+    }
+
+    #[test]
+    fn rests_to_fight_the_task_monster_when_hp_blocks_it() {
+        let k = task_world();
+        let p = CharacterProfile::default();
+        let s = task_state(&k, 40, (0, 0), at("chicken", 1, 10), &p);
+        assert_eq!(decide(&s), Some(Candidate::Rest));
     }
 }
