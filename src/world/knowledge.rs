@@ -427,7 +427,7 @@ mod tests {
 
     fn fighter() -> crate::models::CombatStats {
         // 50 de fogo, 100 HP, sem resistência: vence qualquer monstro fraco dos testes.
-        crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp: 100 }
+        crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp: 100, ..Default::default() }
     }
 
     #[test]
@@ -466,7 +466,7 @@ mod tests {
         let mut chicken = mon("chicken", 1, 60);
         chicken.attack_water = 4;
         let k = Knowledge::build(vec![], vec![monster_tile(0, 1, "chicken")], vec![chicken], vec![]);
-        let me = |hp| crate::models::CombatStats { attack: [0, 4, 0, 0], res: [0; 4], hp };
+        let me = |hp| crate::models::CombatStats { attack: [0, 4, 0, 0], res: [0; 4], hp, ..Default::default() };
         assert!(k.best_fightable(&me(120), (0, 0)).is_some());
         assert_eq!(k.best_fightable(&me(60), (0, 0)), None);
     }

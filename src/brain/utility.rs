@@ -392,7 +392,7 @@ mod tests {
     fn armed_state<'a>(k: &'a Knowledge, hp: i32, pos: (i32, i32)) -> WorldState<'a> {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
+            stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default(),
         }
     }
@@ -757,7 +757,7 @@ mod tests {
     fn task_state<'a>(k: &'a Knowledge, hp: i32, pos: (i32, i32), task: Option<ActiveTask<'a>>, profile: &'a CharacterProfile) -> WorldState<'a> {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
+            stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], task, profile, equipped_weapon: "", skip_equip: &[], skills: Default::default(),
         }
     }

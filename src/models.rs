@@ -154,6 +154,13 @@ pub struct CombatStats {
     pub attack: [i32; 4], // [fire, earth, water, air]
     pub res: [i32; 4],    // [fire, earth, water, air]
     pub hp: i32,          // HP ATUAL
+    // Extras do simulador (0 = ausente): bônus de dano global/elementar (%), crítico (%),
+    // iniciativa e HP máximo (desempate de quem age primeiro).
+    pub dmg: i32,
+    pub dmg_el: [i32; 4],
+    pub crit: i32,
+    pub initiative: i32,
+    pub max_hp: i32,
 }
 
 // Um slot do inventário do personagem (parte de GET /characters). A API manda o
@@ -257,6 +264,11 @@ impl Character {
             attack: [self.attack_fire, self.attack_earth, self.attack_water, self.attack_air],
             res: [self.res_fire, self.res_earth, self.res_water, self.res_air],
             hp: self.hp,
+            dmg: self.dmg,
+            dmg_el: [self.dmg_fire, self.dmg_earth, self.dmg_water, self.dmg_air],
+            crit: self.critical_strike,
+            initiative: self.initiative,
+            max_hp: self.max_hp,
         }
     }
 }

@@ -9,12 +9,111 @@ pub struct Outcome {
     pub turns: i32,    // turnos até matar o monstro (turns_to_kill)
 }
 
-// Redução de dano por resistência — v1 CALIBRÁVEL. A skill combat.md é qualitativa
-// ("redução percentual pela resistência"); esta fórmula linear é a hipótese v1, a
-// ajustar contra o log real de um FightData (turns/final_hp).
+// ---- Pontos de calibração (Task 4 ajusta SÓ estes helpers) ----
+
+// Dano de UM elemento num golpe: attack*(1+bônus/100)*(1-res/100). Hipótese v1; a ordem
+// dos arredondamentos (aqui: um único round no fim) é o que a calibração fixa.
 // PERF: aritmética escalar O(1), zero alocação.
-fn dmg(attack: i32, res: i32) -> i32 {
-    (attack as f64 * (1.0 - res as f64 / 100.0)).round().max(0.0) as i32
+fn hit_damage(attack: i32, bonus: i32, res: i32) -> i32 {
+    (attack as f64 * (1.0 + bonus as f64 / 100.0) * (1.0 - res as f64 / 100.0)).round().max(0.0) as i32
+}
+
+// Dano de um golpe crítico a partir do dano base (log real: 8 → 12, ×1.5).
+fn crit_damage(base: i32) -> i32 {
+    (base as f64 * CRIT_MULT).round() as i32
+}
+
+const CRIT_MULT: f64 = 1.5;
+// Limite do jogo: a luta acaba em 100 turnos (cada ação de um lado conta 1).
+const MAX_TURNS: i32 = 100;
+
+// Dano base (sem crítico) por golpe: soma dos 4 elementos.
+fn strike(attack: [i32; 4], dmg: i32, dmg_el: [i32; 4], res: [i32; 4]) -> i32 {
+    (0..4).map(|e| hit_damage(attack[e], dmg + dmg_el[e], res[e])).sum()
+}
+
+// Quem age primeiro: maior iniciativa; empate → maior HP máximo; empate total → eu.
+// max_hp 0 (stats legados/default) é tratado como "desconhecido" → usa hp.
+fn i_act_first(me: &CombatStats, mob: &Monster) -> bool {
+    if me.initiative != mob.initiative {
+        return me.initiative > mob.initiative;
+    }
+    let my_max = if me.max_hp == 0 { me.hp } else { me.max_hp };
+    my_max >= mob.hp
+}
+
+// Dano esperado por golpe incluindo o valor esperado do crítico: 1 + 0.5*crit/100.
+fn expected(base: i32, crit: i32) -> i32 {
+    (base as f64 * (1.0 + (CRIT_MULT - 1.0) * crit.clamp(0, 100) as f64 / 100.0)).round() as i32
+}
+
+// ---- Gerador pseudoaleatório mínimo (xorshift64), sem dependências ----
+// PERF: 3 xor/shifts por número; suficiente para Monte Carlo (não é criptográfico).
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        // xorshift trava em 0 → semente 0 vira constante não-nula.
+        Rng(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    // Uniforme em [0,1) usando os 53 bits altos.
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn roll(&mut self, pct: i32) -> bool {
+        self.next_f64() * 100.0 < pct as f64
+    }
+}
+
+// Resultado de UMA luta simulada (para calibração e Monte Carlo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimLog {
+    pub turns: i32,
+    pub final_hp: i32,
+    pub win: bool,
+}
+
+// Simula uma luta sorteando crítico dos dois lados. Cada ação = 1 turno; cap de 100.
+// Estourar o cap = não vence.
+pub fn simulate_log(me: &CombatStats, mob: &Monster, rng: &mut Rng) -> SimLog {
+    let mob_attack = [mob.attack_fire, mob.attack_earth, mob.attack_water, mob.attack_air];
+    let mob_res = [mob.res_fire, mob.res_earth, mob.res_water, mob.res_air];
+    let mine = strike(me.attack, me.dmg, me.dmg_el, mob_res);
+    let his = strike(mob_attack, 0, [0; 4], me.res);
+    let (mut my_hp, mut his_hp) = (me.hp, mob.hp);
+    let mut my_turn = i_act_first(me, mob);
+    let mut turns = 0;
+    while turns < MAX_TURNS && my_hp > 0 && his_hp > 0 {
+        turns += 1;
+        if my_turn {
+            let d = if rng.roll(me.crit) { crit_damage(mine) } else { mine };
+            his_hp -= d;
+        } else {
+            let d = if rng.roll(mob.critical_strike) { crit_damage(his) } else { his };
+            my_hp -= d;
+        }
+        my_turn = !my_turn;
+    }
+    let win = his_hp <= 0 && my_hp > 0;
+    SimLog { turns, final_hp: my_hp.max(0), win }
+}
+
+// Fração de vitórias em `samples` lutas simuladas. Mesma semente → mesmo resultado.
+// PERF: O(samples * turnos) sem alocação; roda no tempo "livre" do cooldown.
+pub fn win_probability(me: &CombatStats, mob: &Monster, samples: u32, seed: u64) -> f64 {
+    if samples == 0 {
+        return 0.0;
+    }
+    let mut rng = Rng::new(seed);
+    let wins = (0..samples).filter(|_| simulate_log(me, mob, &mut rng).win).count();
+    wins as f64 / samples as f64
 }
 
 // Miolo conceitual da fatia: dado meus stats e um monstro, decide se a luta é
@@ -23,16 +122,14 @@ pub fn estimate_fight(me: &CombatStats, mob: &Monster) -> Outcome {
     let mob_attack = [mob.attack_fire, mob.attack_earth, mob.attack_water, mob.attack_air];
     let mob_res = [mob.res_fire, mob.res_earth, mob.res_water, mob.res_air];
 
-    // Dano por turno em cada direção = soma elemento a elemento.
-    // PERF: dois folds sobre 4 elementos fixos — O(1), stack-only, zero alocação.
-    // Anotado por convenção; nada a otimizar (bot I/O-bound pelo cooldown).
-    let dano_meu: i32 = (0..4).map(|e| dmg(me.attack[e], mob_res[e])).sum();
-    let dano_dele: i32 = (0..4).map(|e| dmg(mob_attack[e], me.res[e])).sum();
+    // Dano esperado por golpe em cada direção (bônus de dmg + valor esperado do crítico).
+    // PERF: folds sobre 4 elementos fixos — O(1), stack-only, zero alocação.
+    let dano_meu = expected(strike(me.attack, me.dmg, me.dmg_el, mob_res), me.crit);
+    let dano_dele = expected(strike(mob_attack, 0, [0; 4], me.res), mob.critical_strike);
 
     // Guard de divisão por zero: sem dano, não mato (turns_to_kill = ∞ → não vence).
-    // Cobre os stats-default (tudo 0) que mantêm os testes antigos verdes.
     // hp_final=0 (não me.hp): dano_meu==0 não implica dano_dele==0 — se o mob me
-    // acerta, é derrota real, não "fight ileso" (ramo assimétrico, ver regressão abaixo).
+    // acerta, é derrota real, não "fight ileso".
     if dano_meu == 0 {
         return Outcome { win: false, hp_final: 0, turns: 0 };
     }
@@ -40,10 +137,13 @@ pub fn estimate_fight(me: &CombatStats, mob: &Monster) -> Outcome {
     let turns_to_kill = (mob.hp + dano_meu - 1) / dano_meu;
     let turns_to_die = if dano_dele == 0 { i32::MAX } else { (me.hp + dano_dele - 1) / dano_dele };
 
-    let win = turns_to_kill <= turns_to_die && turns_to_kill <= 100;
-    // Vitória: apanho em cada turno ANTES do golpe fatal → (turns_to_kill - 1) vezes
-    // (aproximação de iniciativa: assumo que ataco primeiro — ver limitação no spec).
-    let hp_final = if win { me.hp - dano_dele * (turns_to_kill - 1) } else { 0 };
+    // Golpes que o monstro dá ANTES do meu golpe fatal: eu primeiro → kill-1; ele primeiro → kill.
+    // Vitória exige que isso seja < turns_to_die. Cap: ações totais (as duas partes) <= 100.
+    let me_first = i_act_first(me, mob);
+    let hits_taken = if me_first { turns_to_kill - 1 } else { turns_to_kill };
+    let actions = turns_to_kill + hits_taken;
+    let win = hits_taken < turns_to_die && actions <= MAX_TURNS;
+    let hp_final = if win { me.hp - dano_dele * hits_taken } else { 0 };
     Outcome { win, hp_final, turns: turns_to_kill }
 }
 
@@ -61,7 +161,7 @@ mod tests {
         }
     }
     fn me(hp: i32, atk: [i32; 4], res: [i32; 4]) -> CombatStats {
-        CombatStats { attack: atk, res, hp }
+        CombatStats { attack: atk, res, hp, ..Default::default() }
     }
 
     #[test]
@@ -123,5 +223,76 @@ mod tests {
         let o = estimate_fight(&me(100, [5, 5, 5, 5], [0; 4]), &mob(20, [0; 4], [0; 4]));
         assert_eq!(o.turns, 1);
         assert!(o.win);
+    }
+
+    fn mob_ci(hp: i32, atk: [i32; 4], crit: i32, init: i32) -> Monster {
+        Monster { critical_strike: crit, initiative: init, ..mob(hp, atk, [0; 4]) }
+    }
+
+    #[test]
+    fn dmg_bonus_scales_damage() {
+        // attack 10 + dmg 50% vs res 0 → 15/turno; mob 30 HP → 2 turnos.
+        let m = CombatStats { dmg: 50, ..me(100, [10, 0, 0, 0], [0; 4]) };
+        let o = estimate_fight(&m, &mob(30, [0; 4], [0; 4]));
+        assert_eq!(o.turns, 2);
+        let o = estimate_fight(&m, &mob(31, [0; 4], [0; 4]));
+        assert_eq!(o.turns, 3);
+    }
+
+    #[test]
+    fn elemental_dmg_bonus_applies_only_to_its_element() {
+        // dmg_el[1] (terra) +100% só afeta o ataque de terra: fogo 10 + terra 10*2 = 30.
+        let m = CombatStats { dmg_el: [0, 100, 0, 0], ..me(100, [10, 10, 0, 0], [0; 4]) };
+        assert_eq!(estimate_fight(&m, &mob(30, [0; 4], [0; 4])).turns, 1);
+        assert_eq!(estimate_fight(&m, &mob(31, [0; 4], [0; 4])).turns, 2);
+        // bônus de terra não toca um atacante só de fogo.
+        let f = CombatStats { dmg_el: [0, 100, 0, 0], ..me(100, [10, 0, 0, 0], [0; 4]) };
+        assert_eq!(estimate_fight(&f, &mob(30, [0; 4], [0; 4])).turns, 3);
+    }
+
+    #[test]
+    fn crit_expected_value_raises_damage() {
+        // crit 100% → esperado ×1.5: 10 → 15/turno; 30 HP → 2 turnos (sem crit: 3).
+        let m = CombatStats { crit: 100, ..me(100, [10, 0, 0, 0], [0; 4]) };
+        assert_eq!(estimate_fight(&m, &mob(30, [0; 4], [0; 4])).turns, 2);
+        assert_eq!(estimate_fight(&me(100, [10, 0, 0, 0], [0; 4]), &mob(30, [0; 4], [0; 4])).turns, 3);
+    }
+
+    #[test]
+    fn initiative_decides_who_hits_first_in_a_one_hit_race() {
+        // Ambos matam em 1 golpe: quem age primeiro vence.
+        let fast = CombatStats { initiative: 100, ..me(10, [100, 0, 0, 0], [0; 4]) };
+        assert!(estimate_fight(&fast, &mob_ci(10, [100, 0, 0, 0], 0, 0)).win);
+        let slow = CombatStats { initiative: 0, ..me(10, [100, 0, 0, 0], [0; 4]) };
+        assert!(!estimate_fight(&slow, &mob_ci(10, [100, 0, 0, 0], 0, 100)).win);
+    }
+
+    #[test]
+    fn win_probability_is_1_when_deterministic_win() {
+        let p = win_probability(&me(100, [10, 0, 0, 0], [0; 4]), &mob(20, [0; 4], [0; 4]), 200, 1);
+        assert_eq!(p, 1.0);
+    }
+
+    #[test]
+    fn win_probability_is_0_when_deterministic_loss() {
+        let p = win_probability(&me(10, [1, 0, 0, 0], [0; 4]), &mob(1000, [50, 0, 0, 0], [0; 4]), 200, 1);
+        assert_eq!(p, 0.0);
+    }
+
+    fn crit_duel() -> (CombatStats, Monster) {
+        (CombatStats { crit: 50, ..me(30, [10, 0, 0, 0], [0; 4]) }, mob_ci(25, [10, 0, 0, 0], 50, 0))
+    }
+
+    #[test]
+    fn win_probability_between_0_and_1_with_crit_variance() {
+        let (m, b) = crit_duel();
+        let p = win_probability(&m, &b, 2000, 42);
+        assert!(p > 0.0 && p < 1.0, "p = {p}");
+    }
+
+    #[test]
+    fn win_probability_is_reproducible_for_same_seed() {
+        let (m, b) = crit_duel();
+        assert_eq!(win_probability(&m, &b, 500, 7), win_probability(&m, &b, 500, 7));
     }
 }
