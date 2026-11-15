@@ -193,12 +193,22 @@ impl Search<'_> {
 // Ordem de outcomes: vitória primeiro, depois mais HP final, depois menos turnos.
 fn key(o: &Outcome) -> (bool, i32, i32) { (o.win, o.hp_final, -o.turns) }
 
-// Histerese: `best` só substitui `cur` se virar derrota em vitória, ou ganhar ≥ 5% do HP
-// máximo em HP final, ou (ambos vencendo) cortar ≥ 1 turno sem perder HP.
-fn better_by_margin(best: &Outcome, cur: &Outcome, max_hp: i32) -> bool {
+// Vitória "segura" (SAFE_FINAL_HP_FRAC do HP máximo do loadout) — a régua que safe_win e a
+// escolha de alvo usam. `max_hp` é o do loadout que produziu `o`.
+fn is_safe(o: &Outcome, max_hp: i32) -> bool {
+    o.win && o.hp_final as f64 >= crate::world::knowledge::SAFE_FINAL_HP_FRAC * max_hp as f64
+}
+
+// Histerese: `best` só substitui `cur` se virar derrota em vitória, ou cruzar o limiar de
+// vitória SEGURA (o atual não é seguro e o novo é — sem isso o alvo nunca seria escolhido
+// por um ganho < 5%), ou ganhar ≥ 5% do HP máximo em HP final, ou (ambos vencendo) cortar
+// ≥ 1 turno sem perder HP. Cruzar o limiar só vale num sentido (inseguro → seguro), então
+// não reintroduz flip-flop: do lado seguro, a volta precisaria de ganho ≥ 5% de novo.
+fn better_by_margin(best: &Outcome, best_max_hp: i32, cur: &Outcome, cur_max_hp: i32) -> bool {
     if best.win && !cur.win { return true; }
     if !best.win { return false; } // perder com outro gear não justifica trocar
-    let margin = ((max_hp as f64 * HYSTERESIS_HP_FRAC).ceil() as i32).max(1);
+    if is_safe(best, best_max_hp) && !is_safe(cur, cur_max_hp) { return true; }
+    let margin = ((cur_max_hp as f64 * HYSTERESIS_HP_FRAC).ceil() as i32).max(1);
     best.hp_final - cur.hp_final >= margin
         || (best.turns < cur.turns && best.hp_final >= cur.hp_final)
 }
@@ -288,7 +298,8 @@ pub fn best_loadout(k: &Knowledge, base: &GearStats, hp_base: i32, current: &Loa
     }
 
     let cur_max_hp = search.stats(&cur_pick).max_hp;
-    if pick == cur_pick || !better_by_margin(&best, &cur_out, cur_max_hp) {
+    let best_max_hp = search.stats(&pick).max_hp;
+    if pick == cur_pick || !better_by_margin(&best, best_max_hp, &cur_out, cur_max_hp) {
         return (current.clone(), cur_out);
     }
     align_groups(&mut pick, &cur_pick);
@@ -361,7 +372,7 @@ fn loadout_max_hp(k: &Knowledge, hp_base: i32, l: &Loadout) -> i32 {
 // Vitória com margem: mesma regra de Knowledge::best_fightable (SAFE_FINAL_HP_FRAC), mas
 // medida a HP CHEIO do loadout candidato (o gate de HP atual é do Fight, no L1).
 fn safe_win(k: &Knowledge, hp_base: i32, l: &Loadout, out: &Outcome) -> bool {
-    out.win && out.hp_final as f64 >= crate::world::knowledge::SAFE_FINAL_HP_FRAC * loadout_max_hp(k, hp_base, l) as f64
+    is_safe(out, loadout_max_hp(k, hp_base, l))
 }
 
 // Escolha de alvo pelo gear potencial (sem estado; recalculada a cada tick):
@@ -469,7 +480,7 @@ fn gain_vs(k: &Knowledge, ctx: &GearCtx, mob: &Monster, base_l: &Loadout, base_o
     if !Slot::ALL.iter().any(|s| l.get(*s) == code) { return 0.0; }
     if safe_win(k, hp_base, &l, &o) && !safe_win(k, hp_base, base_l, base_o) { return UNLOCK_GAIN; }
     let max_hp = loadout_max_hp(k, hp_base, base_l);
-    if !better_by_margin(&o, base_o, max_hp) { return 0.0; }
+    if !better_by_margin(&o, loadout_max_hp(k, hp_base, &l), base_o, max_hp) { return 0.0; }
     let dhp = (o.hp_final - base_o.hp_final).max(0) as f64 / max_hp as f64;
     let dturns = (base_o.turns - o.turns).max(0) as f64 * TURN_GAIN;
     (dhp + dturns).min(MAX_MARGIN_GAIN)
@@ -765,6 +776,37 @@ mod tests {
         let (l, out) = best_loadout(&k, &base, HP_BASE, &cur_a, &p_c, &m);
         assert_eq!(l.get(Slot::Weapon), "sword_c");
         assert!(out.win);
+    }
+
+    #[test]
+    fn swap_accepted_when_it_crosses_safe_win_threshold() {
+        // Mob 100 HP / 18 earth; espada 20 earth → 5 golpes meus, 4 dele (eu ajo 1º).
+        // Atual (só espada): 100 - 4×18 = 28 → vitória, mas abaixo de 30% (não "segura").
+        // Com botas res_earth 5%: dano 17 → 100 - 4×17 = 32 → vitória SEGURA. Ganho de 4 HP
+        // (< 5% de histerese), mas cruza o limiar: sem a troca o alvo nunca seria escolhido.
+        let k = kn(vec![
+            gear("sword", "weapon", &[("attack_earth", 20)]),
+            gear("boots", "boots", &[("res_earth", 5)]),
+        ]);
+        let m = mob(100, 18, [0; 4]);
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "sword".into());
+        let p = pool(&[("sword", 1, Source::Worn), ("boots", 1, Source::Inventory)]);
+        let (l, out) = best_loadout(&k, &GearStats::default(), HP_BASE, &cur, &p, &m);
+        assert_eq!(out.hp_final, 32);
+        assert_eq!(l.get(Slot::Boots), "boots", "troca que torna a vitória segura deve ser aceita");
+        // O alvo potencial agora é vencível com margem (antes: None, gear atual "bom o bastante").
+        let base = GearStats { hp: HP_BASE, ..Default::default() };
+        let mut tm = m.clone();
+        tm.code = "wolf".into();
+        use crate::world::models::{MapContent, MapInteractions, MapTile};
+        let tile = MapTile { x: 1, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "wolf".into() }) } };
+        let kw = Knowledge::build(vec![], vec![tile], vec![tm], vec![
+            gear("sword", "weapon", &[("attack_earth", 20)]),
+            gear("boots", "boots", &[("res_earth", 5)]),
+        ]);
+        let t = potential_target(&kw, &base, &cur, &p, None, (0, 0)).expect("vencível com segurança usando as botas");
+        assert_eq!(t.loadout.get(Slot::Boots), "boots");
     }
 
     #[test]
