@@ -78,8 +78,10 @@ impl Loadout {
     pub fn set(&mut self, slot: Slot, code: String) { self.slots[slot.idx()] = code; }
 }
 
-// Assinatura estável do equipamento: hash FNV-1a (64 bits) dos 16 códigos vestidos + as
-// quantidades dos dois slots utility. Escolhi FNV-1a à mão em vez de DefaultHasher: este é
+// Assinatura estável do equipamento: hash FNV-1a (64 bits) dos 16 códigos vestidos. As
+// QUANTIDADES dos slots utility ficam de fora de propósito: a assinatura é a chave das lutas
+// perdidas, e poções são consumidas a cada luta — com a quantidade na chave, o ban
+// (monstro, gear) expirava sozinho e o bot voltava a perder. Escolhi FNV-1a à mão em vez de DefaultHasher: este é
 // determinístico por construção (SipHash do std pode mudar entre versões e não promete
 // estabilidade), e a lista de lutas perdidas só vive em memória, então 64 bits sobram.
 // Cada código leva um separador 0xFF (nunca ocorre em UTF-8) e o índice do slot é implícito
@@ -94,8 +96,6 @@ pub fn gear_signature(l: &Loadout) -> u64 {
         feed(l.get(s).as_bytes());
         feed(&[0xFF]);
     }
-    feed(&l.utility1_qty.to_le_bytes());
-    feed(&l.utility2_qty.to_le_bytes());
     h
 }
 
@@ -291,7 +291,7 @@ mod tests {
         }
         let mut l = base.clone();
         l.utility1_qty = 3;
-        assert_ne!(gear_signature(&l), sig0, "quantidade de utility conta");
+        assert_eq!(gear_signature(&l), sig0, "quantidade de utility NÃO conta (poção consumida mantém o ban)");
         // mesmo código em slots diferentes não pode colidir
         let (mut a, mut b) = (Loadout::default(), Loadout::default());
         a.set(Slot::Ring1, "r".into());

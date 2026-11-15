@@ -1541,4 +1541,29 @@ mod tests {
         s.lost_fights = &lost_other;
         assert_eq!(decide(&s), Some(wolf));
     }
+
+    #[test]
+    fn lost_fight_ban_survives_potion_depletion() {
+        // Perdeu para o wolf com espada + 5 poções. A luta CONSOME poções: o equipamento vestido
+        // agora tem 4. Se a chave incluísse a quantidade, o ban sumiria e o bot perderia de novo.
+        use crate::gear::gear_signature;
+        let k = gear_world();
+        let mk = |qty: i32| {
+            let mut l = Loadout::default();
+            l.set(Slot::Weapon, "sword".into());
+            l.set(Slot::Utility1, "pot".into());
+            l.utility1_qty = qty;
+            &*Box::leak(Box::new(l))
+        };
+        let (before, after) = (mk(5), mk(4));
+        let pool = gpool(&[("sword", 1, Source::Worn), ("pot", 4, Source::Worn)]);
+        let wolf = Candidate::Fight { code: "wolf".into(), tile: (7, 7) };
+        let lost = vec![("wolf".to_string(), gear_signature(before))];
+        let mut s = gear_state(&k, after, pool, (0, 0));
+        assert_eq!(decide(&s), Some(wolf.clone()), "controle: sem ban o wolf é o alvo");
+        s.lost_fights = &lost;
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(!cs.contains(&wolf), "ban sobrevive ao consumo de poções");
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::EquipLoadout { target, .. } if target == "wolf")));
+    }
 }
