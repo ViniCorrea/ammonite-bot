@@ -8,3 +8,7 @@ target/
 # Added by cargo
 
 /target
+
+# Saída de execução e swaps de editor (o swap do .env pode conter o token)
+logs/
+*.swp

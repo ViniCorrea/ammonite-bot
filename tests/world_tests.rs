@@ -29,6 +29,12 @@ async fn boots_world_knowledge_from_mock_server() {
             "data": [], "total": 0, "page": 1, "size": 100, "pages": 1
         }))).mount(&server).await;
 
+    // O loader também busca o catálogo de itens no cache-miss (fatia de crafting).
+    Mock::given(method("GET")).and(path("/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [], "total": 0, "page": 1, "size": 100, "pages": 1
+        }))).mount(&server).await;
+
     let client = HttpGameClient::new(server.uri(), "test-token");
     let dir = tempfile::tempdir().unwrap();
     let k = loader::load(&client, &dir.path().join("world.json")).await.unwrap();
