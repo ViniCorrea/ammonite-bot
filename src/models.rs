@@ -78,6 +78,24 @@ pub struct Character {
     #[serde(default)] pub weaponcrafting_level: i32,
     #[serde(default)] pub gearcrafting_level: i32,
     #[serde(default)] pub jewelrycrafting_level: i32,
+    // XP atual e XP do próximo nível por skill (`<skill>_xp` / `<skill>_max_xp`).
+    // serde(default) → 0 nos shapes legados. PERF: 16 i32 inline, zero heap.
+    #[serde(default)] pub mining_xp: i32,
+    #[serde(default)] pub mining_max_xp: i32,
+    #[serde(default)] pub woodcutting_xp: i32,
+    #[serde(default)] pub woodcutting_max_xp: i32,
+    #[serde(default)] pub fishing_xp: i32,
+    #[serde(default)] pub fishing_max_xp: i32,
+    #[serde(default)] pub cooking_xp: i32,
+    #[serde(default)] pub cooking_max_xp: i32,
+    #[serde(default)] pub alchemy_xp: i32,
+    #[serde(default)] pub alchemy_max_xp: i32,
+    #[serde(default)] pub weaponcrafting_xp: i32,
+    #[serde(default)] pub weaponcrafting_max_xp: i32,
+    #[serde(default)] pub gearcrafting_xp: i32,
+    #[serde(default)] pub gearcrafting_max_xp: i32,
+    #[serde(default)] pub jewelrycrafting_xp: i32,
+    #[serde(default)] pub jewelrycrafting_max_xp: i32,
 }
 
 // Níveis por skill, Copy: o recorte que a L1 precisa p/ decidir viabilidade de tasks.
@@ -200,6 +218,19 @@ impl Character {
             cooking: self.cooking_level, alchemy: self.alchemy_level,
             weaponcrafting: self.weaponcrafting_level, gearcrafting: self.gearcrafting_level,
             jewelrycrafting: self.jewelrycrafting_level,
+        }
+    }
+
+    // XP por skill na ordem de `Skills::KNOWN` (mining, woodcutting, fishing, cooking,
+    // alchemy, weaponcrafting, gearcrafting, jewelrycrafting).
+    // PERF: copia 16 i32 para um struct Copy de 64 bytes; zero heap.
+    pub fn skill_xp(&self) -> crate::world::skills::SkillXp {
+        crate::world::skills::SkillXp {
+            xp: [self.mining_xp, self.woodcutting_xp, self.fishing_xp, self.cooking_xp,
+                 self.alchemy_xp, self.weaponcrafting_xp, self.gearcrafting_xp, self.jewelrycrafting_xp],
+            max_xp: [self.mining_max_xp, self.woodcutting_max_xp, self.fishing_max_xp, self.cooking_max_xp,
+                     self.alchemy_max_xp, self.weaponcrafting_max_xp, self.gearcrafting_max_xp,
+                     self.jewelrycrafting_max_xp],
         }
     }
 
@@ -494,6 +525,23 @@ mod tests {
         let c = Character { max_hp: 120, helmet_slot: "mystery".into(), ..Default::default() };
         let b = c.base_stats(&|_| None);
         assert_eq!(b.hp, 120);
+    }
+
+    #[test]
+    fn character_deserializes_skill_xp() {
+        let j = r#"{"name":"a","level":5,"hp":1,"max_hp":50,"x":0,"y":0,
+            "mining_xp":1,"mining_max_xp":150,"woodcutting_xp":243,"woodcutting_max_xp":350,
+            "fishing_xp":13,"fishing_max_xp":150,"cooking_xp":38,"cooking_max_xp":150,
+            "alchemy_xp":0,"alchemy_max_xp":150,"weaponcrafting_xp":30,"weaponcrafting_max_xp":250,
+            "gearcrafting_xp":61,"gearcrafting_max_xp":150,"jewelrycrafting_xp":2,"jewelrycrafting_max_xp":150}"#;
+        let c: Character = serde_json::from_str(j).unwrap();
+        let x = c.skill_xp();
+        // Ordem = Skills::KNOWN (mining, woodcutting, fishing, cooking, alchemy, weapon, gear, jewelry).
+        assert_eq!(x.xp, [1, 243, 13, 38, 0, 30, 61, 2]);
+        assert_eq!(x.max_xp, [150, 350, 150, 150, 150, 250, 150, 150]);
+        // Shape legado (sem os campos) continua desserializando, com zeros.
+        let legacy: Character = serde_json::from_str(r#"{"name":"a","level":1,"hp":1,"max_hp":1,"x":0,"y":0}"#).unwrap();
+        assert_eq!(legacy.skill_xp(), crate::world::skills::SkillXp::default());
     }
 
     #[test]
