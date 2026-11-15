@@ -21,7 +21,7 @@ fn i(v: &Value, k: &str) -> i32 {
     v[k].as_i64().unwrap_or_else(|| panic!("campo {k} ausente")) as i32
 }
 
-// PERF: fixture lida/parseada uma vez por teste (53 linhas, ~120 KB) — irrelevante.
+// PERF: fixture lida/parseada uma vez por teste (93 linhas, ~200 KB) — irrelevante.
 fn load() -> Vec<RealFight> {
     let raw = include_str!("fixtures/real_fights.jsonl");
     raw.lines()
