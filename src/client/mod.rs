@@ -5,7 +5,7 @@ mod http;
 pub use error::GameError;
 pub use http::HttpGameClient;
 
-use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData};
+use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData};
 
 // Decisão consciente: usamos `async fn` puro na trait. O lint alerta que o
 // Future gerado não é garantidamente `Send` — o que só importaria se fôssemos
@@ -39,7 +39,10 @@ pub trait ActionClient {
     async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError>;
     // Tasks Master: ambas sem corpo; o personagem precisa estar no tile do mestre certo.
     // Equipa `code` no `slot` (ex.: "weapon"). A API recebe um ARRAY de itens; mandamos 1.
-    async fn equip(&self, name: &str, code: &str, slot: &str) -> Result<EquipData, GameError>;
+    // `quantity` só vale para utilities (1–100); para os demais slots use 1.
+    async fn equip(&self, name: &str, code: &str, slot: &str, quantity: i32) -> Result<EquipData, GameError>;
+    // Desequipa o `slot` (ex.: "helmet"). Mesmo formato de body (array de 1) e resposta do equip.
+    async fn unequip(&self, name: &str, slot: &str, quantity: i32) -> Result<UnequipData, GameError>;
     async fn task_new(&self, name: &str) -> Result<TaskData, GameError>;
     async fn task_complete(&self, name: &str) -> Result<TaskCompleteData, GameError>;
     // Entrega `quantity` de `code` ao mestre de ITENS (parcial permitido; 475 se exceder).

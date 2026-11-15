@@ -165,9 +165,18 @@ pub async fn recycle<C: ActionClient>(client: &C, name: &str, code: &str, quanti
 }
 
 // Equipa um item no slot. Paga o cooldown (3s) e devolve o Character já com o slot novo.
-pub async fn equip<C: ActionClient>(client: &C, name: &str, code: &str, slot: &str) -> Result<Character, GameError> {
+pub async fn equip<C: ActionClient>(client: &C, name: &str, code: &str, slot: &str, quantity: i32) -> Result<Character, GameError> {
     let sent = Instant::now();
-    let data = client.equip(name, code, slot).await?;
+    let data = client.equip(name, code, slot, quantity).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data.character)
+}
+
+// Desequipa o slot. Paga o cooldown e devolve o Character já sem o item.
+pub async fn unequip<C: ActionClient>(client: &C, name: &str, slot: &str, quantity: i32) -> Result<Character, GameError> {
+    let sent = Instant::now();
+    let data = client.unequip(name, slot, quantity).await?;
     let rtt = sent.elapsed();
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data.character)

@@ -16,7 +16,8 @@ pub enum Step {
     Fight,  // luta no monstro do tile atual (resolve server-side; L1 Utility / L2 GOAP)
     Craft { code: String },
     Withdraw { items: Vec<(String, i32)> },
-    Equip { code: String, slot: String }, // equipa um item do inventário (L1)
+    Equip { code: String, slot: String, quantity: i32 }, // equipa um item do inventário (L1); quantity só p/ utilities
+    Unequip { slot: String }, // desequipa o slot (L1)
     AcceptTask,   // aceita task no Tasks Master do tile atual (L1)
     TradeTask { code: String, quantity: i32 }, // entrega itens ao mestre de ITENS (L1)
     CancelTask,   // cancela a task ativa (custa 1 tasks_coin)

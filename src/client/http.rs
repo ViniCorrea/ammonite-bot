@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData};
 use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task};
 
 pub struct HttpGameClient {
@@ -261,16 +261,29 @@ impl ActionClient for HttpGameClient {
         Ok(envelope.data)
     }
 
-    async fn equip(&self, name: &str, code: &str, slot: &str) -> Result<EquipData, GameError> {
+    async fn equip(&self, name: &str, code: &str, slot: &str, quantity: i32) -> Result<EquipData, GameError> {
         let url = format!("{}/my/{}/action/equip", self.base_url, name);
         // Corpo é ARRAY (até 20 itens); equipamos 1 por ação.
         // PERF: json! monta Value dinâmico (mesma nota de withdraw); cold path.
         let resp = self.send_with_retry(|| {
             self.http.post(&url)
                 .bearer_auth(&self.token)
-                .json(&serde_json::json!([{ "code": code, "slot": slot }]))
+                .json(&serde_json::json!([{ "code": code, "slot": slot, "quantity": quantity }]))
         }).await?;
         let envelope: Envelope<EquipData> = self.handle(resp).await?;
+        Ok(envelope.data)
+    }
+
+    async fn unequip(&self, name: &str, slot: &str, quantity: i32) -> Result<UnequipData, GameError> {
+        let url = format!("{}/my/{}/action/unequip", self.base_url, name);
+        // Corpo é ARRAY; desequipamos 1 slot por ação.
+        // PERF: json! monta Value dinâmico; cold path (limitado pelo cooldown de 3s).
+        let resp = self.send_with_retry(|| {
+            self.http.post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!([{ "slot": slot, "quantity": quantity }]))
+        }).await?;
+        let envelope: Envelope<UnequipData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -452,11 +465,40 @@ mod tests {
             "character": { "name": "A", "level": 2, "hp": 1, "max_hp": 1, "x": 0, "y": 0, "weapon_slot": "copper_dagger" }
         }});
         Mock::given(method("POST")).and(path("/my/A/action/equip"))
-            .and(body_json(serde_json::json!([{ "code": "copper_dagger", "slot": "weapon" }])))
+            .and(body_json(serde_json::json!([{ "code": "copper_dagger", "slot": "weapon", "quantity": 1 }])))
             .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
         let client = HttpGameClient::new(server.uri(), "tok");
-        let d = client.equip("A", "copper_dagger", "weapon").await.unwrap();
+        let d = client.equip("A", "copper_dagger", "weapon", 1).await.unwrap();
         assert_eq!(d.character.weapon_slot, "copper_dagger");
+    }
+
+    #[tokio::test]
+    async fn equip_utility_envia_quantity() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "equip" },
+            "character": { "name": "A", "level": 2, "hp": 1, "max_hp": 1, "x": 0, "y": 0 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/equip"))
+            .and(body_json(serde_json::json!([{ "code": "small_health_potion", "slot": "utility1", "quantity": 5 }])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        client.equip("A", "small_health_potion", "utility1", 5).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unequip_envia_body_array_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "unequip" },
+            "character": { "name": "A", "level": 2, "hp": 1, "max_hp": 1, "x": 0, "y": 0, "weapon_slot": "" }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/unequip"))
+            .and(body_json(serde_json::json!([{ "slot": "helmet", "quantity": 1 }])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.unequip("A", "helmet", 1).await.unwrap();
+        assert_eq!(d.character.name, "A");
     }
 
     #[tokio::test]

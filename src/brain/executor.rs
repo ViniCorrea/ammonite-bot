@@ -31,7 +31,8 @@ pub(crate) async fn execute_step<C: ActionClient>(
         }
         Step::Craft { code } => game::craft(client, name, code, 1).await.map(|d| d.character),
         Step::Withdraw { items } => game::withdraw_many(client, name, items).await,
-        Step::Equip { code, slot } => game::equip(client, name, code, slot).await,
+        Step::Equip { code, slot, quantity } => game::equip(client, name, code, slot, *quantity).await,
+        Step::Unequip { slot } => game::unequip(client, name, slot, 1).await,
         Step::AcceptTask => game::task_new(client, name).await,
         Step::CompleteTask => game::task_complete(client, name).await,
         Step::TradeTask { code, quantity } => game::task_trade(client, name, code, *quantity).await,
@@ -227,10 +228,21 @@ mod tests {
     #[tokio::test]
     async fn equip_step_updates_weapon_slot() {
         let mock = MockGameClient::new(character_at(0, 0));
-        let step = Step::Equip { code: "copper_dagger".into(), slot: "weapon".into() };
+        let step = Step::Equip { code: "copper_dagger".into(), slot: "weapon".into(), quantity: 1 };
         let c = execute_step(&mock, "hero", &step).await.unwrap();
         assert_eq!(c.weapon_slot, "copper_dagger");
         assert_eq!(mock.calls(), vec!["equip(hero,copper_dagger,weapon)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn executor_step_unequip_chama_client() {
+        let mut ch = character_at(0, 0);
+        ch.weapon_slot = "copper_dagger".into();
+        let mock = MockGameClient::new(ch);
+        let step = Step::Unequip { slot: "weapon".into() };
+        let c = execute_step(&mock, "hero", &step).await.unwrap();
+        assert_eq!(c.weapon_slot, "");
+        assert_eq!(mock.calls(), vec!["unequip(hero,weapon,1)".to_string()]);
     }
 
     #[tokio::test]

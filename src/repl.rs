@@ -21,6 +21,7 @@ pub enum Command {
     Withdraw { code: String, quantity: i32 }, // saca quantity unidades de code do banco
     Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
     CraftChain { code: String, n: u32 }, // planeja (A*, encadeamento 1 nivel) E executa
+    Unequip { slot: String }, // desequipa o slot informado (ex.: helmet)
     Equip { code: String }, // equipa um item do inventário no slot de arma
     TaskTrade { code: String, quantity: i32 }, // entrega itens ao mestre de itens
     TaskCancel,   // cancela a task ativa (1 tasks_coin)
@@ -45,6 +46,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("fight",             "luta contra o monstro no tile atual"),
     ("equip <code>",      "equipa uma arma do inventario"),
+    ("unequip <slot>",   "desequipa um slot (ex.: helmet)"),
     ("task-trade <code> <n>", "entrega n itens da task (no Tasks Master de itens)"),
     ("task-cancel",       "cancela a task ativa (custa 1 tasks_coin)"),
     ("task-new",          "aceita uma task (precisa estar no Tasks Master)"),
@@ -108,6 +110,7 @@ fn parse_command(input: &str) -> Result<Command, String> {
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
         ["fight"] => Ok(Command::Fight),
         ["equip", code] => Ok(Command::Equip { code: code.to_string() }),
+        ["unequip", slot] => Ok(Command::Unequip { slot: slot.to_string() }),
         ["task-trade", code, n] => {
             let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
             Ok(Command::TaskTrade { code: code.to_string(), quantity })
@@ -204,7 +207,7 @@ impl StepCounts {
             Step::Fight => self.fight += 1,
             Step::Craft { .. } => self.craft += 1,
             Step::Withdraw { .. } => self.withdraw += 1,
-            Step::Equip { .. } => self.equip += 1,
+            Step::Equip { .. } | Step::Unequip { .. } => self.equip += 1,
             Step::TradeTask { .. } => self.trade_task += 1,
             Step::CancelTask => self.cancel_task += 1,
             Step::AcceptTask => self.accept_task += 1,
@@ -485,9 +488,15 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                 }
             }
             Ok(Command::Equip { code }) => {
-                match crate::game::equip(client, character_name, &code, crate::brain::utility::WEAPON_SLOT).await {
+                match crate::game::equip(client, character_name, &code, crate::brain::utility::WEAPON_SLOT, 1).await {
                     Ok(c) => println!("Equipado: {} (weapon_slot={})", code, c.weapon_slot),
                     Err(e) => eprintln!("Error equipping: {}", e),
+                }
+            }
+            Ok(Command::Unequip { slot }) => {
+                match crate::game::unequip(client, character_name, &slot, 1).await {
+                    Ok(_) => println!("Desequipado: {}", slot),
+                    Err(e) => eprintln!("Error unequipping: {}", e),
                 }
             }
             Ok(Command::TaskTrade { code, quantity }) => {
@@ -1155,6 +1164,8 @@ mod tests {
         assert_eq!(parse_command("task-trade copper_bar 10"), Ok(Command::TaskTrade { code: "copper_bar".to_string(), quantity: 10 }));
         assert_eq!(parse_command("task-cancel"), Ok(Command::TaskCancel));
         assert_eq!(parse_command("equip copper_dagger"), Ok(Command::Equip { code: "copper_dagger".to_string() }));
+        assert_eq!(parse_command("unequip helmet"), Ok(Command::Unequip { slot: "helmet".to_string() }));
+        assert!(parse_command("unequip").is_err());
         assert_eq!(parse_command("task-new"), Ok(Command::TaskNew));
         assert_eq!(parse_command("task-complete"), Ok(Command::TaskComplete));
     }

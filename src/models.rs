@@ -314,6 +314,8 @@ pub type TaskCancelData = ActionData<Empty>;
 
 // equip: `items` extra da resposta é ignorado (Empty); o character vem com o novo weapon_slot.
 pub type EquipData = ActionData<Empty>;
+// unequip: mesma forma da resposta de equip.
+pub type UnequipData = ActionData<Empty>;
 
 pub type MoveData    = ActionData<Empty>;
 // Gather usa o MESMO SkillDataSchema que craft (details{xp, items}) — antes

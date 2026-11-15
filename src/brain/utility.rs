@@ -287,7 +287,7 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         Candidate::Craft { code, tile } => {
             if s.pos == *tile { Step::Craft { code: code.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
         }
-        Candidate::Equip { code } => Step::Equip { code: code.clone(), slot: WEAPON_SLOT.to_string() },
+        Candidate::Equip { code } => Step::Equip { code: code.clone(), slot: WEAPON_SLOT.to_string(), quantity: 1 },
         Candidate::TaskGather { tile, .. } => {
             if s.pos == *tile { Step::Gather } else { Step::Move { x: tile.0, y: tile.1 } }
         }
@@ -783,7 +783,7 @@ mod tests {
         s.equipped_weapon = "wooden_stick";
         assert_eq!(decide(&s), Some(Candidate::Equip { code: "copper_dagger".into() }));
         assert_eq!(next_step(&Candidate::Equip { code: "copper_dagger".into() }, &s),
-                   Step::Equip { code: "copper_dagger".into(), slot: "weapon".into() });
+                   Step::Equip { code: "copper_dagger".into(), slot: "weapon".into(), quantity: 1 });
         s.equipped_weapon = "copper_dagger"; // já equipada → nada a fazer
         assert!(!candidates(&s).any(|c| matches!(c, Candidate::Equip { .. })));
     }

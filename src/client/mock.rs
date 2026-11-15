@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use crate::client::{ActionClient, GameError};
 use crate::models::{
     Character, Cooldown, Empty, GatherData, MoveData, RestData, RestPayload, DepositData,
-    FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload, EquipData, TaskTradeData, TaskCancelData,
+    FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload, EquipData, TaskTradeData, TaskCancelData, UnequipData,
     SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems, ItemStack,
 };
 
@@ -211,12 +211,21 @@ impl ActionClient for MockGameClient {
     }
 
     // equip: sem fila — grava `code` no weapon_slot do mock (estado coerente).
-    async fn equip(&self, name: &str, code: &str, slot: &str) -> Result<EquipData, GameError> {
+    async fn equip(&self, name: &str, code: &str, slot: &str, _quantity: i32) -> Result<EquipData, GameError> {
         self.calls.lock().unwrap().push(format!("equip({name},{code},{slot})"));
         let mut c = self.character.lock().unwrap().clone();
         if slot == "weapon" { c.weapon_slot = code.to_string(); }
         *self.character.lock().unwrap() = c.clone();
         Ok(EquipData { cooldown: past_cooldown("equip"), character: c, extra: Empty {} })
+    }
+
+    // unequip: sem fila — limpa o weapon_slot se for o slot alvo.
+    async fn unequip(&self, name: &str, slot: &str, quantity: i32) -> Result<UnequipData, GameError> {
+        self.calls.lock().unwrap().push(format!("unequip({name},{slot},{quantity})"));
+        let mut c = self.character.lock().unwrap().clone();
+        if slot == "weapon" { c.weapon_slot.clear(); }
+        *self.character.lock().unwrap() = c.clone();
+        Ok(UnequipData { cooldown: past_cooldown("unequip"), character: c, extra: Empty {} })
     }
 
     // task_new: fila opcional; sem fila, sorteia determinístico "chicken" x10 e grava a
