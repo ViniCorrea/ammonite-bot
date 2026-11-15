@@ -1,4 +1,5 @@
 use serde::de::DeserializeOwned;
+use std::path::PathBuf;
 use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
@@ -13,6 +14,8 @@ pub struct HttpGameClient {
     http: reqwest::Client,
     base_url: String,
     token: String,
+    // Slice 1: se definido, toda resposta de AÇÃO (/action/) é anexada a este JSONL.
+    capture_path: Option<PathBuf>,
 }
 
 impl HttpGameClient {
@@ -21,7 +24,40 @@ impl HttpGameClient {
             http: reqwest::Client::new(),
             base_url: base_url.into(),
             token: token.into(),
+            capture_path: None,
         }
+    }
+
+    // Liga a captura crua das respostas de ação (ver client/capture.rs).
+    pub fn with_capture(mut self, path: impl Into<PathBuf>) -> Self {
+        self.capture_path = Some(path.into());
+        self
+    }
+
+    // Slice 1 (verify): páginas CRUAS (`data` sem tipar) — para comparar o JSON real com os modelos.
+    pub async fn get_raw_pages(&self, endpoint: &str) -> Result<Vec<serde_json::Value>, GameError> {
+        self.get_all_pages::<serde_json::Value>(endpoint).await
+    }
+
+    // GET de um recurso único; devolve o `data` cru (ex.: characters/{name}).
+    pub async fn get_raw_data(&self, endpoint: &str) -> Result<serde_json::Value, GameError> {
+        let url = format!("{}/{}", self.base_url, endpoint);
+        let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
+        let envelope: Envelope<serde_json::Value> = self.handle(resp).await?;
+        Ok(envelope.data)
+    }
+
+    // Lê o corpo, captura se for uma ação e interpreta (sucesso ou erro tipado).
+    async fn handle<T: DeserializeOwned>(&self, resp: reqwest::Response) -> Result<T, GameError> {
+        let status = resp.status();
+        let url = resp.url().to_string();
+        let bytes = resp.bytes().await?;
+        if let Some(path) = &self.capture_path {
+            if url.contains("/action/") {
+                crate::client::capture::record(path, &url, status.as_u16(), &bytes);
+            }
+        }
+        parse_body(status, &bytes)
     }
 
     // Busca todas as páginas de um endpoint de dados e concatena.
@@ -35,7 +71,7 @@ impl HttpGameClient {
         loop {
             let url = format!("{}/{}?page={}&size=100", self.base_url, endpoint, page);
             let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
-            let env: PagedEnvelope<T> = handle_response(resp).await?;
+            let env: PagedEnvelope<T> = self.handle(resp).await?;
             all.extend(env.data);
             if page >= env.pages { break; }
             page += 1;
@@ -62,7 +98,7 @@ impl HttpGameClient {
         loop {
             let resp = build().send().await?;
             if resp.status().as_u16() != 429 {
-                return Ok(resp); // sucesso OU erro não-429 → deixa handle_response tratar
+                return Ok(resp); // sucesso OU erro não-429 → deixa `handle` tratar
             }
             attempt += 1;
             if attempt >= MAX_ATTEMPTS {
@@ -107,14 +143,11 @@ fn backoff_for(retry_after_header: Option<&str>, attempt: u32) -> Duration {
         .unwrap_or_else(|| Duration::from_millis(BASE_BACKOFF_MS << (attempt - 1)))
 }
 
-async fn handle_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, GameError> {
-    let status = resp.status();
-    let bytes = resp.bytes().await?;
-
+fn parse_body<T: DeserializeOwned>(status: reqwest::StatusCode, bytes: &[u8]) -> Result<T, GameError> {
     if status.is_success() {
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(serde_json::from_slice(bytes)?)
     } else {
-        let envelope: ErrorEnvelope = serde_json::from_slice(&bytes)?;
+        let envelope: ErrorEnvelope = serde_json::from_slice(bytes)?;
         Err(map_error_code(envelope.error.code, envelope.error.message))
     }
 }
@@ -123,7 +156,7 @@ impl ActionClient for HttpGameClient {
     async fn get_character(&self, name: &str) -> Result<Character, GameError> {
         let url = format!("{}/characters/{}", self.base_url, name);
         let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
-        let envelope: Envelope<Character> = handle_response(resp).await?;
+        let envelope: Envelope<Character> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -141,21 +174,21 @@ impl ActionClient for HttpGameClient {
                 .bearer_auth(&self.token)
                 .json(&serde_json::json!({ "x": x, "y": y }))
         }).await?;
-        let envelope: Envelope<MoveData> = handle_response(resp).await?;
+        let envelope: Envelope<MoveData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
     async fn gather(&self, name: &str) -> Result<GatherData, GameError> {
         let url = format!("{}/my/{}/action/gathering", self.base_url, name);
         let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
-        let envelope: Envelope<GatherData> = handle_response(resp).await?;
+        let envelope: Envelope<GatherData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
     async fn rest(&self, name: &str) -> Result<RestData, GameError> {
         let url = format!("{}/my/{}/action/rest", self.base_url, name);
         let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
-        let envelope: Envelope<RestData> = handle_response(resp).await?;
+        let envelope: Envelope<RestData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -175,7 +208,7 @@ impl ActionClient for HttpGameClient {
                 .bearer_auth(&self.token)
                 .json(&serde_json::json!([{ "code": code, "quantity": quantity }]))
         }).await?;
-        let envelope: Envelope<DepositData> = handle_response(resp).await?;
+        let envelope: Envelope<DepositData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -183,7 +216,7 @@ impl ActionClient for HttpGameClient {
         // Body FightRequestSchema{participants} é só para party — bot solo omite.
         let url = format!("{}/my/{}/action/fight", self.base_url, name);
         let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
-        let envelope: Envelope<FightData> = handle_response(resp).await?;
+        let envelope: Envelope<FightData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -197,7 +230,7 @@ impl ActionClient for HttpGameClient {
                 .bearer_auth(&self.token)
                 .json(&serde_json::json!({ "code": code, "quantity": quantity }))
         }).await?;
-        let envelope: Envelope<CraftData> = handle_response(resp).await?;
+        let envelope: Envelope<CraftData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -211,7 +244,7 @@ impl ActionClient for HttpGameClient {
                 .bearer_auth(&self.token)
                 .json(&serde_json::json!([{ "code": code, "quantity": quantity }]))
         }).await?;
-        let envelope: Envelope<WithdrawData> = handle_response(resp).await?;
+        let envelope: Envelope<WithdrawData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -224,7 +257,7 @@ impl ActionClient for HttpGameClient {
                 .bearer_auth(&self.token)
                 .json(&serde_json::json!({ "code": code, "quantity": quantity }))
         }).await?;
-        let envelope: Envelope<RecycleData> = handle_response(resp).await?;
+        let envelope: Envelope<RecycleData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -237,21 +270,21 @@ impl ActionClient for HttpGameClient {
                 .bearer_auth(&self.token)
                 .json(&serde_json::json!([{ "code": code, "slot": slot }]))
         }).await?;
-        let envelope: Envelope<EquipData> = handle_response(resp).await?;
+        let envelope: Envelope<EquipData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
     async fn task_new(&self, name: &str) -> Result<TaskData, GameError> {
         let url = format!("{}/my/{}/action/task/new", self.base_url, name);
         let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
-        let envelope: Envelope<TaskData> = handle_response(resp).await?;
+        let envelope: Envelope<TaskData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
     async fn task_complete(&self, name: &str) -> Result<TaskCompleteData, GameError> {
         let url = format!("{}/my/{}/action/task/complete", self.base_url, name);
         let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
-        let envelope: Envelope<TaskCompleteData> = handle_response(resp).await?;
+        let envelope: Envelope<TaskCompleteData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -263,14 +296,14 @@ impl ActionClient for HttpGameClient {
                 .bearer_auth(&self.token)
                 .json(&serde_json::json!({ "code": code, "quantity": quantity }))
         }).await?;
-        let envelope: Envelope<TaskTradeData> = handle_response(resp).await?;
+        let envelope: Envelope<TaskTradeData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
     async fn task_cancel(&self, name: &str) -> Result<TaskCancelData, GameError> {
         let url = format!("{}/my/{}/action/task/cancel", self.base_url, name);
         let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
-        let envelope: Envelope<TaskCancelData> = handle_response(resp).await?;
+        let envelope: Envelope<TaskCancelData> = self.handle(resp).await?;
         Ok(envelope.data)
     }
 
@@ -280,7 +313,7 @@ impl ActionClient for HttpGameClient {
         loop {
             let url = format!("{}/my/bank/items?item_code={}&page={}&size=100", self.base_url, item_code, page);
             let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
-            let env: PagedEnvelope<ItemStack> = handle_response(resp).await?;
+            let env: PagedEnvelope<ItemStack> = self.handle(resp).await?;
             all.extend(env.data);
             if page >= env.pages { break; }
             page += 1;
@@ -301,7 +334,7 @@ impl DataClient for HttpGameClient {
         // Compomos os dois na chave de cache: uma nova season invalida o mundo.
         let url = format!("{}/", self.base_url);
         let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
-        let envelope: Envelope<serde_json::Value> = handle_response(resp).await?;
+        let envelope: Envelope<serde_json::Value> = self.handle(resp).await?;
         let version = envelope.data.get("version").and_then(|v| v.as_str()).unwrap_or("unknown");
         // season.number é inteiro; formatamos como sufixo "#s{n}". Se ausente,
         // caímos pra bare version (sem sufixo) — ver o `None` do match abaixo.

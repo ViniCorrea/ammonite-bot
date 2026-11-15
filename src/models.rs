@@ -1,6 +1,6 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Character {
     pub name: String,
     pub level: i32,
@@ -126,7 +126,7 @@ pub struct CombatStats {
 // Um slot do inventário do personagem (parte de GET /characters). A API manda o
 // inventário como uma lista de slots de tamanho fixo; slots vazios vêm com
 // code "" e quantity 0. Campos extras que a API mande são ignorados pelo serde.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InventorySlot {
     pub slot: i32,
     pub code: String,

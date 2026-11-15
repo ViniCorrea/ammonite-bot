@@ -85,3 +85,33 @@ async fn gather_maps_499_to_on_cooldown_with_message() {
         other => panic!("esperava OnCooldown, obteve {other:?}"),
     }
 }
+#[tokio::test]
+async fn acao_e_erro_sao_capturados_em_arquivo() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/my/X/action/rest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "cooldown": { "total_seconds": 1, "remaining_seconds": 1, "started_at": "2026-01-01T00:00:00Z", "expiration": "2026-01-01T00:00:01Z", "reason": "rest" },
+                      "hp_restored": 5, "character": { "name": "X", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 } }
+        }))).mount(&server).await;
+    Mock::given(method("POST")).and(path("/my/X/action/fight"))
+        .respond_with(ResponseTemplate::new(499).set_body_json(serde_json::json!({
+            "error": { "code": 499, "message": "Character in cooldown." }
+        }))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/characters/X"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "name": "X", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }
+        }))).mount(&server).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cap = dir.path().join("cap.jsonl");
+    let client = HttpGameClient::new(server.uri(), "t").with_capture(&cap);
+    let _ = client.rest("X").await;
+    let _ = client.fight("X").await;
+    client.get_character("X").await.unwrap();
+
+    let text = std::fs::read_to_string(&cap).unwrap();
+    let ls: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(ls.len(), 2, "GET não deve ser capturado");
+    assert_eq!(ls[0]["status"], 200);
+    assert_eq!(ls[1]["status"], 499);
+}

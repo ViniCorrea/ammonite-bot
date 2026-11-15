@@ -42,7 +42,17 @@ async fn main() {
         },
         Err(_) => CharacterProfile::default(),
     };
-    let client = HttpGameClient::new(API_BASE_URL, token);
+    let client = HttpGameClient::new(API_BASE_URL, token).with_capture("logs/api-capture.jsonl");
+
+    // `verify`: checagem de contrato somente-leitura (Slice 1). Roda ANTES de carregar o
+    // Knowledge — não depende do cache e não envia nenhuma ação.
+    if std::env::args().nth(1).as_deref() == Some("verify") {
+        let report = artifactsmmo_bot::verify::run(&client, &character_name).await;
+        println!("{report}");
+        let _ = std::fs::create_dir_all("logs");
+        let _ = std::fs::write("logs/contract-report.txt", &report);
+        return;
+    }
 
     // PERF: boot cold path — blocking load once at startup is fine.
     let knowledge = match loader::load(&client, Path::new("cache/world.json")).await {

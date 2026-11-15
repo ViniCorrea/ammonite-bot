@@ -8,6 +8,11 @@ pub(crate) const LOG_PATH: &str = "logs/live.log";
 // funcionalidade crítica (mesmo espírito de `cache::save`, que também engole
 // falha de gravação em `loader::load`).
 pub fn log_line(msg: &str) {
+    // Em `cargo test` (lib) só imprime: testes de live_loop não podem poluir o log real.
+    if cfg!(test) {
+        println!("{msg}");
+        return;
+    }
     log_line_to(msg, Path::new(LOG_PATH));
 }
 
@@ -45,6 +50,16 @@ mod tests {
         assert!(contents.contains("primeira"));
         assert!(contents.contains("segunda"));
         assert_eq!(contents.lines().count(), 2);
+    }
+
+    #[test]
+    fn log_line_em_teste_nao_escreve_no_log_de_producao() {
+        // Regressão: testes de live_loop poluíam logs/live.log (o único lugar que o
+        // operador olha) com falhas fictícias.
+        let marca = format!("MARCA-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap());
+        log_line(&marca);
+        let conteudo = std::fs::read_to_string(LOG_PATH).unwrap_or_default();
+        assert!(!conteudo.contains(&marca));
     }
 
     #[test]
