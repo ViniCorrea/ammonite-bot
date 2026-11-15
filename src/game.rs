@@ -79,7 +79,7 @@ pub async fn rest<C: ActionClient>(client: &C, name: &str) -> Result<Character, 
     Ok(rest_data.character)
 }
 
-// Deposita TODO o inventário no banco. Lê o personagem uma vez (para saber o que
+// Deposita TODO o inventário no banco (exceto tasks_coin, ver abaixo). Lê o personagem uma vez (para saber o que
 // tem), então deposita cada slot não-vazio — uma chamada + cooldown por slot —
 // e devolve o personagem final (inventário zerado).
 //
@@ -94,8 +94,10 @@ pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Characte
     // pode coexistir com a reatribuição de `character` dentro do laço. Clonar os
     // poucos codes é mais simples que dançar com o borrow-checker aqui.
     // PERF: aloca um Vec pequeno (<= slots) + clona os codes não-vazios. Cold path.
+    // tasks_coin FICA no inventário: a L1 conta coins só no inventário (aceitar/cancelar
+    // task de item exige coin na mão) — visto ao vivo: o depósito levou o único coin.
     let to_deposit: Vec<(String, i32)> = character.inventory.iter()
-        .filter(|s| s.quantity > 0)
+        .filter(|s| s.quantity > 0 && s.code != crate::models::TASKS_COIN)
         .map(|s| (s.code.clone(), s.quantity))
         .collect();
     for (code, quantity) in to_deposit {
@@ -295,6 +297,26 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(mock.calls(), vec!["get_character(hero)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn deposit_keeps_tasks_coin() {
+        // Visto ao vivo: o Deposit levou o único tasks_coin para o banco e as tasks de item
+        // ficaram sem coin para aceitar/cancelar. O coin precisa ficar no inventário.
+        use crate::client::deposit_ok;
+        use crate::models::{InventorySlot, TASKS_COIN};
+        let mut ch = character_at(0, 0);
+        ch.inventory = vec![
+            InventorySlot { slot: 0, code: TASKS_COIN.to_string(), quantity: 1 },
+            InventorySlot { slot: 1, code: "copper_ore".to_string(), quantity: 5 },
+        ];
+        let mock = MockGameClient::new(ch);
+        mock.push_deposit(Ok(deposit_ok()));
+
+        deposit(&mock, "hero").await.unwrap();
+
+        let deposits: Vec<String> = mock.calls().into_iter().filter(|c| c.starts_with("deposit_item")).collect();
+        assert_eq!(deposits, vec!["deposit_item(copper_ore,5)".to_string()]);
     }
 
     #[tokio::test]
