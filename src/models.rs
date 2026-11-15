@@ -108,6 +108,10 @@ impl Skills {
 // Código do item-moeda das tasks (reserva exigida p/ aceitar tasks de item, custo do cancel).
 pub const TASKS_COIN: &str = "tasks_coin";
 
+// Reserva de tasks_coin mantida no inventário pelo depósito: o bastante para cancelar uma task
+// (custa 1) e ainda manter o 1 coin que a aceitação de task de item exige. O excedente vai ao banco.
+pub const TASKS_COIN_RESERVE: i32 = 2;
+
 // Tipo de task = qual Tasks Master a emite. Valores literais da API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskKind { Monsters, Items }

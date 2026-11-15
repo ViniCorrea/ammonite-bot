@@ -96,9 +96,15 @@ pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Characte
     // PERF: aloca um Vec pequeno (<= slots) + clona os codes não-vazios. Cold path.
     // tasks_coin FICA no inventário: a L1 conta coins só no inventário (aceitar/cancelar
     // task de item exige coin na mão) — visto ao vivo: o depósito levou o único coin.
+    // Só uma reserva (TASKS_COIN_RESERVE) fica; o excedente vai ao banco, senão os coins
+    // encheriam o inventário e o Deposit repetiria sem depositar nada (livelock).
+    // Com reserva 2, o inventário só com a reserva nunca atinge DEPOSIT_FULL (salvo inv_max <= ~2).
     let to_deposit: Vec<(String, i32)> = character.inventory.iter()
-        .filter(|s| s.quantity > 0 && s.code != crate::models::TASKS_COIN)
-        .map(|s| (s.code.clone(), s.quantity))
+        .map(|s| {
+            let keep = if s.code == crate::models::TASKS_COIN { crate::models::TASKS_COIN_RESERVE } else { 0 };
+            (s.code.clone(), s.quantity - keep)
+        })
+        .filter(|(_, q)| *q > 0)
         .collect();
     for (code, quantity) in to_deposit {
         let sent = Instant::now();
@@ -302,7 +308,7 @@ mod tests {
     #[tokio::test]
     async fn deposit_keeps_tasks_coin() {
         // Visto ao vivo: o Deposit levou o único tasks_coin para o banco e as tasks de item
-        // ficaram sem coin para aceitar/cancelar. O coin precisa ficar no inventário.
+        // ficaram sem coin para aceitar/cancelar. A reserva precisa ficar no inventário.
         use crate::client::deposit_ok;
         use crate::models::{InventorySlot, TASKS_COIN};
         let mut ch = character_at(0, 0);
@@ -317,6 +323,34 @@ mod tests {
 
         let deposits: Vec<String> = mock.calls().into_iter().filter(|c| c.starts_with("deposit_item")).collect();
         assert_eq!(deposits, vec!["deposit_item(copper_ore,5)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn deposit_banks_coins_above_reserve() {
+        // Sem teto, coins acumulavam no inventário até travar o Deposit em loop (fullness >= 0.80).
+        use crate::client::deposit_ok;
+        use crate::models::{InventorySlot, TASKS_COIN};
+        let mut ch = character_at(0, 0);
+        ch.inventory = vec![InventorySlot { slot: 0, code: TASKS_COIN.to_string(), quantity: 7 }];
+        let mock = MockGameClient::new(ch);
+        mock.push_deposit(Ok(deposit_ok()));
+
+        deposit(&mock, "hero").await.unwrap();
+
+        let deposits: Vec<String> = mock.calls().into_iter().filter(|c| c.starts_with("deposit_item")).collect();
+        assert_eq!(deposits, vec!["deposit_item(tasks_coin,5)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn deposit_with_only_reserve_coins_deposits_nothing_for_coins() {
+        use crate::models::{InventorySlot, TASKS_COIN};
+        let mut ch = character_at(0, 0);
+        ch.inventory = vec![InventorySlot { slot: 0, code: TASKS_COIN.to_string(), quantity: 2 }];
+        let mock = MockGameClient::new(ch);
+
+        deposit(&mock, "hero").await.unwrap();
+
+        assert_eq!(mock.calls(), vec!["get_character(hero)".to_string()]);
     }
 
     #[tokio::test]
