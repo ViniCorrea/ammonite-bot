@@ -10,6 +10,7 @@ use crate::models::Character;
 //
 // PERF: `match` sobre enum vira um salto por discriminante (jump table) — O(1),
 // sem alocação. É o mesmo custo de um switch em C#/C. Nada a otimizar aqui.
+#[cfg_attr(not(test), allow(dead_code))] // só testes usam o wrapper; o live_loop usa a versão *_outcome
 pub(crate) async fn execute_step<C: ActionClient>(
     client: &C,
     name: &str,
