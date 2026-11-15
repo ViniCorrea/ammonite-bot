@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use crate::client::{ActionClient, GameError};
 use crate::models::{
     Character, Cooldown, Empty, GatherData, MoveData, RestData, RestPayload, DepositData,
-    FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload, EquipData,
+    FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload, EquipData, TaskTradeData, TaskCancelData,
     SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems, ItemStack,
 };
 
@@ -184,6 +184,30 @@ impl ActionClient for MockGameClient {
             character: self.character.lock().unwrap().clone(),
             extra: RecyclePayload { details: RecyclingItems { items: vec![], enhanced: false, gold: 0 } },
         })
+    }
+
+    // task_trade: remove `quantity` de `code` do inventário e soma ao task_progress (estado coerente).
+    async fn task_trade(&self, name: &str, code: &str, quantity: i32) -> Result<TaskTradeData, GameError> {
+        self.calls.lock().unwrap().push(format!("task_trade({name},{code},{quantity})"));
+        let mut c = self.character.lock().unwrap().clone();
+        if let Some(slot) = c.inventory.iter_mut().find(|s| s.code == code) {
+            slot.quantity -= quantity;
+        }
+        c.task_progress += quantity;
+        *self.character.lock().unwrap() = c.clone();
+        Ok(TaskTradeData { cooldown: past_cooldown("task"), character: c, extra: Empty {} })
+    }
+
+    // task_cancel: zera a task e gasta 1 tasks_coin do inventário (como a API real).
+    async fn task_cancel(&self, name: &str) -> Result<TaskCancelData, GameError> {
+        self.calls.lock().unwrap().push(format!("task_cancel({name})"));
+        let mut c = self.character.lock().unwrap().clone();
+        c.task.clear(); c.task_type.clear(); c.task_progress = 0; c.task_total = 0;
+        if let Some(slot) = c.inventory.iter_mut().find(|s| s.code == crate::models::TASKS_COIN) {
+            slot.quantity -= 1;
+        }
+        *self.character.lock().unwrap() = c.clone();
+        Ok(TaskCancelData { cooldown: past_cooldown("task"), character: c, extra: Empty {} })
     }
 
     // equip: sem fila — grava `code` no weapon_slot do mock (estado coerente).

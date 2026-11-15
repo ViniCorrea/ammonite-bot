@@ -40,7 +40,40 @@ pub struct Character {
     #[serde(default)] pub task_total: i32,
     // Código da arma equipada ("" = nenhuma).
     #[serde(default)] pub weapon_slot: String,
+    // Nível por skill (a API manda `<skill>_level`). serde(default) → 0 nos shapes legados.
+    #[serde(default)] pub mining_level: i32,
+    #[serde(default)] pub woodcutting_level: i32,
+    #[serde(default)] pub fishing_level: i32,
+    #[serde(default)] pub cooking_level: i32,
+    #[serde(default)] pub alchemy_level: i32,
+    #[serde(default)] pub weaponcrafting_level: i32,
+    #[serde(default)] pub gearcrafting_level: i32,
+    #[serde(default)] pub jewelrycrafting_level: i32,
 }
+
+// Níveis por skill, Copy: o recorte que a L1 precisa p/ decidir viabilidade de tasks.
+// PERF: 8 i32 inline, zero heap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Skills {
+    pub mining: i32, pub woodcutting: i32, pub fishing: i32, pub cooking: i32,
+    pub alchemy: i32, pub weaponcrafting: i32, pub gearcrafting: i32, pub jewelrycrafting: i32,
+}
+
+impl Skills {
+    // Skill desconhecida → 0 (nunca satisfaz um requisito de nível >= 1).
+    pub fn level(&self, skill: &str) -> i32 {
+        match skill {
+            "mining" => self.mining, "woodcutting" => self.woodcutting, "fishing" => self.fishing,
+            "cooking" => self.cooking, "alchemy" => self.alchemy,
+            "weaponcrafting" => self.weaponcrafting, "gearcrafting" => self.gearcrafting,
+            "jewelrycrafting" => self.jewelrycrafting,
+            _ => 0,
+        }
+    }
+}
+
+// Código do item-moeda das tasks (reserva exigida p/ aceitar tasks de item, custo do cancel).
+pub const TASKS_COIN: &str = "tasks_coin";
 
 // Tipo de task = qual Tasks Master a emite. Valores literais da API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +150,15 @@ impl Character {
         self.inventory.iter().find(|s| s.code == code).map_or(0, |s| s.quantity)
     }
 
+    pub fn skills(&self) -> Skills {
+        Skills {
+            mining: self.mining_level, woodcutting: self.woodcutting_level, fishing: self.fishing_level,
+            cooking: self.cooking_level, alchemy: self.alchemy_level,
+            weaponcrafting: self.weaponcrafting_level, gearcrafting: self.gearcrafting_level,
+            jewelrycrafting: self.jewelrycrafting_level,
+        }
+    }
+
     // None quando não há task ativa (`task` vazio).
     pub fn active_task(&self) -> Option<ActiveTask<'_>> {
         if self.task.is_empty() { return None; }
@@ -185,6 +227,10 @@ pub struct TaskPayload { pub task: TaskInfo }
 pub type TaskData = ActionData<TaskPayload>;
 // task/complete: shape real ainda não verificado ao vivo → leniente (Empty ignora o resto).
 pub type TaskCompleteData = ActionData<Empty>;
+// task/trade: o `trade {code, quantity}` extra é ignorado; o character traz o task_progress novo.
+pub type TaskTradeData = ActionData<Empty>;
+// task/cancel: cooldown + character (task zerada, 1 coin a menos).
+pub type TaskCancelData = ActionData<Empty>;
 
 // equip: `items` extra da resposta é ignorado (Empty); o character vem com o novo weapon_slot.
 pub type EquipData = ActionData<Empty>;
@@ -281,6 +327,13 @@ mod tests {
 
     fn char_with_task(task: &str, kind: &str, progress: i32, total: i32) -> Character {
         Character { task: task.into(), task_type: kind.into(), task_progress: progress, task_total: total, ..Default::default() }
+    }
+
+    #[test]
+    fn skills_level_lookup_and_unknown_is_zero() {
+        let c = Character { mining_level: 7, alchemy_level: 5, ..Default::default() };
+        let s = c.skills();
+        assert_eq!((s.level("mining"), s.level("alchemy"), s.level("fishing"), s.level("bogus")), (7, 5, 0, 0));
     }
 
     #[test]

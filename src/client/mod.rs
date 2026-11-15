@@ -4,7 +4,7 @@ mod http;
 pub use error::GameError;
 pub use http::HttpGameClient;
 
-use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData};
+use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData};
 
 // Decisão consciente: usamos `async fn` puro na trait. O lint alerta que o
 // Future gerado não é garantidamente `Send` — o que só importaria se fôssemos
@@ -41,6 +41,10 @@ pub trait ActionClient {
     async fn equip(&self, name: &str, code: &str, slot: &str) -> Result<EquipData, GameError>;
     async fn task_new(&self, name: &str) -> Result<TaskData, GameError>;
     async fn task_complete(&self, name: &str) -> Result<TaskCompleteData, GameError>;
+    // Entrega `quantity` de `code` ao mestre de ITENS (parcial permitido; 475 se exceder).
+    async fn task_trade(&self, name: &str, code: &str, quantity: i32) -> Result<TaskTradeData, GameError>;
+    // Cancela a task ativa (custa 1 tasks_coin; no mestre do tipo da task).
+    async fn task_cancel(&self, name: &str) -> Result<TaskCancelData, GameError>;
 }
 
 use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task};

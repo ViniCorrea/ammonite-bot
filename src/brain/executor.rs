@@ -34,6 +34,8 @@ pub(crate) async fn execute_step<C: ActionClient>(
         Step::Equip { code, slot } => game::equip(client, name, code, slot).await,
         Step::AcceptTask => game::task_new(client, name).await,
         Step::CompleteTask => game::task_complete(client, name).await,
+        Step::TradeTask { code, quantity } => game::task_trade(client, name, code, *quantity).await,
+        Step::CancelTask => game::task_cancel(client, name).await,
     }
 }
 
@@ -208,6 +210,18 @@ mod tests {
         let c = execute_step(&mock, "hero", &Step::CompleteTask).await.unwrap();
         assert!(c.active_task().is_none());
         assert_eq!(mock.calls(), vec!["task_new(hero)".to_string(), "task_complete(hero)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn trade_step_moves_items_into_task_progress_and_cancel_spends_a_coin() {
+        let mut c = character_with_inv(&[("copper_bar", 10), ("tasks_coin", 1)]);
+        c.task = "copper_bar".into(); c.task_type = "items".into(); c.task_total = 30;
+        let mock = MockGameClient::new(c);
+        let after = execute_step(&mock, "hero", &Step::TradeTask { code: "copper_bar".into(), quantity: 10 }).await.unwrap();
+        assert_eq!((after.task_progress, after.quantity_of("copper_bar")), (10, 0));
+        let after = execute_step(&mock, "hero", &Step::CancelTask).await.unwrap();
+        assert!(after.active_task().is_none());
+        assert_eq!(after.quantity_of("tasks_coin"), 0);
     }
 
     #[tokio::test]

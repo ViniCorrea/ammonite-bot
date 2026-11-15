@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData};
 use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task};
 
 pub struct HttpGameClient {
@@ -255,6 +255,25 @@ impl ActionClient for HttpGameClient {
         Ok(envelope.data)
     }
 
+    async fn task_trade(&self, name: &str, code: &str, quantity: i32) -> Result<TaskTradeData, GameError> {
+        let url = format!("{}/my/{}/action/task/trade", self.base_url, name);
+        // PERF: json! monta Value dinâmico (mesma nota de craft); cold path.
+        let resp = self.send_with_retry(|| {
+            self.http.post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!({ "code": code, "quantity": quantity }))
+        }).await?;
+        let envelope: Envelope<TaskTradeData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
+    async fn task_cancel(&self, name: &str) -> Result<TaskCancelData, GameError> {
+        let url = format!("{}/my/{}/action/task/cancel", self.base_url, name);
+        let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
+        let envelope: Envelope<TaskCancelData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
     async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
         let mut all = Vec::new();
         let mut page = 1;
@@ -405,6 +424,36 @@ mod tests {
         let client = HttpGameClient::new(server.uri(), "tok");
         let d = client.equip("A", "copper_dagger", "weapon").await.unwrap();
         assert_eq!(d.character.weapon_slot, "copper_dagger");
+    }
+
+    #[tokio::test]
+    async fn task_trade_envia_body_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "task" },
+            "trade": { "code": "copper_bar", "quantity": 10 },
+            "character": { "name": "A", "level": 2, "hp": 1, "max_hp": 1, "x": 4, "y": 13,
+                           "task": "copper_bar", "task_type": "items", "task_progress": 10, "task_total": 30 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/task/trade"))
+            .and(body_json(serde_json::json!({ "code": "copper_bar", "quantity": 10 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.task_trade("A", "copper_bar", 10).await.unwrap();
+        assert_eq!(d.character.active_task().unwrap().progress, 10);
+    }
+
+    #[tokio::test]
+    async fn task_cancel_posta_sem_corpo_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "task" },
+            "character": { "name": "A", "level": 2, "hp": 1, "max_hp": 1, "x": 4, "y": 13 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/task/cancel"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        assert!(client.task_cancel("A").await.unwrap().character.active_task().is_none());
     }
 
     #[tokio::test]

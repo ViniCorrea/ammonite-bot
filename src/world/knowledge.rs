@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use crate::world::models::{Resource, MapTile, Monster, Item, CraftInfo};
 use crate::world::combat::estimate_fight;
-use crate::models::{CombatStats, InventorySlot, TaskKind};
+use crate::models::{CombatStats, InventorySlot, Skills, TaskKind};
 
 // Fração mínima do HP atual que a luta prevista deve deixar de pé. Knob (calibrável).
 pub const SAFE_FINAL_HP_FRAC: f64 = 0.3;
@@ -197,6 +197,35 @@ impl Knowledge {
     // PERF: O(monstros conhecidos) chamadas ao estimador (cada uma O(1)) + O(tiles do
     // escolhido) p/ o mais perto. Cold path por tick; cooldown domina. Aloca 1 String
     // (o code do vencedor) — inevitável, retorno owned.
+    // Onde coletar `item` com as skills atuais: recurso que o dropa, com `level <= skill do
+    // recurso` e tile conhecido; o tile mais próximo de `pos`. Devolve (code do RECURSO, tile).
+    // Namespaces: `item` é código de ITEM; o retorno é código de RECURSO (ver tiles_for_item_drop).
+    // PERF: O(recursos × drops) por chamada, cold path por tick (ADR-0004).
+    pub fn raw_source(&self, item: &str, skills: &Skills, pos: (i32, i32)) -> Option<(String, (i32, i32))> {
+        let dist = |t: &(i32, i32)| (t.0 - pos.0).unsigned_abs() as i64 + (t.1 - pos.1).unsigned_abs() as i64;
+        self.resources.values()
+            .filter(|r| r.drops.iter().any(|d| d.code == item) && r.level <= skills.level(&r.skill))
+            .filter_map(|r| {
+                let tile = self.resource_tiles(&r.code).iter().copied().min_by_key(|t| dist(t))?;
+                Some((dist(&tile), tile, r.code.clone()))
+            })
+            .min_by_key(|(d, _, _)| *d)
+            .map(|(_, tile, code)| (code, tile))
+    }
+
+    // Viabilidade de uma task de ITEM: matéria-prima coletável, OU 1 craft cujos ingredientes são
+    // todos matéria-prima coletável (cadeia de 1 nível) com skill e workshop conhecidos.
+    // Item desconhecido/sem fonte/cadeia funda/skill baixa → false (inviável, nunca panica).
+    pub fn item_task_feasible(&self, item: &str, skills: &Skills) -> bool {
+        match self.recipe(item) {
+            None => self.raw_source(item, skills, (0, 0)).is_some(),
+            Some(r) => r.level <= skills.level(&r.skill)
+                && !self.workshop_tiles(&r.skill).is_empty()
+                && r.items.iter().all(|ing| self.recipe(&ing.code).is_none()
+                    && self.raw_source(&ing.code, skills, (0, 0)).is_some()),
+        }
+    }
+
     // Mestre de tasks mais próximo (Manhattan) do `kind` pedido.
     pub fn task_master_tile(&self, kind: TaskKind, pos: (i32, i32)) -> Option<(i32, i32)> {
         self.task_master_tiles.get(kind.as_str())?
@@ -476,6 +505,58 @@ mod tests {
         let k = Knowledge::build(vec![], vec![], vec![], vec![weapon("dagger", 1, 6)]);
         assert_eq!(k.best_weapon(&slots(&["dagger"]), "", 1, &[]), Some("dagger".to_string()));
         assert_eq!(k.best_weapon(&slots(&["dagger"]), "mystery", 1, &[]), Some("dagger".to_string()));
+    }
+
+    fn node(code: &str, skill: &str, level: i32, drop: &str) -> Resource {
+        Resource { code: code.into(), skill: skill.into(), level,
+            drops: vec![DropRate { code: drop.into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }
+    }
+    fn recipe_item(code: &str, skill: &str, level: i32, ings: &[(&str, i32)]) -> crate::world::models::Item {
+        crate::world::models::Item {
+            effects: vec![], code: code.into(), name: code.into(), level, type_: "resource".into(), subtype: String::new(),
+            craft: Some(CraftInfo { skill: skill.into(), level, quantity: 1,
+                items: ings.iter().map(|(c, q)| crate::world::models::RecipeItem { code: c.to_string(), quantity: *q }).collect() }),
+        }
+    }
+    fn feas_world() -> Knowledge {
+        Knowledge::build(
+            vec![node("copper_rocks", "mining", 1, "copper_ore"), node("iron_rocks", "mining", 10, "iron_ore"), node("sunflower_field", "alchemy", 1, "sunflower")],
+            vec![tile(2, 0, Some("copper_rocks")), tile(5, 5, Some("iron_rocks")), tile(1, 1, Some("sunflower_field")),
+                 MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "workshop".into(), code: "mining".into() }) } }],
+            vec![],
+            vec![recipe_item("copper_bar", "mining", 1, &[("copper_ore", 10)]),
+                 recipe_item("iron_bar", "mining", 10, &[("iron_ore", 10)]),
+                 recipe_item("potion", "alchemy", 5, &[("sunflower", 3)]),
+                 recipe_item("deep", "mining", 1, &[("copper_bar", 1)])],
+        )
+    }
+    fn sk(mining: i32, alchemy: i32) -> Skills { Skills { mining, alchemy, ..Default::default() } }
+
+    #[test]
+    fn raw_source_respects_skill_and_picks_nearest() {
+        let k = feas_world();
+        assert_eq!(k.raw_source("copper_ore", &sk(1, 1), (0, 0)), Some(("copper_rocks".to_string(), (2, 0))));
+        assert_eq!(k.raw_source("iron_ore", &sk(1, 1), (0, 0)), None); // exige mining 10
+        assert_eq!(k.raw_source("iron_ore", &sk(10, 1), (0, 0)).unwrap().0, "iron_rocks");
+        assert_eq!(k.raw_source("nope", &sk(50, 50), (0, 0)), None);
+    }
+
+    #[test]
+    fn item_task_feasibility_cases() {
+        let k = feas_world();
+        assert!(k.item_task_feasible("copper_ore", &sk(1, 1)));      // raw
+        assert!(k.item_task_feasible("copper_bar", &sk(1, 1)));      // 1 craft sobre raw
+        assert!(!k.item_task_feasible("iron_bar", &sk(1, 1)));       // skill do craft baixa
+        assert!(!k.item_task_feasible("potion", &sk(1, 1)));         // alchemy 5 > 1
+        assert!(!k.item_task_feasible("deep", &sk(50, 50)));         // ingrediente também é craftado (2 níveis)
+        assert!(!k.item_task_feasible("unknown_item", &sk(50, 50))); // desconhecido = inviável
+    }
+
+    #[test]
+    fn craft_without_known_workshop_is_infeasible() {
+        let k = Knowledge::build(vec![node("copper_rocks", "mining", 1, "copper_ore")], vec![tile(2, 0, Some("copper_rocks"))], vec![],
+            vec![recipe_item("copper_bar", "mining", 1, &[("copper_ore", 10)])]);
+        assert!(!k.item_task_feasible("copper_bar", &sk(1, 1)));
     }
 
     fn master_tile(x: i32, y: i32, code: &str) -> MapTile {

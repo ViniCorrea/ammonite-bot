@@ -18,5 +18,7 @@ pub enum Step {
     Withdraw { items: Vec<(String, i32)> },
     Equip { code: String, slot: String }, // equipa um item do inventário (L1)
     AcceptTask,   // aceita task no Tasks Master do tile atual (L1)
+    TradeTask { code: String, quantity: i32 }, // entrega itens ao mestre de ITENS (L1)
+    CancelTask,   // cancela a task ativa (custa 1 tasks_coin)
     CompleteTask, // entrega a task concluída no Tasks Master do tile atual (L1)
 }

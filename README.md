@@ -50,7 +50,7 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Crafting** | `game::craft` | itens/receitas + `recipe`, `tiles_for_item_drop`, `workshop_tiles` | `Candidate::Craft` (L1) + `plan_craft`/`craft-chain` (L2, encadeamento de 1 nível: coleta → craft intermediário → craft alvo) | ✅ |
 | **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
 | **Equipamento** | `game::equip` | `Item.effects` + `best_weapon` | `Candidate::Equip` (só **arma**, só do **inventário**, métrica = soma de `attack_*`) | 🟡 |
-| **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (só **monstros**; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (monstros) |
+| **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (monstros e **itens**: viabilidade por skill, entrega em lotes, cancela inviável; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (itens: sem verificação ao vivo) |
 | **Grand Exchange (economia)** | — | preços/ordens | — | ⬜ |
 
 `🟡` = camada de client/`game` pronta (sabe falar com a API), mas ainda não modelada no `Knowledge` nem candidata na Utility.
@@ -109,7 +109,7 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 
 - `ARTIFACTSMMO_TOKEN` — token Bearer da API.
 - `ARTIFACTSMMO_CHARACTER` — nome do personagem a controlar.
-- `ARTIFACTSMMO_TASK_TYPES` — (opcional) tipos de task que o personagem aceita, em ordem de preferência: `monsters` (padrão) ou `items,monsters`. Só `monsters` é executável hoje.
+- `ARTIFACTSMMO_TASK_TYPES` — (opcional) tipos de task que o personagem aceita, em ordem de preferência: `monsters` (padrão) ou `items,monsters`. Tasks de item só são aceitas com ≥ 1 `tasks_coin` de reserva — use `items,monsters` para ganhar o 1º coin.
 
 ### Comandos do REPL
 
@@ -125,6 +125,7 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `live [n]` | **L1**: decide e age sozinho por `n` ticks — considera coletar/lutar/craftar/sacar do banco (ou idle/erro) |
 | `fight` | luta uma vez contra o monstro no tile atual |
 | `equip <code>` | equipa um item do inventário no slot de arma |
+| `task-trade <code> <n>` / `task-cancel` | entrega itens da task / cancela a task ativa (1 `tasks_coin`) |
 | `task-new` / `task-complete` | aceita / entrega uma task (precisa estar no Tasks Master do tipo certo) |
 | `craft <code> <n>` | fabrica `n` unidades do item `<code>` |
 | `craft-chain <code> <n>` | planeja (coleta + craft intermediário + craft) e executa `n` unidades do alvo `<code>` |

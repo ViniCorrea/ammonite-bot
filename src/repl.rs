@@ -22,6 +22,8 @@ pub enum Command {
     Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
     CraftChain { code: String, n: u32 }, // planeja (A*, encadeamento 1 nivel) E executa
     Equip { code: String }, // equipa um item do inventário no slot de arma
+    TaskTrade { code: String, quantity: i32 }, // entrega itens ao mestre de itens
+    TaskCancel,   // cancela a task ativa (1 tasks_coin)
     TaskNew,      // aceita uma task no Tasks Master do tile atual
     TaskComplete, // entrega a task concluída no Tasks Master do tile atual
 }
@@ -43,6 +45,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("fight",             "luta contra o monstro no tile atual"),
     ("equip <code>",      "equipa uma arma do inventario"),
+    ("task-trade <code> <n>", "entrega n itens da task (no Tasks Master de itens)"),
+    ("task-cancel",       "cancela a task ativa (custa 1 tasks_coin)"),
     ("task-new",          "aceita uma task (precisa estar no Tasks Master)"),
     ("task-complete",     "entrega a task concluida (precisa estar no Tasks Master)"),
     ("craft <code> <n>",  "fabrica n unidades de um item"),
@@ -104,6 +108,11 @@ fn parse_command(input: &str) -> Result<Command, String> {
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
         ["fight"] => Ok(Command::Fight),
         ["equip", code] => Ok(Command::Equip { code: code.to_string() }),
+        ["task-trade", code, n] => {
+            let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::TaskTrade { code: code.to_string(), quantity })
+        }
+        ["task-cancel"] => Ok(Command::TaskCancel),
         ["task-new"] => Ok(Command::TaskNew),
         ["task-complete"] => Ok(Command::TaskComplete),
         ["craft", code, n] => {
@@ -173,6 +182,8 @@ struct StepCounts {
     craft: u32,
     withdraw: u32,
     equip: u32,
+    trade_task: u32,
+    cancel_task: u32,
     accept_task: u32,
     complete_task: u32,
 }
@@ -194,6 +205,8 @@ impl StepCounts {
             Step::Craft { .. } => self.craft += 1,
             Step::Withdraw { .. } => self.withdraw += 1,
             Step::Equip { .. } => self.equip += 1,
+            Step::TradeTask { .. } => self.trade_task += 1,
+            Step::CancelTask => self.cancel_task += 1,
             Step::AcceptTask => self.accept_task += 1,
             Step::CompleteTask => self.complete_task += 1,
         }
@@ -201,9 +214,9 @@ impl StepCounts {
 
     fn summary(&self) -> String {
         format!(
-            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} accept_task={} complete_task={}",
+            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={}",
             self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw,
-            self.equip, self.accept_task, self.complete_task
+            self.equip, self.trade_task, self.cancel_task, self.accept_task, self.complete_task
         )
     }
 }
@@ -312,6 +325,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             profile,
             equipped_weapon: &character.weapon_slot,
             skip_equip: &skip_equip,
+            skills: character.skills(),
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
@@ -474,6 +488,21 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                 match crate::game::equip(client, character_name, &code, crate::brain::utility::WEAPON_SLOT).await {
                     Ok(c) => println!("Equipado: {} (weapon_slot={})", code, c.weapon_slot),
                     Err(e) => eprintln!("Error equipping: {}", e),
+                }
+            }
+            Ok(Command::TaskTrade { code, quantity }) => {
+                match crate::game::task_trade(client, character_name, &code, quantity).await {
+                    Ok(c) => match c.active_task() {
+                        Some(t) => println!("Entregue {}x{}: {}/{}", code, quantity, t.progress, t.total),
+                        None => println!("Entregue {}x{} (sem task ativa reportada)", code, quantity),
+                    },
+                    Err(e) => eprintln!("Error trading: {}", e),
+                }
+            }
+            Ok(Command::TaskCancel) => {
+                match crate::game::task_cancel(client, character_name).await {
+                    Ok(c) => println!("Task cancelada. tasks_coin restantes: {}", c.quantity_of(crate::models::TASKS_COIN)),
+                    Err(e) => eprintln!("Error cancelling task: {}", e),
                 }
             }
             Ok(Command::TaskNew) => {
@@ -1123,6 +1152,8 @@ mod tests {
 
     #[test]
     fn parses_task_commands() {
+        assert_eq!(parse_command("task-trade copper_bar 10"), Ok(Command::TaskTrade { code: "copper_bar".to_string(), quantity: 10 }));
+        assert_eq!(parse_command("task-cancel"), Ok(Command::TaskCancel));
         assert_eq!(parse_command("equip copper_dagger"), Ok(Command::Equip { code: "copper_dagger".to_string() }));
         assert_eq!(parse_command("task-new"), Ok(Command::TaskNew));
         assert_eq!(parse_command("task-complete"), Ok(Command::TaskComplete));

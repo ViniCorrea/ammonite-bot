@@ -1,6 +1,6 @@
 use crate::brain::step::Step;
 use crate::brain::profile::CharacterProfile;
-use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, TaskKind};
+use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::CraftInfo;
 
@@ -19,6 +19,7 @@ pub struct WorldState<'a> {
     pub profile: &'a CharacterProfile, // especialidade: quais tipos de task aceitar
     pub equipped_weapon: &'a str,      // code da arma equipada ("" = nenhuma)
     pub skip_equip: &'a [String],      // equips que a API já recusou nesta sessão (não repetir)
+    pub skills: Skills,                // níveis por skill (viabilidade de tasks de item)
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -37,6 +38,12 @@ pub enum Candidate {
     CompleteTask { kind: TaskKind, tile: (i32, i32) },
     // Equipa uma arma do inventário melhor que a atual (sem deslocamento: equip é remoto).
     Equip { code: String },
+    // Tasks de item (spec 2026-11-15-tasks-item): produzir, entregar e cancelar.
+    // TaskGather/TaskCraft são Gather/Craft a serviço da task (score próprio).
+    TaskGather { code: String, tile: (i32, i32) }, // code = RECURSO a coletar
+    TaskCraft { code: String, tile: (i32, i32) },  // code = ITEM a fabricar
+    TradeTask { code: String, quantity: i32, tile: (i32, i32) },
+    CancelTask { tile: (i32, i32) },
 }
 
 impl Candidate {
@@ -47,6 +54,10 @@ impl Candidate {
             Candidate::Deposit => 4,
             Candidate::CompleteTask { .. } => 4,
             Candidate::Equip { .. } => 4,
+            Candidate::TradeTask { .. } => 4,
+            Candidate::CancelTask { .. } => 4,
+            Candidate::TaskCraft { .. } => 3,
+            Candidate::TaskGather { .. } => 1,
             Candidate::AcceptTask { .. } => 4,
             Candidate::Craft { .. } => 3,
             Candidate::Withdraw { .. } => 3,
@@ -76,6 +87,14 @@ pub const WITHDRAW_SCORE: f64 = 0.6;
 pub const COMPLETE_TASK_SCORE: f64 = 0.7;
 // Equipar arma melhor: barato (3s) e melhora todo o combate seguinte → acima de Craft/Accept.
 pub const EQUIP_SCORE: f64 = 0.65;
+// Tasks de item: entregar > craftar > cancelar... Altos de propósito: o `deposit` varre o
+// inventário inteiro e levaria os materiais da task embora. Rest crítico (até 1.0) ainda vence.
+pub const TRADE_TASK_SCORE: f64 = 0.9;
+pub const TASK_CRAFT_SCORE: f64 = 0.85;
+pub const CANCEL_TASK_SCORE: f64 = 0.8;
+pub const TASK_GATHER_SCORE: f64 = 0.58;
+// Entrega parcial quando o inventário passa desta fração (libera espaço).
+pub const TRADE_FULLNESS: f64 = 0.5;
 pub const WEAPON_SLOT: &str = "weapon";
 pub const ACCEPT_TASK_SCORE: f64 = 0.6;
 pub const TASK_FIGHT_SCORE: f64 = 0.58;
@@ -137,8 +156,60 @@ fn active_task_monster<'a>(s: &WorldState<'a>) -> Option<&'a str> {
     s.task.filter(|t| t.kind == Some(TaskKind::Monsters) && !t.is_done()).map(|t| t.code)
 }
 
-// Só `Monsters` é executável nesta fatia (tasks de item = fatia futura).
-fn task_kind_executable(kind: TaskKind) -> bool { kind == TaskKind::Monsters }
+fn qty_in(inventory: &[InventorySlot], code: &str) -> i32 {
+    inventory.iter().filter(|s| s.code == code).map(|s| s.quantity).sum()
+}
+
+fn coins(s: &WorldState) -> i32 { qty_in(s.inventory, TASKS_COIN) }
+
+// Task de ITEM ativa e ainda incompleta, se houver.
+fn active_item_task<'a>(s: &WorldState<'a>) -> Option<ActiveTask<'a>> {
+    s.task.filter(|t| t.kind == Some(TaskKind::Items) && !t.is_done())
+}
+
+// Candidatos que cumprem a task de item ativa: entregar / fabricar / coletar, ou cancelar se
+// inviável (e só com coin). Reativo e de 1 nível, como o Craft existente; sem L2.
+// PERF: algumas buscas O(recursos) por tick; cold path, cooldown domina (ADR-0004).
+fn item_task_candidates(s: &WorldState) -> Vec<Candidate> {
+    let Some(t) = active_item_task(s) else { return Vec::new() };
+    let k = s.knowledge;
+    let master = k.task_master_tile(TaskKind::Items, s.pos);
+    if !k.item_task_feasible(t.code, &s.skills) {
+        return match (coins(s) >= 1, master) {
+            (true, Some(tile)) => vec![Candidate::CancelTask { tile }],
+            _ => Vec::new(), // sem coin/mestre: não dá para cancelar; a L1 segue com o resto
+        };
+    }
+    let mut out = Vec::new();
+    let need = (t.total - t.progress).max(0);
+    let have = qty_in(s.inventory, t.code);
+    if have > 0 && (have >= need || fullness(s) >= TRADE_FULLNESS) {
+        if let Some(tile) = master {
+            out.push(Candidate::TradeTask { code: t.code.to_string(), quantity: have.min(need), tile });
+        }
+    }
+    if have < need {
+        match k.recipe(t.code) {
+            Some(r) => {
+                if r.items.iter().all(|i| qty_in(s.inventory, &i.code) >= i.quantity) {
+                    if let Some(tile) = nearest_tile(k.workshop_tiles(&r.skill), s.pos) {
+                        out.push(Candidate::TaskCraft { code: t.code.to_string(), tile });
+                    }
+                } else if let Some(missing) = r.items.iter().find(|i| qty_in(s.inventory, &i.code) < i.quantity) {
+                    if let Some((code, tile)) = k.raw_source(&missing.code, &s.skills, s.pos) {
+                        out.push(Candidate::TaskGather { code, tile });
+                    }
+                }
+            }
+            None => {
+                if let Some((code, tile)) = k.raw_source(t.code, &s.skills, s.pos) {
+                    out.push(Candidate::TaskGather { code, tile });
+                }
+            }
+        }
+    }
+    out
+}
 
 // SEAM da opção C: hoje constante (menos um desempate pela ordem do perfil); no produto
 // final vira custo/benefício (tempo esperado, recompensa, distância do mestre).
@@ -177,21 +248,22 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
     // Sem task ativa: um AcceptTask por tipo do perfil (executável e com mestre conhecido).
     let accepts: Vec<Candidate> = if s.task.is_none() {
         s.profile.task_kinds().iter().copied()
-            .filter(|k| task_kind_executable(*k))
+            // Item só com reserva de 1 coin (para poder cancelar uma task inviável); monsters sempre.
+            .filter(|k| *k != TaskKind::Items || coins(s) >= 1)
             .filter_map(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::AcceptTask { kind: k, tile }))
             .collect()
     } else { Vec::new() };
     // Task concluída de um tipo do perfil: entregar no mestre correspondente.
     let complete = s.task.filter(|t| t.is_done())
         .and_then(|t| t.kind)
-        .filter(|k| s.profile.accepts(*k) && task_kind_executable(*k))
+        .filter(|k| s.profile.accepts(*k))
         .and_then(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::CompleteTask { kind: k, tile }));
 
     let equip = s.knowledge.best_weapon(s.inventory, s.equipped_weapon, s.level, s.skip_equip)
         .map(|code| Candidate::Equip { code });
 
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
-        .chain(accepts).chain(complete).chain(equip)
+        .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s))
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -216,6 +288,18 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
             if s.pos == *tile { Step::Craft { code: code.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
         }
         Candidate::Equip { code } => Step::Equip { code: code.clone(), slot: WEAPON_SLOT.to_string() },
+        Candidate::TaskGather { tile, .. } => {
+            if s.pos == *tile { Step::Gather } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::TaskCraft { code, tile } => {
+            if s.pos == *tile { Step::Craft { code: code.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::TradeTask { code, quantity, tile } => {
+            if s.pos == *tile { Step::TradeTask { code: code.clone(), quantity: *quantity } } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::CancelTask { tile } => {
+            if s.pos == *tile { Step::CancelTask } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
         Candidate::AcceptTask { tile, .. } => {
             if s.pos == *tile { Step::AcceptTask } else { Step::Move { x: tile.0, y: tile.1 } }
         }
@@ -248,6 +332,10 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
         Candidate::AcceptTask { kind, .. } => accept_task_score(*kind, s),
         Candidate::CompleteTask { .. } => COMPLETE_TASK_SCORE,
         Candidate::Equip { .. } => EQUIP_SCORE,
+        Candidate::TaskGather { .. } => TASK_GATHER_SCORE,
+        Candidate::TaskCraft { .. } => TASK_CRAFT_SCORE,
+        Candidate::TradeTask { .. } => TRADE_TASK_SCORE,
+        Candidate::CancelTask { .. } => CANCEL_TASK_SCORE,
     }
 }
 
@@ -297,7 +385,7 @@ mod tests {
     fn prof() -> &'static CharacterProfile { Box::leak(Box::new(CharacterProfile::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[] }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default() }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -305,7 +393,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
-            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[],
+            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default(),
         }
     }
 
@@ -342,7 +430,7 @@ mod tests {
     ) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), equipped_weapon: "", skip_equip: &[],
+            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default(),
         }
     }
 
@@ -431,7 +519,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[] };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default() };
         assert_eq!(decide(&s), None);
     }
 
@@ -448,7 +536,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[] };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default() };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -670,7 +758,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
-            knowledge: k, inventory: &[], bank_items: &[], task, profile, equipped_weapon: "", skip_equip: &[],
+            knowledge: k, inventory: &[], bank_items: &[], task, profile, equipped_weapon: "", skip_equip: &[], skills: Default::default(),
         }
     }
 
@@ -799,5 +887,127 @@ mod tests {
         let p = CharacterProfile::default();
         let s = task_state(&k, 40, (0, 0), at("chicken", 1, 10), &p);
         assert_eq!(decide(&s), Some(Candidate::Rest));
+    }
+
+    // --- Tasks de item (spec 2026-11-15-tasks-item) ---
+    fn item_world() -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, Item, RecipeItem};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let node = |code: &str, skill: &str, drop: &str| Resource { code: code.into(), skill: skill.into(), level: 1,
+            drops: vec![DropRate { code: drop.into(), rate: 1, min_quantity: 1, max_quantity: 1 }] };
+        let recipe = |code: &str, skill: &str, level: i32, ing: &str, q: i32| Item {
+            effects: vec![], code: code.into(), name: code.into(), level, type_: "resource".into(), subtype: String::new(),
+            craft: Some(CraftInfo { skill: skill.into(), level, quantity: 1, items: vec![RecipeItem { code: ing.into(), quantity: q }] }),
+        };
+        Knowledge::build(
+            vec![node("copper_rocks", "mining", "copper_ore"), node("sunflower_field", "alchemy", "sunflower")],
+            vec![tile(2, 0, "resource", "copper_rocks"), tile(3, 3, "resource", "sunflower_field"), tile(7, 7, "workshop", "mining"),
+                 tile(9, 9, "workshop", "alchemy"), tile(4, 13, "tasks_master", "items"), tile(5, 5, "bank", "bank")],
+            vec![],
+            vec![recipe("copper_bar", "mining", 1, "copper_ore", 10), recipe("potion", "alchemy", 5, "sunflower", 3)],
+        )
+    }
+
+    fn items_state<'a>(k: &'a Knowledge, inv: &'a [crate::models::InventorySlot], pos: (i32, i32), task: Option<ActiveTask<'a>>, profile: &'a CharacterProfile) -> WorldState<'a> {
+        WorldState {
+            hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
+            knowledge: k, inventory: inv, bank_items: &[], task, profile, equipped_weapon: "", skip_equip: &[],
+            skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
+        }
+    }
+    fn items_task<'a>(code: &'a str, progress: i32, total: i32) -> Option<ActiveTask<'a>> {
+        Some(ActiveTask { code, kind: Some(TaskKind::Items), progress, total })
+    }
+    fn items_profile() -> CharacterProfile { CharacterProfile::new(vec![TaskKind::Items, TaskKind::Monsters]) }
+
+    #[test]
+    fn accepts_item_task_only_with_a_coin_in_reserve() {
+        let k = item_world();
+        let p = items_profile();
+        let none: Vec<crate::models::InventorySlot> = vec![];
+        let with_coin = inv(&[("tasks_coin", 1)]);
+        let no_coin = candidates(&items_state(&k, &none, (0, 0), None, &p)).any(|c| matches!(c, Candidate::AcceptTask { kind: TaskKind::Items, .. }));
+        let coin = candidates(&items_state(&k, &with_coin, (0, 0), None, &p)).any(|c| matches!(c, Candidate::AcceptTask { kind: TaskKind::Items, .. }));
+        assert!(!no_coin && coin);
+    }
+
+    #[test]
+    fn cancels_infeasible_item_task_only_with_coin() {
+        let k = item_world();
+        let p = items_profile();
+        let t = items_task("potion", 0, 10); // alchemy 5 > 1: inviável
+        let with_coin = inv(&[("tasks_coin", 1)]);
+        let none: Vec<crate::models::InventorySlot> = vec![];
+        assert_eq!(decide(&items_state(&k, &with_coin, (4, 13), t, &p)), Some(Candidate::CancelTask { tile: (4, 13) }));
+        assert_eq!(next_step(&Candidate::CancelTask { tile: (4, 13) }, &items_state(&k, &with_coin, (4, 13), t, &p)), Step::CancelTask);
+        let cs: Vec<_> = candidates(&items_state(&k, &none, (4, 13), t, &p)).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::CancelTask { .. } | Candidate::TaskGather { .. } | Candidate::TaskCraft { .. })));
+    }
+
+    #[test]
+    fn raw_task_gathers_then_trades_when_complete_or_half_full() {
+        let k = item_world();
+        let p = items_profile();
+        let none: Vec<crate::models::InventorySlot> = vec![];
+        // sem o item: coleta o recurso que o dropa
+        let s = items_state(&k, &none, (0, 0), items_task("copper_ore", 0, 100), &p);
+        assert_eq!(decide(&s), Some(Candidate::TaskGather { code: "copper_rocks".into(), tile: (2, 0) }));
+        // tem 20 de 100 e inventário vazio (inv_count 0): ainda coleta, não entrega
+        let some = inv(&[("copper_ore", 20)]);
+        assert!(matches!(decide(&items_state(&k, &some, (0, 0), items_task("copper_ore", 0, 100), &p)), Some(Candidate::TaskGather { .. })));
+        // tem tudo o que falta: entrega exatamente `need`
+        let all = inv(&[("copper_ore", 100)]);
+        assert_eq!(decide(&items_state(&k, &all, (0, 0), items_task("copper_ore", 0, 100), &p)),
+                   Some(Candidate::TradeTask { code: "copper_ore".into(), quantity: 100, tile: (4, 13) }));
+        // sobra: nunca entrega mais que `need` (evita o 475)
+        let extra = inv(&[("copper_ore", 120)]);
+        assert!(matches!(decide(&items_state(&k, &extra, (0, 0), items_task("copper_ore", 90, 100), &p)),
+                         Some(Candidate::TradeTask { quantity: 10, .. })));
+    }
+
+    #[test]
+    fn trades_partially_when_inventory_is_half_full() {
+        let k = item_world();
+        let p = items_profile();
+        let some = inv(&[("copper_ore", 20)]);
+        let mut s = items_state(&k, &some, (0, 0), items_task("copper_ore", 0, 100), &p);
+        s.inv_count = 60; // fullness 0.6 ≥ TRADE_FULLNESS
+        assert!(matches!(decide(&s), Some(Candidate::TradeTask { quantity: 20, .. })));
+    }
+
+    #[test]
+    fn crafted_task_gathers_ingredient_then_crafts_when_recipe_covered() {
+        let k = item_world();
+        let p = items_profile();
+        let few = inv(&[("copper_ore", 4)]);
+        assert_eq!(decide(&items_state(&k, &few, (0, 0), items_task("copper_bar", 0, 10), &p)),
+                   Some(Candidate::TaskGather { code: "copper_rocks".into(), tile: (2, 0) }));
+        let enough = inv(&[("copper_ore", 10)]);
+        let s = items_state(&k, &enough, (0, 0), items_task("copper_bar", 0, 10), &p);
+        assert_eq!(decide(&s), Some(Candidate::TaskCraft { code: "copper_bar".into(), tile: (7, 7) }));
+        assert_eq!(next_step(&Candidate::TaskCraft { code: "copper_bar".into(), tile: (7, 7) }, &items_state(&k, &enough, (7, 7), items_task("copper_bar", 0, 10), &p)),
+                   Step::Craft { code: "copper_bar".into() });
+    }
+
+    #[test]
+    fn complete_task_works_for_items_and_urgent_rest_beats_trade() {
+        let k = item_world();
+        let p = items_profile();
+        let none: Vec<crate::models::InventorySlot> = vec![];
+        let done = items_state(&k, &none, (0, 0), items_task("copper_bar", 10, 10), &p);
+        assert_eq!(decide(&done), Some(Candidate::CompleteTask { kind: TaskKind::Items, tile: (4, 13) }));
+        let all = inv(&[("copper_ore", 100)]);
+        let mut hurt = items_state(&k, &all, (0, 0), items_task("copper_ore", 0, 100), &p);
+        hurt.hp = 3;
+        assert_eq!(decide(&hurt), Some(Candidate::Rest));
+    }
+
+    #[test]
+    fn monsters_only_profile_ignores_item_tasks_in_candidates_but_cancel_still_needs_items_master() {
+        let k = item_world();
+        let p = CharacterProfile::default();
+        let none: Vec<crate::models::InventorySlot> = vec![];
+        let cs: Vec<_> = candidates(&items_state(&k, &none, (0, 0), None, &p)).collect();
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::AcceptTask { kind: TaskKind::Items, .. })));
     }
 }

@@ -190,6 +190,22 @@ pub async fn task_complete<C: ActionClient>(client: &C, name: &str) -> Result<Ch
     Ok(data.character)
 }
 
+pub async fn task_trade<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<Character, GameError> {
+    let sent = Instant::now();
+    let data = client.task_trade(name, code, quantity).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data.character)
+}
+
+pub async fn task_cancel<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {
+    let sent = Instant::now();
+    let data = client.task_cancel(name).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data.character)
+}
+
 // Leitura pura do banco (sem cooldown — espelha `status`, não `move_to`/`gather`/etc.).
 pub async fn bank_items<C: ActionClient>(client: &C, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
     client.get_bank_items(item_code).await
