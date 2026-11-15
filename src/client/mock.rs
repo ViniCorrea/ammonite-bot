@@ -26,6 +26,7 @@ pub(crate) struct MockGameClient {
     task_news: Mutex<VecDeque<Result<TaskData, GameError>>>,
     equips: Mutex<VecDeque<Result<EquipData, GameError>>>,
     withdraws: Mutex<VecDeque<Result<WithdrawData, GameError>>>,
+    crafts: Mutex<VecDeque<Result<CraftData, GameError>>>,
     bank_items: Mutex<Vec<ItemStack>>,
     calls: Mutex<Vec<String>>,
 }
@@ -42,6 +43,7 @@ impl MockGameClient {
             task_news: Mutex::new(VecDeque::new()),
             equips: Mutex::new(VecDeque::new()),
             withdraws: Mutex::new(VecDeque::new()),
+            crafts: Mutex::new(VecDeque::new()),
             bank_items: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
         }
@@ -80,6 +82,11 @@ impl MockGameClient {
     // Fila opcional de withdraw (ex.: erro por cache de banco velho). Sem fila: sucesso fixo.
     pub(crate) fn push_withdraw(&self, r: Result<WithdrawData, GameError>) {
         self.withdraws.lock().unwrap().push_back(r);
+    }
+
+    // Fila opcional de craft (ex.: recusa da API). Sem fila: sucesso fixo.
+    pub(crate) fn push_craft(&self, r: Result<CraftData, GameError>) {
+        self.crafts.lock().unwrap().push_back(r);
     }
 
     pub(crate) fn set_bank_items(&self, items: Vec<ItemStack>) {
@@ -176,6 +183,9 @@ impl ActionClient for MockGameClient {
     async fn craft(&self, name: &str, _code: &str, _quantity: i32) -> Result<CraftData, GameError> {
         // Fixo determinístico: code/quantity não afetam a resposta do dublê.
         self.calls.lock().unwrap().push(format!("craft({name})"));
+        if let Some(r) = self.crafts.lock().unwrap().pop_front() {
+            return r;
+        }
         Ok(CraftData {
             cooldown: past_cooldown("crafting"),
             character: self.character.lock().unwrap().clone(),

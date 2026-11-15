@@ -225,6 +225,23 @@ impl Knowledge {
             .map(|(_, tile, code)| (code, tile))
     }
 
+    // Recurso MAIS EFICIENTE para coletar `item` com as skills atuais (independe da posição):
+    // menor custo esperado em coletas por unidade = rate / quantidade média por drop. `rate` é
+    // o denominador "1 em N" da API (verificado: copper_rocks → copper_ore rate 1, gemas 200,
+    // diamante 1500). Empate → código do recurso. Só recursos com tile conhecido.
+    // Devolve (código do RECURSO, coletas por unidade).
+    // PERF: O(recursos × drops) por chamada; cold path (ADR-0004).
+    pub fn best_drop_source(&self, item: &str, skills: &Skills) -> Option<(&str, f64)> {
+        self.resources.values()
+            .filter(|r| r.level <= skills.level(&r.skill) && !self.resource_tiles(&r.code).is_empty())
+            .filter_map(|r| {
+                let d = r.drops.iter().find(|d| d.code == item)?;
+                let avg = ((d.min_quantity + d.max_quantity) as f64 / 2.0).max(1.0);
+                Some((r.code.as_str(), d.rate.max(1) as f64 / avg))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)))
+    }
+
     // Viabilidade de uma task de ITEM: matéria-prima coletável, OU 1 craft cujos ingredientes são
     // todos matéria-prima coletável (cadeia de 1 nível) com skill e workshop conhecidos.
     // Item desconhecido/sem fonte/cadeia funda/skill baixa → false (inviável, nunca panica).

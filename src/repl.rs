@@ -303,6 +303,13 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     // Códigos cujo saque de gear falhou (code, tick): ficam fora do pool por
     // BANK_GEAR_REFRESH_TICKS ticks, para o mesmo plano não ser repetido em seguida.
     let mut skip_withdraw: Vec<(String, usize)> = Vec::new();
+    // Metas de gear (código do ITEM) cujo passo GearCraft/GearGather falhou. Política:
+    // recusa de regra (is_gear_refusal: 478 itens faltando, 493 skill, 404/422/496...) → fora
+    // pela sessão inteira (repetir não muda nada); erro transitório/de estado (tile, cooldown,
+    // inventário...) → fora por BANK_GEAR_REFRESH_TICKS ticks bem-sucedidos (mesma janela do
+    // skip_withdraw), depois volta a ser considerada. Em ambos o mesmo passo não se repete.
+    let mut skip_gear_session: Vec<String> = Vec::new();
+    let mut skip_gear_window: Vec<(String, usize)> = Vec::new();
     let gear_matters = knowledge.nearest_bank((0, 0)).is_some()
         && !knowledge.monsters_by_priority((0, 0)).is_empty();
 
@@ -347,6 +354,10 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             .cloned().collect();
         let gear_pool = crate::brain::loadout::build_pool(knowledge, &character, &bank_for_pool);
         let base = character.base_stats(&|code| knowledge.item(code));
+        skip_gear_window.retain(|(_, t)| tick < t + BANK_GEAR_REFRESH_TICKS);
+        // PERF: junta as duas listas por tick (poucas Strings); cold path.
+        let skip_gear: Vec<String> = skip_gear_session.iter().cloned()
+            .chain(skip_gear_window.iter().map(|(c, _)| c.clone())).collect();
 
         // Snapshot puro que a L1 lê.
         let state = crate::brain::utility::WorldState {
@@ -367,6 +378,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             base,
             skip_equip: &skip_equip,
             skills: character.skills(),
+            skip_gear: &skip_gear,
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
@@ -413,6 +425,20 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                     ));
                     skip_equip.push((code, slot));
                     continue;
+                }
+                // Passo de uma meta de gear falhou: a meta sai da escolha (ver política em
+                // skip_gear_*). Recusa de regra não conta no circuit-breaker (como o equip).
+                if matches!(candidate, crate::brain::utility::Candidate::GearCraft { .. } | crate::brain::utility::Candidate::GearGather { .. })
+                    && let Some(item) = crate::brain::utility::gear_goal_item(&state)
+                {
+                    if e.is_gear_refusal() {
+                        crate::live_log::log_line(&format!(
+                            "[{}] {:?} → {:?} ✗ recusado, meta {} fora pela sessão — {}", tick + 1, candidate, step, item, e
+                        ));
+                        skip_gear_session.push(item);
+                        continue;
+                    }
+                    skip_gear_window.push((item, tick));
                 }
                 // Saque de gear falhou (cache do banco velho, inventário...): relê o banco no
                 // próximo tick e tira esses códigos do pool por um tempo — o mesmo plano não
@@ -1072,6 +1098,53 @@ mod tests {
             "get_bank_items()".to_string(),
             "move_character(5,5)".to_string(),
             "withdraw(hero)".to_string(),
+        ]);
+    }
+
+    // Mundo do AcquireGear: chicken (3,0) vencível com o graveto, wolf (7,7) só com a espada
+    // de cobre (10 copper_ore, weaponcrafting 1, workshop em (1,1)). Sem banco.
+    fn acquire_world_for_repl() -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, Effect, Item, Monster, RecipeItem, Resource};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mon = |code: &str, level: i32, hp: i32| Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: code.into(), name: code.into(), level, hp,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let weapon = |code: &str, attack: i32, craft: Option<CraftInfo>| Item { conditions: vec![],
+            effects: vec![Effect { code: "attack_earth".into(), value: attack }],
+            code: code.into(), name: code.into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft,
+        };
+        let recipe = CraftInfo { skill: "weaponcrafting".into(), level: 1, quantity: 1,
+            items: vec![RecipeItem { code: "copper_ore".into(), quantity: 10 }] };
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"),
+                 tile(2, 0, "resource", "copper_rocks"), tile(1, 1, "workshop", "weaponcrafting")],
+            vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
+            vec![weapon("wooden_stick", 4, None), weapon("copper_sword", 20, Some(recipe))],
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_gear_craft_goal_is_skipped_and_loop_survives() {
+        // No workshop com o minério: GearCraft da espada. A API recusa o craft (478): a meta
+        // vai para o skip de gear, não volta, e o loop segue lutando com o gear atual.
+        let k = acquire_world_for_repl();
+        let mut c = stick_character(&[("copper_ore", 10)]);
+        (c.x, c.y) = (1, 1);
+        (c.mining_level, c.weaponcrafting_level) = (1, 1);
+        let mock = MockGameClient::new(c);
+        mock.push_craft(Err(GameError::MissingItems { message: "missing".into() }));
+        mock.push_move(Ok(move_ok(3, 0)));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "craft(hero)".to_string(),
+            "move_character(3,0)".to_string(),
         ]);
     }
 

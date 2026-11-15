@@ -411,6 +411,30 @@ pub struct GearCtx<'a> {
     pub skills: &'a Skills,
     pub inventory: &'a [InventorySlot],
     pub pos: (i32, i32),
+    pub skip: &'a [String], // metas de gear que falharam ao vivo (live_loop): fora da escolha
+}
+
+// Teto de esforço de uma meta de gear, em AÇÕES esperadas (coletas + craft). Com cooldown
+// típico de ~25–30 s por coleta, 150 ações ≈ 1 h de jogo: o quanto um upgrade de gear vale
+// antes de ser melhor simplesmente lutar/coletar pelo XP. Acima disso o item não vira meta
+// (evita "2 gemas 1-em-500" = ~1000 coletas com score fixo para sempre).
+pub const GEAR_MAX_EFFORT_ACTIONS: f64 = 150.0;
+
+// Ações esperadas para fabricar 1 unidade da receita a partir do inventário atual:
+// 1 craft + Σ (faltante × coletas por unidade da melhor fonte crua). O que já está no
+// inventário não custa. None se falta um ingrediente sem fonte crua (cadeia funda).
+// Independe da posição (fonte escolhida por eficiência, não por distância). O deslocamento
+// não entra (v1): é pequeno frente às coletas de um item raro.
+pub fn gear_effort(k: &Knowledge, r: &crate::world::models::CraftInfo, skills: &Skills, inventory: &[InventorySlot]) -> Option<f64> {
+    let mut actions = 1.0;
+    for ing in &r.items {
+        let have: i32 = inventory.iter().filter(|s| s.code == ing.code).map(|s| s.quantity).sum();
+        let missing = ing.quantity - have;
+        if missing <= 0 { continue; }
+        let (_, per_unit) = k.best_drop_source(&ing.code, skills)?;
+        actions += missing as f64 * per_unit;
+    }
+    Some(actions)
 }
 
 // Ganho de destravar um monstro (derrota/vitória apertada → vitória com margem). Domina os
@@ -436,66 +460,69 @@ fn gain_vs(k: &Knowledge, ctx: &GearCtx, mob: &Monster, base_l: &Loadout, base_o
 }
 
 // Melhor gear a fabricar agora. Candidatos: itens com slot, nível ≤ personagem, equipáveis
-// com as skills atuais, NÃO possuídos (vestido/inventário/banco), receita com skill
-// suficiente e workshop conhecido, e cada ingrediente já no INVENTÁRIO ou com fonte crua
-// (`raw_source`) — cadeia de 1 nível, como `item_task_feasible`.
-// Avaliação: o pool + o item contra (a) o alvo atual do EquipLoadout (melhora de margem) e
-// (b) o "próximo degrau" — o monstro de menor nível ACIMA do alvo atual (ou o de menor
+// com as skills atuais, NÃO possuídos (vestido/inventário/banco), fora do skip-list (falhou
+// ao vivo), receita com skill suficiente e workshop conhecido, e esforço esperado
+// (`gear_effort`: cada ingrediente no INVENTÁRIO ou com fonte crua — cadeia de 1 nível)
+// ≤ GEAR_MAX_EFFORT_ACTIONS.
+// Avaliação: o pool + o item contra (a) o monstro do NÍVEL do alvo atual do EquipLoadout
+// (melhora de margem) e (b) o "próximo degrau" — o de menor nível ACIMA dele (ou o de menor
 // nível, se nada é vencível): destravá-lo vale UNLOCK_GAIN. gain = soma dos dois.
-// Escolha: maior gain / quantidade total de ingredientes; empate → menor código (estável
-// entre ticks: nada aqui depende da ordem do HashMap).
+// Estabilidade: NADA na escolha depende de `pos` — monstros de mesmo nível desempatam pelo
+// CÓDIGO (não pela distância, senão a meta alternaria conforme o bot anda entre mina e
+// árvore), e o custo usa a fonte mais eficiente, não a mais próxima. O nível do alvo atual
+// também independe da posição (maior nível vencível / monstro da task).
+// Escolha: maior gain / esforço; empate → menor código (lista ordenada; nada depende da
+// ordem do HashMap).
 // Limitação: ingrediente só no BANCO não conta (não há saque de ingrediente para gear nesta
 // fatia — o objetivo ficaria sem passo executável).
-// PERF: até 2 best_loadout por item candidato (+1 de linha de base), milhares de
+// PERF: até 2 best_loadout por item candidato (+2 de linha de base), milhares de
 // estimate_fight cada. Limitado pelos filtros baratos acima (nível/skill/posse/receita),
 // que deixam poucas dezenas de itens; early-out sem monstros ou sem candidatos. Roda a cada
 // tick (e de novo em score()), dezenas de ms no pior caso — irrelevante frente ao cooldown
 // (ADR-0004); se pesar, cachear por (pool, loadout, skills), que mudam raramente.
 pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
-    let in_inv = |code: &str| -> i32 { ctx.inventory.iter().filter(|s| s.code == code).map(|s| s.quantity).sum() };
     let owned = |code: &str| {
         ctx.pool.items.iter().any(|(c, q, _)| c == code && *q > 0) || Slot::ALL.iter().any(|s| ctx.current.get(*s) == code)
     };
-    let mut cands: Vec<&crate::world::models::Item> = k.items()
+    let mut cands: Vec<(&crate::world::models::Item, f64)> = k.items()
         .filter(|it| !Slot::for_item_type(&it.type_).is_empty()
             && it.level <= ctx.level
             && it.equippable(ctx.level, ctx.skills)
             && !owned(&it.code)
-            && it.craft.as_ref().is_some_and(|r| r.level <= ctx.skills.level(&r.skill)
-                && !k.workshop_tiles(&r.skill).is_empty()
-                && r.items.iter().all(|ing| in_inv(&ing.code) >= ing.quantity
-                    || k.raw_source(&ing.code, ctx.skills, ctx.pos).is_some())))
+            && !ctx.skip.contains(&it.code))
+        .filter_map(|it| {
+            let r = it.craft.as_ref()?;
+            if r.level > ctx.skills.level(&r.skill) || k.workshop_tiles(&r.skill).is_empty() { return None; }
+            let effort = gear_effort(k, r, ctx.skills, ctx.inventory)?;
+            (effort <= GEAR_MAX_EFFORT_ACTIONS).then_some((it, effort))
+        })
         .collect();
     if cands.is_empty() { return None; }
-    cands.sort_by(|a, b| a.code.cmp(&b.code));
+    cands.sort_by(|a, b| a.0.code.cmp(&b.0.code));
 
-    // Monstros avaliados: alvo atual (linha de base já calculada em PotentialTarget) e o degrau.
-    let by_prio = k.monsters_by_priority(ctx.pos);
-    let floor = ctx.target.and_then(|t| k.monster(&t.code)).map_or(i32::MIN, |m| m.level);
-    let step_lvl = by_prio.iter().map(|(m, _)| m.level).filter(|l| *l > floor).min();
-    let step = step_lvl.and_then(|lv| by_prio.iter().find(|(m, _)| m.level == lv)).map(|(m, _)| *m);
+    // Monstros avaliados, escolhidos por (nível, código) — nunca pela posição. O `pos` aqui
+    // só alimenta monsters_by_priority, cujo CONJUNTO (monstros com stats e tile) não depende
+    // dele; a ordem por distância é descartada.
+    let known: Vec<&Monster> = k.monsters_by_priority(ctx.pos).into_iter().map(|(m, _)| m).collect();
+    let first_at = |lv: i32| known.iter().filter(|m| m.level == lv).min_by(|a, b| a.code.cmp(&b.code)).copied();
+    let floor = ctx.target.and_then(|t| k.monster(&t.code)).map(|m| m.level);
+    let step_lvl = known.iter().map(|m| m.level).filter(|l| floor.is_none_or(|f| *l > f)).min();
     let hp_base = ctx.base.hp;
     let mut evals: Vec<(&Monster, Loadout, Outcome)> = Vec::with_capacity(2);
-    if let Some(t) = ctx.target
-        && let Some(m) = k.monster(&t.code)
-    {
-        evals.push((m, t.loadout.clone(), t.outcome));
-    }
-    if let Some(m) = step {
+    for m in [floor.and_then(first_at), step_lvl.and_then(first_at)].into_iter().flatten() {
         let (l, o) = best_loadout(k, ctx.base, hp_base, ctx.current, ctx.pool, m);
         evals.push((m, l, o));
     }
     if evals.is_empty() { return None; }
 
     let mut best: Option<(f64, GearGoal)> = None;
-    for it in cands {
+    for (it, effort) in cands {
         // PERF: clona o pool (dezenas de linhas) por candidato; ruído perto da busca.
         let mut pool_x = ctx.pool.clone();
         pool_x.items.push((it.code.clone(), 1, Source::Inventory));
         let gain: f64 = evals.iter().map(|(m, l, o)| gain_vs(k, ctx, m, l, o, &pool_x, &it.code)).sum();
         if gain <= 0.0 { continue; }
-        let qty: i32 = it.craft.as_ref().map_or(1, |r| r.items.iter().map(|i| i.quantity.max(0)).sum());
-        let ratio = gain / qty.max(1) as f64;
+        let ratio = gain / effort.max(1.0);
         // Estritamente maior: empate mantém o de menor código (lista já ordenada).
         if best.as_ref().is_none_or(|(r, _)| ratio > *r) {
             best = Some((ratio, GearGoal { item: it.code.clone(), gain }));
@@ -851,8 +878,13 @@ mod tests {
 
     // Mundo do target_world + mina de cobre (mining 1 → copper_ore) e workshop de armas.
     // Graveto (4 earth) vence só o chicken; espada de 20 earth destrava o wolf.
-    fn goal_world(mut items: Vec<Item>) -> Knowledge {
+    fn goal_world(items: Vec<Item>) -> Knowledge { goal_world_with(items, vec![]) }
+
+    // `extra`: drops adicionais da mina de cobre (ex.: gema rara 1-em-N).
+    fn goal_world_with(mut items: Vec<Item>, extra: Vec<crate::world::models::DropRate>) -> Knowledge {
         use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile, Resource};
+        let mut drops = vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }];
+        drops.extend(extra);
         let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
         let mut chicken = mob(30, 5, [0; 4]);
         chicken.code = "chicken".into();
@@ -862,8 +894,7 @@ mod tests {
         items.push(gear("stick", "weapon", &[("attack_earth", 4)]));
         items.push(gear("copper_ore", "resource", &[]));
         Knowledge::build(
-            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
-                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1, drops }],
             vec![tile(1, 0, "monster", "chicken"), tile(9, 9, "monster", "wolf"),
                  tile(2, 0, "resource", "copper_rocks"), tile(4, 0, "workshop", "weaponcrafting")],
             vec![chicken, wolf], items,
@@ -876,12 +907,16 @@ mod tests {
 
     // Graveto vestido; resolve o alvo potencial como a L1 faz e pergunta pelo objetivo.
     fn goal_for(k: &Knowledge, p: &GearPool, level: i32, skills: &Skills, inventory: &[InventorySlot]) -> Option<GearGoal> {
+        goal_at(k, p, level, skills, inventory, (0, 0), &[])
+    }
+
+    fn goal_at(k: &Knowledge, p: &GearPool, level: i32, skills: &Skills, inventory: &[InventorySlot], pos: (i32, i32), skip: &[String]) -> Option<GearGoal> {
         let base = GearStats { hp: HP_BASE, ..Default::default() };
         let mut cur = Loadout::default();
         cur.set(Slot::Weapon, "stick".into());
-        let pt = potential_target(k, &base, &cur, p, None, (0, 0));
+        let pt = potential_target(k, &base, &cur, p, None, pos);
         best_gear_goal(k, &GearCtx {
-            base: &base, current: &cur, pool: p, target: pt.as_ref(), level, skills, inventory, pos: (0, 0),
+            base: &base, current: &cur, pool: p, target: pt.as_ref(), level, skills, inventory, pos, skip,
         })
     }
 
@@ -926,5 +961,90 @@ mod tests {
         // ...mas com as barras no inventário a receita é de 1 nível de novo.
         let bars = vec![InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 6 }];
         assert_eq!(goal_for(&k, &p, 1, &crafter(), &bars).map(|g| g.item), Some("bar_sword".to_string()));
+    }
+
+    fn drop(code: &str, rate: i32, min: i32, max: i32) -> crate::world::models::DropRate {
+        crate::world::models::DropRate { code: code.into(), rate, min_quantity: min, max_quantity: max }
+    }
+
+    fn ring(code: &str, ings: &[(&str, i32)]) -> Item {
+        craftable(code, "ring", &[("attack_earth", 20)], 1, "weaponcrafting", 1, ings)
+    }
+
+    // Mundo com DOIS monstros nível 5 em cantos opostos: wolf resiste a fogo, spider a terra.
+    // A espada de terra destrava só o wolf; a de fogo, só a spider. Mesmo custo.
+    fn twin_world() -> Knowledge {
+        use crate::world::models::{MapContent, MapInteractions, MapTile, Resource};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mut chicken = mob(30, 5, [0; 4]);
+        chicken.code = "chicken".into();
+        let mut wolf = mob(100, 5, [80, 0, 0, 0]);
+        wolf.code = "wolf".into();
+        wolf.level = 5;
+        let mut spider = mob(100, 5, [0, 80, 0, 0]);
+        spider.code = "spider".into();
+        spider.level = 5;
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1, drops: vec![drop("copper_ore", 1, 1, 1)] }],
+            vec![tile(1, 0, "monster", "chicken"), tile(20, 0, "monster", "wolf"), tile(-20, 0, "monster", "spider"),
+                 tile(2, 0, "resource", "copper_rocks"), tile(4, 0, "workshop", "weaponcrafting")],
+            vec![chicken, wolf, spider],
+            vec![gear("stick", "weapon", &[("attack_earth", 4)]), gear("copper_ore", "resource", &[]),
+                 sword("earth_sword", 20, 10),
+                 craftable("fire_sword", "weapon", &[("attack_fire", 20)], 1, "weaponcrafting", 1, &[("copper_ore", 10)])],
+        )
+    }
+
+    #[test]
+    fn gear_goal_is_independent_of_position() {
+        let p = pool(&[("stick", 1, Source::Worn)]);
+        // Mundo comum: mesma meta de qualquer ponto do mapa.
+        let k = goal_world(vec![sword("copper_sword", 20, 10), sword("big_sword", 20, 30)]);
+        let here = goal_at(&k, &p, 1, &crafter(), &[], (0, 0), &[]);
+        assert!(here.is_some());
+        for pos in [(9, 9), (2, 0), (-30, 40)] {
+            assert_eq!(goal_at(&k, &p, 1, &crafter(), &[], pos, &[]), here, "pos {pos:?}");
+        }
+        // Dois monstros de mesmo nível: andar entre eles não alterna espada ↔ espada.
+        let k = twin_world();
+        let near_wolf = goal_at(&k, &p, 1, &crafter(), &[], (19, 0), &[]).expect("alguma espada destrava um nv 5");
+        let near_spider = goal_at(&k, &p, 1, &crafter(), &[], (-19, 0), &[]).unwrap();
+        assert_eq!(near_wolf, near_spider);
+    }
+
+    #[test]
+    fn cost_uses_drop_rate() {
+        // Gema 1-em-10, 1–3 por coleta (média 2): 3 gemas ≈ 3 × 10 / 2 = 15 coletas + 1 craft.
+        let k = goal_world_with(vec![], vec![drop("gem", 10, 1, 3)]);
+        let r = crate::world::models::CraftInfo { skill: "weaponcrafting".into(), level: 1, quantity: 1,
+            items: vec![crate::world::models::RecipeItem { code: "gem".into(), quantity: 3 }] };
+        assert!((gear_effort(&k, &r, &crafter(), &[]).unwrap() - 16.0).abs() < 1e-9);
+        // O que já está no inventário não custa: falta 1 gema → 5 + 1.
+        let one = vec![InventorySlot { slot: 0, code: "gem".into(), quantity: 2 }];
+        assert!((gear_effort(&k, &r, &crafter(), &one).unwrap() - 6.0).abs() < 1e-9);
+        // Na escolha: 2 gemas raras (1-em-20 → 41 ações) perdem para 5 minérios comuns (6),
+        // embora a QUANTIDADE crua de ingredientes seja menor.
+        let k = goal_world_with(vec![sword("ore_sword", 20, 5),
+            craftable("gem_sword", "weapon", &[("attack_earth", 20)], 1, "weaponcrafting", 1, &[("rare_gem", 2)])],
+            vec![drop("rare_gem", 20, 1, 1)]);
+        let p = pool(&[("stick", 1, Source::Worn)]);
+        assert_eq!(goal_for(&k, &p, 1, &crafter(), &[]).map(|g| g.item), Some("ore_sword".to_string()));
+    }
+
+    #[test]
+    fn high_rarity_ingredient_makes_goal_too_expensive() {
+        // 2 rubis a 1-em-500 ≈ 1000 coletas: acima de GEAR_MAX_EFFORT_ACTIONS → não é meta.
+        let k = goal_world_with(vec![ring("ruby_ring", &[("ruby", 2)])], vec![drop("ruby", 500, 1, 1)]);
+        let p = pool(&[("stick", 1, Source::Worn)]);
+        assert_eq!(goal_for(&k, &p, 1, &crafter(), &[]), None);
+    }
+
+    #[test]
+    fn common_ingredient_stays_a_goal() {
+        let k = goal_world(vec![ring("copper_ring", &[("copper_ore", 2)])]);
+        let p = pool(&[("stick", 1, Source::Worn)]);
+        assert_eq!(goal_for(&k, &p, 1, &crafter(), &[]).map(|g| g.item), Some("copper_ring".to_string()));
+        // Item no skip-list (falhou ao vivo) sai da escolha.
+        assert_eq!(goal_at(&k, &p, 1, &crafter(), &[], (0, 0), &["copper_ring".to_string()]), None);
     }
 }
