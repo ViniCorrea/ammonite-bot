@@ -138,16 +138,35 @@ fn calibration_per_hit_damage_matches_logs() {
     assert!(checked > 300, "só {checked} golpes checados");
 }
 
+// Derrota SINTÉTICA (a fixture real só tem vitórias): um personagem fraco (1 earth, 10 HP,
+// sem crítico) contra o MESMO monstro do catálogo da 1ª luta real (chicken: 60 HP, 4 water).
+// Preciso de 60 golpes; ele me mata no 3º → derrota certa, sem depender de sorte. Marcada
+// como sintética no idx (usize::MAX) para a mensagem de erro não confundir com uma luta real.
+fn synthetic_loss(fights: &[RealFight]) -> RealFight {
+    let base = &fights[0];
+    let stats = CombatStats { attack: [0, 1, 0, 0], res: [0; 4], hp: 10, max_hp: 10, crit: 0, ..base.stats };
+    RealFight { idx: usize::MAX, stats, mob: base.mob.clone(), turns: 0, final_hp: 0, win: false, logs: vec![] }
+}
+
 #[test]
 fn calibration_no_real_fight_is_predicted_as_win_when_it_was_a_loss() {
     // Conservadorismo do estimador: nunca prever vitória onde a realidade foi derrota.
-    // (Fixture atual só tem vitórias → também checamos que o estimador as reconhece.)
-    for f in load() {
+    // A fixture real só tem vitórias → o ramo de derrota é exercitado por um caso sintético
+    // (ver synthetic_loss); as vitórias reais também precisam ser reconhecidas.
+    let mut fights = load();
+    let loss = synthetic_loss(&fights);
+    // Sanidade do caso sintético: o simulador (calibrado) também o perde.
+    assert!(!simulate_log(&loss.stats, &loss.mob, &mut Rng::new(1)).win, "caso sintético deveria ser derrota");
+    fights.push(loss);
+    let mut losses = 0;
+    for f in fights {
         let o = estimate_fight(&f.stats, &f.mob);
         if !f.win {
-            assert!(!o.win, "luta #{}: estimador previu vitória numa derrota real", f.idx);
+            losses += 1;
+            assert!(!o.win, "luta #{}: estimador previu vitória numa derrota", f.idx);
         } else {
             assert!(o.win, "luta #{}: vitória real não reconhecida", f.idx);
         }
     }
+    assert!(losses >= 1, "nenhuma derrota exercitada");
 }
