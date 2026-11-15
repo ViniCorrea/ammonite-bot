@@ -521,7 +521,7 @@ fn gain_vs(k: &Knowledge, ctx: &GearCtx, mob: &Monster, base_l: &Loadout, base_o
 // PERF: até 2 best_loadout por item candidato (+2 de linha de base), milhares de
 // estimate_fight cada. Limitado pelos filtros baratos acima (nível/skill/posse/receita),
 // que deixam poucas dezenas de itens; early-out sem monstros ou sem candidatos. Roda a cada
-// tick (e de novo em score()), dezenas de ms no pior caso — irrelevante frente ao cooldown
+// tick (1x: decide() reusa o resultado no score, ver utility::TickCache), dezenas de ms no pior caso — irrelevante frente ao cooldown
 // (ADR-0004); se pesar, cachear por (pool, loadout, skills), que mudam raramente.
 pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
     let owned = |code: &str| {

@@ -272,9 +272,9 @@ fn unequip_fits(s: &WorldState, slot: Slot) -> bool {
 // emerge do próprio loadout vestido. Slots com (code, slot) no skip-list voltam ao atual
 // (equip recusado nunca é re-oferecido). Só emite se há um passo executável AGORA.
 // PERF: potential_target domina (ver lá); plan_swap/clones de Loadout são ruído.
-fn equip_loadout_candidate(s: &WorldState, pt: Option<PotentialTarget>) -> Option<Candidate> {
+fn equip_loadout_candidate(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<Candidate> {
     let pt = pt?;
-    let mut target = pt.loadout;
+    let mut target = pt.loadout.clone();
     for slot in Slot::ALL {
         let code = target.get(slot);
         if code != s.loadout.get(slot) && s.skip_equip.iter().any(|(c, sl)| c == code && *sl == slot) {
@@ -296,7 +296,7 @@ fn equip_loadout_candidate(s: &WorldState, pt: Option<PotentialTarget>) -> Optio
     } else {
         s.knowledge.nearest_bank(s.pos).is_some()
     };
-    actionable.then_some(Candidate::EquipLoadout { plan, target: pt.code })
+    actionable.then(|| Candidate::EquipLoadout { plan, target: pt.code.clone() })
 }
 
 // Limita o TOTAL sacado a `free` unidades (na ordem do plano). O corte sai também dos
@@ -382,12 +382,27 @@ fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
 }
 
 // base × min(1, gain): ganho pequeno não passa por cima de Fight/Gather comuns.
-// PERF: recalcula potential_target + best_gear_goal (o candidates() já fez); 1x por tick,
-// só quando há candidato de gear. Guardar o gain no Candidate evitaria, mas mudaria a forma
-// do enum ({code, tile}); CPU entre ações é de graça (ADR-0004).
-fn gear_score(base: f64, s: &WorldState) -> f64 {
-    let pt = potential(s);
-    gear_goal(s, pt.as_ref()).map_or(0.0, |g| base * g.gain.min(1.0))
+fn gear_score(base: f64, gain: Option<f64>) -> f64 {
+    gain.map_or(0.0, |g| base * g.min(1.0))
+}
+
+// Cálculos caros de um tick, compartilhados por candidates() e score(): o alvo potencial
+// (best_loadout por monstro + Monte Carlo) e a meta de gear (até 2 best_loadout por item).
+// PERF: antes, potential_target + best_gear_goal rodavam 2x por tick (em candidates() e de
+// novo em score() do candidato de gear). decide() agora calcula 1x e repassa; as funções
+// públicas candidates()/score() continuam autossuficientes (calculam o próprio cache), então
+// o comportamento é idêntico — só o caminho quente de decide() deixa de repetir trabalho.
+struct TickCache {
+    pt: Option<PotentialTarget>,
+    goal: Option<GearGoal>,
+}
+
+impl TickCache {
+    fn new(s: &WorldState) -> TickCache {
+        let pt = potential(s);
+        let goal = gear_goal(s, pt.as_ref());
+        TickCache { pt, goal }
+    }
 }
 
 // SEAM da opção C: hoje constante (menos um desempate pela ordem do perfil); no produto
@@ -398,6 +413,12 @@ pub fn accept_task_score(kind: TaskKind, s: &WorldState) -> f64 {
 }
 
 pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
+    candidates_with(s, &TickCache::new(s))
+}
+
+// `cache` só é lido aqui dentro (os candidatos de gear saem prontos); o iterador devolvido
+// não o empresta. `use<'s>` limita a captura ao `s` (edition 2024 capturaria `cache` também).
+fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<Item = Candidate> + use<'s> {
     let rest = Some(Candidate::Rest);
     let deposit = s.knowledge.nearest_bank(s.pos).map(|_| Candidate::Deposit);
     let gather = s.knowledge.best_gatherable(s.level, s.pos)
@@ -438,10 +459,9 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         .filter(|k| s.profile.accepts(*k))
         .and_then(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::CompleteTask { kind: k, tile }));
 
-    // Alvo potencial calculado 1x e compartilhado por EquipLoadout e AcquireGear.
-    let pt = potential(s);
-    let gear = gear_goal(s, pt.as_ref()).and_then(|g| gear_candidate(s, &g));
-    let equip = equip_loadout_candidate(s, pt);
+    // Alvo potencial e meta de gear vêm do cache do tick (calculados 1x por decide()).
+    let gear = cache.goal.as_ref().and_then(|g| gear_candidate(s, g));
+    let equip = equip_loadout_candidate(s, cache.pt.as_ref());
 
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
         .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s)).chain(gear)
@@ -503,6 +523,16 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
 
 // Código idiomático: Utilização do Match ao invés de múltiplos 'if let'.
 pub fn score(c: &Candidate, s: &WorldState) -> f64 {
+    // Só o candidato de gear precisa da meta (cara); os outros não pagam por ela.
+    let gain = match c {
+        Candidate::GearCraft { .. } | Candidate::GearGather { .. } => TickCache::new(s).goal.map(|g| g.gain),
+        _ => None,
+    };
+    score_with(c, s, gain)
+}
+
+// `gear_gain` = ganho da meta de gear do tick (None = sem meta); só lido pelos candidatos de gear.
+fn score_with(c: &Candidate, s: &WorldState, gear_gain: Option<f64>) -> f64 {
     match c {
         Candidate::Gather { .. } => GATHER_SCORE,
         Candidate::Rest => {
@@ -523,16 +553,19 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
         Candidate::TaskCraft { .. } => TASK_CRAFT_SCORE,
         Candidate::TradeTask { .. } => TRADE_TASK_SCORE,
         Candidate::CancelTask { .. } => CANCEL_TASK_SCORE,
-        Candidate::GearCraft { .. } => gear_score(GEAR_CRAFT_SCORE, s),
-        Candidate::GearGather { .. } => gear_score(GEAR_GATHER_SCORE, s),
+        Candidate::GearCraft { .. } => gear_score(GEAR_CRAFT_SCORE, gear_gain),
+        Candidate::GearGather { .. } => gear_score(GEAR_GATHER_SCORE, gear_gain),
     }
 }
 
 // Código idiomático: Remoção de laços manuais e controle de estado mutável (for mut...).
 pub fn decide(s: &WorldState) -> Option<Candidate> {
-    candidates(s)
+    // Cache do tick: potencial + meta de gear calculados UMA vez (ver TickCache).
+    let cache = TickCache::new(s);
+    let gear_gain = cache.goal.as_ref().map(|g| g.gain);
+    candidates_with(s, &cache)
         .map(|candidate| {
-            let s_score = score(&candidate, s);
+            let s_score = score_with(&candidate, s, gear_gain);
             (s_score, candidate)
         })
         .filter(|(s_score, _)| *s_score > 0.0) // descarta scores nulos ou negativos
@@ -1288,6 +1321,33 @@ mod tests {
         // Score efetivo (não só a base) fica abaixo de entregar/aceitar task e de equipar.
         for above in [COMPLETE_TASK_SCORE, ACCEPT_TASK_SCORE, EQUIP_LOADOUT_SCORE, TASK_FIGHT_SCORE] {
             assert!(score(&c, &s) < above);
+        }
+    }
+
+    #[test]
+    fn decide_matches_public_candidates_and_score() {
+        // Guarda do cache por tick (potencial/meta de gear calculados 1x em decide): o resultado
+        // tem de ser idêntico a pontuar candidates() com score() públicos, um por um.
+        let reference = |s: &WorldState| candidates(s)
+            .map(|c| (score(&c, s), c))
+            .filter(|(sc, _)| *sc > 0.0)
+            .max_by(|(a, ca), (b, cb)| a.total_cmp(b).then_with(|| ca.tiebreak_priority().cmp(&cb.tiebreak_priority())))
+            .map(|(_, c)| c);
+        let k = acquire_world(&["copper_sword"]);
+        let ore = inv(&[("copper_ore", 10)]);
+        let crafted = gpool(&[("wooden_stick", 1, Source::Worn), ("copper_sword", 1, Source::Inventory)]);
+        let mut hurt = acquire_state(&k, &[], stick_pool(), (0, 0));
+        hurt.hp = 10;
+        let states = [
+            acquire_state(&k, &[], stick_pool(), (0, 0)),
+            acquire_state(&k, &ore, stick_pool(), (1, 1)),
+            acquire_state(&k, &[], crafted, (1, 1)),
+            hurt,
+        ];
+        for s in &states {
+            let got = decide(s);
+            assert!(got.is_some());
+            assert_eq!(got, reference(s));
         }
     }
 
