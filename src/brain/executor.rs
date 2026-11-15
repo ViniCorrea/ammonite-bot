@@ -32,7 +32,7 @@ pub(crate) async fn execute_step<C: ActionClient>(
         Step::Craft { code } => game::craft(client, name, code, 1).await.map(|d| d.character),
         Step::Withdraw { items } => game::withdraw_many(client, name, items).await,
         Step::Equip { code, slot, quantity } => game::equip(client, name, code, slot, *quantity).await,
-        Step::Unequip { slot } => game::unequip(client, name, slot, 1).await,
+        Step::Unequip { slot, quantity } => game::unequip(client, name, slot, *quantity).await,
         Step::AcceptTask => game::task_new(client, name).await,
         Step::CompleteTask => game::task_complete(client, name).await,
         Step::TradeTask { code, quantity } => game::task_trade(client, name, code, *quantity).await,
@@ -247,7 +247,7 @@ mod tests {
         let mut ch = character_at(0, 0);
         ch.weapon_slot = "copper_dagger".into();
         let mock = MockGameClient::new(ch);
-        let step = Step::Unequip { slot: "weapon".into() };
+        let step = Step::Unequip { slot: "weapon".into(), quantity: 1 };
         let c = execute_step(&mock, "hero", &step).await.unwrap();
         assert_eq!(c.weapon_slot, "");
         assert_eq!(mock.calls(), vec!["unequip(hero,weapon,1)".to_string()]);

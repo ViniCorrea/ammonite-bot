@@ -324,7 +324,13 @@ impl ActionClient for HttpGameClient {
         let mut all = Vec::new();
         let mut page = 1;
         loop {
-            let url = format!("{}/my/bank/items?item_code={}&page={}&size=100", self.base_url, item_code, page);
+            // item_code vazio = banco inteiro (o filtro é opcional na API). Usado pela L1 para
+            // ler a gear do banco numa só chamada paginada em vez de 1 GET por código.
+            let url = if item_code.is_empty() {
+                format!("{}/my/bank/items?page={}&size=100", self.base_url, page)
+            } else {
+                format!("{}/my/bank/items?item_code={}&page={}&size=100", self.base_url, item_code, page)
+            };
             let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
             let env: PagedEnvelope<ItemStack> = self.handle(resp).await?;
             all.extend(env.data);
@@ -699,5 +705,18 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].code, "copper_ore");
         assert_eq!(items[0].quantity, 42);
+    }
+
+    #[tokio::test]
+    async fn get_bank_items_sem_code_lista_o_banco_inteiro() {
+        // item_code vazio = banco inteiro: o parâmetro some da query (não vai `item_code=`).
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ { "code": "copper_ore", "quantity": 42 }, { "code": "iron_sword", "quantity": 1 } ], "total":2,"page":1,"size":100,"pages":1 });
+        Mock::given(method("GET")).and(path("/my/bank/items"))
+            .and(wiremock::matchers::query_param_is_missing("item_code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let items = client.get_bank_items("").await.unwrap();
+        assert_eq!(items.len(), 2);
     }
 }

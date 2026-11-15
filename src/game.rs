@@ -216,6 +216,7 @@ pub async fn task_cancel<C: ActionClient>(client: &C, name: &str) -> Result<Char
 }
 
 // Leitura pura do banco (sem cooldown — espelha `status`, não `move_to`/`gather`/etc.).
+// `item_code` vazio = banco inteiro.
 pub async fn bank_items<C: ActionClient>(client: &C, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
     client.get_bank_items(item_code).await
 }

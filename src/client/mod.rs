@@ -36,6 +36,7 @@ pub trait ActionClient {
     // Conteúdo do banco é estado volátil de conta (muda por depósito/retirada) —
     // por isso fica em ActionClient, não em DataClient (ADR-0011). Um item_code
     // por chamada, espelhando o filtro real do endpoint (GET /my/bank/items?item_code=...).
+    // `item_code` vazio ("") = sem filtro: o banco inteiro (paginado).
     async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError>;
     // Tasks Master: ambas sem corpo; o personagem precisa estar no tile do mestre certo.
     // Equipa `code` no `slot` (ex.: "weapon"). A API recebe um ARRAY de itens; mandamos 1.

@@ -221,6 +221,30 @@ impl Character {
         l
     }
 
+    // Troca o código de um slot (e a pilha, se utility) e devolve (código antigo, pilha antiga).
+    // Pilha antiga = 1 para slots comuns ocupados, 0 se vazio. Usado pelo MockGameClient para
+    // espelhar equip/unequip; o bot real nunca escreve slots (a API é a fonte da verdade).
+    pub fn set_slot(&mut self, slot: crate::gear::Slot, code: String, quantity: i32) -> (String, i32) {
+        use crate::gear::Slot;
+        let field = match slot {
+            Slot::Weapon => &mut self.weapon_slot, Slot::Shield => &mut self.shield_slot,
+            Slot::Helmet => &mut self.helmet_slot, Slot::BodyArmor => &mut self.body_armor_slot,
+            Slot::LegArmor => &mut self.leg_armor_slot, Slot::Boots => &mut self.boots_slot,
+            Slot::Ring1 => &mut self.ring1_slot, Slot::Ring2 => &mut self.ring2_slot,
+            Slot::Amulet => &mut self.amulet_slot, Slot::Artifact1 => &mut self.artifact1_slot,
+            Slot::Artifact2 => &mut self.artifact2_slot, Slot::Artifact3 => &mut self.artifact3_slot,
+            Slot::Utility1 => &mut self.utility1_slot, Slot::Utility2 => &mut self.utility2_slot,
+            Slot::Bag => &mut self.bag_slot, Slot::Rune => &mut self.rune_slot,
+        };
+        let old = std::mem::replace(field, code);
+        let old_qty = match slot {
+            Slot::Utility1 => std::mem::replace(&mut self.utility1_slot_quantity, quantity),
+            Slot::Utility2 => std::mem::replace(&mut self.utility2_slot_quantity, quantity),
+            _ => i32::from(!old.is_empty()),
+        };
+        (old, old_qty)
+    }
+
     // Totais da payload (incluem gear). hp = max_hp.
     pub fn gear_totals(&self) -> crate::gear::GearStats {
         crate::gear::GearStats {

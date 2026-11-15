@@ -17,7 +17,7 @@ pub enum Step {
     Craft { code: String },
     Withdraw { items: Vec<(String, i32)> },
     Equip { code: String, slot: String, quantity: i32 }, // equipa um item do inventário (L1); quantity só p/ utilities
-    Unequip { slot: String }, // desequipa o slot (L1)
+    Unequip { slot: String, quantity: i32 }, // desequipa o slot (L1); quantity = pilha da utility (1 no resto)
     AcceptTask,   // aceita task no Tasks Master do tile atual (L1)
     TradeTask { code: String, quantity: i32 }, // entrega itens ao mestre de ITENS (L1)
     CancelTask,   // cancela a task ativa (custa 1 tasks_coin)

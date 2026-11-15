@@ -49,7 +49,7 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Combate (fight)** | `game::fight` | monstros + `best_fightable` ([ADR-0019](docs/adr/0019-estimador-de-combate.md)) | `Candidate::Fight` (L1) + `Fight` action (L2) | ✅ |
 | **Crafting** | `game::craft` | itens/receitas + `recipe`, `tiles_for_item_drop`, `workshop_tiles` | `Candidate::Craft` (L1) + `plan_craft`/`craft-chain` (L2, encadeamento de 1 nível: coleta → craft intermediário → craft alvo) | ✅ |
 | **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
-| **Equipamento** | `game::equip` | `Item.effects` + `best_weapon` | `Candidate::Equip` (só **arma**, só do **inventário**, métrica = soma de `attack_*`) | 🟡 |
+| **Equipamento** | `game::equip`, `game::unequip` (com quantidade de utility) | 16 slots + `Item.effects`/`conditions`; `build_pool` (vestido + inventário + banco), `potential_target`, `best_loadout` (simulador de combate) | `Candidate::EquipLoadout` (L1): escolhe o alvo pelo **melhor gear possuído**, aplica o loadout completo (todos os slots, histerese) sacando do banco se preciso; equip recusado vai para o skip-list | ✅ (sem verificação ao vivo) |
 | **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (monstros e **itens**: viabilidade por skill, entrega em lotes, cancela inviável; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (itens: sem verificação ao vivo) |
 | **Grand Exchange (economia)** | — | preços/ordens | — | ⬜ |
 
@@ -125,6 +125,7 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `live [n]` | **L1**: decide e age sozinho por `n` ticks — considera coletar/lutar/craftar/sacar do banco (ou idle/erro) |
 | `fight` | luta uma vez contra o monstro no tile atual |
 | `equip <code>` | equipa um item do inventário no slot de arma |
+| `unequip <slot> [n]` | desequipa um slot (`n` = pilha da utility, padrão 1) |
 | `task-trade <code> <n>` / `task-cancel` | entrega itens da task / cancela a task ativa (1 `tasks_coin`) |
 | `task-new` / `task-complete` | aceita / entrega uma task (precisa estar no Tasks Master do tipo certo) |
 | `craft <code> <n>` | fabrica `n` unidades do item `<code>` |

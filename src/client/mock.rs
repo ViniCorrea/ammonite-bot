@@ -24,6 +24,7 @@ pub(crate) struct MockGameClient {
     deposits: Mutex<VecDeque<Result<DepositData, GameError>>>,
     fights: Mutex<VecDeque<Result<FightData, GameError>>>,
     task_news: Mutex<VecDeque<Result<TaskData, GameError>>>,
+    equips: Mutex<VecDeque<Result<EquipData, GameError>>>,
     bank_items: Mutex<Vec<ItemStack>>,
     calls: Mutex<Vec<String>>,
 }
@@ -38,6 +39,7 @@ impl MockGameClient {
             deposits: Mutex::new(VecDeque::new()),
             fights: Mutex::new(VecDeque::new()),
             task_news: Mutex::new(VecDeque::new()),
+            equips: Mutex::new(VecDeque::new()),
             bank_items: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
         }
@@ -65,6 +67,12 @@ impl MockGameClient {
 
     pub(crate) fn push_task_new(&self, r: Result<TaskData, GameError>) {
         self.task_news.lock().unwrap().push_back(r);
+    }
+
+    // Fila opcional de equip (ex.: um erro da API). Sem fila, o equip "dá certo" e o mock
+    // atualiza slot + inventário.
+    pub(crate) fn push_equip(&self, r: Result<EquipData, GameError>) {
+        self.equips.lock().unwrap().push_back(r);
     }
 
     pub(crate) fn set_bank_items(&self, items: Vec<ItemStack>) {
@@ -210,20 +218,31 @@ impl ActionClient for MockGameClient {
         Ok(TaskCancelData { cooldown: past_cooldown("task"), character: c, extra: Empty {} })
     }
 
-    // equip: sem fila — grava `code` no weapon_slot do mock (estado coerente).
+    // equip: fila opcional (erros da API); sem fila, grava `code` no slot e move os itens
+    // como o jogo real: sai `quantity` do inventário, o item que estava no slot volta para lá.
     async fn equip(&self, name: &str, code: &str, slot: &str, quantity: i32) -> Result<EquipData, GameError> {
         self.calls.lock().unwrap().push(format!("equip({name},{code},{slot},{quantity})"));
+        if let Some(r) = self.equips.lock().unwrap().pop_front() {
+            return r;
+        }
         let mut c = self.character.lock().unwrap().clone();
-        if slot == "weapon" { c.weapon_slot = code.to_string(); }
+        if let Some(s) = crate::gear::Slot::from_api(slot) {
+            let (old, old_qty) = c.set_slot(s, code.to_string(), quantity);
+            take_from_inventory(&mut c, code, quantity);
+            if !old.is_empty() { add_to_inventory(&mut c, &old, old_qty); }
+        }
         *self.character.lock().unwrap() = c.clone();
         Ok(EquipData { cooldown: past_cooldown("equip"), character: c, extra: Empty {} })
     }
 
-    // unequip: sem fila — limpa o weapon_slot se for o slot alvo.
+    // unequip: sem fila — esvazia o slot e devolve o item (com a pilha) ao inventário.
     async fn unequip(&self, name: &str, slot: &str, quantity: i32) -> Result<UnequipData, GameError> {
         self.calls.lock().unwrap().push(format!("unequip({name},{slot},{quantity})"));
         let mut c = self.character.lock().unwrap().clone();
-        if slot == "weapon" { c.weapon_slot.clear(); }
+        if let Some(s) = crate::gear::Slot::from_api(slot) {
+            let (old, old_qty) = c.set_slot(s, String::new(), 0);
+            if !old.is_empty() { add_to_inventory(&mut c, &old, old_qty); }
+        }
         *self.character.lock().unwrap() = c.clone();
         Ok(UnequipData { cooldown: past_cooldown("unequip"), character: c, extra: Empty {} })
     }
@@ -264,7 +283,28 @@ impl ActionClient for MockGameClient {
     // estado do banco via set_bank_items ANTES de chamar live_loop/decide.
     async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
         self.calls.lock().unwrap().push(format!("get_bank_items({item_code})"));
-        Ok(self.bank_items.lock().unwrap().iter().filter(|i| i.code == item_code).cloned().collect())
+        // "" = banco inteiro, como a API sem o filtro item_code.
+        Ok(self.bank_items.lock().unwrap().iter().filter(|i| item_code.is_empty() || i.code == item_code).cloned().collect())
+    }
+}
+
+// Inventário do dublê: tira/põe unidades de `code` (slot zerado vira vazio; sem slot, cria).
+fn take_from_inventory(c: &mut Character, code: &str, q: i32) {
+    if let Some(s) = c.inventory.iter_mut().find(|s| s.code == code) {
+        s.quantity -= q;
+        if s.quantity <= 0 { s.code.clear(); s.quantity = 0; }
+    }
+}
+
+fn add_to_inventory(c: &mut Character, code: &str, q: i32) {
+    if let Some(s) = c.inventory.iter_mut().find(|s| s.code == code) {
+        s.quantity += q;
+    } else if let Some(s) = c.inventory.iter_mut().find(|s| s.code.is_empty()) {
+        s.code = code.to_string();
+        s.quantity = q;
+    } else {
+        let slot = c.inventory.len() as i32;
+        c.inventory.push(crate::models::InventorySlot { slot, code: code.to_string(), quantity: q });
     }
 }
 

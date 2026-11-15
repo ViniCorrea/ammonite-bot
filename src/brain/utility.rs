@@ -1,5 +1,7 @@
 use crate::brain::step::Step;
 use crate::brain::profile::CharacterProfile;
+use crate::brain::loadout::{plan_swap, potential_target, GearPool, LoadoutPlan};
+use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::CraftInfo;
@@ -17,8 +19,11 @@ pub struct WorldState<'a> {
     pub bank_items: &'a [ItemStack],
     pub task: Option<ActiveTask<'a>>, // task ativa do personagem (None = sem task)
     pub profile: &'a CharacterProfile, // especialidade: quais tipos de task aceitar
-    pub equipped_weapon: &'a str,      // code da arma equipada ("" = nenhuma)
-    pub skip_equip: &'a [String],      // equips que a API já recusou nesta sessão (não repetir)
+    pub loadout: &'a Loadout,          // gear vestido agora (Character::loadout)
+    pub gear_pool: &'a GearPool,       // gear possuída e equipável (vestido + inventário + banco)
+    pub base: GearStats,               // stats SEM gear (Character::base_stats); base.hp = HP máx sem gear
+    // (code, slot) que a API recusou nesta sessão (não repetir). code "" = unequip recusado.
+    pub skip_equip: &'a [(String, Slot)],
     pub skills: Skills,                // níveis por skill (viabilidade de tasks de item)
 }
 
@@ -36,8 +41,9 @@ pub enum Candidate {
     // Tasks Master: carregam o mestre JÁ resolvido (tipo + tile), como Gather/Craft.
     AcceptTask { kind: TaskKind, tile: (i32, i32) },
     CompleteTask { kind: TaskKind, tile: (i32, i32) },
-    // Equipa uma arma do inventário melhor que a atual (sem deslocamento: equip é remoto).
-    Equip { code: String },
+    // Aplica o melhor loadout possuído contra `target` (alvo escolhido pelo gear POTENCIAL).
+    // Equip/unequip são remotos; só o saque do banco exige ir até ele.
+    EquipLoadout { plan: LoadoutPlan, target: String },
     // Tasks de item (spec 2026-11-15-tasks-item): produzir, entregar e cancelar.
     // TaskGather/TaskCraft são Gather/Craft a serviço da task (score próprio).
     TaskGather { code: String, tile: (i32, i32) }, // code = RECURSO a coletar
@@ -53,7 +59,7 @@ impl Candidate {
             Candidate::Rest => 5,
             Candidate::Deposit => 4,
             Candidate::CompleteTask { .. } => 4,
-            Candidate::Equip { .. } => 4,
+            Candidate::EquipLoadout { .. } => 4,
             Candidate::TradeTask { .. } => 4,
             Candidate::CancelTask { .. } => 4,
             Candidate::TaskCraft { .. } => 3,
@@ -85,8 +91,9 @@ pub const WITHDRAW_SCORE: f64 = 0.6;
 // Tasks (spec 2026-11-15): entregar > aceitar > lutar-pela-task > luta/coleta comuns.
 // Rest urgente e Deposit com inventário cheio continuam vencendo (scores até 1.0).
 pub const COMPLETE_TASK_SCORE: f64 = 0.7;
-// Equipar arma melhor: barato (3s) e melhora todo o combate seguinte → acima de Craft/Accept.
-pub const EQUIP_SCORE: f64 = 0.65;
+// Equipar loadout melhor: barato (3s/item) e melhora todo o combate seguinte → acima de
+// Craft/Accept e de Fight (equipa ANTES de lutar). Rest urgente/Deposit cheio/tasks vencem.
+pub const EQUIP_LOADOUT_SCORE: f64 = 0.65;
 // Tasks de item: entregar > craftar > cancelar... Altos de propósito: o `deposit` varre o
 // inventário inteiro e levaria os materiais da task embora. Rest crítico (até 1.0) ainda vence.
 pub const TRADE_TASK_SCORE: f64 = 0.9;
@@ -95,7 +102,6 @@ pub const CANCEL_TASK_SCORE: f64 = 0.8;
 pub const TASK_GATHER_SCORE: f64 = 0.58;
 // Entrega parcial quando o inventário passa desta fração (libera espaço).
 pub const TRADE_FULLNESS: f64 = 0.5;
-pub const WEAPON_SLOT: &str = "weapon";
 pub const ACCEPT_TASK_SCORE: f64 = 0.6;
 pub const TASK_FIGHT_SCORE: f64 = 0.58;
 
@@ -211,6 +217,65 @@ fn item_task_candidates(s: &WorldState) -> Vec<Candidate> {
     out
 }
 
+// Pilha vestida num slot (utility tem quantidade; o resto é 1).
+fn worn_qty(l: &Loadout, slot: Slot) -> i32 {
+    match slot {
+        Slot::Utility1 => l.utility1_qty.max(1),
+        Slot::Utility2 => l.utility2_qty.max(1),
+        _ => 1,
+    }
+}
+
+// Cabe desvestir `slot` agora? O item volta ao inventário (API exige espaço).
+fn unequip_fits(s: &WorldState, slot: Slot) -> bool {
+    s.inv_count as i64 + worn_qty(s.loadout, slot) as i64 <= s.inv_max as i64
+}
+
+// EquipLoadout: alvo pelo gear potencial → melhor loadout contra ele → plano de troca.
+// Sem estado: recalculado do personagem a cada tick, então o progresso (1 passo por tick)
+// emerge do próprio loadout vestido. Slots com (code, slot) no skip-list voltam ao atual
+// (equip recusado nunca é re-oferecido). Só emite se há um passo executável AGORA.
+// PERF: potential_target domina (ver lá); plan_swap/clones de Loadout são ruído.
+fn equip_loadout_candidate(s: &WorldState) -> Option<Candidate> {
+    let pt = potential_target(s.knowledge, &s.base, s.loadout, s.gear_pool, active_task_monster(s), s.pos)?;
+    let mut target = pt.loadout;
+    for slot in Slot::ALL {
+        let code = target.get(slot);
+        if code != s.loadout.get(slot) && s.skip_equip.iter().any(|(c, sl)| c == code && *sl == slot) {
+            target.set(slot, s.loadout.get(slot).to_string());
+            match slot {
+                Slot::Utility1 => target.utility1_qty = s.loadout.utility1_qty,
+                Slot::Utility2 => target.utility2_qty = s.loadout.utility2_qty,
+                _ => {}
+            }
+        }
+    }
+    if target == *s.loadout { return None; }
+    let plan = plan_swap(s.loadout, &target, s.gear_pool);
+    let actionable = if plan.withdraw.is_empty() {
+        !plan.equip.is_empty() || plan.unequip.iter().any(|sl| unequip_fits(s, *sl))
+    } else {
+        s.knowledge.nearest_bank(s.pos).is_some()
+    };
+    actionable.then_some(Candidate::EquipLoadout { plan, target: pt.code })
+}
+
+// Um passo por tick: saque do banco primeiro (ir até ele), depois unequips que cabem no
+// inventário, depois equips na ordem do plano. Unequip sem espaço é pulado neste tick.
+fn equip_loadout_step(plan: &LoadoutPlan, s: &WorldState) -> Step {
+    if !plan.withdraw.is_empty() {
+        let bank = s.knowledge.nearest_bank(s.pos)
+            .expect("next_step(EquipLoadout) com saque sem banco: candidates() não deveria ter emitido");
+        return if s.pos == bank { Step::Withdraw { items: plan.withdraw.clone() } } else { Step::Move { x: bank.0, y: bank.1 } };
+    }
+    if let Some(slot) = plan.unequip.iter().copied().find(|sl| unequip_fits(s, *sl)) {
+        return Step::Unequip { slot: slot.api_name().to_string(), quantity: worn_qty(s.loadout, slot) };
+    }
+    let (slot, code, quantity) = plan.equip.first()
+        .expect("next_step(EquipLoadout) sem passo executável: candidates() não deveria ter emitido");
+    Step::Equip { code: code.clone(), slot: slot.api_name().to_string(), quantity: *quantity }
+}
+
 // SEAM da opção C: hoje constante (menos um desempate pela ordem do perfil); no produto
 // final vira custo/benefício (tempo esperado, recompensa, distância do mestre).
 pub fn accept_task_score(kind: TaskKind, s: &WorldState) -> f64 {
@@ -259,8 +324,7 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         .filter(|k| s.profile.accepts(*k))
         .and_then(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::CompleteTask { kind: k, tile }));
 
-    let equip = s.knowledge.best_weapon(s.inventory, s.equipped_weapon, s.level, s.skip_equip)
-        .map(|code| Candidate::Equip { code });
+    let equip = equip_loadout_candidate(s);
 
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
         .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s))
@@ -287,7 +351,7 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         Candidate::Craft { code, tile } => {
             if s.pos == *tile { Step::Craft { code: code.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
         }
-        Candidate::Equip { code } => Step::Equip { code: code.clone(), slot: WEAPON_SLOT.to_string(), quantity: 1 },
+        Candidate::EquipLoadout { plan, .. } => equip_loadout_step(plan, s),
         Candidate::TaskGather { tile, .. } => {
             if s.pos == *tile { Step::Gather } else { Step::Move { x: tile.0, y: tile.1 } }
         }
@@ -331,7 +395,7 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
         Candidate::Withdraw { .. } => WITHDRAW_SCORE,
         Candidate::AcceptTask { kind, .. } => accept_task_score(*kind, s),
         Candidate::CompleteTask { .. } => COMPLETE_TASK_SCORE,
-        Candidate::Equip { .. } => EQUIP_SCORE,
+        Candidate::EquipLoadout { .. } => EQUIP_LOADOUT_SCORE,
         Candidate::TaskGather { .. } => TASK_GATHER_SCORE,
         Candidate::TaskCraft { .. } => TASK_CRAFT_SCORE,
         Candidate::TradeTask { .. } => TRADE_TASK_SCORE,
@@ -362,6 +426,7 @@ mod tests {
     use crate::models::CombatStats;
     use crate::world::knowledge::Knowledge;
     use crate::world::models::{Resource, MapTile, MapInteractions, MapContent};
+    use crate::brain::loadout::Source;
 
     fn world() -> Knowledge {
         Knowledge::build(
@@ -383,9 +448,12 @@ mod tests {
 
     // Perfil padrão (monsters) com vida 'static: vaza 1 alocação por chamada — só em teste.
     fn prof() -> &'static CharacterProfile { Box::leak(Box::new(CharacterProfile::default())) }
+    // Sem gear vestido / pool vazio, com vida 'static (mesmo truque do prof()).
+    fn no_gear() -> &'static Loadout { Box::leak(Box::new(Loadout::default())) }
+    fn no_pool() -> &'static GearPool { Box::leak(Box::new(GearPool::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default() }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skills: Default::default() }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -393,7 +461,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default(),
+            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skills: Default::default(),
         }
     }
 
@@ -430,7 +498,7 @@ mod tests {
     ) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default(),
+            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skills: Default::default(),
         }
     }
 
@@ -519,7 +587,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skills: Default::default() };
         assert_eq!(decide(&s), None);
     }
 
@@ -536,7 +604,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[], skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skills: Default::default() };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -758,7 +826,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task, profile, equipped_weapon: "", skip_equip: &[], skills: Default::default(),
+            knowledge: k, inventory: &[], bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skills: Default::default(),
         }
     }
 
@@ -766,38 +834,157 @@ mod tests {
         Some(ActiveTask { code, kind: Some(TaskKind::Monsters), progress, total })
     }
 
-    fn weapon_item(code: &str, attack: i32) -> crate::world::models::Item {
-        crate::world::models::Item { conditions: vec![], 
-            effects: vec![crate::world::models::Effect { code: "attack_air".into(), value: attack }],
-            code: code.into(), name: code.into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None,
+    // --- Loadouts (spec 2026-11-15-equipment, Task 6) ---
+    // Mundo de gear: chicken (nv 1, 30 HP) perto, wolf (nv 5, 100 HP) longe, banco em (5,5).
+    // Ambos batem 5 earth. Base sem gear: 100 HP, 0 de ataque, iniciativa empatada (ajo antes).
+    fn gi(code: &str, ty: &str, effects: &[(&str, i32)]) -> crate::world::models::Item {
+        crate::world::models::Item { conditions: vec![],
+            effects: effects.iter().map(|(c, v)| crate::world::models::Effect { code: (*c).into(), value: *v }).collect(),
+            code: code.into(), name: code.into(), level: 1, type_: ty.into(), subtype: String::new(), craft: None,
         }
     }
 
+    fn gear_world() -> Knowledge {
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mon = |code: &str, level: i32, hp: i32| crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: code.to_string(), name: code.to_string(), level, hp,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        Knowledge::build(vec![],
+            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(5, 5, "bank", "bank")],
+            vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
+            vec![gi("wooden_stick", "weapon", &[("attack_earth", 4)]), gi("copper_dagger", "weapon", &[("attack_earth", 6)]),
+                 gi("sword", "weapon", &[("attack_earth", 20)]), gi("sword_b", "weapon", &[("attack_earth", 21)]),
+                 gi("helm", "helmet", &[("hp", 30)]), gi("cursed_helm", "helmet", &[("hp", -50)])])
+    }
+
+    fn worn(pairs: &[(Slot, &str)]) -> &'static Loadout {
+        let mut l = Loadout::default();
+        for (s, c) in pairs { l.set(*s, c.to_string()); }
+        Box::leak(Box::new(l))
+    }
+
+    fn gpool(entries: &[(&str, i32, Source)]) -> &'static GearPool {
+        Box::leak(Box::new(GearPool { items: entries.iter().map(|(c, q, s)| (c.to_string(), *q, *s)).collect() }))
+    }
+
+    // Estado com HP cheio e stats de combate = base + gear vestido (o que a API reportaria).
+    fn gear_state<'a>(k: &'a Knowledge, loadout: &'a Loadout, pool: &'a GearPool, pos: (i32, i32)) -> WorldState<'a> {
+        let g = Slot::ALL.iter().filter_map(|s| k.item(loadout.get(*s)))
+            .fold(GearStats::default(), |acc, it| acc + it.gear_stats());
+        let max_hp = 100 + g.hp;
+        WorldState {
+            hp: max_hp, max_hp, level: 1, pos, inv_count: 0, inv_max: 100,
+            stats: CombatStats { attack: g.attack, res: g.res, hp: max_hp, max_hp, ..Default::default() },
+            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(),
+            loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[],
+            skills: Default::default(),
+        }
+    }
+
+    fn equip_loadout(s: &WorldState) -> Option<Candidate> {
+        candidates(s).find(|c| matches!(c, Candidate::EquipLoadout { .. }))
+    }
+
     #[test]
-    fn equips_better_weapon_from_inventory_and_not_when_equipped() {
-        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon_item("wooden_stick", 4), weapon_item("copper_dagger", 6)]);
-        let p = CharacterProfile::default();
-        let inv = inv(&[("copper_dagger", 1)]);
-        let mut s = task_state(&k, 100, (0, 0), None, &p);
-        s.inventory = &inv;
-        s.equipped_weapon = "wooden_stick";
-        assert_eq!(decide(&s), Some(Candidate::Equip { code: "copper_dagger".into() }));
-        assert_eq!(next_step(&Candidate::Equip { code: "copper_dagger".into() }, &s),
-                   Step::Equip { code: "copper_dagger".into(), slot: "weapon".into(), quantity: 1 });
-        s.equipped_weapon = "copper_dagger"; // já equipada → nada a fazer
-        assert!(!candidates(&s).any(|c| matches!(c, Candidate::Equip { .. })));
+    fn old_weapon_swap_behavior_preserved() {
+        // Comportamento antigo (Candidate::Equip): adaga melhor no inventário é equipada.
+        let k = gear_world();
+        let s = gear_state(&k, worn(&[(Slot::Weapon, "wooden_stick")]),
+            gpool(&[("wooden_stick", 1, Source::Worn), ("copper_dagger", 1, Source::Inventory)]), (0, 0));
+        let c = decide(&s).unwrap();
+        assert_eq!(c, Candidate::EquipLoadout {
+            plan: LoadoutPlan { unequip: vec![], equip: vec![(Slot::Weapon, "copper_dagger".into(), 1)], withdraw: vec![] },
+            target: "chicken".into(),
+        });
+        assert!((score(&c, &s) - EQUIP_LOADOUT_SCORE).abs() < 1e-9);
+        assert_eq!(next_step(&c, &s), Step::Equip { code: "copper_dagger".into(), slot: "weapon".into(), quantity: 1 });
+        // Já equipada (a velha volta ao inventário) → nada a fazer.
+        let s = gear_state(&k, worn(&[(Slot::Weapon, "copper_dagger")]),
+            gpool(&[("copper_dagger", 1, Source::Worn), ("wooden_stick", 1, Source::Inventory)]), (0, 0));
+        assert_eq!(equip_loadout(&s), None);
+    }
+
+    #[test]
+    fn fight_target_uses_potential_gear_to_pick_harder_monster() {
+        // Com o graveto só o chicken é seguro; com a espada do inventário, o wolf (nível maior).
+        let k = gear_world();
+        let s = gear_state(&k, worn(&[(Slot::Weapon, "wooden_stick")]),
+            gpool(&[("wooden_stick", 1, Source::Worn), ("sword", 1, Source::Inventory)]), (0, 0));
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(cs.contains(&Candidate::Fight { code: "chicken".into(), tile: (3, 0) }), "Fight usa o gear ATUAL");
+        assert!(cs.iter().any(|c| matches!(c, Candidate::EquipLoadout { target, .. } if target == "wolf")));
+        assert!(matches!(decide(&s), Some(Candidate::EquipLoadout { .. })), "equipa antes de lutar");
+        // Depois de vestir a espada: luta o wolf, sem nova troca.
+        let s = gear_state(&k, worn(&[(Slot::Weapon, "sword")]),
+            gpool(&[("sword", 1, Source::Worn), ("wooden_stick", 1, Source::Inventory)]), (0, 0));
+        assert_eq!(equip_loadout(&s), None);
+        assert_eq!(decide(&s), Some(Candidate::Fight { code: "wolf".into(), tile: (7, 7) }));
+    }
+
+    #[test]
+    fn equip_loadout_emitted_when_better_gear_in_inventory() {
+        let k = gear_world();
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("sword", 1, Source::Inventory), ("helm", 1, Source::Inventory)]);
+        let s = gear_state(&k, worn(&[(Slot::Weapon, "wooden_stick")]), pool, (0, 0));
+        let Some(Candidate::EquipLoadout { plan, target }) = equip_loadout(&s) else { panic!("sem EquipLoadout") };
+        assert_eq!(target, "wolf");
+        assert_eq!(plan.equip, vec![(Slot::Weapon, "sword".to_string(), 1), (Slot::Helmet, "helm".to_string(), 1)]);
+        assert!(plan.withdraw.is_empty() && plan.unequip.is_empty());
+        let c = equip_loadout(&s).unwrap();
+        assert_eq!(next_step(&c, &s), Step::Equip { code: "sword".into(), slot: "weapon".into(), quantity: 1 });
+        // Sem estado: no tick seguinte (espada já vestida) o plano recalculado pede só o elmo.
+        let s = gear_state(&k, worn(&[(Slot::Weapon, "sword")]),
+            gpool(&[("sword", 1, Source::Worn), ("wooden_stick", 1, Source::Inventory), ("helm", 1, Source::Inventory)]), (0, 0));
+        let c = equip_loadout(&s).expect("ainda falta o elmo");
+        assert_eq!(next_step(&c, &s), Step::Equip { code: "helm".into(), slot: "helmet".into(), quantity: 1 });
+    }
+
+    #[test]
+    fn equip_loadout_withdraws_from_bank_first() {
+        let k = gear_world();
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("sword", 1, Source::Bank)]);
+        let l = worn(&[(Slot::Weapon, "wooden_stick")]);
+        let c = equip_loadout(&gear_state(&k, l, pool, (0, 0))).expect("EquipLoadout com saque");
+        let Candidate::EquipLoadout { plan, .. } = &c else { unreachable!() };
+        assert_eq!(plan.withdraw, vec![("sword".to_string(), 1)]);
+        assert_eq!(next_step(&c, &gear_state(&k, l, pool, (0, 0))), Step::Move { x: 5, y: 5 });
+        assert_eq!(next_step(&c, &gear_state(&k, l, pool, (5, 5))), Step::Withdraw { items: vec![("sword".to_string(), 1)] });
+    }
+
+    #[test]
+    fn equip_loadout_not_emitted_when_no_gain() {
+        // sword_b (21) mata o wolf nos mesmos 5 golpes que sword (20): histerese segura a troca.
+        let k = gear_world();
+        let s = gear_state(&k, worn(&[(Slot::Weapon, "sword")]),
+            gpool(&[("sword", 1, Source::Worn), ("sword_b", 1, Source::Inventory)]), (0, 0));
+        assert_eq!(equip_loadout(&s), None);
+    }
+
+    #[test]
+    fn unequip_only_when_inventory_has_room() {
+        // Elmo amaldiçoado (-50 HP): o melhor loadout esvazia o slot → Unequip, mas só com espaço.
+        let k = gear_world();
+        let l = worn(&[(Slot::Weapon, "wooden_stick"), (Slot::Helmet, "cursed_helm")]);
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("cursed_helm", 1, Source::Worn)]);
+        let s = gear_state(&k, l, pool, (0, 0));
+        let c = equip_loadout(&s).expect("deveria tirar o elmo");
+        assert_eq!(next_step(&c, &s), Step::Unequip { slot: "helmet".into(), quantity: 1 });
+        let mut full = gear_state(&k, l, pool, (0, 0));
+        full.inv_count = full.inv_max;
+        assert_eq!(equip_loadout(&full), None, "inventário cheio: unequip não cabe");
     }
 
     #[test]
     fn skipped_equip_is_not_offered_and_urgent_rest_still_wins() {
-        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon_item("copper_dagger", 6)]);
-        let p = CharacterProfile::default();
-        let inv = inv(&[("copper_dagger", 1)]);
-        let skip = vec!["copper_dagger".to_string()];
-        let mut s = task_state(&k, 100, (0, 0), None, &p);
-        s.inventory = &inv;
+        let k = gear_world();
+        let skip = vec![("copper_dagger".to_string(), Slot::Weapon)];
+        let mut s = gear_state(&k, worn(&[(Slot::Weapon, "wooden_stick")]),
+            gpool(&[("wooden_stick", 1, Source::Worn), ("copper_dagger", 1, Source::Inventory)]), (0, 0));
         s.skip_equip = &skip;
-        assert!(!candidates(&s).any(|c| matches!(c, Candidate::Equip { .. })));
+        assert_eq!(equip_loadout(&s), None);
         s.skip_equip = &[];
         s.hp = 5; // vida crítica: Rest vence o equip
         assert_eq!(decide(&s), Some(Candidate::Rest));
@@ -911,7 +1098,7 @@ mod tests {
     fn items_state<'a>(k: &'a Knowledge, inv: &'a [crate::models::InventorySlot], pos: (i32, i32), task: Option<ActiveTask<'a>>, profile: &'a CharacterProfile) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
-            knowledge: k, inventory: inv, bank_items: &[], task, profile, equipped_weapon: "", skip_equip: &[],
+            knowledge: k, inventory: inv, bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[],
             skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
         }
     }

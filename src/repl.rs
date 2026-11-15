@@ -21,7 +21,7 @@ pub enum Command {
     Withdraw { code: String, quantity: i32 }, // saca quantity unidades de code do banco
     Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
     CraftChain { code: String, n: u32 }, // planeja (A*, encadeamento 1 nivel) E executa
-    Unequip { slot: String }, // desequipa o slot informado (ex.: helmet)
+    Unequip { slot: String, quantity: i32 }, // desequipa o slot (ex.: helmet); quantity p/ utility
     Equip { code: String }, // equipa um item do inventário no slot de arma
     TaskTrade { code: String, quantity: i32 }, // entrega itens ao mestre de itens
     TaskCancel,   // cancela a task ativa (1 tasks_coin)
@@ -46,7 +46,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("fight",             "luta contra o monstro no tile atual"),
     ("equip <code>",      "equipa uma arma do inventario"),
-    ("unequip <slot>",   "desequipa um slot (ex.: helmet)"),
+    ("unequip <slot> [n]", "desequipa um slot (ex.: helmet); n = pilha da utility (padrão 1)"),
     ("task-trade <code> <n>", "entrega n itens da task (no Tasks Master de itens)"),
     ("task-cancel",       "cancela a task ativa (custa 1 tasks_coin)"),
     ("task-new",          "aceita uma task (precisa estar no Tasks Master)"),
@@ -110,7 +110,11 @@ fn parse_command(input: &str) -> Result<Command, String> {
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
         ["fight"] => Ok(Command::Fight),
         ["equip", code] => Ok(Command::Equip { code: code.to_string() }),
-        ["unequip", slot] => Ok(Command::Unequip { slot: slot.to_string() }),
+        ["unequip", slot] => Ok(Command::Unequip { slot: slot.to_string(), quantity: 1 }),
+        ["unequip", slot, n] => {
+            let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
+            Ok(Command::Unequip { slot: slot.to_string(), quantity })
+        }
         ["task-trade", code, n] => {
             let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
             Ok(Command::TaskTrade { code: code.to_string(), quantity })
@@ -170,6 +174,9 @@ const IDLE_RETRY_SECS: u64 = 30;
 const IDLE_MAX_RETRIES: u32 = 3;
 const FAIL_BACKOFF_SECS: u64 = 10;
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+// Cache da gear no banco: relida a cada N ticks e logo após Deposit/Withdraw (as únicas
+// ações do bot que mudam o banco). Ver o PERF em `live_loop`.
+const BANK_GEAR_REFRESH_TICKS: usize = 20;
 
 // Contagem de quantos Step de cada tipo o loop executou com sucesso — vira
 // parte do resumo final. Conta o STEP executado, não o Candidate escolhido:
@@ -283,8 +290,18 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     let mut counts = StepCounts::default();
     let mut idle_attempts: u32 = 0;
     let mut consecutive_failures: u32 = 0;
-    // Armas cujo equip a API recusou: não re-oferecer (senão o circuit-breaker derruba o bot).
-    let mut skip_equip: Vec<String> = Vec::new();
+    // (code, slot) cujo equip a API recusou ("" = unequip recusado): não re-oferecer.
+    let mut skip_equip: Vec<(String, crate::gear::Slot)> = Vec::new();
+    // Banco inteiro (cache) para o pool de gear. None = nunca lido / precisa reler.
+    // PERF: 1 GET paginado (banco inteiro, sem filtro) no máx. a cada BANK_GEAR_REFRESH_TICKS
+    // ticks ou logo após Deposit/Withdraw — em vez de 1 GET por código de gear candidato
+    // (dezenas por tick). Só lemos se há monstro E banco conhecidos: sem monstro, gear não
+    // muda nenhuma decisão. O cache pode ficar velho por fora (outro cliente mexendo no
+    // banco): no pior caso um Withdraw falha e cai no caminho normal de falha.
+    let mut bank_gear: Vec<crate::models::ItemStack> = Vec::new();
+    let mut bank_gear_read_at: Option<usize> = None;
+    let gear_matters = knowledge.nearest_bank((0, 0)).is_some()
+        && !knowledge.monsters_by_priority((0, 0)).is_empty();
 
     loop {
         if let Some(max) = max_ticks {
@@ -312,6 +329,17 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             acc
         };
 
+        if gear_matters && bank_gear_read_at.is_none_or(|t| tick >= t + BANK_GEAR_REFRESH_TICKS) {
+            match crate::game::bank_items(client, "").await {
+                Ok(items) => bank_gear = items,
+                Err(e) => crate::live_log::log_line(&format!("live: falha lendo o banco (mantém cache): {}", e)),
+            }
+            bank_gear_read_at = Some(tick); // falha também conta: não martela a API a cada tick
+        }
+        let loadout = character.loadout();
+        let gear_pool = crate::brain::loadout::build_pool(knowledge, &character, &bank_gear);
+        let base = character.base_stats(&|code| knowledge.item(code));
+
         // Snapshot puro que a L1 lê.
         let state = crate::brain::utility::WorldState {
             hp: character.hp,
@@ -326,7 +354,9 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             bank_items: &bank_items,
             task: character.active_task(),
             profile,
-            equipped_weapon: &character.weapon_slot,
+            loadout: &loadout,
+            gear_pool: &gear_pool,
+            base,
             skip_equip: &skip_equip,
             skills: character.skills(),
         };
@@ -350,13 +380,30 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             Ok(c) => {
                 crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step));
                 counts.record(&step);
+                if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::Withdraw { .. }) {
+                    bank_gear_read_at = None; // banco mudou: relê no próximo tick
+                }
                 character = c;
                 consecutive_failures = 0;
                 tick += 1;
             }
             Err(e) => {
-                if let crate::brain::step::Step::Equip { code, .. } = &step {
-                    skip_equip.push(code.clone());
+                // Equip/unequip recusado pela API: vai para o skip-list e NÃO conta para o
+                // circuit-breaker (o skip-list já garante progresso: o mesmo passo não volta).
+                // Erros transitórios já foram retentados em execute_step_resilient.
+                let refused = match &step {
+                    crate::brain::step::Step::Equip { code, slot, .. } => Some((code.clone(), slot)),
+                    crate::brain::step::Step::Unequip { slot, .. } => Some((String::new(), slot)),
+                    _ => None,
+                };
+                if let Some((code, slot)) = refused
+                    && let Some(slot) = crate::gear::Slot::from_api(slot)
+                {
+                    crate::live_log::log_line(&format!(
+                        "[{}] {:?} → {:?} ✗ recusado, no skip-list — {}", tick + 1, candidate, step, e
+                    ));
+                    skip_equip.push((code, slot));
+                    continue;
                 }
                 consecutive_failures += 1;
                 crate::live_log::log_line(&format!(
@@ -488,13 +535,13 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                 }
             }
             Ok(Command::Equip { code }) => {
-                match crate::game::equip(client, character_name, &code, crate::brain::utility::WEAPON_SLOT, 1).await {
+                match crate::game::equip(client, character_name, &code, crate::gear::Slot::Weapon.api_name(), 1).await {
                     Ok(c) => println!("Equipado: {} (weapon_slot={})", code, c.weapon_slot),
                     Err(e) => eprintln!("Error equipping: {}", e),
                 }
             }
-            Ok(Command::Unequip { slot }) => {
-                match crate::game::unequip(client, character_name, &slot, 1).await {
+            Ok(Command::Unequip { slot, quantity }) => {
+                match crate::game::unequip(client, character_name, &slot, quantity).await {
                     Ok(_) => println!("Desequipado: {}", slot),
                     Err(e) => eprintln!("Error unequipping: {}", e),
                 }
@@ -894,21 +941,80 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn live_loop_equips_better_weapon_from_inventory() {
-        let weapon = |code: &str, attack: i32| crate::world::models::Item { conditions: vec![], 
-            effects: vec![crate::world::models::Effect { code: "attack_air".into(), value: attack }],
+    // Mundo de gear para o live_loop: chicken em (3,0) (30 HP, 5 earth), banco opcional em (5,5),
+    // graveto (4) e adaga (6) sem receita (fora do CRAFT_TARGET, nada de leitura de déficit).
+    fn gear_world_for_repl(with_bank: bool) -> Knowledge {
+        let weapon = |code: &str, attack: i32| crate::world::models::Item { conditions: vec![],
+            effects: vec![crate::world::models::Effect { code: "attack_earth".into(), value: attack }],
             code: code.into(), name: code.into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None,
         };
-        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon("wooden_stick", 4), weapon("copper_dagger", 6)]);
-        let mut c = character_with_inventory_and_pos(&[("copper_dagger", 1)], 0, 0);
+        let chicken = crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let mut tiles = vec![MapTile { x: 3, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "chicken".into() }) } }];
+        if with_bank {
+            tiles.push(MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".into(), code: "bank".into() }) } });
+        }
+        Knowledge::build(vec![], tiles, vec![chicken], vec![weapon("wooden_stick", 4), weapon("iron_dagger", 6)])
+    }
+
+    // Personagem com o graveto vestido: o payload da API já inclui o ataque do gear.
+    fn stick_character(inv: &[(&str, i32)]) -> Character {
+        let mut c = character_with_inventory_and_pos(inv, 0, 0);
         c.weapon_slot = "wooden_stick".into();
-        let mock = MockGameClient::new(c);
+        c.attack_earth = 4;
+        c
+    }
+
+    #[tokio::test]
+    async fn live_loop_equips_better_weapon_from_inventory() {
+        let k = gear_world_for_repl(false);
+        let mock = MockGameClient::new(stick_character(&[("iron_dagger", 1)]));
 
         live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
 
-        // 1 tick basta: o equip é o candidato vencedor (EQUIP_SCORE 0.65 > Rest/Gather).
-        assert!(mock.calls().contains(&"equip(hero,copper_dagger,weapon,1)".to_string()));
+        // 1 tick basta: EquipLoadout (0.65) vence Fight/Gather (0.5).
+        assert!(mock.calls().contains(&"equip(hero,iron_dagger,weapon,1)".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skip_list_blocks_refused_equip_and_loop_survives() {
+        // A API recusa o 1º equip: entra no skip-list, não conta para o circuit-breaker,
+        // não é re-oferecido, e o loop segue com a luta usando o gear atual.
+        let k = gear_world_for_repl(false);
+        let mock = MockGameClient::new(stick_character(&[("iron_dagger", 1)]));
+        mock.push_equip(Err(GameError::Api { code: 491, message: "slot".into() }));
+        mock.push_move(Ok(move_ok(3, 0)));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "equip(hero,iron_dagger,weapon,1)".to_string(),
+            "move_character(3,0)".to_string(),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn live_loop_reads_bank_gear_once_and_withdraws_for_loadout() {
+        // Adaga só no banco: 1 leitura do banco inteiro (cacheada), vai ao banco e saca.
+        let k = gear_world_for_repl(true);
+        let mock = MockGameClient::new(stick_character(&[]));
+        mock.set_bank_items(vec![crate::models::ItemStack { code: "iron_dagger".into(), quantity: 1 }]);
+        let mut at_bank = stick_character(&[]);
+        (at_bank.x, at_bank.y) = (5, 5);
+        mock.push_move(Ok(crate::models::MoveData { cooldown: expired("movement"), character: at_bank, extra: crate::models::Empty {} }));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(2)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "get_bank_items()".to_string(),
+            "move_character(5,5)".to_string(),
+            "withdraw(hero)".to_string(),
+        ]);
     }
 
     #[tokio::test]
@@ -1164,7 +1270,9 @@ mod tests {
         assert_eq!(parse_command("task-trade copper_bar 10"), Ok(Command::TaskTrade { code: "copper_bar".to_string(), quantity: 10 }));
         assert_eq!(parse_command("task-cancel"), Ok(Command::TaskCancel));
         assert_eq!(parse_command("equip copper_dagger"), Ok(Command::Equip { code: "copper_dagger".to_string() }));
-        assert_eq!(parse_command("unequip helmet"), Ok(Command::Unequip { slot: "helmet".to_string() }));
+        assert_eq!(parse_command("unequip helmet"), Ok(Command::Unequip { slot: "helmet".to_string(), quantity: 1 }));
+        assert_eq!(parse_command("unequip utility1 5"), Ok(Command::Unequip { slot: "utility1".to_string(), quantity: 5 }));
+        assert!(parse_command("unequip utility1 x").is_err());
         assert!(parse_command("unequip").is_err());
         assert_eq!(parse_command("task-new"), Ok(Command::TaskNew));
         assert_eq!(parse_command("task-complete"), Ok(Command::TaskComplete));

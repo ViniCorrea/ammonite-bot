@@ -342,6 +342,56 @@ fn materialize(search: &Search, pick: &Pick, current: &Loadout) -> Loadout {
     l
 }
 
+// Alvo de luta escolhido pelo gear POTENCIAL (o melhor que o pool permite), com o loadout
+// que o vence. `loadout == current` quando o gear atual já é o melhor (pela histerese).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PotentialTarget {
+    pub code: String,
+    pub tile: (i32, i32),
+    pub loadout: Loadout,
+    pub outcome: Outcome,
+}
+
+// HP máximo de um loadout: HP sem gear + `hp` dos itens (mesma conta de Search::stats).
+fn loadout_max_hp(k: &Knowledge, hp_base: i32, l: &Loadout) -> i32 {
+    let gear_hp: i32 = Slot::ALL.iter().filter_map(|s| k.item(l.get(*s))).map(|it| item_stats(it).hp).sum();
+    (hp_base + gear_hp).max(1)
+}
+
+// Vitória com margem: mesma regra de Knowledge::best_fightable (SAFE_FINAL_HP_FRAC), mas
+// medida a HP CHEIO do loadout candidato (o gate de HP atual é do Fight, no L1).
+fn safe_win(k: &Knowledge, hp_base: i32, l: &Loadout, out: &Outcome) -> bool {
+    out.win && out.hp_final as f64 >= crate::world::knowledge::SAFE_FINAL_HP_FRAC * loadout_max_hp(k, hp_base, l) as f64
+}
+
+// Escolha de alvo pelo gear potencial (sem estado; recalculada a cada tick):
+// 1º o monstro da task, se vencível com margem usando o melhor loadout do pool; senão o de
+// MAIOR nível vencível (empate → mais perto), como `fight_target`/`best_fightable` — só que
+// cada monstro é avaliado com o seu melhor loadout, não com o gear vestido.
+// `base` = stats sem gear (Character::base_stats); `base.hp` é o HP máximo sem gear.
+// PERF: até 1 best_loadout por monstro (milhares de estimate_fight cada), mas para no 1º
+// vencível na ordem de prioridade (níveis altos primeiro). Pior caso (nada vencível):
+// O(monstros × busca) ≈ dezenas de ms por tick — irrelevante frente ao cooldown (ADR-0004);
+// se pesar, dá para cachear por (pool, loadout) já que ambos mudam raramente.
+pub fn potential_target(
+    k: &Knowledge, base: &GearStats, current: &Loadout, pool: &GearPool,
+    task_monster: Option<&str>, pos: (i32, i32),
+) -> Option<PotentialTarget> {
+    let hp_base = base.hp;
+    let eval = |mob: &Monster, tile: (i32, i32)| {
+        let (loadout, outcome) = best_loadout(k, base, hp_base, current, pool, mob);
+        safe_win(k, hp_base, &loadout, &outcome)
+            .then(|| PotentialTarget { code: mob.code.clone(), tile, loadout, outcome })
+    };
+    if let Some(code) = task_monster
+        && let (Some(mob), Some(tile)) = (k.monster(code), k.nearest_monster_tile(code, pos))
+        && let Some(t) = eval(mob, tile)
+    {
+        return Some(t);
+    }
+    k.monsters_by_priority(pos).into_iter().find_map(|(mob, tile)| eval(mob, tile))
+}
+
 // Diferença atual → alvo em ações. Fontes: inventário primeiro, depois banco (vira saque).
 // Itens vestidos em OUTRO slot não contam como disponíveis (conservador: dependeria da ordem
 // de execução); `best_loadout` alinha grupos para isso não ocorrer. Item sem posse
@@ -638,5 +688,39 @@ mod tests {
             let bank: i32 = p.items.iter().filter(|(c, _, s)| c == code && *s == Source::Bank).map(|e| e.1).sum();
             assert!(*q <= bank, "{code}: saque {q} > banco {bank}");
         }
+    }
+
+    // Mundo com tiles: chicken (nv 1) perto e wolf (nv 5) longe, ambos 5 earth.
+    fn target_world(items: Vec<Item>) -> Knowledge {
+        use crate::world::models::{MapContent, MapInteractions, MapTile};
+        let tile = |x, y, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: c.into() }) } };
+        let mut chicken = mob(30, 5, [0; 4]);
+        chicken.code = "chicken".into();
+        let mut wolf = mob(100, 5, [0; 4]);
+        wolf.code = "wolf".into();
+        wolf.level = 5;
+        Knowledge::build(vec![], vec![tile(1, 0, "chicken"), tile(9, 9, "wolf")], vec![chicken, wolf], items)
+    }
+
+    #[test]
+    fn potential_target_picks_highest_level_beatable_with_owned_gear() {
+        let k = target_world(vec![gear("stick", "weapon", &[("attack_earth", 4)]), gear("sword", "weapon", &[("attack_earth", 20)])]);
+        let base = GearStats { hp: HP_BASE, ..Default::default() };
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "stick".into());
+        let only_stick = pool(&[("stick", 1, Source::Worn)]);
+        let t = potential_target(&k, &base, &cur, &only_stick, None, (0, 0)).expect("chicken é vencível");
+        assert_eq!((t.code.as_str(), t.tile), ("chicken", (1, 0)));
+        assert_eq!(t.loadout, cur);
+        let with_sword = pool(&[("stick", 1, Source::Worn), ("sword", 1, Source::Bank)]);
+        let t = potential_target(&k, &base, &cur, &with_sword, None, (0, 0)).unwrap();
+        assert_eq!((t.code.as_str(), t.tile), ("wolf", (9, 9)));
+        assert_eq!(t.loadout.get(Slot::Weapon), "sword");
+        // Monstro da task vencível com o gear potencial tem prioridade sobre o de maior nível.
+        let t = potential_target(&k, &base, &cur, &with_sword, Some("chicken"), (0, 0)).unwrap();
+        assert_eq!(t.code, "chicken");
+        // Nada vencível nem com o melhor gear → None.
+        let weak = GearStats { hp: 1, ..Default::default() };
+        assert!(potential_target(&k, &weak, &Loadout::default(), &pool(&[]), None, (0, 0)).is_none());
     }
 }

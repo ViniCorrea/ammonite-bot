@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use crate::world::models::{Resource, MapTile, Monster, Item, CraftInfo};
 use crate::world::combat::estimate_fight;
-use crate::models::{CombatStats, InventorySlot, Skills, TaskKind};
+use crate::models::{CombatStats, Skills, TaskKind};
 
 // Fração mínima do HP atual que a luta prevista deve deixar de pé. Knob (calibrável).
 pub const SAFE_FINAL_HP_FRAC: f64 = 0.3;
@@ -257,18 +257,30 @@ impl Knowledge {
         self.best_fightable(me, pos)
     }
 
-    // Melhor arma do INVENTÁRIO que supera a equipada: type "weapon", nível exigido <= `level`,
-    // soma de attack_* estritamente maior que a da arma atual (desconhecida/vazia = 0), e fora
-    // da lista `skip` (equips que a API já recusou). Empate → menor code (determinístico).
-    // PERF: O(slots do inventário) lookups no HashMap por tick; desprezível (ADR-0004).
-    pub fn best_weapon(&self, inventory: &[InventorySlot], equipped: &str, level: i32, skip: &[String]) -> Option<String> {
-        let current = self.items.get(equipped).map_or(0, |i| i.attack_total());
-        inventory.iter()
-            .filter(|s| s.quantity > 0 && !skip.contains(&s.code))
-            .filter_map(|s| self.items.get(&s.code))
-            .filter(|i| i.type_ == "weapon" && i.level <= level && i.attack_total() > current)
-            .max_by(|a, b| a.attack_total().cmp(&b.attack_total()).then_with(|| b.code.cmp(&a.code)))
-            .map(|i| i.code.clone())
+    // Monstros com stats E tile conhecidos, na ordem de preferência de alvo: maior nível
+    // primeiro, empate → tile mais perto de `pos`, empate → code (determinístico; o HashMap
+    // não tem ordem). Devolve (monstro, tile mais próximo). Usado pela escolha de alvo com o
+    // gear POTENCIAL (brain/loadout.rs::potential_target), que para no 1º vencível.
+    // PERF: O(monstros) + sort O(m log m) e 1 Vec por chamada; m ~ dezenas, cold path por tick.
+    pub fn monsters_by_priority(&self, pos: (i32, i32)) -> Vec<(&Monster, (i32, i32))> {
+        let dist = |t: &(i32, i32)| (t.0 - pos.0).unsigned_abs() as i64 + (t.1 - pos.1).unsigned_abs() as i64;
+        let mut out: Vec<(&Monster, (i32, i32))> = self.monster_tiles.iter()
+            .filter_map(|(code, tiles)| {
+                let mob = self.monsters.get(code)?;
+                let tile = tiles.iter().copied().min_by_key(|t| dist(t))?;
+                Some((mob, tile))
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.level.cmp(&a.0.level)
+            .then_with(|| dist(&a.1).cmp(&dist(&b.1)))
+            .then_with(|| a.0.code.cmp(&b.0.code)));
+        out
+    }
+
+    // Tile mais próximo de um monstro conhecido (None se sem tile).
+    pub fn nearest_monster_tile(&self, code: &str, pos: (i32, i32)) -> Option<(i32, i32)> {
+        self.monster_tiles(code).iter().copied()
+            .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64)
     }
 
     pub fn best_fightable(&self, me: &CombatStats, pos: (i32, i32)) -> Option<(String, (i32, i32))> {
@@ -477,40 +489,15 @@ mod tests {
         assert_eq!(k.best_fightable(&me(60), (0, 0)), None);
     }
 
-    fn weapon(code: &str, level: i32, attack: i32) -> crate::world::models::Item {
-        crate::world::models::Item { conditions: vec![], 
-            effects: vec![crate::world::models::Effect { code: "attack_air".into(), value: attack }],
-            code: code.into(), name: code.into(), level, type_: "weapon".into(), subtype: String::new(), craft: None,
-        }
-    }
-    fn slots(codes: &[&str]) -> Vec<InventorySlot> {
-        codes.iter().enumerate().map(|(i, c)| InventorySlot { slot: i as i32, code: c.to_string(), quantity: 1 }).collect()
-    }
-
     #[test]
-    fn best_weapon_picks_strictly_better_than_equipped() {
-        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon("stick", 1, 4), weapon("dagger", 1, 6), weapon("sword", 1, 5)]);
-        assert_eq!(k.best_weapon(&slots(&["dagger", "sword"]), "stick", 1, &[]), Some("dagger".to_string()));
-        assert_eq!(k.best_weapon(&slots(&["sword"]), "dagger", 1, &[]), None); // pior que a atual
-        assert_eq!(k.best_weapon(&slots(&["dagger"]), "dagger", 1, &[]), None); // igual: estrito
-    }
-
-    #[test]
-    fn best_weapon_respects_level_skip_and_type() {
-        let mut gem = weapon("gem", 1, 99);
-        gem.type_ = "resource".into();
-        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon("stick", 1, 4), weapon("big", 10, 20), weapon("dagger", 1, 6), gem]);
-        let inv = slots(&["big", "dagger", "gem"]);
-        assert_eq!(k.best_weapon(&inv, "stick", 1, &[]), Some("dagger".to_string())); // big exige nível 10; gem não é arma
-        assert_eq!(k.best_weapon(&inv, "stick", 1, &["dagger".to_string()]), None);
-        assert_eq!(k.best_weapon(&inv, "stick", 10, &[]), Some("big".to_string()));
-    }
-
-    #[test]
-    fn best_weapon_with_unknown_or_empty_equipped_counts_as_zero() {
-        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon("dagger", 1, 6)]);
-        assert_eq!(k.best_weapon(&slots(&["dagger"]), "", 1, &[]), Some("dagger".to_string()));
-        assert_eq!(k.best_weapon(&slots(&["dagger"]), "mystery", 1, &[]), Some("dagger".to_string()));
+    fn monsters_by_priority_orders_by_level_then_distance() {
+        let k = Knowledge::build(vec![],
+            vec![monster_tile(9, 9, "wolf"), monster_tile(6, 0, "chicken"), monster_tile(2, 0, "duck"), monster_tile(1, 1, "ghost")],
+            vec![mon("wolf", 5, 60), mon("chicken", 1, 30), mon("duck", 1, 30)], vec![]); // ghost sem stats
+        let order: Vec<&str> = k.monsters_by_priority((0, 0)).iter().map(|(m, _)| m.code.as_str()).collect();
+        assert_eq!(order, vec!["wolf", "duck", "chicken"]);
+        assert_eq!(k.nearest_monster_tile("chicken", (0, 0)), Some((6, 0)));
+        assert_eq!(k.nearest_monster_tile("nope", (0, 0)), None);
     }
 
     fn node(code: &str, skill: &str, level: i32, drop: &str) -> Resource {
