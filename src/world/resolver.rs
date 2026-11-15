@@ -23,6 +23,9 @@ pub enum Need {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolution {
     pub next: Need,
+    // Ações esperadas da cadeia inteira restante. Pode ser f64::INFINITY (cadeia
+    // inresolvível): quem chama deve comparar com `total_cmp` e/ou checar `is_finite()` —
+    // aritmética com infinito gera NaN (inf - inf, inf / inf), que quebra comparações.
     pub effort: f64,
     pub needs_skills: Vec<(String, i32)>,
 }
@@ -43,6 +46,8 @@ struct Node<'a> {
 enum Kind<'a> {
     Covered,                       // short == 0: o estoque cobre tudo
     Raw { resource: &'a str },     // folha crua com fonte de coleta
+    // Folha crua cuja única fonte exige skill de coleta acima da atual (lacuna → Blocked).
+    RawBlocked { skill: &'a str, level: i32 },
     Craft { skill: &'a str, level: i32, gap: bool, crafts: i32, children: Vec<Node<'a>> },
     Unresolvable,                  // sem fonte / ciclo / profundidade / sem workshop
 }
@@ -67,6 +72,7 @@ struct Expander<'a, 's> {
     // PERF: Vec + contains linear — profundidade ≤ MAX_DEPTH, então O(6); um HashSet
     // custaria mais (hash + alocação) do que varrer 6 ponteiros.
     path: Vec<&'a str>,
+    max_depth: usize,
 }
 
 impl<'a, 's> Expander<'a, 's> {
@@ -90,7 +96,7 @@ impl<'a, 's> Expander<'a, 's> {
         let (short, from_bank) = self.take(item, qty);
         let mut node = Node { item, from_bank, short, kind: Kind::Covered };
         if short <= 0 { return node; }
-        if depth > MAX_DEPTH || self.path.contains(&item) {
+        if depth > self.max_depth || self.path.contains(&item) {
             self.unresolvable = true;
             node.kind = Kind::Unresolvable;
             return node;
@@ -108,6 +114,13 @@ impl<'a, 's> Expander<'a, 's> {
                     .map(|ing| self.expand(&ing.code, ing.quantity * crafts, depth + 1))
                     .collect();
                 self.path.pop();
+                // Sobra do último craft (rendimento > falta) volta ao pool como estoque "a
+                // produzir": outro ramo que precise do mesmo intermediário a consome em vez de
+                // fabricar a sua cópia → demanda somada por item, ceil(total/rendimento) crafts.
+                // Seguro para o `next`: o produtor é sempre a 1ª ocorrência na DFS, que é também
+                // a ordem do `next`, então o craft dele acontece antes de o consumidor ser usado.
+                let surplus = crafts * r.quantity - short;
+                if surplus > 0 { self.pool.entry(item).or_default().0 += surplus; }
                 Kind::Craft { skill: &r.skill, level: r.level, gap, crafts, children }
             }
             Some(_) => { self.unresolvable = true; Kind::Unresolvable }
@@ -117,7 +130,20 @@ impl<'a, 's> Expander<'a, 's> {
                     *self.gather_totals.entry(item).or_default() += short;
                     Kind::Raw { resource }
                 }
-                None => { self.unresolvable = true; Kind::Unresolvable }
+                // Nenhuma fonte dentro da skill: se existe recurso (com tile) em nível mais alto,
+                // é uma lacuna de skill de COLETA (treinável), não ausência de fonte.
+                None => match self.k.lowest_level_source(item) {
+                    Some(res) => {
+                        self.gap(&res.skill, res.level);
+                        // Esforço como se a lacuna fechasse: mesma fórmula de best_drop_source
+                        // (rate "1 em N" / quantidade média por drop) aplicada a esta fonte.
+                        let per_unit = res.drops.iter().find(|d| d.code == item)
+                            .map_or(1.0, |d| d.rate.max(1) as f64 / ((d.min_quantity + d.max_quantity) as f64 / 2.0).max(1.0));
+                        self.effort += short as f64 * per_unit;
+                        Kind::RawBlocked { skill: &res.skill, level: res.level }
+                    }
+                    None => { self.unresolvable = true; Kind::Unresolvable }
+                },
             },
         };
         node
@@ -128,6 +154,7 @@ impl<'a, 's> Expander<'a, 's> {
         match &node.kind {
             Kind::Covered => Need::Done,
             Kind::Unresolvable => Need::Unresolvable,
+            Kind::RawBlocked { skill, level } => Need::Blocked { skill: skill.to_string(), level: *level },
             Kind::Raw { resource } => Need::Gather {
                 resource: resource.to_string(),
                 item: node.item.to_string(),
@@ -162,6 +189,11 @@ impl<'a, 's> Expander<'a, 's> {
 // cooldown de segundos (project_cpu_budget_cooldown). Se virar hot path (ex.: avaliar todo o
 // catálogo por tick), memoizar best_drop_source por item dentro do tick.
 pub fn resolve(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32) -> Resolution {
+    resolve_with_depth(k, skills, owned, item, qty, MAX_DEPTH)
+}
+
+// Igual a `resolve`, com a guarda de profundidade explícita (testes isolam a guarda de ciclo).
+fn resolve_with_depth(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize) -> Resolution {
     if qty <= 0 { return Resolution { next: Need::Done, effort: 0.0, needs_skills: vec![] }; }
     let mut pool: std::collections::BTreeMap<&str, (i32, i32)> = std::collections::BTreeMap::new();
     for s in owned.inventory { pool.entry(s.code.as_str()).or_default().0 += s.quantity.max(0); }
@@ -173,6 +205,7 @@ pub fn resolve(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i
         effort: 0.0,
         unresolvable: false,
         path: vec![],
+        max_depth,
     };
     let root = ex.expand(item, qty, 0);
     let next = if ex.unresolvable {
@@ -423,5 +456,131 @@ mod tests {
         let r2 = resolve(&build(true), &skills1(), &o, "copper_dagger", 1);
         assert_eq!(r1, r2);
         assert_eq!(r1.next, Need::Gather { resource: "a_rocks".to_string(), item: "copper_ore".to_string(), qty: 6 });
+    }
+
+    // ---- fix da revisão: lacuna de skill de COLETA, intermediário compartilhado, guardas ----
+
+    fn res_at(code: &str, drop: &str, level: i32) -> Resource {
+        Resource { level, ..res(code, drop, 1) }
+    }
+    fn skills_mining(m: i32) -> Skills { Skills { mining: m, ..skills1() } }
+    // copper_rocks (nv 1) → copper_ore; mithril_rocks (nv 20) e deep_rocks (nv 30) → mithril_ore.
+    fn gathering_world() -> Knowledge {
+        let mut ms = maps();
+        ms.push(tile(3, 3, "resource", "mithril_rocks"));
+        ms.push(tile(4, 4, "resource", "deep_rocks"));
+        Knowledge::build(
+            vec![res("copper_rocks", "copper_ore", 1), res_at("deep_rocks", "mithril_ore", 30),
+                 res_at("mithril_rocks", "mithril_ore", 20)],
+            ms, vec![],
+            vec![raw("copper_ore"), raw("mithril_ore"),
+                 crafted("mithril_bar", "mining", 1, 1, &[("mithril_ore", 3)]),
+                 crafted("alloy", "mining", 1, 1, &[("copper_ore", 2), ("mithril_ore", 1)])],
+        )
+    }
+
+    #[test]
+    fn gathering_skill_gap_returns_blocked_with_needs_skills() {
+        let k = gathering_world();
+        let r = resolve(&k, &skills_mining(10), &Owned { inventory: &[], bank: &[] }, "mithril_bar", 1);
+        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20 }); // menor nível, não 30
+        assert!(r.needs_skills.contains(&("mining".to_string(), 20)));
+        assert!(r.effort.is_finite());
+        assert_eq!(r.effort, 4.0); // 3 coletas (como se a lacuna fechasse) + 1 craft
+    }
+
+    #[test]
+    fn no_source_at_any_level_is_unresolvable() {
+        // Recurso existe mas sem tile conhecido → não há fonte em NENHUM nível.
+        let k = Knowledge::build(vec![res_at("ghost_rocks", "ghost_ore", 20)], maps(), vec![],
+            vec![raw("ghost_ore"), crafted("ghost_bar", "mining", 1, 1, &[("ghost_ore", 1)])]);
+        let r = resolve(&k, &skills_mining(10), &Owned { inventory: &[], bank: &[] }, "ghost_bar", 1);
+        assert_eq!(r.next, Need::Unresolvable);
+        assert!(r.needs_skills.is_empty());
+        assert!(r.effort.is_infinite());
+    }
+
+    #[test]
+    fn blocked_gathering_gap_does_not_hide_earlier_gatherable_sibling() {
+        let k = gathering_world();
+        let s = skills_mining(10);
+        let r = resolve(&k, &s, &Owned { inventory: &[], bank: &[] }, "alloy", 1);
+        assert_eq!(r.next, gather("copper_ore", 2)); // irmão anterior coletável vem primeiro
+        assert_eq!(r.needs_skills, vec![("mining".to_string(), 20)]);
+        let i = inv(&[("copper_ore", 2)]);
+        let r = resolve(&k, &s, &Owned { inventory: &i, bank: &[] }, "alloy", 1);
+        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20 });
+    }
+
+    #[test]
+    fn shared_intermediate_in_two_branches_is_not_double_gathered() {
+        // root ← [left 1, right 1]; left ← [shared 1]; right ← [shared 1]; shared rende 2 por craft (3 ore).
+        // Demanda total de shared = 2 → 1 craft → 3 ore (não 2 crafts / 6 ore).
+        let k = Knowledge::build(vec![res("copper_rocks", "copper_ore", 1)], maps(), vec![], vec![
+            raw("copper_ore"),
+            crafted("shared", "mining", 1, 2, &[("copper_ore", 3)]),
+            crafted("left", "weaponcrafting", 1, 1, &[("shared", 1)]),
+            crafted("right", "weaponcrafting", 1, 1, &[("shared", 1)]),
+            crafted("root", "weaponcrafting", 1, 1, &[("left", 1), ("right", 1)]),
+        ]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "root", 1);
+        assert_eq!(r.next, gather("copper_ore", 3));
+        assert_eq!(r.effort, 3.0 + 1.0 + 1.0 + 1.0 + 1.0);
+        let seq = run(&k, &skills1(), &[], &[], "root", 1);
+        assert_eq!(seq, vec![gather("copper_ore", 3), craft("shared", 1), craft("left", 1),
+                             craft("right", 1), craft("root", 1)]);
+        // demanda além da sobra: 2 + 3 = 5 → ceil(5/2) = 3 crafts → 9 ore
+        let k2 = Knowledge::build(vec![res("copper_rocks", "copper_ore", 1)], maps(), vec![], vec![
+            raw("copper_ore"),
+            crafted("shared", "mining", 1, 2, &[("copper_ore", 3)]),
+            crafted("left", "weaponcrafting", 1, 1, &[("shared", 2)]),
+            crafted("right", "weaponcrafting", 1, 1, &[("shared", 3)]),
+            crafted("root", "weaponcrafting", 1, 1, &[("left", 1), ("right", 1)]),
+        ]);
+        let r = resolve(&k2, &skills1(), &Owned { inventory: &[], bank: &[] }, "root", 1);
+        assert_eq!(r.next, gather("copper_ore", 9));
+        assert_eq!(r.effort, 9.0 + 3.0 + 3.0);
+    }
+
+    #[test]
+    fn visited_path_cycle_guard_terminates_without_depth_guard() {
+        // Guarda de profundidade desligada (usize::MAX): só o caminho visitado pode parar A→B→A
+        // (sem ele, a recursão estouraria a pilha).
+        let k = Knowledge::build(vec![], maps(), vec![], vec![
+            crafted("a", "mining", 1, 1, &[("b", 1)]),
+            crafted("b", "mining", 1, 1, &[("a", 1)]),
+        ]);
+        let r = resolve_with_depth(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "a", 1, usize::MAX);
+        assert_eq!(r.next, Need::Unresolvable);
+        assert!(r.effort.is_infinite());
+    }
+
+    #[test]
+    fn recipe_without_workshop_is_unresolvable() {
+        // Sem tile de workshop "mining" no mapa.
+        let k = Knowledge::build(vec![res("copper_rocks", "copper_ore", 1)],
+            vec![tile(0, 0, "resource", "copper_rocks")], vec![],
+            vec![raw("copper_ore"), crafted("copper_bar", "mining", 1, 1, &[("copper_ore", 3)])]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_bar", 1);
+        assert_eq!(r.next, Need::Unresolvable);
+    }
+
+    #[test]
+    fn craftable_sibling_comes_before_blocked_sibling() {
+        // ring ← [copper_bar 1, gem 1]; bar fabricável (ore no inventário); gem exige jewelrycrafting 5.
+        // Ordem da receita: Craft bar primeiro; o gap do irmão só aparece em needs_skills. Depois → Blocked.
+        let k = Knowledge::build(vec![res("copper_rocks", "copper_ore", 1)],
+            { let mut m = maps(); m.push(tile(7, 7, "workshop", "jewelrycrafting")); m }, vec![],
+            vec![raw("copper_ore"),
+                 crafted("copper_bar", "mining", 1, 1, &[("copper_ore", 3)]),
+                 crafted("gem", "jewelrycrafting", 5, 1, &[("copper_ore", 1)]),
+                 crafted("ring", "jewelrycrafting", 1, 1, &[("copper_bar", 1), ("gem", 1)])]);
+        let i = inv(&[("copper_ore", 3)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "ring", 1);
+        assert_eq!(r.next, craft("copper_bar", 1));
+        assert_eq!(r.needs_skills, vec![("jewelrycrafting".to_string(), 5)]);
+        let i = inv(&[("copper_bar", 1)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "ring", 1);
+        assert_eq!(r.next, Need::Blocked { skill: "jewelrycrafting".to_string(), level: 5 });
     }
 }

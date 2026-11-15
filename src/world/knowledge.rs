@@ -270,6 +270,16 @@ impl Knowledge {
             .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)))
     }
 
+    // Recurso de MENOR nível que dropa `item` (com tile conhecido), IGNORANDO a skill atual —
+    // diz "qual nível de coleta destrava este item". Empate → código. Independe da posição.
+    // None = nenhum recurso com tile dropa o item (não há fonte em nível algum).
+    // PERF: O(recursos × drops) por chamada; só roda quando best_drop_source falhou (cold path).
+    pub fn lowest_level_source(&self, item: &str) -> Option<&Resource> {
+        self.resources.values()
+            .filter(|r| r.drops.iter().any(|d| d.code == item) && !self.resource_tiles(&r.code).is_empty())
+            .min_by(|a, b| a.level.cmp(&b.level).then_with(|| a.code.cmp(&b.code)))
+    }
+
     // Viabilidade de uma task de ITEM: matéria-prima coletável, OU 1 craft cujos ingredientes são
     // todos matéria-prima coletável (cadeia de 1 nível) com skill e workshop conhecidos.
     // Item desconhecido/sem fonte/cadeia funda/skill baixa → false (inviável, nunca panica).
@@ -806,5 +816,19 @@ mod tests {
         );
         assert_eq!(k.resource_tiles("copper_ore"), &[] as &[(i32, i32)]);
         assert_eq!(k.tiles_for_item_drop("copper_ore"), &[(2, 0)]);
+    }
+
+    #[test]
+    fn lowest_level_source_picks_lowest_level_with_tile_ties_by_code() {
+        let r = |code: &str, level: i32| Resource { code: code.to_string(), skill: "mining".to_string(), level,
+            drops: vec![DropRate { code: "mithril_ore".to_string(), rate: 1, min_quantity: 1, max_quantity: 1 }] };
+        let k = Knowledge::build(
+            vec![r("deep_rocks", 30), r("z_rocks", 20), r("a_rocks", 20), r("untiled_rocks", 5)],
+            vec![tile(1, 1, Some("deep_rocks")), tile(2, 2, Some("z_rocks")), tile(3, 3, Some("a_rocks"))],
+            vec![], vec![],
+        );
+        // untiled_rocks (nv 5) sem tile não conta; empate nv 20 → código "a_rocks".
+        assert_eq!(k.lowest_level_source("mithril_ore").map(|r| r.code.as_str()), Some("a_rocks"));
+        assert!(k.lowest_level_source("nope").is_none());
     }
 }
