@@ -4,6 +4,7 @@ use crate::world::models::Monster;
 // Previsão de uma luta (função pura, sem RNG, sem rede). Usa o dano ESPERADO por golpe
 // (crítico entra como valor esperado, arredondado) e a ordem de ação por iniciativa;
 // ignora haste/efeitos. `turns` aqui = golpes MEUS até matar (não ações totais).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
     pub win: bool,
     pub hp_final: i32, // HP previsto ao fim (0 se perco)

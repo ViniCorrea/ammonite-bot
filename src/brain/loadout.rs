@@ -1,0 +1,642 @@
+// Busca de loadout guiada pelo simulador de combate (função pura, sem I/O, sem async).
+//
+// Fluxo: `build_pool` reúne o que o personagem POSSUI e pode vestir (vestido + inventário +
+// banco); `best_loadout` escolhe, contra um monstro-alvo, o melhor conjunto por
+// `estimate_fight` (semente gulosa por slot + hill-climb de trocas em pares), com histerese
+// para não trocar gear por ganho irrisório; `plan_swap` traduz "atual → alvo" em ações
+// (unequip / equip / saque do banco), nunca pedindo item que o pool não tem.
+//
+// Limitação v1 (consumíveis): utilities contam SÓ pelos efeitos que viram stat simples —
+// os de `GearStats::from_effects` (hp, attack_*, dmg*, res_*, critical_strike...) e os
+// `boost_<stat>` tratados como +<stat> durante a luta inteira (ver `item_stats`). Efeitos
+// de uso condicional (restore/heal/antipoison...) são IGNORADOS — o simulador ainda não os
+// modela, então uma poção de cura vale 0 aqui. Rune/bag contribuem apenas com os stats que
+// de fato têm em `effects` (normalmente nenhum de combate).
+use std::collections::BTreeMap;
+
+use crate::gear::{GearStats, Loadout, Slot};
+use crate::models::{Character, CombatStats, ItemStack};
+use crate::world::combat::{estimate_fight, Outcome};
+use crate::world::knowledge::Knowledge;
+use crate::world::models::Monster;
+
+// De onde vem uma unidade do pool. Worn = já vestido (conta na posse, então pode ficar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source { Worn, Inventory, Bank }
+
+// Itens equipáveis possuídos: (código, quantidade, origem). O mesmo código pode aparecer
+// em mais de uma linha (ex.: 1 vestido + 3 no banco).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GearPool {
+    pub items: Vec<(String, i32, Source)>,
+}
+
+impl GearPool {
+    // Quantidade de `code` vinda de `src`. PERF: O(pool) por consulta; pool tem dezenas de
+    // linhas e isto roda poucas vezes por plano — um índice não compensa.
+    fn qty(&self, code: &str, src: Source) -> i32 {
+        self.items.iter().filter(|(c, _, s)| c == code && *s == src).map(|e| e.1.max(0)).sum()
+    }
+}
+
+// Ações para ir do loadout atual ao alvo. `equip` substitui o que está no slot (sem unequip
+// separado); `unequip` só para slots que precisam ficar VAZIOS. `withdraw` = saques do banco
+// necessários ANTES dos equips (as unidades do inventário são usadas primeiro).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadoutPlan {
+    pub unequip: Vec<Slot>,
+    pub equip: Vec<(Slot, String, i32)>,
+    pub withdraw: Vec<(String, i32)>,
+}
+
+// Pilha máxima de um slot utility no jogo.
+const UTILITY_MAX_QTY: i32 = 100;
+// Histerese: ganho mínimo de HP final (fração do HP máximo atual) para justificar a troca.
+const HYSTERESIS_HP_FRAC: f64 = 0.05;
+// Teto de rodadas do hill-climb. Cada rodada aceita só melhoria ESTRITA, então termina
+// sozinho; o teto é cinto de segurança contra custo patológico.
+const MAX_ROUNDS: usize = 50;
+
+// Stats de um item para a busca: efeitos de gear + `boost_<stat>` como `<stat>`.
+// PERF: aloca um Vec<Effect> por item — uma vez por candidato por busca, não por avaliação.
+fn item_stats(it: &crate::world::models::Item) -> GearStats {
+    let effects: Vec<crate::world::models::Effect> = it.effects.iter()
+        .map(|e| crate::world::models::Effect {
+            code: e.code.strip_prefix("boost_").unwrap_or(&e.code).to_string(),
+            value: e.value,
+        })
+        .collect();
+    GearStats::from_effects(&effects)
+}
+
+// Tipos que não podem repetir o mesmo código entre seus slots.
+fn unique_type(type_: &str) -> bool { type_ == "artifact" || type_ == "utility" }
+
+// Quantidade vestida num slot (utility tem pilha; o resto é 1).
+fn worn_qty(l: &Loadout, slot: Slot) -> i32 {
+    match slot {
+        Slot::Utility1 => l.utility1_qty.max(1),
+        Slot::Utility2 => l.utility2_qty.max(1),
+        _ => 1,
+    }
+}
+
+// Soma `q` à linha (code, src) existente ou cria uma nova.
+fn push_merge(items: &mut Vec<(String, i32, Source)>, code: &str, q: i32, src: Source) {
+    match items.iter_mut().find(|(c, _, s)| c == code && *s == src) {
+        Some(e) => e.1 += q,
+        None => items.push((code.to_string(), q, src)),
+    }
+}
+
+// Pool de gear possuída e equipável no nível/skills atuais. Itens vestidos entram SEMPRE
+// (o jogo já os aceitou — inclusive os de condição de conquista, que não sabemos checar);
+// inventário/banco só entram se o catálogo os conhece, têm slot e `equippable` é true
+// (condição de conquista ou código desconhecido → fora, conservador).
+// PERF: O(inventário + banco) com push_merge linear → O(n·m) no pior caso; n ~ 100, cold path.
+pub fn build_pool(k: &Knowledge, character: &Character, bank: &[ItemStack]) -> GearPool {
+    let (level, skills) = (character.level, character.skills());
+    let mut items = Vec::new();
+    let current = character.loadout();
+    for slot in Slot::ALL {
+        let code = current.get(slot);
+        if !code.is_empty() {
+            push_merge(&mut items, code, worn_qty(&current, slot), Source::Worn);
+        }
+    }
+    let usable = |code: &str| {
+        k.item(code).is_some_and(|it| !Slot::for_item_type(&it.type_).is_empty() && it.equippable(level, &skills))
+    };
+    let owned = character.inventory.iter().map(|s| (s.code.as_str(), s.quantity, Source::Inventory))
+        .chain(bank.iter().map(|s| (s.code.as_str(), s.quantity, Source::Bank)));
+    for (code, q, src) in owned {
+        if q > 0 && !code.is_empty() && usable(code) {
+            push_merge(&mut items, code, q, src);
+        }
+    }
+    GearPool { items }
+}
+
+// Candidato da busca: código + stats pré-computados. Trabalhamos com índices nesta tabela
+// em vez de Strings, e só materializamos o Loadout vencedor no fim.
+struct Cand<'a> {
+    code: &'a str,
+    stats: GearStats,
+    owned: i32,
+    unique: bool,
+}
+
+// Escolha por slot: índice em `cands` ou vazio. Copy (16 × 16 bytes) → trial barato.
+type Pick = [Option<usize>; 16];
+
+struct Search<'a> {
+    cands: Vec<Cand<'a>>,
+    slot_opts: Vec<Vec<usize>>, // por slot (ordem de Slot::ALL): candidatos possíveis
+    base: GearStats,
+    hp_base: i32,
+    mob: &'a Monster,
+}
+
+impl Search<'_> {
+    fn gear(&self, pick: &Pick) -> GearStats {
+        pick.iter().flatten().fold(GearStats::default(), |acc, i| acc + self.cands[*i].stats)
+    }
+
+    // Stats de combate do loadout com HP CHEIO (o gate de HP atual é do L1, não daqui).
+    // `base.hp` é ignorado: o HP sem gear vem de `hp_base` (evita contar duas vezes).
+    fn stats(&self, pick: &Pick) -> CombatStats {
+        let g = self.gear(pick);
+        let t = self.base + g;
+        let max_hp = (self.hp_base + g.hp).max(1);
+        CombatStats {
+            attack: t.attack, res: t.res, hp: max_hp, dmg: t.dmg, dmg_el: t.dmg_el,
+            crit: t.crit, initiative: t.initiative, max_hp,
+        }
+    }
+
+    // PERF: soma 16 GearStats + estimate_fight (O(1), sem alocação) por avaliação. A busca
+    // faz O(rodadas × slots² × opções²) avaliações — milhares no pior caso, microssegundos
+    // cada. Irrelevante: o bot é limitado pelo cooldown (CPU entre ações é de graça).
+    fn eval(&self, pick: &Pick) -> Outcome { estimate_fight(&self.stats(pick), self.mob) }
+
+    // Respeita posse (anéis repetem só com qty ≥ 2) e unicidade (artifact/utility).
+    // PERF: Vec de contagem alocado por chamada (cands ~ dezenas); poderia ser um buffer
+    // reutilizado, mas é ruído perto do custo de alocação zero do resto — cold path.
+    fn feasible(&self, pick: &Pick) -> bool {
+        let mut used = vec![0i32; self.cands.len()];
+        for i in pick.iter().flatten() {
+            used[*i] += 1;
+            let c = &self.cands[*i];
+            if used[*i] > c.owned || (c.unique && used[*i] > 1) { return false; }
+        }
+        true
+    }
+
+    // Tenta `trial`; se viável e estritamente melhor, vira o novo `pick`.
+    fn try_improve(&self, pick: &mut Pick, best: &mut Outcome, trial: Pick) -> bool {
+        if trial == *pick || !self.feasible(&trial) { return false; }
+        let out = self.eval(&trial);
+        if key(&out) > key(best) {
+            *pick = trial;
+            *best = out;
+            return true;
+        }
+        false
+    }
+
+    // Opções de um slot: vazio + candidatos.
+    fn opts(&self, s: usize) -> impl Iterator<Item = Option<usize>> + '_ {
+        std::iter::once(None).chain(self.slot_opts[s].iter().map(|i| Some(*i)))
+    }
+}
+
+// Ordem de outcomes: vitória primeiro, depois mais HP final, depois menos turnos.
+fn key(o: &Outcome) -> (bool, i32, i32) { (o.win, o.hp_final, -o.turns) }
+
+// Histerese: `best` só substitui `cur` se virar derrota em vitória, ou ganhar ≥ 5% do HP
+// máximo em HP final, ou (ambos vencendo) cortar ≥ 1 turno sem perder HP.
+fn better_by_margin(best: &Outcome, cur: &Outcome, max_hp: i32) -> bool {
+    if best.win && !cur.win { return true; }
+    if !best.win { return false; } // perder com outro gear não justifica trocar
+    let margin = ((max_hp as f64 * HYSTERESIS_HP_FRAC).ceil() as i32).max(1);
+    best.hp_final - cur.hp_final >= margin
+        || (best.turns < cur.turns && best.hp_final >= cur.hp_final)
+}
+
+// Melhor loadout possuído contra `mob`. `base` = stats sem gear (Character::base_stats),
+// `hp_base` = HP máximo sem gear. Devolve `current` intacto se o melhor não supera a margem.
+pub fn best_loadout(k: &Knowledge, base: &GearStats, hp_base: i32, current: &Loadout, pool: &GearPool, mob: &Monster) -> (Loadout, Outcome) {
+    // Posse por código. BTreeMap → ordem determinística (desempates estáveis entre execuções).
+    // Códigos fora do catálogo ou sem slot (recursos, consumíveis comuns) são ignorados.
+    let mut owned: BTreeMap<&str, i32> = BTreeMap::new();
+    for (code, q, _) in &pool.items {
+        if k.item(code).is_some_and(|it| !Slot::for_item_type(&it.type_).is_empty()) {
+            *owned.entry(code.as_str()).or_default() += (*q).max(0);
+        }
+    }
+    // O que está vestido sempre é possuído, mesmo se o pool não listar (ou for desconhecido):
+    // posse = max(pool, vezes vestido) → o loadout atual é sempre viável.
+    let mut worn_count: BTreeMap<&str, i32> = BTreeMap::new();
+    for s in Slot::ALL {
+        let c = current.get(s);
+        if !c.is_empty() { *worn_count.entry(c).or_default() += 1; }
+    }
+    for (c, n) in &worn_count {
+        let e = owned.entry(c).or_default();
+        *e = (*e).max(*n);
+    }
+
+    let mut cands: Vec<Cand> = Vec::with_capacity(owned.len());
+    let mut slot_opts: Vec<Vec<usize>> = vec![Vec::new(); Slot::ALL.len()];
+    for (code, n) in &owned {
+        let it = k.item(code);
+        let idx = cands.len();
+        cands.push(Cand {
+            code,
+            stats: it.map(item_stats).unwrap_or_default(),
+            owned: *n,
+            unique: it.is_some_and(|i| unique_type(&i.type_)),
+        });
+        if let Some(it) = it {
+            for s in Slot::for_item_type(&it.type_) { slot_opts[*s as usize].push(idx); }
+        }
+    }
+    let idx_of = |code: &str| cands.iter().position(|c| c.code == code);
+    // Item vestido de tipo desconhecido/fora do catálogo: só pode ficar onde já está.
+    let mut cur_pick: Pick = [None; 16];
+    for (si, s) in Slot::ALL.iter().enumerate() {
+        let c = current.get(*s);
+        if c.is_empty() { continue; }
+        let i = idx_of(c).expect("vestido sempre entra em cands");
+        cur_pick[si] = Some(i);
+        if !slot_opts[si].contains(&i) { slot_opts[si].push(i); }
+    }
+
+    let search = Search { cands, slot_opts, base: *base, hp_base, mob };
+    let cur_out = search.eval(&cur_pick);
+
+    // Semente gulosa: parte do atual e, slot a slot, fica com a opção estritamente melhor.
+    let mut pick = cur_pick;
+    let mut best = cur_out;
+    for si in 0..Slot::ALL.len() {
+        for o in search.opts(si) {
+            let mut t = pick;
+            t[si] = o;
+            search.try_improve(&mut pick, &mut best, t);
+        }
+    }
+    // Hill-climb: movimentos de 1 slot e de PARES de slots (captura trocas que só valem
+    // juntas, ex.: mover um anel e pôr outro) até não haver melhoria.
+    // PERF: O(slots² × opções²) avaliações por rodada; ok (bot limitado por cooldown).
+    for _ in 0..MAX_ROUNDS {
+        let mut improved = false;
+        for a in 0..Slot::ALL.len() {
+            for oa in search.opts(a) {
+                let mut t = pick;
+                t[a] = oa;
+                improved |= search.try_improve(&mut pick, &mut best, t);
+                for b in (a + 1)..Slot::ALL.len() {
+                    for ob in search.opts(b) {
+                        let mut t2 = t;
+                        t2[b] = ob;
+                        improved |= search.try_improve(&mut pick, &mut best, t2);
+                    }
+                }
+            }
+        }
+        if !improved { break; }
+    }
+
+    let cur_max_hp = search.stats(&cur_pick).max_hp;
+    if pick == cur_pick || !better_by_margin(&best, &cur_out, cur_max_hp) {
+        return (current.clone(), cur_out);
+    }
+    align_groups(&mut pick, &cur_pick);
+    (materialize(&search, &pick, current), best)
+}
+
+// Dentro de um grupo (anéis, artifacts, utilities) os stats somam igual em qualquer slot;
+// mantém cada item já vestido no MESMO slot para o plano não mover itens à toa (e não
+// precisar de um item "liberado" de outro slot — ver plan_swap).
+fn align_groups(pick: &mut Pick, cur: &Pick) {
+    let groups: [&[Slot]; 3] = [
+        &[Slot::Ring1, Slot::Ring2],
+        &[Slot::Artifact1, Slot::Artifact2, Slot::Artifact3],
+        &[Slot::Utility1, Slot::Utility2],
+    ];
+    for g in groups {
+        let idx: Vec<usize> = g.iter().map(|s| *s as usize).collect();
+        let mut pending: Vec<Option<usize>> = idx.iter().map(|i| pick[*i]).collect();
+        let mut out: Vec<Option<Option<usize>>> = vec![None; idx.len()];
+        // 1º: itens do alvo que já estão vestidos num slot do grupo ficam lá.
+        for (k, si) in idx.iter().enumerate() {
+            if cur[*si].is_some()
+                && let Some(p) = pending.iter().position(|x| *x == cur[*si])
+            {
+                out[k] = Some(pending.remove(p));
+            }
+        }
+        // 2º: o resto ocupa os slots livres na ordem.
+        let mut rest = pending.into_iter();
+        for (k, si) in idx.iter().enumerate() {
+            pick[*si] = out[k].unwrap_or_else(|| rest.next().flatten());
+        }
+    }
+}
+
+// Pick → Loadout. Utility nova leva toda a posse (até a pilha máxima); a mesma utility que
+// já está no slot mantém a quantidade atual (sem "top-up" que geraria ação extra).
+fn materialize(search: &Search, pick: &Pick, current: &Loadout) -> Loadout {
+    let mut l = Loadout::default();
+    for (si, s) in Slot::ALL.iter().enumerate() {
+        let Some(i) = pick[si] else { continue };
+        let c = &search.cands[i];
+        l.set(*s, c.code.to_string());
+        let qty = if c.code == current.get(*s) { worn_qty(current, *s) } else { c.owned.min(UTILITY_MAX_QTY) };
+        match s {
+            Slot::Utility1 => l.utility1_qty = qty,
+            Slot::Utility2 => l.utility2_qty = qty,
+            _ => {}
+        }
+    }
+    l
+}
+
+// Diferença atual → alvo em ações. Fontes: inventário primeiro, depois banco (vira saque).
+// Itens vestidos em OUTRO slot não contam como disponíveis (conservador: dependeria da ordem
+// de execução); `best_loadout` alinha grupos para isso não ocorrer. Item sem posse
+// suficiente → o equip é pulado (slot fica como está), nunca pedido.
+pub fn plan_swap(current: &Loadout, target: &Loadout, pool: &GearPool) -> LoadoutPlan {
+    let mut plan = LoadoutPlan::default();
+    // Estoque consumível por código: (inventário, banco).
+    let mut stock: BTreeMap<&str, (i32, i32)> = BTreeMap::new();
+    for s in Slot::ALL {
+        let tgt = target.get(s);
+        if !tgt.is_empty() {
+            stock.entry(tgt).or_insert_with(|| (pool.qty(tgt, Source::Inventory), pool.qty(tgt, Source::Bank)));
+        }
+    }
+    for s in Slot::ALL {
+        let (cur, tgt) = (current.get(s), target.get(s));
+        if cur == tgt { continue; }
+        if tgt.is_empty() {
+            plan.unequip.push(s);
+            continue;
+        }
+        let want = worn_qty(target, s);
+        let st = stock.get_mut(tgt).expect("estoque pré-carregado");
+        let q = want.min(st.0 + st.1);
+        if q <= 0 { continue; }
+        let from_inv = q.min(st.0);
+        let from_bank = q - from_inv;
+        st.0 -= from_inv;
+        st.1 -= from_bank;
+        if from_bank > 0 {
+            match plan.withdraw.iter_mut().find(|(c, _)| c == tgt) {
+                Some(w) => w.1 += from_bank,
+                None => plan.withdraw.push((tgt.to_string(), from_bank)),
+            }
+        }
+        plan.equip.push((s, tgt.to_string(), q));
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gear::Condition;
+    use crate::models::InventorySlot;
+    use crate::world::models::{Effect, Item};
+
+    const HP_BASE: i32 = 100;
+
+    fn item(code: &str, ty: &str, effects: &[(&str, i32)], conditions: Vec<Condition>) -> Item {
+        Item {
+            code: code.into(), name: code.into(), level: 1, type_: ty.into(), subtype: String::new(),
+            craft: None,
+            effects: effects.iter().map(|(c, v)| Effect { code: (*c).into(), value: *v }).collect(),
+            conditions,
+        }
+    }
+
+    fn gear(code: &str, ty: &str, effects: &[(&str, i32)]) -> Item { item(code, ty, effects, vec![]) }
+
+    fn cond(code: &str, operator: &str, value: i32) -> Condition {
+        Condition { code: code.into(), operator: operator.into(), value }
+    }
+
+    // Monstro só com ataque earth e resistências dadas [fire, earth, water, air].
+    fn mob(hp: i32, attack_earth: i32, res: [i32; 4]) -> Monster {
+        Monster {
+            code: "mob".into(), name: "mob".into(), level: 1, hp,
+            attack_fire: 0, attack_earth, attack_water: 0, attack_air: 0,
+            res_fire: res[0], res_earth: res[1], res_water: res[2], res_air: res[3],
+            min_gold: 0, max_gold: 0, drops: vec![], critical_strike: 0, initiative: 0, effects: vec![],
+        }
+    }
+
+    fn kn(items: Vec<Item>) -> Knowledge { Knowledge::build(vec![], vec![], vec![], items) }
+
+    fn pool(entries: &[(&str, i32, Source)]) -> GearPool {
+        GearPool { items: entries.iter().map(|(c, q, s)| ((*c).to_string(), *q, *s)).collect() }
+    }
+
+    fn count_in(l: &Loadout, slots: &[Slot], code: &str) -> usize {
+        slots.iter().filter(|s| l.get(**s) == code).count()
+    }
+
+    const RINGS: [Slot; 2] = [Slot::Ring1, Slot::Ring2];
+    const ARTIFACTS: [Slot; 3] = [Slot::Artifact1, Slot::Artifact2, Slot::Artifact3];
+
+    #[test]
+    fn picks_weapon_with_matching_element_against_resistant_mob() {
+        let k = kn(vec![
+            gear("fire_sword", "weapon", &[("attack_fire", 20)]),
+            gear("earth_sword", "weapon", &[("attack_earth", 15)]),
+        ]);
+        let p = pool(&[("fire_sword", 1, Source::Inventory), ("earth_sword", 1, Source::Inventory)]);
+        let m = mob(60, 5, [80, 0, 0, 0]);
+        let (l, out) = best_loadout(&k, &GearStats::default(), HP_BASE, &Loadout::default(), &p, &m);
+        assert_eq!(l.get(Slot::Weapon), "earth_sword");
+        assert!(out.win);
+    }
+
+    #[test]
+    fn respects_level_condition() {
+        let k = kn(vec![
+            item("high_sword", "weapon", &[("attack_earth", 50)], vec![cond("level", "gt", 9)]),
+            gear("low_sword", "weapon", &[("attack_earth", 10)]),
+            item("ach_ring", "ring", &[("attack_earth", 30)], vec![cond("some_ach", "achievement_unlocked", 0)]),
+            item("weird_ring", "ring", &[("attack_earth", 30)], vec![cond("bogus_level", "gt", 0)]),
+            item("skill_ring", "ring", &[("attack_earth", 2)], vec![cond("mining_level", "gt", 4)]),
+            gear("copper_ore", "resource", &[]),
+        ]);
+        let inv = |slot: i32, code: &str| InventorySlot { slot, code: code.into(), quantity: 1 };
+        let ch = Character {
+            level: 5, mining_level: 5,
+            inventory: vec![inv(0, "high_sword"), inv(1, "low_sword"), inv(2, "ach_ring"), inv(3, "copper_ore"),
+                            inv(4, ""), inv(5, "weird_ring")],
+            ..Default::default()
+        };
+        let bank = vec![ItemStack { code: "skill_ring".into(), quantity: 1 }];
+        let p = build_pool(&k, &ch, &bank);
+        let codes: Vec<&str> = p.items.iter().map(|(c, _, _)| c.as_str()).collect();
+        assert!(codes.contains(&"low_sword"));
+        assert!(codes.contains(&"skill_ring"));
+        for banned in ["high_sword", "ach_ring", "weird_ring", "copper_ore", ""] {
+            assert!(!codes.contains(&banned), "{banned} não deveria estar no pool");
+        }
+        let (l, _) = best_loadout(&k, &GearStats::default(), HP_BASE, &Loadout::default(), &p, &mob(60, 1, [0; 4]));
+        assert_eq!(l.get(Slot::Weapon), "low_sword");
+        assert_eq!(count_in(&l, &RINGS, "ach_ring") + count_in(&l, &RINGS, "weird_ring"), 0);
+    }
+
+    #[test]
+    fn build_pool_counts_worn_items_with_utility_quantity() {
+        let k = kn(vec![gear("potion", "utility", &[("hp", 10)]), gear("stick", "weapon", &[("attack_earth", 1)])]);
+        let ch = Character {
+            weapon_slot: "stick".into(), utility1_slot: "potion".into(), utility1_slot_quantity: 7,
+            inventory: vec![InventorySlot { slot: 0, code: "potion".into(), quantity: 3 }],
+            ..Default::default()
+        };
+        let p = build_pool(&k, &ch, &[]);
+        assert!(p.items.contains(&("stick".to_string(), 1, Source::Worn)));
+        assert!(p.items.contains(&("potion".to_string(), 7, Source::Worn)));
+        assert!(p.items.contains(&("potion".to_string(), 3, Source::Inventory)));
+    }
+
+    #[test]
+    fn does_not_use_same_artifact_twice() {
+        let k = kn(vec![
+            gear("lucky", "artifact", &[("attack_earth", 10)]),
+            gear("meh", "artifact", &[("attack_earth", 2)]),
+        ]);
+        let p = pool(&[("lucky", 3, Source::Inventory), ("meh", 1, Source::Bank)]);
+        let (l, out) = best_loadout(&k, &GearStats::default(), HP_BASE, &Loadout::default(), &p, &mob(100, 1, [0; 4]));
+        assert!(out.win);
+        assert_eq!(count_in(&l, &ARTIFACTS, "lucky"), 1);
+        assert_eq!(count_in(&l, &ARTIFACTS, "meh"), 1);
+    }
+
+    #[test]
+    fn ring_duplicate_only_with_two_copies() {
+        let k = kn(vec![gear("r", "ring", &[("attack_earth", 10)])]);
+        let m = mob(100, 1, [0; 4]);
+        let (one, _) = best_loadout(&k, &GearStats::default(), HP_BASE, &Loadout::default(),
+                                    &pool(&[("r", 1, Source::Inventory)]), &m);
+        assert_eq!(count_in(&one, &RINGS, "r"), 1);
+        // Uma cópia vestida + uma no banco = 2 → pode repetir.
+        let mut cur = Loadout::default();
+        cur.set(Slot::Ring1, "r".into());
+        let (two, _) = best_loadout(&k, &GearStats::default(), HP_BASE, &cur,
+                                    &pool(&[("r", 1, Source::Worn), ("r", 1, Source::Bank)]), &m);
+        assert_eq!(count_in(&two, &RINGS, "r"), 2);
+        assert_eq!(two.get(Slot::Ring1), "r");
+    }
+
+    #[test]
+    fn unknown_code_in_pool_is_ignored() {
+        let k = kn(vec![gear("earth_sword", "weapon", &[("attack_earth", 15)]), gear("copper_ore", "resource", &[])]);
+        let p = pool(&[("ghost", 3, Source::Inventory), ("copper_ore", 5, Source::Inventory),
+                       ("earth_sword", 1, Source::Bank), ("mystery_old", 1, Source::Worn)]);
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "mystery_old".into()); // vestido mas fora do catálogo
+        let (l, out) = best_loadout(&k, &GearStats::default(), HP_BASE, &cur, &p, &mob(60, 1, [0; 4]));
+        assert!(out.win);
+        assert_eq!(l.get(Slot::Weapon), "earth_sword");
+        for s in Slot::ALL {
+            assert!(l.get(s) != "ghost" && l.get(s) != "copper_ore");
+        }
+        let plan = plan_swap(&cur, &l, &p);
+        assert_eq!(plan.equip, vec![(Slot::Weapon, "earth_sword".to_string(), 1)]);
+        assert_eq!(plan.withdraw, vec![("earth_sword".to_string(), 1)]);
+    }
+
+    #[test]
+    fn hysteresis_keeps_current_when_gain_is_tiny() {
+        let k = kn(vec![
+            gear("sword_a", "weapon", &[("attack_earth", 10)]),
+            gear("sword_b", "weapon", &[("attack_earth", 11)]), // mesmos 10 turnos que sword_a
+            gear("cap", "helmet", &[("hp", 2)]),                // +2 HP = 2% < 5%
+            gear("sword_c", "weapon", &[("attack_earth", 50)]),
+        ]);
+        let m = mob(100, 1, [0; 4]);
+        let base = GearStats::default();
+        let mut cur_a = Loadout::default();
+        cur_a.set(Slot::Weapon, "sword_a".into());
+        let p = pool(&[("sword_a", 1, Source::Worn), ("sword_b", 1, Source::Inventory), ("cap", 1, Source::Inventory)]);
+        let (l, _) = best_loadout(&k, &base, HP_BASE, &cur_a, &p, &m);
+        assert_eq!(l, cur_a, "ganho mínimo não justifica troca");
+
+        // Sem flip-flop: partindo de sword_b, sword_a também não é melhor o bastante.
+        let mut cur_b = Loadout::default();
+        cur_b.set(Slot::Weapon, "sword_b".into());
+        let p_b = pool(&[("sword_b", 1, Source::Worn), ("sword_a", 1, Source::Inventory)]);
+        assert_eq!(best_loadout(&k, &base, HP_BASE, &cur_b, &p_b, &m).0, cur_b);
+
+        // Controle positivo: ganho grande (10 → 2 turnos) troca.
+        let p_c = pool(&[("sword_a", 1, Source::Worn), ("sword_c", 1, Source::Inventory)]);
+        let (l, out) = best_loadout(&k, &base, HP_BASE, &cur_a, &p_c, &m);
+        assert_eq!(l.get(Slot::Weapon), "sword_c");
+        assert!(out.win);
+    }
+
+    #[test]
+    fn plan_swap_withdraws_bank_items_and_unequips_replaced_slots() {
+        let p = pool(&[
+            ("old_sword", 1, Source::Worn), ("old_helm", 1, Source::Worn), ("new_sword", 1, Source::Bank),
+            ("inv_ring", 1, Source::Inventory), ("potion", 2, Source::Inventory), ("potion", 3, Source::Bank),
+        ]);
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "old_sword".into());
+        cur.set(Slot::Helmet, "old_helm".into());
+        let mut tgt = Loadout::default();
+        tgt.set(Slot::Weapon, "new_sword".into()); // substituído: equip troca, sem unequip
+        tgt.set(Slot::Ring1, "inv_ring".into());
+        tgt.set(Slot::Utility1, "potion".into());
+        tgt.utility1_qty = 5;
+        let plan = plan_swap(&cur, &tgt, &p);
+        assert_eq!(plan.unequip, vec![Slot::Helmet]); // esvaziado → unequip
+        assert_eq!(plan.equip, vec![
+            (Slot::Weapon, "new_sword".to_string(), 1),
+            (Slot::Ring1, "inv_ring".to_string(), 1),
+            (Slot::Utility1, "potion".to_string(), 5),
+        ]);
+        assert_eq!(plan.withdraw, vec![("new_sword".to_string(), 1), ("potion".to_string(), 3)]);
+    }
+
+    #[test]
+    fn plan_swap_never_requires_unowned_item() {
+        let p = pool(&[("r", 1, Source::Inventory), ("pot", 2, Source::Bank)]);
+        let mut tgt = Loadout::default();
+        tgt.set(Slot::Weapon, "ghost".into());
+        tgt.set(Slot::Ring1, "r".into());
+        tgt.set(Slot::Ring2, "r".into()); // só 1 cópia
+        tgt.set(Slot::Utility2, "pot".into());
+        tgt.utility2_qty = 10; // só 2 existem
+        let plan = plan_swap(&Loadout::default(), &tgt, &p);
+        assert_eq!(plan.equip, vec![(Slot::Ring1, "r".to_string(), 1), (Slot::Utility2, "pot".to_string(), 2)]);
+        assert_eq!(plan.withdraw, vec![("pot".to_string(), 2)]);
+        assert!(plan.unequip.is_empty());
+    }
+
+    #[test]
+    fn utility_boost_effects_count_as_stats_restore_is_ignored() {
+        let k = kn(vec![
+            gear("boost_pot", "utility", &[("boost_attack_earth", 10)]),
+            gear("heal_pot", "utility", &[("restore", 50)]),
+        ]);
+        let p = pool(&[("boost_pot", 5, Source::Inventory), ("heal_pot", 5, Source::Inventory)]);
+        let (l, out) = best_loadout(&k, &GearStats::default(), HP_BASE, &Loadout::default(), &p, &mob(60, 1, [0; 4]));
+        assert!(out.win);
+        let utils = [Slot::Utility1, Slot::Utility2];
+        assert_eq!(count_in(&l, &utils, "boost_pot"), 1);
+        assert_eq!(count_in(&l, &utils, "heal_pot"), 0, "restore é ignorado no v1 → sem ganho, não equipa");
+        assert_eq!(l.utility1_qty, 5);
+    }
+
+    #[test]
+    fn plan_of_best_loadout_only_uses_owned_items() {
+        // Propriedade: o plano gerado a partir de best_loadout nunca pede mais do que o pool tem.
+        let k = kn(vec![
+            gear("r", "ring", &[("attack_earth", 5)]),
+            gear("a1", "artifact", &[("attack_earth", 4)]),
+            gear("pot", "utility", &[("hp", 30)]),
+            gear("w", "weapon", &[("attack_earth", 8)]),
+        ]);
+        let p = pool(&[("r", 3, Source::Bank), ("a1", 2, Source::Inventory), ("pot", 150, Source::Bank),
+                       ("w", 1, Source::Inventory)]);
+        let (l, out) = best_loadout(&k, &GearStats::default(), HP_BASE, &Loadout::default(), &p, &mob(100, 3, [0; 4]));
+        assert!(out.win);
+        assert_eq!(count_in(&l, &ARTIFACTS, "a1"), 1);
+        assert_eq!(count_in(&l, &RINGS, "r"), 2);
+        let plan = plan_swap(&Loadout::default(), &l, &p);
+        let pot = plan.equip.iter().find(|(_, c, _)| c == "pot").expect("utility equipada");
+        assert_eq!(pot.2, 100); // limite de pilha da utility
+        for (code, q) in &plan.withdraw {
+            let bank: i32 = p.items.iter().filter(|(c, _, s)| c == code && *s == Source::Bank).map(|e| e.1).sum();
+            assert!(*q <= bank, "{code}: saque {q} > banco {bank}");
+        }
+    }
+}

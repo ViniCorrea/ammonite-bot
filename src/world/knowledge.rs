@@ -141,6 +141,12 @@ impl Knowledge {
 
     // Receita de um item conhecido, se houver. None se o item não existe no
     // catálogo OU existe mas não é craftável (craft: None, ex.: matéria-prima).
+    // Item do catálogo por código (empréstimo; None se desconhecido). Usado pela busca de
+    // loadout (brain/loadout.rs) para ler type/effects/conditions.
+    pub fn item(&self, code: &str) -> Option<&Item> {
+        self.items.get(code)
+    }
+
     pub fn recipe(&self, code: &str) -> Option<&CraftInfo> {
         self.items.get(code).and_then(|i| i.craft.as_ref())
     }
