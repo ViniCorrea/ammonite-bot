@@ -17,12 +17,13 @@ pub enum Command {
     PlanFight { code: String, n: u32 }, // dry-run: planeja lutas e mostra o Vec<Step>
     Help,                    // unit: lista os comandos disponíveis
     Fight,                   // unit: luta contra o monstro no tile atual
+    Rest,                    // unit: descansa (recupera HP) uma vez
     Craft { code: String, quantity: i32 },    // fabrica quantity unidades de code
     Withdraw { code: String, quantity: i32 }, // saca quantity unidades de code do banco
     Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
     CraftChain { code: String, n: u32 }, // planeja (A*, encadeamento 1 nivel) E executa
     Unequip { slot: String, quantity: i32 }, // desequipa o slot (ex.: helmet); quantity p/ utility
-    Equip { code: String }, // equipa um item do inventário no slot de arma
+    Equip { code: String, slot: String }, // equipa um item do inventário no slot dado (padrão: weapon)
     TaskTrade { code: String, quantity: i32 }, // entrega itens ao mestre de itens
     TaskCancel,   // cancela a task ativa (1 tasks_coin)
     TaskNew,      // aceita uma task no Tasks Master do tile atual
@@ -45,7 +46,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("live [n]",          "L1 utility: decide e age sozinho por n ticks (ou até idle/erro)"),
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("fight",             "luta contra o monstro no tile atual"),
-    ("equip <code>",      "equipa uma arma do inventario"),
+    ("rest",              "descansa uma vez (recupera HP)"),
+    ("equip <code> [slot]", "equipa um item do inventario (slot padrão: weapon; ex.: shield, ring1)"),
     ("unequip <slot> [n]", "desequipa um slot (ex.: helmet); n = pilha da utility (padrão 1)"),
     ("task-trade <code> <n>", "entrega n itens da task (no Tasks Master de itens)"),
     ("task-cancel",       "cancela a task ativa (custa 1 tasks_coin)"),
@@ -109,7 +111,13 @@ fn parse_command(input: &str) -> Result<Command, String> {
         }
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
         ["fight"] => Ok(Command::Fight),
-        ["equip", code] => Ok(Command::Equip { code: code.to_string() }),
+        ["rest"] => Ok(Command::Rest),
+        ["equip", code] => Ok(Command::Equip { code: code.to_string(), slot: "weapon".to_string() }),
+        ["equip", code, slot] => {
+            // Valida contra os 16 slots conhecidos: erro aqui é mais claro que um 422 da API.
+            crate::gear::Slot::from_api(slot).ok_or_else(|| format!("Slot desconhecido: {}", slot))?;
+            Ok(Command::Equip { code: code.to_string(), slot: slot.to_string() })
+        }
         ["unequip", slot] => Ok(Command::Unequip { slot: slot.to_string(), quantity: 1 }),
         ["unequip", slot, n] => {
             let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
@@ -594,9 +602,13 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                     Err(e) => eprintln!("Auto stopped: {}", e),
                 }
             }
-            Ok(Command::Equip { code }) => {
-                match crate::game::equip(client, character_name, &code, crate::gear::Slot::Weapon.api_name(), 1).await {
-                    Ok(c) => println!("Equipado: {} (weapon_slot={})", code, c.weapon_slot),
+            Ok(Command::Rest) => match crate::game::rest(client, character_name).await {
+                Ok(c) => println!("Descansou: hp={}/{}", c.hp, c.max_hp),
+                Err(e) => eprintln!("Error resting: {}", e),
+            },
+            Ok(Command::Equip { code, slot }) => {
+                match crate::game::equip(client, character_name, &code, &slot, 1).await {
+                    Ok(_) => println!("Equipado: {} ({})", code, slot),
                     Err(e) => eprintln!("Error equipping: {}", e),
                 }
             }
@@ -1418,13 +1430,27 @@ mod tests {
     fn parses_task_commands() {
         assert_eq!(parse_command("task-trade copper_bar 10"), Ok(Command::TaskTrade { code: "copper_bar".to_string(), quantity: 10 }));
         assert_eq!(parse_command("task-cancel"), Ok(Command::TaskCancel));
-        assert_eq!(parse_command("equip copper_dagger"), Ok(Command::Equip { code: "copper_dagger".to_string() }));
+        assert_eq!(parse_command("equip copper_dagger"), Ok(Command::Equip { code: "copper_dagger".to_string(), slot: "weapon".to_string() }));
         assert_eq!(parse_command("unequip helmet"), Ok(Command::Unequip { slot: "helmet".to_string(), quantity: 1 }));
         assert_eq!(parse_command("unequip utility1 5"), Ok(Command::Unequip { slot: "utility1".to_string(), quantity: 5 }));
         assert!(parse_command("unequip utility1 x").is_err());
         assert!(parse_command("unequip").is_err());
         assert_eq!(parse_command("task-new"), Ok(Command::TaskNew));
         assert_eq!(parse_command("task-complete"), Ok(Command::TaskComplete));
+    }
+
+    #[test]
+    fn parses_equip_with_explicit_slot() {
+        // Verificação ao vivo (Task 9): equipar fora do slot de arma pelo REPL.
+        assert_eq!(parse_command("equip wooden_shield shield"), Ok(Command::Equip { code: "wooden_shield".to_string(), slot: "shield".to_string() }));
+        assert_eq!(parse_command("equip copper_ring ring2"), Ok(Command::Equip { code: "copper_ring".to_string(), slot: "ring2".to_string() }));
+        // slot desconhecido é erro de parse (não vira 422 na API)
+        assert!(parse_command("equip copper_ring finger").is_err());
+    }
+
+    #[test]
+    fn parses_rest_command() {
+        assert_eq!(parse_command("rest"), Ok(Command::Rest));
     }
 
     #[test]
