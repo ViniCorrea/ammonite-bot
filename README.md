@@ -44,12 +44,12 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Mover** | `game::move_to` | tiles indexados | (implícito) | ✅ |
 | **Coletar (gather)** | `game::gather` | recursos + tiles + `best_gatherable` | `Candidate::Gather` | ✅ |
 | **Descansar (rest)** | `game::rest` | — | `Candidate::Rest` | ✅ |
-| **Depositar no banco** | `game::deposit` | `nearest_bank` | `Candidate::Deposit` | ✅ |
+| **Depositar no banco** | `game::deposit` (mantém o `tasks_coin` no inventário — tasks de item precisam dele na mão) | `nearest_bank` | `Candidate::Deposit` | ✅ |
 | **Sacar do banco (withdraw)** | `game::withdraw`, `game::withdraw_many` | ⬜ (consulta ao vivo via `bank_items`) | `Candidate::Withdraw` | ✅ |
 | **Combate (fight)** | `game::fight` | monstros + `best_fightable` ([ADR-0019](docs/adr/0019-estimador-de-combate.md)) | `Candidate::Fight` (L1) + `Fight` action (L2) | ✅ |
 | **Crafting** | `game::craft` | itens/receitas + `recipe`, `tiles_for_item_drop`, `workshop_tiles` | `Candidate::Craft` (L1) + `plan_craft`/`craft-chain` (L2, encadeamento de 1 nível: coleta → craft intermediário → craft alvo) | ✅ |
 | **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
-| **Equipamento** | `game::equip`, `game::unequip` (com quantidade de utility) | 16 slots + `Item.effects`/`conditions`; `build_pool` (vestido + inventário + banco), `potential_target`, `best_loadout` (simulador de combate) | `Candidate::EquipLoadout` (L1): escolhe o alvo pelo **melhor gear possuído**, aplica o loadout completo (todos os slots, histerese) sacando do banco se preciso; equip recusado vai para o skip-list | ✅ (sem verificação ao vivo) |
+| **Equipamento** | `game::equip`, `game::unequip` (com quantidade de utility) | **16 slots** + `Item.effects`/`conditions`; `build_pool` (vestido + inventário + banco), `best_loadout` guiado pelo **simulador de combate** (semente gulosa + hill-climb, histerese de 5% que também aceita a troca que cruza o limiar de vitória segura), `potential_target` (alvo pelo melhor gear possuído, com gate de Monte Carlo P(vitória) ≥ 0,95; monstros com `effects` não simulados ficam de fora), `best_gear_goal` (aquisição de gear por **craft/coleta de 1 nível**, custo por taxa de drop) | `Candidate::EquipLoadout` (aplica o loadout completo, sacando do banco se preciso; equip recusado → skip-list; troca exige espaço no inventário — 497 ao vivo) + `Candidate::GearCraft`/`GearGather` + **feedback de luta perdida** (par monstro × assinatura do gear sai da escolha; quantidade de poção não conta) | ✅ (verificado ao vivo: troca de equip em slot ocupado, unequip, 497 com inventário cheio; **não** verificado: saque de gear do banco, utilities/poções, derrota real) |
 | **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (monstros e **itens**: viabilidade por skill, entrega em lotes, cancela inviável; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (itens: sem verificação ao vivo) |
 | **Grand Exchange (economia)** | — | preços/ordens | — | ⬜ |
 
@@ -69,6 +69,8 @@ src/
 ├── game.rs           # ações de alto nível: status, move_to, gather, rest, deposit,
 │                     #   fight, craft, withdraw, withdraw_many, recycle, bank_items
 │                     #   (+ wait_for_cooldown)
+├── gear.rs           # 16 slots, Loadout, GearStats, condições de uso, gear_signature
+├── verify.rs         # modo `verify`: checagem de contrato somente-leitura
 ├── repl.rs           # REPL interativo: parse de comandos + handlers
 ├── live_log.rs       # log com timestamp de `live`/`craft-chain` (logs/live.log + stdout)
 ├── client/           # camada de rede
@@ -80,7 +82,8 @@ src/
 │   ├── knowledge.rs  #   Knowledge: índices de recursos/monstros/itens/tiles/bancos;
 │   │                 #   recipe, tiles_for_item_drop, workshop_tiles, best_gatherable,
 │   │                 #   best_fightable, nearest_bank
-│   ├── combat.rs     #   estimate_fight: estimador puro de combate (ADR-0019)
+│   ├── combat.rs     #   estimate_fight (valor esperado, ADR-0019) + simulador com
+│   │                 #   crítico sorteado e win_probability (Monte Carlo semeado)
 │   ├── loader.rs     #   carrega do cache em disco / da API
 │   ├── cache.rs      #   persistência em disco (cache/world.json)
 │   └── models.rs     #   Resource (+ DropRate), MapTile, Monster, Item, CraftInfo, ...
@@ -88,7 +91,9 @@ src/
     ├── executor.rs   #   L0
     ├── planner.rs, plan_state.rs, action.rs, step.rs   # L2: plan_gather/plan_fight/
     │                 #   plan_craft (encadeamento de 1 nível) + primitivos
-    └── utility.rs    #   L1: Candidate::{Gather,Rest,Deposit,Fight,Craft,Withdraw}
+    ├── loadout.rs    #   busca de loadout pelo simulador, alvo potencial, meta de gear
+    └── utility.rs    #   L1: Candidate::{Gather,Rest,Deposit,Fight,Craft,Withdraw,
+                      #   EquipLoadout,GearCraft,GearGather,tasks...}
 ```
 
 **Resumo em uma frase:** o bot é hoje um *coletor, lutador e fabricante reativo* competente — sabe decidir entre coletar, descansar, depositar, lutar (com um estimador que só aceita lutas vencíveis), fabricar e sacar do banco por utilidade; sabe planejar com A\* tanto a rota até um recurso/monstro quanto uma cadeia de 1 nível (coleta → craft intermediário → craft alvo), e executa tudo respeitando o cooldown; falta ainda reciclagem decidida por utilidade, tasks e negociação (Grand Exchange) em qualquer camada.
@@ -102,6 +107,7 @@ Pré-requisitos: Rust (edição 2024) e um token da API do ArtifactsMMO.
 ```bash
 cp .env.example .env      # e preencha o token + nome do personagem
 cargo run                 # sobe o REPL interativo
+cargo run -- verify       # checagem de contrato SOMENTE-LEITURA: compara o JSON real dos catálogos/personagem com os modelos
 cargo test                # roda a suíte (usa MockGameClient + wiremock, sem tocar a API real)
 ```
 
@@ -124,8 +130,9 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `auto [n]` | roda o plano fixo `n` vezes (ou pra sempre) |
 | `live [n]` | **L1**: decide e age sozinho por `n` ticks — considera coletar/lutar/craftar/sacar do banco (ou idle/erro) |
 | `fight` | luta uma vez contra o monstro no tile atual |
-| `equip <code>` | equipa um item do inventário no slot de arma |
-| `unequip <slot> [n]` | desequipa um slot (`n` = pilha da utility, padrão 1) |
+| `rest` | descansa uma vez (recupera HP) |
+| `equip <code> [slot]` | equipa um item do inventário no slot dado (padrão `weapon`; ex.: `shield`, `ring1`, `utility1`) — slot ocupado é trocado, o item antigo volta ao inventário |
+| `unequip <slot> [n]` | desequipa um slot (`n` = pilha da utility, padrão 1); exige espaço no inventário (497 se cheio) |
 | `task-trade <code> <n>` / `task-cancel` | entrega itens da task / cancela a task ativa (1 `tasks_coin`) |
 | `task-new` / `task-complete` | aceita / entrega uma task (precisa estar no Tasks Master do tipo certo) |
 | `craft <code> <n>` | fabrica `n` unidades do item `<code>` |
@@ -135,6 +142,8 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `where <code>` | mostra os tiles conhecidos de um recurso |
 | `help` | mostra a ajuda |
 | `quit` / `exit` | sai do REPL |
+
+`verify` não é comando do REPL: é um modo de boot (`cargo run -- verify`) que lê os catálogos e o personagem da API real e aponta campos não modelados, sem executar ações.
 
 ---
 
