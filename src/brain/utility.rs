@@ -1,6 +1,6 @@
 use crate::brain::step::Step;
 use crate::brain::profile::CharacterProfile;
-use crate::brain::loadout::{plan_swap, potential_target, GearPool, LoadoutPlan};
+use crate::brain::loadout::{best_gear_goal, plan_swap, potential_target, GearCtx, GearGoal, GearPool, LoadoutPlan, PotentialTarget};
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
@@ -50,6 +50,9 @@ pub enum Candidate {
     TaskCraft { code: String, tile: (i32, i32) },  // code = ITEM a fabricar
     TradeTask { code: String, quantity: i32, tile: (i32, i32) },
     CancelTask { tile: (i32, i32) },
+    // AcquireGear: fabricar/coletar rumo a um gear melhor (cadeia de 1 nível, best_gear_goal).
+    GearCraft { code: String, tile: (i32, i32) },  // code = ITEM de gear a fabricar
+    GearGather { code: String, tile: (i32, i32) }, // code = RECURSO do ingrediente que falta
 }
 
 impl Candidate {
@@ -69,6 +72,8 @@ impl Candidate {
             Candidate::Withdraw { .. } => 3,
             Candidate::Fight { .. } => 2,
             Candidate::Gather { .. } => 1,
+            Candidate::GearCraft { .. } => 3,
+            Candidate::GearGather { .. } => 1,
         }
     }
 }
@@ -108,6 +113,15 @@ pub const TASK_GATHER_SCORE: f64 = 0.58;
 pub const TRADE_FULLNESS: f64 = 0.5;
 pub const ACCEPT_TASK_SCORE: f64 = 0.6;
 pub const TASK_FIGHT_SCORE: f64 = 0.58;
+// AcquireGear (score efetivo = base × min(1, gain)). Ordem final (maior → menor):
+//   TradeTask 0.9 > TaskCraft 0.85 > CancelTask 0.8 > CompleteTask 0.7 > EquipLoadout 0.65
+//   > Accept/Craft/Withdraw 0.6 > TaskFight/TaskGather 0.58 > RestToFight 0.55
+//   > GearCraft 0.54 > GearGather 0.53 > Fight/Gather 0.5.
+// Rest urgente e Deposit cheio (rampas até 1.0) vencem sempre. Gear só passa de Fight/Gather
+// comuns com ganho ≥ ~0.95 (destravar um monstro): melhora de margem pequena escala para
+// baixo e não rouba o farm. Craft > Gather: com os ingredientes na mão, fabricar fecha o ciclo.
+pub const GEAR_CRAFT_SCORE: f64 = 0.54;
+pub const GEAR_GATHER_SCORE: f64 = 0.53;
 
 pub fn ramp_below(x: f64, t: f64) -> f64 {
     0.5 + 0.5 * ((t - x) / t).clamp(-1.0, 1.0)
@@ -240,8 +254,8 @@ fn unequip_fits(s: &WorldState, slot: Slot) -> bool {
 // emerge do próprio loadout vestido. Slots com (code, slot) no skip-list voltam ao atual
 // (equip recusado nunca é re-oferecido). Só emite se há um passo executável AGORA.
 // PERF: potential_target domina (ver lá); plan_swap/clones de Loadout são ruído.
-fn equip_loadout_candidate(s: &WorldState) -> Option<Candidate> {
-    let pt = potential_target(s.knowledge, &s.base, s.loadout, s.gear_pool, active_task_monster(s), s.pos)?;
+fn equip_loadout_candidate(s: &WorldState, pt: Option<PotentialTarget>) -> Option<Candidate> {
+    let pt = pt?;
     let mut target = pt.loadout;
     for slot in Slot::ALL {
         let code = target.get(slot);
@@ -302,6 +316,36 @@ fn equip_loadout_step(plan: &LoadoutPlan, s: &WorldState) -> Step {
     Step::Equip { code: code.clone(), slot: slot.api_name().to_string(), quantity: *quantity }
 }
 
+// Objetivo de gear deste tick (ver loadout::best_gear_goal). `pt` = alvo do EquipLoadout.
+fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
+    best_gear_goal(s.knowledge, &GearCtx {
+        base: &s.base, current: s.loadout, pool: s.gear_pool, target: pt,
+        level: s.level, skills: &s.skills, inventory: s.inventory, pos: s.pos,
+    })
+}
+
+// Objetivo → passo reativo de 1 nível (mesmo padrão de item_task_candidates): ingredientes
+// todos no inventário → fabricar no workshop mais perto; senão coletar o 1º que falta.
+fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
+    let k = s.knowledge;
+    let r = k.recipe(&goal.item)?;
+    match r.items.iter().find(|i| qty_in(s.inventory, &i.code) < i.quantity) {
+        None => nearest_tile(k.workshop_tiles(&r.skill), s.pos)
+            .map(|tile| Candidate::GearCraft { code: goal.item.clone(), tile }),
+        Some(missing) => k.raw_source(&missing.code, &s.skills, s.pos)
+            .map(|(code, tile)| Candidate::GearGather { code, tile }),
+    }
+}
+
+// base × min(1, gain): ganho pequeno não passa por cima de Fight/Gather comuns.
+// PERF: recalcula potential_target + best_gear_goal (o candidates() já fez); 1x por tick,
+// só quando há candidato de gear. Guardar o gain no Candidate evitaria, mas mudaria a forma
+// do enum ({code, tile}); CPU entre ações é de graça (ADR-0004).
+fn gear_score(base: f64, s: &WorldState) -> f64 {
+    let pt = potential_target(s.knowledge, &s.base, s.loadout, s.gear_pool, active_task_monster(s), s.pos);
+    gear_goal(s, pt.as_ref()).map_or(0.0, |g| base * g.gain.min(1.0))
+}
+
 // SEAM da opção C: hoje constante (menos um desempate pela ordem do perfil); no produto
 // final vira custo/benefício (tempo esperado, recompensa, distância do mestre).
 pub fn accept_task_score(kind: TaskKind, s: &WorldState) -> f64 {
@@ -350,10 +394,13 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         .filter(|k| s.profile.accepts(*k))
         .and_then(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::CompleteTask { kind: k, tile }));
 
-    let equip = equip_loadout_candidate(s);
+    // Alvo potencial calculado 1x e compartilhado por EquipLoadout e AcquireGear.
+    let pt = potential_target(s.knowledge, &s.base, s.loadout, s.gear_pool, active_task_monster(s), s.pos);
+    let gear = gear_goal(s, pt.as_ref()).and_then(|g| gear_candidate(s, &g));
+    let equip = equip_loadout_candidate(s, pt);
 
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
-        .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s))
+        .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s)).chain(gear)
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -389,6 +436,12 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         }
         Candidate::CancelTask { tile } => {
             if s.pos == *tile { Step::CancelTask } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::GearCraft { code, tile } => {
+            if s.pos == *tile { Step::Craft { code: code.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::GearGather { tile, .. } => {
+            if s.pos == *tile { Step::Gather } else { Step::Move { x: tile.0, y: tile.1 } }
         }
         Candidate::AcceptTask { tile, .. } => {
             if s.pos == *tile { Step::AcceptTask } else { Step::Move { x: tile.0, y: tile.1 } }
@@ -426,6 +479,8 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
         Candidate::TaskCraft { .. } => TASK_CRAFT_SCORE,
         Candidate::TradeTask { .. } => TRADE_TASK_SCORE,
         Candidate::CancelTask { .. } => CANCEL_TASK_SCORE,
+        Candidate::GearCraft { .. } => gear_score(GEAR_CRAFT_SCORE, s),
+        Candidate::GearGather { .. } => gear_score(GEAR_GATHER_SCORE, s),
     }
 }
 
@@ -1053,6 +1108,128 @@ mod tests {
         s.skip_equip = &[];
         s.hp = 5; // vida crítica: Rest vence o equip
         assert_eq!(decide(&s), Some(Candidate::Rest));
+    }
+
+    // --- AcquireGear (Task 7) ---
+    // gear_world + mina de cobre (2,0), workshop de armas (1,1) e espada(s) craftável(is)
+    // com 10 copper_ore. Graveto vence só o chicken; a espada (20 earth) destrava o wolf.
+    fn acquire_world(swords: &[&str]) -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, RecipeItem};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mon = |code: &str, level: i32, hp: i32| crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: code.to_string(), name: code.to_string(), level, hp,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let mut items = vec![gi("wooden_stick", "weapon", &[("attack_earth", 4)]), gi("copper_ore", "resource", &[])];
+        for code in swords {
+            let mut s = gi(code, "weapon", &[("attack_earth", 20)]);
+            s.craft = Some(CraftInfo { skill: "weaponcrafting".into(), level: 1, quantity: 1,
+                items: vec![RecipeItem { code: "copper_ore".into(), quantity: 10 }] });
+            items.push(s);
+        }
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(5, 5, "bank", "bank"),
+                 tile(2, 0, "resource", "copper_rocks"), tile(1, 1, "workshop", "weaponcrafting")],
+            vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
+            items,
+        )
+    }
+
+    fn acquire_state<'a>(k: &'a Knowledge, inventory: &'a [InventorySlot], pool: &'a GearPool, pos: (i32, i32)) -> WorldState<'a> {
+        let mut s = gear_state(k, worn(&[(Slot::Weapon, "wooden_stick")]), pool, pos);
+        s.inventory = inventory;
+        s.skills = Skills { mining: 1, weaponcrafting: 1, ..Default::default() };
+        s
+    }
+
+    fn stick_pool() -> &'static GearPool { gpool(&[("wooden_stick", 1, Source::Worn)]) }
+
+    fn gear_cand(s: &WorldState) -> Option<Candidate> {
+        candidates(s).find(|c| matches!(c, Candidate::GearCraft { .. } | Candidate::GearGather { .. }))
+    }
+
+    #[test]
+    fn gear_gather_emitted_for_missing_raw_ingredient() {
+        let k = acquire_world(&["copper_sword"]);
+        let few = inv(&[("copper_ore", 4)]);
+        for inventory in [&[][..], &few[..]] {
+            let s = acquire_state(&k, inventory, stick_pool(), (0, 0));
+            let want = Candidate::GearGather { code: "copper_rocks".into(), tile: (2, 0) };
+            assert_eq!(gear_cand(&s), Some(want.clone()));
+            // Destravar o wolf vale mais que lutar o chicken (0.5) com o graveto.
+            assert_eq!(decide(&s), Some(want.clone()));
+            assert_eq!(next_step(&want, &s), Step::Move { x: 2, y: 0 });
+            assert_eq!(next_step(&want, &acquire_state(&k, inventory, stick_pool(), (2, 0))), Step::Gather);
+        }
+    }
+
+    #[test]
+    fn gear_craft_emitted_when_ingredients_in_inventory() {
+        let k = acquire_world(&["copper_sword"]);
+        let ore = inv(&[("copper_ore", 10)]);
+        let s = acquire_state(&k, &ore, stick_pool(), (0, 0));
+        let want = Candidate::GearCraft { code: "copper_sword".into(), tile: (1, 1) };
+        assert_eq!(gear_cand(&s), Some(want.clone()));
+        assert_eq!(decide(&s), Some(want.clone()));
+        assert_eq!(next_step(&want, &s), Step::Move { x: 1, y: 1 });
+        assert_eq!(next_step(&want, &acquire_state(&k, &ore, stick_pool(), (1, 1))), Step::Craft { code: "copper_sword".into() });
+        // Depois do craft a espada está no pool: o objetivo some e o EquipLoadout assume.
+        let crafted = gpool(&[("wooden_stick", 1, Source::Worn), ("copper_sword", 1, Source::Inventory)]);
+        let s = acquire_state(&k, &[], crafted, (1, 1));
+        assert_eq!(gear_cand(&s), None);
+        assert!(matches!(decide(&s), Some(Candidate::EquipLoadout { .. })));
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // a ordem das constantes É o que se testa
+    fn gear_scores_stay_below_survival_and_claim_candidates() {
+        // Ordem documentada junto às constantes.
+        assert!(GEAR_CRAFT_SCORE <= 0.55 && GEAR_GATHER_SCORE <= 0.55);
+        assert!(GEAR_GATHER_SCORE <= GEAR_CRAFT_SCORE);
+        for above in [REST_TO_FIGHT_SCORE, EQUIP_LOADOUT_SCORE, COMPLETE_TASK_SCORE, ACCEPT_TASK_SCORE,
+                      TASK_FIGHT_SCORE, TASK_GATHER_SCORE, TASK_CRAFT_SCORE, CRAFT_SCORE, WITHDRAW_SCORE] {
+            assert!(GEAR_CRAFT_SCORE < above, "{GEAR_CRAFT_SCORE} deveria ficar abaixo de {above}");
+        }
+        // Com ganho ≥ 1 (destrava monstro) supera luta/coleta comuns; escala por min(1, gain).
+        assert!(GEAR_GATHER_SCORE > GATHER_SCORE && GEAR_GATHER_SCORE > FIGHT_SCORE);
+        let k = acquire_world(&["copper_sword"]);
+        let s = acquire_state(&k, &[], stick_pool(), (0, 0));
+        let c = gear_cand(&s).unwrap();
+        assert!((score(&c, &s) - GEAR_GATHER_SCORE).abs() < 1e-9, "gain ≥ 1 → score cheio");
+        // Rest urgente e Deposit cheio vencem o gear.
+        let mut hurt = acquire_state(&k, &[], stick_pool(), (0, 0));
+        hurt.hp = 10;
+        assert_eq!(decide(&hurt), Some(Candidate::Rest));
+        let mut full = acquire_state(&k, &[], stick_pool(), (0, 0));
+        full.inv_count = 95;
+        assert_eq!(decide(&full), Some(Candidate::Deposit));
+        // Score efetivo (não só a base) fica abaixo de entregar/aceitar task e de equipar.
+        for above in [COMPLETE_TASK_SCORE, ACCEPT_TASK_SCORE, EQUIP_LOADOUT_SCORE, TASK_FIGHT_SCORE] {
+            assert!(score(&c, &s) < above);
+        }
+    }
+
+    #[test]
+    fn no_gear_goal_flip_flop() {
+        // Duas espadas idênticas (mesmo ganho, mesmo custo): desempate pelo código, estável.
+        let k = acquire_world(&["sword_b", "sword_a"]);
+        let s = acquire_state(&k, &[], stick_pool(), (0, 0));
+        let ore = inv(&[("copper_ore", 10)]);
+        let first = gear_cand(&s);
+        assert_eq!(first, Some(Candidate::GearGather { code: "copper_rocks".into(), tile: (2, 0) }));
+        for _ in 0..3 {
+            assert_eq!(gear_cand(&s), first);
+            assert_eq!(decide(&s), first);
+        }
+        // Com o minério na mão, o craft mira sempre a mesma espada (a de menor código).
+        let s = acquire_state(&k, &ore, stick_pool(), (0, 0));
+        for _ in 0..3 {
+            assert_eq!(gear_cand(&s), Some(Candidate::GearCraft { code: "sword_a".into(), tile: (1, 1) }));
+        }
     }
 
     #[test]

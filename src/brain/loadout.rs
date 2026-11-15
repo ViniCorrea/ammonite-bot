@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use crate::gear::{GearStats, Loadout, Slot};
-use crate::models::{Character, CombatStats, ItemStack};
+use crate::models::{Character, CombatStats, InventorySlot, ItemStack, Skills};
 use crate::world::combat::{estimate_fight, Outcome};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::Monster;
@@ -392,6 +392,118 @@ pub fn potential_target(
     k.monsters_by_priority(pos).into_iter().find_map(|(mob, tile)| eval(mob, tile))
 }
 
+// ---- AcquireGear: qual gear vale a pena FABRICAR agora (cadeia de 1 nível) ----
+
+// Item de gear a perseguir e o ganho simulado que ele traz (escala do score na L1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GearGoal {
+    pub item: String,
+    pub gain: f64,
+}
+
+// Entradas "tipo estado" de best_gear_goal (evita 9 parâmetros soltos).
+pub struct GearCtx<'a> {
+    pub base: &'a GearStats,      // stats sem gear; base.hp = HP máximo sem gear
+    pub current: &'a Loadout,     // gear vestido agora
+    pub pool: &'a GearPool,       // gear possuída (vestido + inventário + banco)
+    pub target: Option<&'a PotentialTarget>, // alvo do EquipLoadout (None = nada vencível)
+    pub level: i32,
+    pub skills: &'a Skills,
+    pub inventory: &'a [InventorySlot],
+    pub pos: (i32, i32),
+}
+
+// Ganho de destravar um monstro (derrota/vitória apertada → vitória com margem). Domina os
+// ganhos de margem, que são frações do HP máximo e ficam limitados a MAX_MARGIN_GAIN.
+const UNLOCK_GAIN: f64 = 1.0;
+const MAX_MARGIN_GAIN: f64 = 0.9;
+// Peso de cada turno a menos (desempate fino quando o HP final não muda).
+const TURN_GAIN: f64 = 0.01;
+
+// Ganho de acrescentar `code` ao pool contra `mob`, dado o melhor do pool SEM ele
+// (`base_l`/`base_o`). 0 se o melhor loadout com o item nem o usa ou se a melhora não
+// passa da histerese (better_by_margin) — evita fabricar por ganho irrisório.
+fn gain_vs(k: &Knowledge, ctx: &GearCtx, mob: &Monster, base_l: &Loadout, base_o: &Outcome, pool_x: &GearPool, code: &str) -> f64 {
+    let hp_base = ctx.base.hp;
+    let (l, o) = best_loadout(k, ctx.base, hp_base, ctx.current, pool_x, mob);
+    if !Slot::ALL.iter().any(|s| l.get(*s) == code) { return 0.0; }
+    if safe_win(k, hp_base, &l, &o) && !safe_win(k, hp_base, base_l, base_o) { return UNLOCK_GAIN; }
+    let max_hp = loadout_max_hp(k, hp_base, base_l);
+    if !better_by_margin(&o, base_o, max_hp) { return 0.0; }
+    let dhp = (o.hp_final - base_o.hp_final).max(0) as f64 / max_hp as f64;
+    let dturns = (base_o.turns - o.turns).max(0) as f64 * TURN_GAIN;
+    (dhp + dturns).min(MAX_MARGIN_GAIN)
+}
+
+// Melhor gear a fabricar agora. Candidatos: itens com slot, nível ≤ personagem, equipáveis
+// com as skills atuais, NÃO possuídos (vestido/inventário/banco), receita com skill
+// suficiente e workshop conhecido, e cada ingrediente já no INVENTÁRIO ou com fonte crua
+// (`raw_source`) — cadeia de 1 nível, como `item_task_feasible`.
+// Avaliação: o pool + o item contra (a) o alvo atual do EquipLoadout (melhora de margem) e
+// (b) o "próximo degrau" — o monstro de menor nível ACIMA do alvo atual (ou o de menor
+// nível, se nada é vencível): destravá-lo vale UNLOCK_GAIN. gain = soma dos dois.
+// Escolha: maior gain / quantidade total de ingredientes; empate → menor código (estável
+// entre ticks: nada aqui depende da ordem do HashMap).
+// Limitação: ingrediente só no BANCO não conta (não há saque de ingrediente para gear nesta
+// fatia — o objetivo ficaria sem passo executável).
+// PERF: até 2 best_loadout por item candidato (+1 de linha de base), milhares de
+// estimate_fight cada. Limitado pelos filtros baratos acima (nível/skill/posse/receita),
+// que deixam poucas dezenas de itens; early-out sem monstros ou sem candidatos. Roda a cada
+// tick (e de novo em score()), dezenas de ms no pior caso — irrelevante frente ao cooldown
+// (ADR-0004); se pesar, cachear por (pool, loadout, skills), que mudam raramente.
+pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
+    let in_inv = |code: &str| -> i32 { ctx.inventory.iter().filter(|s| s.code == code).map(|s| s.quantity).sum() };
+    let owned = |code: &str| {
+        ctx.pool.items.iter().any(|(c, q, _)| c == code && *q > 0) || Slot::ALL.iter().any(|s| ctx.current.get(*s) == code)
+    };
+    let mut cands: Vec<&crate::world::models::Item> = k.items()
+        .filter(|it| !Slot::for_item_type(&it.type_).is_empty()
+            && it.level <= ctx.level
+            && it.equippable(ctx.level, ctx.skills)
+            && !owned(&it.code)
+            && it.craft.as_ref().is_some_and(|r| r.level <= ctx.skills.level(&r.skill)
+                && !k.workshop_tiles(&r.skill).is_empty()
+                && r.items.iter().all(|ing| in_inv(&ing.code) >= ing.quantity
+                    || k.raw_source(&ing.code, ctx.skills, ctx.pos).is_some())))
+        .collect();
+    if cands.is_empty() { return None; }
+    cands.sort_by(|a, b| a.code.cmp(&b.code));
+
+    // Monstros avaliados: alvo atual (linha de base já calculada em PotentialTarget) e o degrau.
+    let by_prio = k.monsters_by_priority(ctx.pos);
+    let floor = ctx.target.and_then(|t| k.monster(&t.code)).map_or(i32::MIN, |m| m.level);
+    let step_lvl = by_prio.iter().map(|(m, _)| m.level).filter(|l| *l > floor).min();
+    let step = step_lvl.and_then(|lv| by_prio.iter().find(|(m, _)| m.level == lv)).map(|(m, _)| *m);
+    let hp_base = ctx.base.hp;
+    let mut evals: Vec<(&Monster, Loadout, Outcome)> = Vec::with_capacity(2);
+    if let Some(t) = ctx.target
+        && let Some(m) = k.monster(&t.code)
+    {
+        evals.push((m, t.loadout.clone(), t.outcome));
+    }
+    if let Some(m) = step {
+        let (l, o) = best_loadout(k, ctx.base, hp_base, ctx.current, ctx.pool, m);
+        evals.push((m, l, o));
+    }
+    if evals.is_empty() { return None; }
+
+    let mut best: Option<(f64, GearGoal)> = None;
+    for it in cands {
+        // PERF: clona o pool (dezenas de linhas) por candidato; ruído perto da busca.
+        let mut pool_x = ctx.pool.clone();
+        pool_x.items.push((it.code.clone(), 1, Source::Inventory));
+        let gain: f64 = evals.iter().map(|(m, l, o)| gain_vs(k, ctx, m, l, o, &pool_x, &it.code)).sum();
+        if gain <= 0.0 { continue; }
+        let qty: i32 = it.craft.as_ref().map_or(1, |r| r.items.iter().map(|i| i.quantity.max(0)).sum());
+        let ratio = gain / qty.max(1) as f64;
+        // Estritamente maior: empate mantém o de menor código (lista já ordenada).
+        if best.as_ref().is_none_or(|(r, _)| ratio > *r) {
+            best = Some((ratio, GearGoal { item: it.code.clone(), gain }));
+        }
+    }
+    best.map(|(_, g)| g)
+}
+
 // Diferença atual → alvo em ações. Fontes: inventário primeiro, depois banco (vira saque).
 // Itens vestidos em OUTRO slot não contam como disponíveis (conservador: dependeria da ordem
 // de execução); `best_loadout` alinha grupos para isso não ocorrer. Item sem posse
@@ -722,5 +834,97 @@ mod tests {
         // Nada vencível nem com o melhor gear → None.
         let weak = GearStats { hp: 1, ..Default::default() };
         assert!(potential_target(&k, &weak, &Loadout::default(), &pool(&[]), None, (0, 0)).is_none());
+    }
+
+    // --- AcquireGear (Task 7) ---
+    // Item de gear craftável: receita em `skill` nível `skill_lvl` com ingredientes `ings`.
+    fn craftable(code: &str, ty: &str, effects: &[(&str, i32)], level: i32, skill: &str, skill_lvl: i32, ings: &[(&str, i32)]) -> Item {
+        use crate::world::models::{CraftInfo, RecipeItem};
+        let mut it = gear(code, ty, effects);
+        it.level = level;
+        it.craft = Some(CraftInfo {
+            skill: skill.into(), level: skill_lvl, quantity: 1,
+            items: ings.iter().map(|(c, q)| RecipeItem { code: (*c).into(), quantity: *q }).collect(),
+        });
+        it
+    }
+
+    // Mundo do target_world + mina de cobre (mining 1 → copper_ore) e workshop de armas.
+    // Graveto (4 earth) vence só o chicken; espada de 20 earth destrava o wolf.
+    fn goal_world(mut items: Vec<Item>) -> Knowledge {
+        use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile, Resource};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mut chicken = mob(30, 5, [0; 4]);
+        chicken.code = "chicken".into();
+        let mut wolf = mob(100, 5, [0; 4]);
+        wolf.code = "wolf".into();
+        wolf.level = 5;
+        items.push(gear("stick", "weapon", &[("attack_earth", 4)]));
+        items.push(gear("copper_ore", "resource", &[]));
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(1, 0, "monster", "chicken"), tile(9, 9, "monster", "wolf"),
+                 tile(2, 0, "resource", "copper_rocks"), tile(4, 0, "workshop", "weaponcrafting")],
+            vec![chicken, wolf], items,
+        )
+    }
+
+    fn sword(code: &str, atk: i32, ore: i32) -> Item {
+        craftable(code, "weapon", &[("attack_earth", atk)], 1, "weaponcrafting", 1, &[("copper_ore", ore)])
+    }
+
+    // Graveto vestido; resolve o alvo potencial como a L1 faz e pergunta pelo objetivo.
+    fn goal_for(k: &Knowledge, p: &GearPool, level: i32, skills: &Skills, inventory: &[InventorySlot]) -> Option<GearGoal> {
+        let base = GearStats { hp: HP_BASE, ..Default::default() };
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "stick".into());
+        let pt = potential_target(k, &base, &cur, p, None, (0, 0));
+        best_gear_goal(k, &GearCtx {
+            base: &base, current: &cur, pool: p, target: pt.as_ref(), level, skills, inventory, pos: (0, 0),
+        })
+    }
+
+    fn crafter() -> Skills { Skills { mining: 1, weaponcrafting: 1, ..Default::default() } }
+
+    #[test]
+    fn gear_goal_picks_craftable_upgrade_with_best_gain_per_ingredient() {
+        // Mesma espada a 10 vs 30 minérios; uma um pouco melhor custa 40 → a de 10 vence.
+        let k = goal_world(vec![sword("copper_sword", 20, 10), sword("big_sword", 20, 30), sword("fancy_sword", 22, 40)]);
+        let p = pool(&[("stick", 1, Source::Worn)]);
+        let g = goal_for(&k, &p, 1, &crafter(), &[]).expect("espada destrava o wolf");
+        assert_eq!(g.item, "copper_sword");
+        assert!(g.gain >= 1.0, "destravar um monstro vale ≥ 1 (gain = {})", g.gain);
+    }
+
+    #[test]
+    fn gear_goal_ignores_items_above_skill_or_level() {
+        let high = craftable("high_sword", "weapon", &[("attack_earth", 20)], 10, "weaponcrafting", 1, &[("copper_ore", 5)]);
+        let skilled = craftable("skill_sword", "weapon", &[("attack_earth", 20)], 1, "weaponcrafting", 5, &[("copper_ore", 5)]);
+        let k = goal_world(vec![high, skilled]);
+        let p = pool(&[("stick", 1, Source::Worn)]);
+        assert_eq!(goal_for(&k, &p, 1, &crafter(), &[]), None);
+        // Controle: com nível 10 e weaponcrafting 5 ambos viram candidatos.
+        let pro = Skills { mining: 1, weaponcrafting: 5, ..Default::default() };
+        assert!(goal_for(&k, &p, 10, &pro, &[]).is_some());
+    }
+
+    #[test]
+    fn gear_goal_none_when_no_craftable_improves() {
+        // Pior que o graveto → nenhum ganho.
+        let k = goal_world(vec![sword("weak_sword", 3, 2)]);
+        let p = pool(&[("stick", 1, Source::Worn)]);
+        assert_eq!(goal_for(&k, &p, 1, &crafter(), &[]), None);
+        // Já possuída (no banco) → não fabrica de novo.
+        let k = goal_world(vec![sword("copper_sword", 20, 10)]);
+        let owned = pool(&[("stick", 1, Source::Worn), ("copper_sword", 1, Source::Bank)]);
+        assert_eq!(goal_for(&k, &owned, 1, &crafter(), &[]), None);
+        // Ingrediente sem fonte crua nem posse (cadeia de 2 níveis) → fora.
+        let deep = craftable("bar_sword", "weapon", &[("attack_earth", 20)], 1, "weaponcrafting", 1, &[("copper_bar", 6)]);
+        let k = goal_world(vec![deep]);
+        assert_eq!(goal_for(&k, &p, 1, &crafter(), &[]), None);
+        // ...mas com as barras no inventário a receita é de 1 nível de novo.
+        let bars = vec![InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 6 }];
+        assert_eq!(goal_for(&k, &p, 1, &crafter(), &bars).map(|g| g.item), Some("bar_sword".to_string()));
     }
 }

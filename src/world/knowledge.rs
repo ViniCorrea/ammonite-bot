@@ -147,6 +147,12 @@ impl Knowledge {
         self.items.get(code)
     }
 
+    // Catálogo inteiro de itens, em ordem ARBITRÁRIA (HashMap) — quem precisa de ordem
+    // determinística ordena (ver brain/loadout.rs::best_gear_goal).
+    pub fn items(&self) -> impl Iterator<Item = &Item> {
+        self.items.values()
+    }
+
     pub fn recipe(&self, code: &str) -> Option<&CraftInfo> {
         self.items.get(code).and_then(|i| i.craft.as_ref())
     }
