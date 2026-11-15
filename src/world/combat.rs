@@ -13,8 +13,10 @@ pub struct Outcome {
 
 // ---- Pontos de calibração (Task 4 ajusta SÓ estes helpers) ----
 
-// Dano de UM elemento num golpe: attack*(1+bônus/100)*(1-res/100). Hipótese v1; a ordem
-// dos arredondamentos (aqui: um único round no fim) é o que a calibração fixa.
+// Dano de UM elemento num golpe: attack*(1+bônus/100)*(1-res/100), um único round no fim.
+// Calibração (Task 9, 53 lutas): res do monstro 25% sobre 8 → 6 (exato); MINHA res 2% sobre
+// 4 e 8 → 4 e 8 (3.92/7.84 sobem: exclui floor; round e ceil ainda empatam). dmg% não foi
+// medido ao vivo (sem gear barata com dmg que gere fração discriminante).
 // PERF: aritmética escalar O(1), zero alocação.
 fn hit_damage(attack: i32, bonus: i32, res: i32) -> i32 {
     (attack as f64 * (1.0 + bonus as f64 / 100.0) * (1.0 - res as f64 / 100.0)).round().max(0.0) as i32

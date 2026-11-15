@@ -1,0 +1,247 @@
+{
+ "data": {
+  "character": {
+   "account": "Vangorime",
+   "alchemy_level": 1,
+   "alchemy_max_xp": 150,
+   "alchemy_xp": 0,
+   "amulet_slot": "",
+   "artifact1_slot": "",
+   "artifact2_slot": "",
+   "artifact3_slot": "",
+   "attack_air": 0,
+   "attack_earth": 8,
+   "attack_fire": 0,
+   "attack_water": 0,
+   "bag_slot": "",
+   "body_armor_slot": "",
+   "boots_slot": "",
+   "cooking_level": 1,
+   "cooking_max_xp": 150,
+   "cooking_xp": 38,
+   "cooldown": 3,
+   "cooldown_expiration": "2026-11-15T21:05:06.768Z",
+   "critical_strike": 5,
+   "dmg": 0,
+   "dmg_air": 0,
+   "dmg_earth": 0,
+   "dmg_fire": 0,
+   "dmg_water": 0,
+   "effects": [],
+   "fishing_level": 1,
+   "fishing_max_xp": 150,
+   "fishing_xp": 13,
+   "gearcrafting_level": 1,
+   "gearcrafting_max_xp": 150,
+   "gearcrafting_xp": 61,
+   "gold": 445,
+   "haste": 0,
+   "helmet_slot": "",
+   "hp": 52,
+   "initiative": 100,
+   "inventory": [
+    {
+     "code": "raw_chicken",
+     "quantity": 60,
+     "slot": 1
+    },
+    {
+     "code": "egg",
+     "quantity": 9,
+     "slot": 2
+    },
+    {
+     "code": "feather",
+     "quantity": 1,
+     "slot": 3
+    },
+    {
+     "code": "tasks_coin",
+     "quantity": 1,
+     "slot": 4
+    },
+    {
+     "code": "apprentice_gloves",
+     "quantity": 1,
+     "slot": 5
+    },
+    {
+     "code": "sap",
+     "quantity": 6,
+     "slot": 6
+    },
+    {
+     "code": "apple",
+     "quantity": 3,
+     "slot": 7
+    },
+    {
+     "code": "ash_wood",
+     "quantity": 1,
+     "slot": 8
+    },
+    {
+     "code": "wooden_shield",
+     "quantity": 1,
+     "slot": 9
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 10
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 11
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 12
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 13
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 14
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 15
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 16
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 17
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 18
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 19
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 20
+    }
+   ],
+   "inventory_max_items": 108,
+   "jewelrycrafting_level": 1,
+   "jewelrycrafting_max_xp": 150,
+   "jewelrycrafting_xp": 0,
+   "layer": "overworld",
+   "leg_armor_slot": "",
+   "level": 5,
+   "map_id": 172,
+   "max_hp": 140,
+   "max_xp": 700,
+   "mining_level": 1,
+   "mining_max_xp": 150,
+   "mining_xp": 0,
+   "name": "Vangorime",
+   "prospecting": 0,
+   "res_air": 0,
+   "res_earth": 0,
+   "res_fire": 0,
+   "res_water": 0,
+   "ring1_slot": "",
+   "ring2_slot": "",
+   "rune_slot": "",
+   "shield_slot": "",
+   "skin": "men1",
+   "speed": 100,
+   "task": "",
+   "task_progress": 0,
+   "task_total": 0,
+   "task_type": "",
+   "threat": 0,
+   "utility1_slot": "",
+   "utility1_slot_quantity": 0,
+   "utility2_slot": "",
+   "utility2_slot_quantity": 0,
+   "weapon_slot": "wooden_staff",
+   "weaponcrafting_level": 2,
+   "weaponcrafting_max_xp": 250,
+   "weaponcrafting_xp": 30,
+   "wisdom": 0,
+   "woodcutting_level": 3,
+   "woodcutting_max_xp": 350,
+   "woodcutting_xp": 243,
+   "x": 1,
+   "xp": 92,
+   "y": -2
+  },
+  "cooldown": {
+   "expiration": "2026-11-15T21:05:06.768946Z",
+   "reason": "unequip",
+   "remaining_seconds": 3,
+   "started_at": "2026-11-15T21:05:03.800365Z",
+   "total_seconds": 3
+  },
+  "items": [
+   {
+    "item": {
+     "code": "wooden_shield",
+     "conditions": [],
+     "craft": {
+      "items": [
+       {
+        "code": "ash_plank",
+        "quantity": 6
+       }
+      ],
+      "level": 1,
+      "quantity": 1,
+      "skill": "gearcrafting"
+     },
+     "description": "A simple shield made of wood. Basic protection for beginners against all elements.",
+     "effects": [
+      {
+       "code": "res_fire",
+       "description": "Adds 2% Fire Res to its stats when equipped.",
+       "value": 2
+      },
+      {
+       "code": "res_earth",
+       "description": "Adds 2% Earth Res to its stats when equipped.",
+       "value": 2
+      },
+      {
+       "code": "res_water",
+       "description": "Adds 2% Water Res to its stats when equipped.",
+       "value": 2
+      },
+      {
+       "code": "res_air",
+       "description": "Adds 2% Air Res to its stats when equipped.",
+       "value": 2
+      }
+     ],
+     "level": 1,
+     "name": "Wooden Shield",
+     "recyclable": true,
+     "subtype": "",
+     "tradeable": true,
+     "type": "shield"
+    },
+    "slot": "shield"
+   }
+  ]
+ }
+}

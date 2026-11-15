@@ -60,3 +60,17 @@ async fn real_497_on_unequip_and_swap_with_full_inventory_is_inventory_full_not_
     assert!(matches!(e, GameError::InventoryFull), "{e:?}");
     assert!(!e.is_gear_refusal());
 }
+
+#[tokio::test]
+async fn real_unequip_shield_parses_and_returns_item_to_inventory() {
+    // Ao vivo: `unequip shield` → 200; shield_slot volta a "" e o escudo aparece no inventário.
+    // O corpo real traz `items: [{item:{...catálogo...}, slot}]` (ignorado pelo modelo).
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/my/Vangorime/action/unequip"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("unequip_shield.json")))
+        .mount(&server).await;
+    let client = HttpGameClient::new(server.uri(), "tok");
+    let d = client.unequip("Vangorime", "shield", 1).await.unwrap();
+    assert_eq!(d.character.shield_slot, "");
+    assert!(d.character.inventory.iter().any(|s| s.code == "wooden_shield" && s.quantity == 1));
+}
