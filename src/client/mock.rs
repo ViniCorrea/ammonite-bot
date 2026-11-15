@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use crate::client::{ActionClient, GameError};
 use crate::models::{
     Character, Cooldown, Empty, GatherData, MoveData, RestData, RestPayload, DepositData,
-    FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload,
+    FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload, EquipData,
     SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems, ItemStack,
 };
 
@@ -184,6 +184,15 @@ impl ActionClient for MockGameClient {
             character: self.character.lock().unwrap().clone(),
             extra: RecyclePayload { details: RecyclingItems { items: vec![], enhanced: false, gold: 0 } },
         })
+    }
+
+    // equip: sem fila — grava `code` no weapon_slot do mock (estado coerente).
+    async fn equip(&self, name: &str, code: &str, slot: &str) -> Result<EquipData, GameError> {
+        self.calls.lock().unwrap().push(format!("equip({name},{code},{slot})"));
+        let mut c = self.character.lock().unwrap().clone();
+        if slot == "weapon" { c.weapon_slot = code.to_string(); }
+        *self.character.lock().unwrap() = c.clone();
+        Ok(EquipData { cooldown: past_cooldown("equip"), character: c, extra: Empty {} })
     }
 
     // task_new: fila opcional; sem fila, sorteia determinístico "chicken" x10 e grava a

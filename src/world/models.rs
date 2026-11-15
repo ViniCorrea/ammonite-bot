@@ -98,6 +98,24 @@ pub struct Item {
     // serde(default) desserializa isso como None em vez de falhar.
     #[serde(default)]
     pub craft: Option<CraftInfo>,
+    // Efeitos ao equipar (ex.: attack_air 6). serde(default): cache antigo sem o campo → vazio.
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+}
+
+// {code, value} de um efeito de item (EffectSchema, enxuto).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Effect {
+    pub code: String,
+    pub value: i32,
+}
+
+impl Item {
+    // Soma dos efeitos `attack_*` — métrica v1 de "poder da arma" (ignora crítico e a
+    // resistência do alvo). PERF: O(efeitos) por consulta, ~<=6; desprezível (ADR-0004).
+    pub fn attack_total(&self) -> i32 {
+        self.effects.iter().filter(|e| e.code.starts_with("attack_")).map(|e| e.value).sum()
+    }
 }
 
 // Catálogo GET /monsters (MonsterSchema) — subset de combate (escalares coesos).
@@ -260,5 +278,19 @@ mod tests {
         let t: Task = serde_json::from_str(json).unwrap();
         assert_eq!(t.min_quantity, 10);
         assert_eq!(t.skill.as_deref(), Some("mining"));
+    }
+
+    #[test]
+    fn item_parses_effects_and_sums_attack() {
+        let j = r#"{"code":"copper_dagger","name":"d","level":1,"type":"weapon","subtype":"",
+            "effects":[{"code":"attack_air","value":6,"description":"x"},{"code":"critical_strike","value":35,"description":"y"}]}"#;
+        let i: Item = serde_json::from_str(j).unwrap();
+        assert_eq!(i.attack_total(), 6); // crítico não entra na métrica v1
+    }
+
+    #[test]
+    fn item_without_effects_has_zero_attack() {
+        let i: Item = serde_json::from_str(r#"{"code":"x","name":"x","level":1,"type":"resource","subtype":""}"#).unwrap();
+        assert_eq!(i.attack_total(), 0);
     }
 }

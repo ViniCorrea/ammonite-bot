@@ -32,7 +32,7 @@ pub async fn load<C: DataClient>(client: &C, cache_path: &Path) -> Result<Knowle
     let maps = client.get_maps().await?;
     let monsters = client.get_monsters().await?;
     let items = client.get_items().await?;
-    let world = CachedWorld { version, resources, maps, monsters, items };
+    let world = CachedWorld { schema: cache::CACHE_SCHEMA, version, resources, maps, monsters, items };
     // PERF: `cache::save` recebe `&world` (empréstimo) e roda ANTES do `Knowledge::build`
     // abaixo, que consome `world.resources`/`world.maps` POR VALOR (move). Como o save
     // só toma emprestado, ele não impede o move seguinte — então nada aqui é clonado.
@@ -112,7 +112,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("world.json");
         let mock = setup_mock();
-        mock.add_item(crate::world::models::Item {
+        mock.add_item(crate::world::models::Item { effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(), craft: None,
         });

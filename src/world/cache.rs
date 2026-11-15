@@ -9,8 +9,14 @@ use crate::world::models::{Resource, MapTile, Monster, Item};
 // PERF: from_slice/to_vec (usados em load/save) leem/escrevem o JSON INTEIRO em
 // memória de uma vez. Cold path (só no boot), então é aceitável; num hot path
 // usaríamos BufReader/BufWriter para fazer streaming e não materializar tudo.
+// Bump quando o FORMATO do que cacheamos ganha campos (ex.: Item.effects): caches de
+// schema anterior viram miss e são re-buscados, em vez de servir dados incompletos.
+pub const CACHE_SCHEMA: u32 = 2;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CachedWorld {
+    #[serde(default)]
+    pub schema: u32,
     pub version: String,
     pub resources: Vec<Resource>,
     pub maps: Vec<MapTile>,
@@ -24,7 +30,8 @@ pub struct CachedWorld {
 // um cache velho/corrompido não é uma falha fatal, é só "não temos cache".
 pub fn load(path: &Path) -> Option<CachedWorld> {
     let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let world: CachedWorld = serde_json::from_slice(&bytes).ok()?;
+    (world.schema == CACHE_SCHEMA).then_some(world)
 }
 
 // Grava o cache. Cria o diretório pai se ele faltar. Propaga erro de I/O REAL
@@ -44,12 +51,23 @@ mod tests {
 
     fn sample() -> CachedWorld {
         CachedWorld {
+            schema: CACHE_SCHEMA,
             version: "v1".to_string(),
             resources: vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1, drops: vec![] }],
             maps: vec![MapTile { x: 2, y: 0, interactions: MapInteractions { content: None } }],
             monsters: vec![],
             items: vec![],
         }
+    }
+
+    #[test]
+    fn old_schema_cache_is_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.json");
+        let mut w = sample();
+        w.schema = CACHE_SCHEMA - 1;
+        save(&path, &w).unwrap();
+        assert!(load(&path).is_none());
     }
 
     #[test]
@@ -86,11 +104,11 @@ mod tests {
 
     #[test]
     fn load_missing_items_field_defaults_to_empty() {
-        // Simula um cache gravado ANTES deste campo existir — deploy caveat
-        // documentado no spec (seção E): não deve quebrar, só ficar vazio.
+        // Mesmo com o schema atual, `items` ausente não quebra: fica vazio. (Cache SEM
+        // `schema` é outro caso: vira miss — ver old_schema_cache_is_a_miss.)
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("world.json");
-        let json = serde_json::json!({ "version": "v1", "resources": [], "maps": [], "monsters": [] });
+        let json = serde_json::json!({ "schema": CACHE_SCHEMA, "version": "v1", "resources": [], "maps": [], "monsters": [] });
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
 
         let loaded = load(&path).unwrap();

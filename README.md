@@ -49,7 +49,7 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Combate (fight)** | `game::fight` | monstros + `best_fightable` ([ADR-0019](docs/adr/0019-estimador-de-combate.md)) | `Candidate::Fight` (L1) + `Fight` action (L2) | ✅ |
 | **Crafting** | `game::craft` | itens/receitas + `recipe`, `tiles_for_item_drop`, `workshop_tiles` | `Candidate::Craft` (L1) + `plan_craft`/`craft-chain` (L2, encadeamento de 1 nível: coleta → craft intermediário → craft alvo) | ✅ |
 | **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
-| **Equipamento** | — | gear | — | ⬜ |
+| **Equipamento** | `game::equip` | `Item.effects` + `best_weapon` | `Candidate::Equip` (só **arma**, só do **inventário**, métrica = soma de `attack_*`) | 🟡 |
 | **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (só **monstros**; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (monstros) |
 | **Grand Exchange (economia)** | — | preços/ordens | — | ⬜ |
 
@@ -124,6 +124,7 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `auto [n]` | roda o plano fixo `n` vezes (ou pra sempre) |
 | `live [n]` | **L1**: decide e age sozinho por `n` ticks — considera coletar/lutar/craftar/sacar do banco (ou idle/erro) |
 | `fight` | luta uma vez contra o monstro no tile atual |
+| `equip <code>` | equipa um item do inventário no slot de arma |
 | `task-new` / `task-complete` | aceita / entrega uma task (precisa estar no Tasks Master do tipo certo) |
 | `craft <code> <n>` | fabrica `n` unidades do item `<code>` |
 | `craft-chain <code> <n>` | planeja (coleta + craft intermediário + craft) e executa `n` unidades do alvo `<code>` |

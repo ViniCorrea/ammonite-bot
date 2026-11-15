@@ -21,6 +21,7 @@ pub enum Command {
     Withdraw { code: String, quantity: i32 }, // saca quantity unidades de code do banco
     Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
     CraftChain { code: String, n: u32 }, // planeja (A*, encadeamento 1 nivel) E executa
+    Equip { code: String }, // equipa um item do inventário no slot de arma
     TaskNew,      // aceita uma task no Tasks Master do tile atual
     TaskComplete, // entrega a task concluída no Tasks Master do tile atual
 }
@@ -41,6 +42,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("live [n]",          "L1 utility: decide e age sozinho por n ticks (ou até idle/erro)"),
     ("where <code>",      "mostra os tiles conhecidos de um recurso"),
     ("fight",             "luta contra o monstro no tile atual"),
+    ("equip <code>",      "equipa uma arma do inventario"),
     ("task-new",          "aceita uma task (precisa estar no Tasks Master)"),
     ("task-complete",     "entrega a task concluida (precisa estar no Tasks Master)"),
     ("craft <code> <n>",  "fabrica n unidades de um item"),
@@ -101,6 +103,7 @@ fn parse_command(input: &str) -> Result<Command, String> {
         }
         ["where", code] => Ok(Command::Where { code: code.to_string() }),
         ["fight"] => Ok(Command::Fight),
+        ["equip", code] => Ok(Command::Equip { code: code.to_string() }),
         ["task-new"] => Ok(Command::TaskNew),
         ["task-complete"] => Ok(Command::TaskComplete),
         ["craft", code, n] => {
@@ -169,6 +172,7 @@ struct StepCounts {
     fight: u32,
     craft: u32,
     withdraw: u32,
+    equip: u32,
     accept_task: u32,
     complete_task: u32,
 }
@@ -189,6 +193,7 @@ impl StepCounts {
             Step::Fight => self.fight += 1,
             Step::Craft { .. } => self.craft += 1,
             Step::Withdraw { .. } => self.withdraw += 1,
+            Step::Equip { .. } => self.equip += 1,
             Step::AcceptTask => self.accept_task += 1,
             Step::CompleteTask => self.complete_task += 1,
         }
@@ -196,9 +201,9 @@ impl StepCounts {
 
     fn summary(&self) -> String {
         format!(
-            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} accept_task={} complete_task={}",
+            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} accept_task={} complete_task={}",
             self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw,
-            self.accept_task, self.complete_task
+            self.equip, self.accept_task, self.complete_task
         )
     }
 }
@@ -262,6 +267,8 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     let mut counts = StepCounts::default();
     let mut idle_attempts: u32 = 0;
     let mut consecutive_failures: u32 = 0;
+    // Armas cujo equip a API recusou: não re-oferecer (senão o circuit-breaker derruba o bot).
+    let mut skip_equip: Vec<String> = Vec::new();
 
     loop {
         if let Some(max) = max_ticks {
@@ -303,6 +310,8 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             bank_items: &bank_items,
             task: character.active_task(),
             profile,
+            equipped_weapon: &character.weapon_slot,
+            skip_equip: &skip_equip,
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
@@ -329,6 +338,9 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                 tick += 1;
             }
             Err(e) => {
+                if let crate::brain::step::Step::Equip { code, .. } = &step {
+                    skip_equip.push(code.clone());
+                }
                 consecutive_failures += 1;
                 crate::live_log::log_line(&format!(
                     "[{}] {:?} → {:?} ✗ ({}/{}) — {}",
@@ -456,6 +468,12 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                 match result {
                     Ok(character) => println!("Auto finished: {:?}", character),
                     Err(e) => eprintln!("Auto stopped: {}", e),
+                }
+            }
+            Ok(Command::Equip { code }) => {
+                match crate::game::equip(client, character_name, &code, crate::brain::utility::WEAPON_SLOT).await {
+                    Ok(c) => println!("Equipado: {} (weapon_slot={})", code, c.weapon_slot),
+                    Err(e) => eprintln!("Error equipping: {}", e),
                 }
             }
             Ok(Command::TaskNew) => {
@@ -805,7 +823,7 @@ mod tests {
     }
 
     fn craft_world_for_repl() -> Knowledge {
-        let item = crate::world::models::Item {
+        let item = crate::world::models::Item { effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -836,6 +854,23 @@ mod tests {
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
             ..Default::default() // task*: sem task ativa
         }
+    }
+
+    #[tokio::test]
+    async fn live_loop_equips_better_weapon_from_inventory() {
+        let weapon = |code: &str, attack: i32| crate::world::models::Item {
+            effects: vec![crate::world::models::Effect { code: "attack_air".into(), value: attack }],
+            code: code.into(), name: code.into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None,
+        };
+        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon("wooden_stick", 4), weapon("copper_dagger", 6)]);
+        let mut c = character_with_inventory_and_pos(&[("copper_dagger", 1)], 0, 0);
+        c.weapon_slot = "wooden_stick".into();
+        let mock = MockGameClient::new(c);
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        // 1 tick basta: o equip é o candidato vencedor (EQUIP_SCORE 0.65 > Rest/Gather).
+        assert!(mock.calls().contains(&"equip(hero,copper_dagger,weapon)".to_string()));
     }
 
     #[tokio::test]
@@ -885,7 +920,7 @@ mod tests {
     }
 
     fn full_chain_world_for_repl() -> Knowledge {
-        let bar = crate::world::models::Item {
+        let bar = crate::world::models::Item { effects: vec![],
             code: "copper_bar".to_string(), name: "Copper Bar".to_string(), level: 1,
             type_: "resource".to_string(), subtype: "bar".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -893,7 +928,7 @@ mod tests {
                 items: vec![crate::world::models::RecipeItem { code: "copper_ore".to_string(), quantity: 1 }],
             }),
         };
-        let dagger = crate::world::models::Item {
+        let dagger = crate::world::models::Item { effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -1088,6 +1123,7 @@ mod tests {
 
     #[test]
     fn parses_task_commands() {
+        assert_eq!(parse_command("equip copper_dagger"), Ok(Command::Equip { code: "copper_dagger".to_string() }));
         assert_eq!(parse_command("task-new"), Ok(Command::TaskNew));
         assert_eq!(parse_command("task-complete"), Ok(Command::TaskComplete));
     }

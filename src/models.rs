@@ -38,6 +38,8 @@ pub struct Character {
     #[serde(default)] pub task_type: String,
     #[serde(default)] pub task_progress: i32,
     #[serde(default)] pub task_total: i32,
+    // Código da arma equipada ("" = nenhuma).
+    #[serde(default)] pub weapon_slot: String,
 }
 
 // Tipo de task = qual Tasks Master a emite. Valores literais da API.
@@ -183,6 +185,9 @@ pub struct TaskPayload { pub task: TaskInfo }
 pub type TaskData = ActionData<TaskPayload>;
 // task/complete: shape real ainda não verificado ao vivo → leniente (Empty ignora o resto).
 pub type TaskCompleteData = ActionData<Empty>;
+
+// equip: `items` extra da resposta é ignorado (Empty); o character vem com o novo weapon_slot.
+pub type EquipData = ActionData<Empty>;
 
 pub type MoveData    = ActionData<Empty>;
 // Gather usa o MESMO SkillDataSchema que craft (details{xp, items}) — antes

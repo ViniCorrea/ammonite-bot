@@ -2,7 +2,7 @@ docs/superpowers/
 .superpowers/
 .env
 target/
-/cache/
+cache/
 
 
 # Added by cargo
@@ -12,3 +12,4 @@ target/
 # Saída de execução e swaps de editor (o swap do .env pode conter o token)
 logs/
 *.swp
+nohup.out

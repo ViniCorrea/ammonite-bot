@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData};
 use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task};
 
 pub struct HttpGameClient {
@@ -228,6 +228,19 @@ impl ActionClient for HttpGameClient {
         Ok(envelope.data)
     }
 
+    async fn equip(&self, name: &str, code: &str, slot: &str) -> Result<EquipData, GameError> {
+        let url = format!("{}/my/{}/action/equip", self.base_url, name);
+        // Corpo é ARRAY (até 20 itens); equipamos 1 por ação.
+        // PERF: json! monta Value dinâmico (mesma nota de withdraw); cold path.
+        let resp = self.send_with_retry(|| {
+            self.http.post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!([{ "code": code, "slot": slot }]))
+        }).await?;
+        let envelope: Envelope<EquipData> = handle_response(resp).await?;
+        Ok(envelope.data)
+    }
+
     async fn task_new(&self, name: &str) -> Result<TaskData, GameError> {
         let url = format!("{}/my/{}/action/task/new", self.base_url, name);
         let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token)).await?;
@@ -377,6 +390,22 @@ mod tests {
     use super::*;
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::{method, path, body_json, query_param};
+
+    #[tokio::test]
+    async fn equip_envia_body_array_e_desserializa() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "equip" },
+            "items": [ { "code": "copper_dagger", "slot": "weapon", "quantity": 1 } ],
+            "character": { "name": "A", "level": 2, "hp": 1, "max_hp": 1, "x": 0, "y": 0, "weapon_slot": "copper_dagger" }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/equip"))
+            .and(body_json(serde_json::json!([{ "code": "copper_dagger", "slot": "weapon" }])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.equip("A", "copper_dagger", "weapon").await.unwrap();
+        assert_eq!(d.character.weapon_slot, "copper_dagger");
+    }
 
     #[tokio::test]
     async fn task_new_posta_sem_corpo_e_desserializa() {

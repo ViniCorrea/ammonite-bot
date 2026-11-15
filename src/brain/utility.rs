@@ -17,6 +17,8 @@ pub struct WorldState<'a> {
     pub bank_items: &'a [ItemStack],
     pub task: Option<ActiveTask<'a>>, // task ativa do personagem (None = sem task)
     pub profile: &'a CharacterProfile, // especialidade: quais tipos de task aceitar
+    pub equipped_weapon: &'a str,      // code da arma equipada ("" = nenhuma)
+    pub skip_equip: &'a [String],      // equips que a API já recusou nesta sessão (não repetir)
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -33,6 +35,8 @@ pub enum Candidate {
     // Tasks Master: carregam o mestre JÁ resolvido (tipo + tile), como Gather/Craft.
     AcceptTask { kind: TaskKind, tile: (i32, i32) },
     CompleteTask { kind: TaskKind, tile: (i32, i32) },
+    // Equipa uma arma do inventário melhor que a atual (sem deslocamento: equip é remoto).
+    Equip { code: String },
 }
 
 impl Candidate {
@@ -42,6 +46,7 @@ impl Candidate {
             Candidate::Rest => 5,
             Candidate::Deposit => 4,
             Candidate::CompleteTask { .. } => 4,
+            Candidate::Equip { .. } => 4,
             Candidate::AcceptTask { .. } => 4,
             Candidate::Craft { .. } => 3,
             Candidate::Withdraw { .. } => 3,
@@ -69,6 +74,9 @@ pub const WITHDRAW_SCORE: f64 = 0.6;
 // Tasks (spec 2026-11-15): entregar > aceitar > lutar-pela-task > luta/coleta comuns.
 // Rest urgente e Deposit com inventário cheio continuam vencendo (scores até 1.0).
 pub const COMPLETE_TASK_SCORE: f64 = 0.7;
+// Equipar arma melhor: barato (3s) e melhora todo o combate seguinte → acima de Craft/Accept.
+pub const EQUIP_SCORE: f64 = 0.65;
+pub const WEAPON_SLOT: &str = "weapon";
 pub const ACCEPT_TASK_SCORE: f64 = 0.6;
 pub const TASK_FIGHT_SCORE: f64 = 0.58;
 
@@ -179,8 +187,11 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         .filter(|k| s.profile.accepts(*k) && task_kind_executable(*k))
         .and_then(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::CompleteTask { kind: k, tile }));
 
+    let equip = s.knowledge.best_weapon(s.inventory, s.equipped_weapon, s.level, s.skip_equip)
+        .map(|code| Candidate::Equip { code });
+
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
-        .chain(accepts).chain(complete)
+        .chain(accepts).chain(complete).chain(equip)
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -204,6 +215,7 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         Candidate::Craft { code, tile } => {
             if s.pos == *tile { Step::Craft { code: code.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
         }
+        Candidate::Equip { code } => Step::Equip { code: code.clone(), slot: WEAPON_SLOT.to_string() },
         Candidate::AcceptTask { tile, .. } => {
             if s.pos == *tile { Step::AcceptTask } else { Step::Move { x: tile.0, y: tile.1 } }
         }
@@ -235,6 +247,7 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
         Candidate::Withdraw { .. } => WITHDRAW_SCORE,
         Candidate::AcceptTask { kind, .. } => accept_task_score(*kind, s),
         Candidate::CompleteTask { .. } => COMPLETE_TASK_SCORE,
+        Candidate::Equip { .. } => EQUIP_SCORE,
     }
 }
 
@@ -284,7 +297,7 @@ mod tests {
     fn prof() -> &'static CharacterProfile { Box::leak(Box::new(CharacterProfile::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof() }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[] }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -292,12 +305,12 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
-            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(),
+            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[],
         }
     }
 
     fn craft_world() -> Knowledge {
-        let item = crate::world::models::Item {
+        let item = crate::world::models::Item { effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -329,7 +342,7 @@ mod tests {
     ) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(),
+            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), equipped_weapon: "", skip_equip: &[],
         }
     }
 
@@ -418,7 +431,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[] };
         assert_eq!(decide(&s), None);
     }
 
@@ -435,7 +448,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), equipped_weapon: "", skip_equip: &[] };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -563,7 +576,7 @@ mod tests {
 
     #[test]
     fn candidates_omits_craft_when_workshop_unknown() {
-        let item = crate::world::models::Item {
+        let item = crate::world::models::Item { effects: vec![],
             code: "copper_dagger".to_string(), name: "Copper Dagger".to_string(), level: 1,
             type_: "weapon".to_string(), subtype: "dagger".to_string(),
             craft: Some(crate::world::models::CraftInfo {
@@ -657,12 +670,49 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp },
-            knowledge: k, inventory: &[], bank_items: &[], task, profile,
+            knowledge: k, inventory: &[], bank_items: &[], task, profile, equipped_weapon: "", skip_equip: &[],
         }
     }
 
     fn at<'a>(code: &'a str, progress: i32, total: i32) -> Option<ActiveTask<'a>> {
         Some(ActiveTask { code, kind: Some(TaskKind::Monsters), progress, total })
+    }
+
+    fn weapon_item(code: &str, attack: i32) -> crate::world::models::Item {
+        crate::world::models::Item {
+            effects: vec![crate::world::models::Effect { code: "attack_air".into(), value: attack }],
+            code: code.into(), name: code.into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None,
+        }
+    }
+
+    #[test]
+    fn equips_better_weapon_from_inventory_and_not_when_equipped() {
+        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon_item("wooden_stick", 4), weapon_item("copper_dagger", 6)]);
+        let p = CharacterProfile::default();
+        let inv = inv(&[("copper_dagger", 1)]);
+        let mut s = task_state(&k, 100, (0, 0), None, &p);
+        s.inventory = &inv;
+        s.equipped_weapon = "wooden_stick";
+        assert_eq!(decide(&s), Some(Candidate::Equip { code: "copper_dagger".into() }));
+        assert_eq!(next_step(&Candidate::Equip { code: "copper_dagger".into() }, &s),
+                   Step::Equip { code: "copper_dagger".into(), slot: "weapon".into() });
+        s.equipped_weapon = "copper_dagger"; // já equipada → nada a fazer
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::Equip { .. })));
+    }
+
+    #[test]
+    fn skipped_equip_is_not_offered_and_urgent_rest_still_wins() {
+        let k = Knowledge::build(vec![], vec![], vec![], vec![weapon_item("copper_dagger", 6)]);
+        let p = CharacterProfile::default();
+        let inv = inv(&[("copper_dagger", 1)]);
+        let skip = vec!["copper_dagger".to_string()];
+        let mut s = task_state(&k, 100, (0, 0), None, &p);
+        s.inventory = &inv;
+        s.skip_equip = &skip;
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::Equip { .. })));
+        s.skip_equip = &[];
+        s.hp = 5; // vida crítica: Rest vence o equip
+        assert_eq!(decide(&s), Some(Candidate::Rest));
     }
 
     #[test]

@@ -164,6 +164,15 @@ pub async fn recycle<C: ActionClient>(client: &C, name: &str, code: &str, quanti
     Ok(data)
 }
 
+// Equipa um item no slot. Paga o cooldown (3s) e devolve o Character já com o slot novo.
+pub async fn equip<C: ActionClient>(client: &C, name: &str, code: &str, slot: &str) -> Result<Character, GameError> {
+    let sent = Instant::now();
+    let data = client.equip(name, code, slot).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data.character)
+}
+
 // Tasks Master: ambas exigem estar no tile do mestre; cada uma paga seu cooldown.
 pub async fn task_new<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {
     let sent = Instant::now();
