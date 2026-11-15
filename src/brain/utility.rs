@@ -1,6 +1,6 @@
 use crate::brain::step::Step;
 use crate::brain::profile::CharacterProfile;
-use crate::brain::loadout::{best_gear_goal, plan_swap, potential_target, GearCtx, GearGoal, GearPool, LoadoutPlan, PotentialTarget};
+use crate::brain::loadout::{best_gear_goal, plan_swap, potential_target_excluding, GearCtx, GearGoal, GearPool, LoadoutPlan, PotentialTarget};
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
@@ -27,6 +27,10 @@ pub struct WorldState<'a> {
     pub skills: Skills,                // níveis por skill (viabilidade de tasks de item)
     // Itens de gear cuja meta (GearCraft/GearGather) falhou ao vivo: fora de best_gear_goal.
     pub skip_gear: &'a [String],
+    // Lutas PERDIDAS (monstro, gear_signature do equipamento vestido na hora): o simulador
+    // previu vitória e errou. Excluídas enquanto a assinatura for a mesma; trocar de gear
+    // muda a assinatura e o monstro volta a ser elegível automaticamente.
+    pub lost_fights: &'a [(String, u64)],
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -171,10 +175,22 @@ fn nearest_tile(tiles: &[(i32, i32)], pos: (i32, i32)) -> Option<(i32, i32)> {
 fn fight_blocked_by_hp(s: &WorldState) -> bool {
     let full = CombatStats { hp: s.max_hp, ..s.stats };
     let task_monster = active_task_monster(s);
-    let viable_when_full = s.knowledge.fight_target(&full, task_monster, s.pos).is_some();
+    let viable_when_full = s.knowledge.fight_target_excluding(&full, task_monster, s.pos, &lost_with_current_gear(s)).is_some();
     let viable_now = hp_frac(s) >= FIGHT_HP_FLOOR
-        && s.knowledge.fight_target(&s.stats, task_monster, s.pos).is_some();
+        && s.knowledge.fight_target_excluding(&s.stats, task_monster, s.pos, &lost_with_current_gear(s)).is_some();
     viable_when_full && !viable_now && s.hp < s.max_hp
+}
+
+// Alvo potencial deste tick, já sem os monstros perdidos (ver potential_target_excluding).
+fn potential(s: &WorldState) -> Option<PotentialTarget> {
+    potential_target_excluding(s.knowledge, &s.base, s.loadout, s.gear_pool, active_task_monster(s), s.pos, s.lost_fights)
+}
+
+// Predicado "perdi para este monstro com o equipamento VESTIDO agora".
+// PERF: recalcula a assinatura por chamada (FNV de ~16 strings curtas); desprezível.
+fn lost_with_current_gear<'a>(s: &'a WorldState) -> impl Fn(&str) -> bool + 'a {
+    let sig = crate::gear::gear_signature(s.loadout);
+    move |code: &str| s.lost_fights.iter().any(|(c, g)| c == code && *g == sig)
 }
 
 // Monstro da task ativa (tipo monsters, ainda não concluída), se houver.
@@ -329,7 +345,7 @@ fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
 // Item de gear que a L1 está perseguindo neste estado (para o live_loop pôr no skip-list
 // quando um passo de GearCraft/GearGather falha — GearGather carrega o RECURSO, não o item).
 pub fn gear_goal_item(s: &WorldState) -> Option<String> {
-    let pt = potential_target(s.knowledge, &s.base, s.loadout, s.gear_pool, active_task_monster(s), s.pos);
+    let pt = potential(s);
     gear_goal(s, pt.as_ref()).map(|g| g.item)
 }
 
@@ -354,7 +370,7 @@ fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
 // só quando há candidato de gear. Guardar o gain no Candidate evitaria, mas mudaria a forma
 // do enum ({code, tile}); CPU entre ações é de graça (ADR-0004).
 fn gear_score(base: f64, s: &WorldState) -> f64 {
-    let pt = potential_target(s.knowledge, &s.base, s.loadout, s.gear_pool, active_task_monster(s), s.pos);
+    let pt = potential(s);
     gear_goal(s, pt.as_ref()).map_or(0.0, |g| base * g.gain.min(1.0))
 }
 
@@ -372,7 +388,7 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         .map(|(code, tile)| Candidate::Gather { code, tile });
     // Fight só se HP acima do gate E há monstro vencível conhecido.
     let fight = if hp_frac(s) >= FIGHT_HP_FLOOR {
-        s.knowledge.fight_target(&s.stats, active_task_monster(s), s.pos).map(|(code, tile)| Candidate::Fight { code, tile })
+        s.knowledge.fight_target_excluding(&s.stats, active_task_monster(s), s.pos, &lost_with_current_gear(s)).map(|(code, tile)| Candidate::Fight { code, tile })
     } else {
         None
     };
@@ -407,7 +423,7 @@ pub fn candidates(s: &WorldState) -> impl Iterator<Item = Candidate> {
         .and_then(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::CompleteTask { kind: k, tile }));
 
     // Alvo potencial calculado 1x e compartilhado por EquipLoadout e AcquireGear.
-    let pt = potential_target(s.knowledge, &s.base, s.loadout, s.gear_pool, active_task_monster(s), s.pos);
+    let pt = potential(s);
     let gear = gear_goal(s, pt.as_ref()).and_then(|g| gear_candidate(s, &g));
     let equip = equip_loadout_candidate(s, pt);
 
@@ -546,7 +562,7 @@ mod tests {
     fn no_pool() -> &'static GearPool { Box::leak(Box::new(GearPool::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], skills: Default::default() }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default() }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -554,7 +570,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], skills: Default::default(),
+            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default(),
         }
     }
 
@@ -591,7 +607,7 @@ mod tests {
     ) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], skills: Default::default(),
+            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default(),
         }
     }
 
@@ -680,7 +696,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default() };
         assert_eq!(decide(&s), None);
     }
 
@@ -697,7 +713,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default() };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -919,7 +935,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], skills: Default::default(),
+            knowledge: k, inventory: &[], bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default(),
         }
     }
 
@@ -973,7 +989,7 @@ mod tests {
             hp: max_hp, max_hp, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: CombatStats { attack: g.attack, res: g.res, hp: max_hp, max_hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(),
-            loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[],
+            loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[], lost_fights: &[],
             skills: Default::default(),
         }
     }
@@ -1352,7 +1368,7 @@ mod tests {
     fn items_state<'a>(k: &'a Knowledge, inv: &'a [crate::models::InventorySlot], pos: (i32, i32), task: Option<ActiveTask<'a>>, profile: &'a CharacterProfile) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
-            knowledge: k, inventory: inv, bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[],
+            knowledge: k, inventory: inv, bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[],
             skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
         }
     }
@@ -1450,5 +1466,29 @@ mod tests {
         let none: Vec<crate::models::InventorySlot> = vec![];
         let cs: Vec<_> = candidates(&items_state(&k, &none, (0, 0), None, &p)).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::AcceptTask { kind: TaskKind::Items, .. })));
+    }
+
+    #[test]
+    fn lost_fight_excludes_monster_until_gear_changes() {
+        use crate::gear::gear_signature;
+        let k = gear_world();
+        let sword = worn(&[(Slot::Weapon, "sword")]);
+        let stick = worn(&[(Slot::Weapon, "wooden_stick")]);
+        let pool = gpool(&[("sword", 1, Source::Worn), ("wooden_stick", 1, Source::Inventory)]);
+        let wolf = Candidate::Fight { code: "wolf".into(), tile: (7, 7) };
+        // Perdeu para o wolf COM a espada: não repete com a mesma assinatura.
+        let lost = vec![("wolf".to_string(), gear_signature(sword))];
+        let mut s = gear_state(&k, sword, pool, (0, 0));
+        assert_eq!(decide(&s), Some(wolf.clone()));
+        s.lost_fights = &lost;
+        let cs: Vec<_> = candidates(&s).collect();
+        assert!(!cs.contains(&wolf), "wolf excluído para este equipamento");
+        assert!(cs.contains(&Candidate::Fight { code: "chicken".into(), tile: (3, 0) }), "cai para o próximo alvo");
+        assert!(!cs.iter().any(|c| matches!(c, Candidate::EquipLoadout { target, .. } if target == "wolf")),
+            "EquipLoadout não persegue o monstro perdido com o mesmo loadout");
+        // Equipamento diferente (assinatura nova): o wolf volta a ser elegível.
+        let lost_other = vec![("wolf".to_string(), gear_signature(stick))];
+        s.lost_fights = &lost_other;
+        assert_eq!(decide(&s), Some(wolf));
     }
 }

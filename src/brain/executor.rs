@@ -15,7 +15,26 @@ pub(crate) async fn execute_step<C: ActionClient>(
     name: &str,
     step: &Step,
 ) -> Result<Character, GameError> {
-    match step {
+    execute_step_outcome(client, name, step).await.map(|o| o.character)
+}
+
+// Resultado de um passo: o personagem atualizado + (só para Step::Fight) se a luta foi
+// vencida. Derrota não é erro; a L1/live_loop usa `fight_won` para aprender com ela.
+pub(crate) struct StepOutcome {
+    pub character: Character,
+    pub fight_won: Option<bool>,
+}
+
+impl From<Character> for StepOutcome {
+    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None } }
+}
+
+pub(crate) async fn execute_step_outcome<C: ActionClient>(
+    client: &C,
+    name: &str,
+    step: &Step,
+) -> Result<StepOutcome, GameError> {
+    let character = match step {
         Step::Move { x, y } => game::move_to(client, name, *x, *y).await,
         Step::Gather => game::gather(client, name).await,
         Step::Rest => game::rest(client, name).await,
@@ -26,8 +45,10 @@ pub(crate) async fn execute_step<C: ActionClient>(
             // Derrota (result=="loss") NÃO é erro: volta um Character vivo com HP baixo,
             // e a L1 no próximo tick vê o HP e descansa.
             let data = game::fight(client, name).await?;
-            data.characters.into_iter().find(|c| c.name == name)
-                .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })
+            let won = data.fight.result == "win";
+            let character = data.characters.into_iter().find(|c| c.name == name)
+                .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })?;
+            return Ok(StepOutcome { character, fight_won: Some(won) });
         }
         Step::Craft { code } => game::craft(client, name, code, 1).await.map(|d| d.character),
         Step::Withdraw { items } => game::withdraw_many(client, name, items).await,
@@ -37,7 +58,8 @@ pub(crate) async fn execute_step<C: ActionClient>(
         Step::CompleteTask => game::task_complete(client, name).await,
         Step::TradeTask { code, quantity } => game::task_trade(client, name, code, *quantity).await,
         Step::CancelTask => game::task_cancel(client, name).await,
-    }
+    }?;
+    Ok(character.into())
 }
 
 // Quantas vezes retentamos um erro transitório antes de desistir, e quanto
@@ -73,15 +95,24 @@ pub(crate) async fn execute_step_resilient<C: ActionClient>(
     name: &str,
     step: &Step,
 ) -> Result<Character, GameError> {
+    execute_step_resilient_outcome(client, name, step).await.map(|o| o.character)
+}
+
+// Igual a `execute_step_resilient`, mas devolve também o resultado da luta (ver StepOutcome).
+pub(crate) async fn execute_step_resilient_outcome<C: ActionClient>(
+    client: &C,
+    name: &str,
+    step: &Step,
+) -> Result<StepOutcome, GameError> {
     let mut attempts: u32 = 0;
     loop {
-        match execute_step(client, name, step).await {
-            Ok(character) => return Ok(character),
+        match execute_step_outcome(client, name, step).await {
+            Ok(outcome) => return Ok(outcome),
 
             // Já estou no destino (490): para um Move isso é sucesso, não erro.
             // O move não devolveu personagem, então releio o estado atual.
             Err(GameError::AlreadyAtDestination) if matches!(step, Step::Move { .. }) => {
-                return client.get_character(name).await;
+                return client.get_character(name).await.map(StepOutcome::from);
             }
 
             // Transitório e ainda dentro do orçamento de tentativas: espera e retenta.

@@ -377,9 +377,25 @@ pub fn potential_target(
     k: &Knowledge, base: &GearStats, current: &Loadout, pool: &GearPool,
     task_monster: Option<&str>, pos: (i32, i32),
 ) -> Option<PotentialTarget> {
+    potential_target_excluding(k, base, current, pool, task_monster, pos, &[])
+}
+
+// Como `potential_target`, mas pula o monstro cujo MELHOR loadout tem assinatura registrada em
+// `lost` (code, gear_signature): já perdemos com exatamente esse equipamento. Comparar a
+// assinatura do loadout PROPOSTO (não a do vestido) deixa o monstro elegível enquanto a
+// busca achar outro loadout (a troca muda a assinatura); se o melhor é o que já perdeu,
+// sai — sem laço de EquipLoadout atrás de um monstro que não vencemos.
+pub fn potential_target_excluding(
+    k: &Knowledge, base: &GearStats, current: &Loadout, pool: &GearPool,
+    task_monster: Option<&str>, pos: (i32, i32), lost: &[(String, u64)],
+) -> Option<PotentialTarget> {
     let hp_base = base.hp;
     let eval = |mob: &Monster, tile: (i32, i32)| {
         let (loadout, outcome) = best_loadout(k, base, hp_base, current, pool, mob);
+        if !lost.is_empty() {
+            let sig = crate::gear::gear_signature(&loadout);
+            if lost.iter().any(|(c, s)| *c == mob.code && *s == sig) { return None; }
+        }
         safe_win(k, hp_base, &loadout, &outcome)
             .then(|| PotentialTarget { code: mob.code.clone(), tile, loadout, outcome })
     };

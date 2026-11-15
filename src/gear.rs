@@ -78,6 +78,27 @@ impl Loadout {
     pub fn set(&mut self, slot: Slot, code: String) { self.slots[slot.idx()] = code; }
 }
 
+// Assinatura estável do equipamento: hash FNV-1a (64 bits) dos 16 códigos vestidos + as
+// quantidades dos dois slots utility. Escolhi FNV-1a à mão em vez de DefaultHasher: este é
+// determinístico por construção (SipHash do std pode mudar entre versões e não promete
+// estabilidade), e a lista de lutas perdidas só vive em memória, então 64 bits sobram.
+// Cada código leva um separador 0xFF (nunca ocorre em UTF-8) e o índice do slot é implícito
+// pela posição, logo o mesmo código em slots diferentes não colide.
+// PERF: O(bytes dos códigos), sem alocação; chamado 1x por tick (e por candidato de loadout).
+pub fn gear_signature(l: &Loadout) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET;
+    let mut feed = |bytes: &[u8]| for b in bytes { h ^= *b as u64; h = h.wrapping_mul(PRIME); };
+    for s in Slot::ALL {
+        feed(l.get(s).as_bytes());
+        feed(&[0xFF]);
+    }
+    feed(&l.utility1_qty.to_le_bytes());
+    feed(&l.utility2_qty.to_le_bytes());
+    h
+}
+
 // Stats que o gear altera. Ordem elemental: fire, earth, water, air.
 // PERF: tudo i32 inline → Copy, zero heap.
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -253,5 +274,28 @@ mod tests {
         l.set(Slot::Ring2, "iron_ring".into());
         assert_eq!(l.get(Slot::Ring2), "iron_ring");
         assert_eq!(l.get(Slot::Ring1), "");
+    }
+
+    #[test]
+    fn gear_signature_changes_when_any_slot_changes() {
+        let base = Loadout::default();
+        let sig0 = gear_signature(&base);
+        assert_eq!(sig0, gear_signature(&Loadout::default()), "determinístico");
+        let mut seen = vec![sig0];
+        for s in Slot::ALL {
+            let mut l = base.clone();
+            l.set(s, "x".into());
+            let sig = gear_signature(&l);
+            assert!(!seen.contains(&sig), "slot {:?} colidiu", s);
+            seen.push(sig);
+        }
+        let mut l = base.clone();
+        l.utility1_qty = 3;
+        assert_ne!(gear_signature(&l), sig0, "quantidade de utility conta");
+        // mesmo código em slots diferentes não pode colidir
+        let (mut a, mut b) = (Loadout::default(), Loadout::default());
+        a.set(Slot::Ring1, "r".into());
+        b.set(Slot::Ring2, "r".into());
+        assert_ne!(gear_signature(&a), gear_signature(&b));
     }
 }

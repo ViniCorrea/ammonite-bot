@@ -310,6 +310,10 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     // skip_withdraw), depois volta a ser considerada. Em ambos o mesmo passo não se repete.
     let mut skip_gear_session: Vec<String> = Vec::new();
     let mut skip_gear_window: Vec<(String, usize)> = Vec::new();
+    // Lutas PERDIDAS (monstro, gear_signature): o simulador previu vitória e errou. A L1 exclui
+    // o par enquanto o equipamento vestido tiver a mesma assinatura (ver WorldState.lost_fights).
+    // Só cresce por derrota real (1 por luta), então fica minúscula; sem limpeza explícita.
+    let mut lost: Vec<(String, u64)> = Vec::new();
     let gear_matters = knowledge.nearest_bank((0, 0)).is_some()
         && !knowledge.monsters_by_priority((0, 0)).is_empty();
 
@@ -379,6 +383,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             skip_equip: &skip_equip,
             skills: character.skills(),
             skip_gear: &skip_gear,
+            lost_fights: &lost,
         };
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
@@ -396,12 +401,25 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
         idle_attempts = 0; // reseta: só conta tentativas de idle CONSECUTIVAS
 
         let step = crate::brain::utility::next_step(&candidate, &state);
-        match crate::brain::executor::execute_step_resilient(client, name, &step).await {
-            Ok(c) => {
+        match crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await {
+            Ok(outcome) => {
+                let c = outcome.character;
                 crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step));
                 counts.record(&step);
                 if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::Withdraw { .. }) {
                     bank_gear_read_at = None; // banco mudou: relê no próximo tick
+                }
+                // Derrota: o passo foi SUCESSO (não conta para o circuit-breaker), mas o par
+                // (monstro, equipamento atual) entra na lista de perdidas.
+                if outcome.fight_won == Some(false)
+                    && let crate::brain::utility::Candidate::Fight { code, .. } = &candidate
+                {
+                    let sig = crate::gear::gear_signature(&c.loadout());
+                    crate::live_log::log_line(&format!(
+                        "[{}] luta PERDIDA contra {} (HP {}/{}); fora da escolha até o equipamento mudar (assinatura {:016x})",
+                        tick + 1, code, c.hp, c.max_hp, sig
+                    ));
+                    if !lost.iter().any(|(m, g)| m == code && *g == sig) { lost.push((code.clone(), sig)); }
                 }
                 character = c;
                 consecutive_failures = 0;
@@ -1487,5 +1505,26 @@ mod tests {
             parse_command("craft copper_dagger 2"),
             Ok(Command::Craft { code: "copper_dagger".to_string(), quantity: 2 })
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_fight_does_not_trigger_circuit_breaker() {
+        // Derrota é sucesso do PASSO: não conta falha, não relê o estado (sem backoff) e o
+        // monstro sai da escolha para o mesmo equipamento (1 luta só, depois idle).
+        let k = gear_world_for_repl(false);
+        let mut hero = stick_character(&[]);
+        hero.x = 3;
+        let mock = MockGameClient::new(hero.clone());
+        for _ in 0..(MAX_CONSECUTIVE_FAILURES + 2) {
+            mock.push_fight(Ok(crate::models::FightData {
+                cooldown: expired("fight"),
+                fight: crate::models::FightResult { result: "loss".into(), turns: 9, opponent: "chicken".into(), logs: vec![], characters: vec![] },
+                characters: vec![hero.clone()],
+            }));
+        }
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), None).await;
+        let calls = mock.calls();
+        assert_eq!(calls.iter().filter(|c| c.starts_with("fight(")).count(), 1, "{calls:?}");
+        assert_eq!(calls.iter().filter(|c| c.starts_with("get_character")).count(), 1, "sem releitura de falha: {calls:?}");
     }
 }

@@ -266,7 +266,13 @@ impl Knowledge {
     // melhor vencível geral. Nunca força um monstro que o estimador não vence.
     // PERF: no máx. 2 estimativas O(1) + 1 varredura dos monstros; desprezível (ADR-0004).
     pub fn fight_target(&self, me: &CombatStats, task_monster: Option<&str>, pos: (i32, i32)) -> Option<(String, (i32, i32))> {
-        if let Some(code) = task_monster {
+        self.fight_target_excluding(me, task_monster, pos, &|_| false)
+    }
+
+    // Como `fight_target`, mas ignora monstros para os quais `banned(code)` é true (lutas
+    // perdidas com o equipamento atual: o simulador errou, não repetir).
+    pub fn fight_target_excluding(&self, me: &CombatStats, task_monster: Option<&str>, pos: (i32, i32), banned: &dyn Fn(&str) -> bool) -> Option<(String, (i32, i32))> {
+        if let Some(code) = task_monster.filter(|c| !banned(c)) {
             if let Some(mob) = self.monsters.get(code) {
                 let out = estimate_fight(me, mob);
                 let safe = out.win && (out.hp_final as f64) >= SAFE_FINAL_HP_FRAC * me.hp as f64;
@@ -277,7 +283,7 @@ impl Knowledge {
                 }
             }
         }
-        self.best_fightable(me, pos)
+        self.best_fightable_excluding(me, pos, banned)
     }
 
     // Monstros com stats E tile conhecidos, na ordem de preferência de alvo: maior nível
@@ -307,10 +313,15 @@ impl Knowledge {
     }
 
     pub fn best_fightable(&self, me: &CombatStats, pos: (i32, i32)) -> Option<(String, (i32, i32))> {
+        self.best_fightable_excluding(me, pos, &|_| false)
+    }
+
+    pub fn best_fightable_excluding(&self, me: &CombatStats, pos: (i32, i32), banned: &dyn Fn(&str) -> bool) -> Option<(String, (i32, i32))> {
         let dist = |t: &(i32, i32)| (t.0 - pos.0).unsigned_abs() as i64 + (t.1 - pos.1).unsigned_abs() as i64;
         self.monster_tiles
             .keys()
             .filter_map(|code| {
+                if banned(code) { return None; }
                 let mob = self.monsters.get(code)?;          // pula tiles sem stats conhecidos
                 let out = estimate_fight(me, mob);
                 // Gate de vitória + margem de segurança: sobreviver "por pouco" não basta.
