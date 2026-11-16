@@ -71,6 +71,9 @@ pub enum Candidate {
     // Treino de skill (só a serviço da meta de gear): a cadeia está bloqueada por `skill`. A
     // `action` é a atividade de best_training, com o tile escolhido do pos REAL.
     Train { skill: String, action: TrainAction },
+    // Staging: o saque da cadeia não cabe → ir ao banco e depositar tudo menos `keep` (o próximo
+    // craft de cada receita da cadeia). Ver stage_room.
+    GearStage { keep: Vec<(String, i32)> },
 }
 
 impl Candidate {
@@ -94,6 +97,7 @@ impl Candidate {
             Candidate::GearGather { .. } => 1,
             Candidate::GearWithdraw { .. } => 3,
             Candidate::Train { .. } => 1,
+            Candidate::GearStage { .. } => 4,
         }
     }
 }
@@ -396,11 +400,11 @@ fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
     let owned = Owned { inventory: s.inventory, bank: s.bank_all };
     match resolve_batched(s.knowledge, &s.skills, &owned, &goal.item, 1).next {
         // O resolvedor para de responder Blocked quando a skill chega ao nível: o treino acaba sozinho.
-        Need::Blocked { skill, level } => train_candidate(s, &skill, level),
+        Need::Blocked { skill, level } => train_candidate(s, goal, &skill, level),
         Need::Gather { resource, .. } => nearest_tile(s.knowledge.resource_tiles(&resource), s.pos)
             .map(|tile| Candidate::GearGather { code: resource, tile }),
         Need::Craft { item, .. } => workshop_for(s, &item).map(|tile| Candidate::GearCraft { code: item, tile }),
-        Need::Withdraw { items } => gear_withdraw(s, items),
+        Need::Withdraw { items } => gear_withdraw(s, goal, items),
         Need::Done | Need::Unresolvable => None,
     }
 }
@@ -414,8 +418,8 @@ fn workshop_for(s: &WorldState, item: &str) -> Option<(i32, i32)> {
 // Saque da cadeia capado ao espaço até GEAR_WITHDRAW_MAX_FULL (< DEPOSIT_FULL): o que entra
 // nunca dispara o Deposit no tick seguinte (saque → depósito → saque seria livelock). O resto
 // vem num saque posterior, depois que os crafts em lote consumirem o que está na mão.
-// Sem espaço nenhum (ou sem banco) → sem candidato: o resto da L1 segue até o Deposit abrir espaço.
-fn gear_withdraw(s: &WorldState, items: Vec<(String, i32)>) -> Option<Candidate> {
+// Sem espaço nenhum → GearStage (abre espaço no banco; ver stage_room). Sem banco → nada.
+fn gear_withdraw(s: &WorldState, goal: &GearGoal, items: Vec<(String, i32)>) -> Option<Candidate> {
     s.knowledge.nearest_bank(s.pos)?;
     let mut free = (GEAR_WITHDRAW_MAX_FULL * s.inv_max as f64).floor() as i64 - s.inv_count as i64;
     let items: Vec<(String, i32)> = items.into_iter()
@@ -425,7 +429,33 @@ fn gear_withdraw(s: &WorldState, items: Vec<(String, i32)>) -> Option<Candidate>
             (take > 0).then_some((code, take as i32))
         })
         .collect();
-    (!items.is_empty()).then_some(Candidate::GearWithdraw { items })
+    if !items.is_empty() { return Some(Candidate::GearWithdraw { items }); }
+    stage_room(s, goal)
+}
+
+// Staging (review da Task 5): um saque pendente que NÃO cabe sob GEAR_WITHDRAW_MAX_FULL não pode
+// virar "sem candidato" — o farm (lutas) sujava a mochila, o Deposit poupava todos os itens da
+// cadeia (< DEPOSIT_FULL) e devolvia ao mesmo estado para sempre. Em vez disso, vai ao banco e
+// deposita tudo exceto o PRÓXIMO craft de cada receita da cadeia (trimmed_keep).
+// Invariante: Withdraw pendente que não cabe → GearStage (≤ 2 ticks: ir + depositar) → a mochila
+// fica com ≤ Σ(1 craft por código da cadeia) e o saque em lote (também ≤ 1 craft por código,
+// resolve_batched) cabe — desde que essa soma caiba no teto de 75%. Se o staging não depositaria
+// nada (já está no mínimo), não é emitido: nunca repete em ciclo; a meta só fica sem passo
+// nesse caso degenerado (receitas que nem 1 craft cabem em 75% da mochila).
+fn stage_room(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
+    let keep = trimmed_keep(s.inventory, &chain_per_craft(s.knowledge, &goal.item));
+    let held: i32 = s.inventory.iter().filter(|x| x.code != TASKS_COIN).map(|x| x.quantity.max(0)).sum();
+    let kept: i32 = keep.iter().filter(|(c, _)| c != TASKS_COIN).map(|(_, q)| *q).sum();
+    (held > kept).then_some(Candidate::GearStage { keep })
+}
+
+// Itens da cadeia no inventário, cada um limitado ao que 1 craft consome (`per`).
+fn trimmed_keep(inventory: &[InventorySlot], per: &std::collections::BTreeMap<String, i32>) -> Vec<(String, i32)> {
+    let mut keep: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+    for slot in inventory.iter().filter(|x| x.quantity > 0 && per.contains_key(&x.code)) {
+        *keep.entry(slot.code.clone()).or_default() += slot.quantity;
+    }
+    keep.into_iter().map(|(c, q)| { let q = q.min(per[&c]); (c, q) }).collect()
 }
 
 // Treino de `skill` rumo a `level`: a atividade de best_training (independe do pos), com o tile
@@ -433,7 +463,7 @@ fn gear_withdraw(s: &WorldState, items: Vec<(String, i32)>) -> Option<Candidate>
 // mesmo resolvedor em lote (coleta/sub-craft viram a ação do Train; saque vira GearWithdraw).
 // O produto possuído é tirado do estoque (como best_training faz), senão o resolvedor diria Done.
 // PERF: best_training é O(receitas × resolve); só roda quando a meta está bloqueada.
-fn train_candidate(s: &WorldState, skill: &str, level: i32) -> Option<Candidate> {
+fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> Option<Candidate> {
     let k = s.knowledge;
     let plan = best_training(k, &s.skills, &s.skill_xp, skill, level, s.inventory, s.pos)?;
     let train = |action| Some(Candidate::Train { skill: skill.to_string(), action });
@@ -446,7 +476,7 @@ fn train_candidate(s: &WorldState, skill: &str, level: i32) -> Option<Candidate>
         Need::Gather { resource, .. } => nearest_tile(k.resource_tiles(&resource), s.pos)
             .and_then(|tile| train(TrainAction::Gather { resource, tile })),
         Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| train(TrainAction::Craft { item, tile })),
-        Need::Withdraw { items } => gear_withdraw(s, items),
+        Need::Withdraw { items } => gear_withdraw(s, goal, items),
         Need::Blocked { .. } | Need::Done | Need::Unresolvable => None,
     }
 }
@@ -480,7 +510,9 @@ fn chain_per_craft(k: &Knowledge, item: &str) -> std::collections::BTreeMap<Stri
 //     volta (capado) quando for a vez dele.
 //  3. Ainda acima do limite, ou nada a depositar → Deposit total (garante progresso).
 // Sem meta → o Deposit de sempre.
-// PERF: recalcula a meta de gear (TickCache) só no tick em que deposita (no banco); raro.
+// PERF: TickCache::new extra (potencial + meta de gear: Monte Carlo + best_loadout) porque
+// next_step não recebe o cache do decide(); só no tick em que deposita no banco, raro frente
+// ao cooldown. Passar a meta no Candidate::Deposit evitaria o recálculo (muda a assinatura).
 fn deposit_step(s: &WorldState) -> Step {
     let Some(goal) = TickCache::new(s).goal else { return Step::Deposit };
     let per = chain_per_craft(s.knowledge, &goal.item);
@@ -491,7 +523,7 @@ fn deposit_step(s: &WorldState) -> Step {
     }
     let total = |m: &std::collections::BTreeMap<String, i32>| m.values().map(|q| *q as f64).sum::<f64>();
     if total(&keep) >= limit {
-        for (code, q) in keep.iter_mut() { *q = (*q).min(per[code]); }
+        keep = trimmed_keep(s.inventory, &per).into_iter().collect();
     }
     let held: i32 = s.inventory.iter().filter(|x| x.code != TASKS_COIN).map(|x| x.quantity.max(0)).sum();
     let kept: i32 = keep.iter().filter(|(c, _)| *c != TASKS_COIN).map(|(_, q)| *q).sum();
@@ -638,6 +670,12 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
                 .expect("next_step(GearWithdraw) sem banco: gear_withdraw não deveria ter emitido");
             if s.pos == bank { Step::Withdraw { items: items.clone() } } else { Step::Move { x: bank.0, y: bank.1 } }
         }
+        Candidate::GearStage { keep } => {
+            let bank = s.knowledge.nearest_bank(s.pos)
+                .expect("next_step(GearStage) sem banco: gear_withdraw não deveria ter emitido");
+            if s.pos != bank { return Step::Move { x: bank.0, y: bank.1 }; }
+            if keep.is_empty() { Step::Deposit } else { Step::DepositExcept { keep: keep.clone() } }
+        }
         Candidate::AcceptTask { tile, .. } => {
             if s.pos == *tile { Step::AcceptTask } else { Step::Move { x: tile.0, y: tile.1 } }
         }
@@ -657,7 +695,7 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
     // Só o candidato de gear precisa da meta (cara); os outros não pagam por ela.
     let gain = match c {
         Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearWithdraw { .. }
-        | Candidate::Train { .. } => TickCache::new(s).goal.map(|g| g.gain),
+        | Candidate::Train { .. } | Candidate::GearStage { .. } => TickCache::new(s).goal.map(|g| g.gain),
         _ => None,
     };
     score_with(c, s, gain)
@@ -687,7 +725,8 @@ fn score_with(c: &Candidate, s: &WorldState, gear_gain: Option<f64>) -> f64 {
         Candidate::CancelTask { .. } => CANCEL_TASK_SCORE,
         Candidate::GearCraft { .. } => gear_score(GEAR_CRAFT_SCORE, gear_gain),
         Candidate::GearGather { .. } => gear_score(GEAR_GATHER_SCORE, gear_gain),
-        Candidate::GearWithdraw { .. } => gear_score(GEAR_WITHDRAW_SCORE, gear_gain),
+        // GearStage é o pré-requisito do saque: mesmo peso.
+        Candidate::GearWithdraw { .. } | Candidate::GearStage { .. } => gear_score(GEAR_WITHDRAW_SCORE, gear_gain),
         Candidate::Train { .. } => gear_score(TRAIN_SCORE, gear_gain),
     }
 }
@@ -1509,6 +1548,11 @@ mod tests {
     // → copper_sword (weaponcrafting `sword_lvl`, workshop (1,1), `bars` barras). wc_kit
     // (weaponcrafting 1, 1 ore, SEM slot) existe só para treinar weaponcrafting. Banco em (5,5).
     fn deep_world(sword_lvl: i32, bars: i32, ore: i32) -> Knowledge {
+        deep_world_with(sword_lvl, &[("copper_bar", bars)], ore)
+    }
+    // Igual, com a receita da espada dada (ex.: barras de cobre + 1 iron_bar, que só existe no
+    // banco: sem receita nem fonte).
+    fn deep_world_with(sword_lvl: i32, sword_ings: &[(&str, i32)], ore: i32) -> Knowledge {
         use crate::world::models::{CraftInfo, DropRate, RecipeItem};
         let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
         let mon = |code: &str, level: i32, hp: i32| crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
@@ -1520,7 +1564,8 @@ mod tests {
         let craft = |skill: &str, level: i32, ing: &str, q: i32| Some(CraftInfo { skill: skill.into(), level, quantity: 1,
             items: vec![RecipeItem { code: ing.into(), quantity: q }] });
         let mut sword = gi("copper_sword", "weapon", &[("attack_earth", 20)]);
-        sword.craft = craft("weaponcrafting", sword_lvl, "copper_bar", bars);
+        sword.craft = Some(CraftInfo { skill: "weaponcrafting".into(), level: sword_lvl, quantity: 1,
+            items: sword_ings.iter().map(|(c, q)| RecipeItem { code: c.to_string(), quantity: *q }).collect() });
         let mut bar = gi("copper_bar", "resource", &[]);
         bar.craft = craft("mining", 1, "copper_ore", ore);
         let mut kit = gi("wc_kit", "resource", &[]);
@@ -1531,7 +1576,7 @@ mod tests {
             vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(5, 5, "bank", "bank"),
                  tile(2, 0, "resource", "copper_rocks"), tile(1, 0, "workshop", "mining"), tile(1, 1, "workshop", "weaponcrafting")],
             vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
-            vec![gi("wooden_stick", "weapon", &[("attack_earth", 4)]), gi("copper_ore", "resource", &[]), gi("feather", "resource", &[]), bar, sword, kit],
+            vec![gi("wooden_stick", "weapon", &[("attack_earth", 4)]), gi("copper_ore", "resource", &[]), gi("feather", "resource", &[]), gi("iron_bar", "resource", &[]), bar, sword, kit],
         )
     }
 
@@ -1561,7 +1606,8 @@ mod tests {
     // Simulador mínimo do jogo para a L1: aplica cada Step (como a API faria) até a espada
     // existir. Panica em qualquer passo que a API recusaria (coleta com inventário cheio,
     // craft sem ingrediente ou fora do workshop, saque maior que o banco). Devolve os passos
-    // executados (sem os Move) e o banco final.
+    // executados (sem os Move) e o banco final. Luta = atividade que SUJA a mochila: cada uma
+    // dropa 3 feather + 1 tasks_coin (o que couber), como o farm real entre passos de gear.
     fn simulate(k: &Knowledge, inv_max: u32, inv0: &[(&str, i32)], bank0: &[(&str, i32)], wc: i32, max_ticks: usize)
         -> (Vec<Step>, std::collections::BTreeMap<String, i32>) {
         let mut inv = bmap(inv0);
@@ -1602,10 +1648,19 @@ mod tests {
                     }
                     assert!(inv.values().sum::<i32>() <= inv_max as i32, "saque estourou o inventário");
                 }
+                Step::Fight => {
+                    assert!(k.monster_tiles("chicken").contains(&pos) || k.monster_tiles("wolf").contains(&pos), "luta fora do monstro");
+                    let room = (inv_max as i32 - count).max(0);
+                    *inv.entry("feather".into()).or_default() += room.min(3);
+                    *inv.entry(TASKS_COIN.into()).or_default() += (room - 3).clamp(0, 1);
+                }
                 Step::Deposit | Step::DepositExcept { .. } => {
+                    assert_eq!(Some(pos), k.nearest_bank(pos), "depósito fora do banco");
                     let keep = match &step { Step::DepositExcept { keep } => keep.clone(), _ => vec![] };
                     for (code, q) in inv.iter_mut() {
-                        let spare = keep.iter().find(|(c, _)| c == code).map_or(0, |(_, k)| (*k).min(*q));
+                        // Reserva de tasks_coin (game::deposit_keeping) + o keep pedido.
+                        let reserve = if code == TASKS_COIN { crate::models::TASKS_COIN_RESERVE } else { 0 };
+                        let spare = (reserve + keep.iter().find(|(c, _)| c == code).map_or(0, |(_, k)| *k)).min(*q);
                         *bank.entry(code.clone()).or_default() += *q - spare;
                         *q = spare;
                     }
@@ -1743,6 +1798,58 @@ mod tests {
         assert_eq!(next_step(&Candidate::Deposit, &s), Step::DepositExcept { keep: vec![("copper_ore".to_string(), 10)] });
         // E a partir daí a cadeia termina.
         let (steps, _) = simulate(&k, 20, &[("copper_ore", 18)], &[], 1, 400);
+        assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_sword".into() }));
+    }
+
+    // --- Review da Task 5: saque que não cabe não pode travar a meta ---
+    // Espada = 6 copper_bar + 1 iron_bar; iron_bar só no banco; 78 ore (da cadeia) na mochila.
+    fn iron_world() -> Knowledge { deep_world_with(1, &[("copper_bar", 6), ("iron_bar", 1)], 10) }
+
+    #[test]
+    fn withdraw_that_does_not_fit_with_ready_craft_does_not_stall() {
+        // Antes: Withdraw{iron_bar} não cabia (75 − 78 < 0) → sem candidato de gear → Fight;
+        // drops levavam a 85 → DepositExcept poupava os 78 ore (< 80) → volta a 78, para sempre.
+        let k = iron_world();
+        let i = inv(&[("copper_ore", 78)]);
+        let b = vec![ItemStack { code: "iron_bar".into(), quantity: 1 }];
+        let s = deep_state(&k, &i, &b, (0, 0), 100, crafter(1));
+        let c = decide(&s).unwrap();
+        assert!(!matches!(c, Candidate::Fight { .. } | Candidate::Gather { .. }), "a meta não pode ceder ao farm: {c:?}");
+        let (steps, _) = simulate(&k, 100, &[("copper_ore", 78)], &[("iron_bar", 1)], 1, 300);
+        assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_sword".into() }));
+        assert!(!steps.contains(&Step::Fight), "{steps:?}");
+    }
+
+    #[test]
+    fn pending_withdraw_that_does_not_fit_stages_room_then_fits() {
+        // Invariante: um Withdraw pendente que não cabe vira GearStage (deposita tudo que não é
+        // o próximo craft de cada receita da cadeia); no tick seguinte o saque cabe.
+        let k = iron_world();
+        let i = inv(&[("copper_ore", 78)]);
+        let b = vec![ItemStack { code: "iron_bar".into(), quantity: 1 }];
+        let s = deep_state(&k, &i, &b, (5, 5), 100, crafter(1));
+        let stage = Candidate::GearStage { keep: vec![("copper_ore".into(), 10)] };
+        assert_eq!(decide(&s), Some(stage.clone()));
+        assert!((score(&stage, &s) - GEAR_WITHDRAW_SCORE).abs() < 1e-9);
+        assert_eq!(next_step(&stage, &s), Step::DepositExcept { keep: vec![("copper_ore".into(), 10)] });
+        assert_eq!(next_step(&stage, &deep_state(&k, &i, &b, (0, 0), 100, crafter(1))), Step::Move { x: 5, y: 5 });
+        // Depois do staging: 10 ore na mão, o saque do iron_bar cabe.
+        let i = inv(&[("copper_ore", 10)]);
+        let b = vec![ItemStack { code: "iron_bar".into(), quantity: 1 }, ItemStack { code: "copper_ore".into(), quantity: 68 }];
+        let s = deep_state(&k, &i, &b, (5, 5), 100, crafter(1));
+        assert_eq!(decide(&s), Some(Candidate::GearWithdraw { items: vec![("iron_bar".into(), 1)] }));
+    }
+
+    #[test]
+    fn two_ingredient_root_with_junk_adding_fights_terminates() {
+        // Mochila a 0.76 com itens da cadeia, iron_bar no banco, e luta (que suja a mochila)
+        // disponível o tempo todo: a espada sai em tempo limitado.
+        let k = iron_world();
+        let (steps, bank) = simulate(&k, 100, &[("copper_ore", 70), ("copper_bar", 6)], &[("iron_bar", 1)], 1, 300);
+        assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_sword".into() }));
+        assert_eq!(bank.get("iron_bar"), Some(&0));
+        // Variante com lixo de luta já na mochila (76 = 70 ore + 6 feather) e moedas.
+        let (steps, _) = simulate(&k, 100, &[("copper_ore", 66), ("feather", 6), (TASKS_COIN, 4)], &[("iron_bar", 1)], 1, 400);
         assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_sword".into() }));
     }
 

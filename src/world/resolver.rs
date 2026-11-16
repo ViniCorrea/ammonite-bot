@@ -180,13 +180,22 @@ impl<'a, 's> Expander<'a, 's> {
                 if self.batch && children.iter().all(|c| self.in_hand(c.item) >= c.qty / crafts) {
                     return Need::Craft { item: node.item.to_string(), qty: 1 };
                 }
-                // Ingredientes deste craft guardados no banco: um único saque agrupado.
+                // Ingredientes deste craft guardados no banco: um único saque agrupado. No lote,
+                // só o que falta para o PRÓXIMO craft (por − na mão): saque grande enchia a
+                // mochila e travava o saque/coleta do ingrediente seguinte (review da Task 5).
                 let items: Vec<(String, i32)> = children.iter()
                     .filter(|c| c.from_bank > 0)
-                    .map(|c| (c.item.to_string(), c.from_bank))
+                    .map(|c| {
+                        let q = if self.batch { c.from_bank.min(c.qty / crafts - self.in_hand(c.item)) } else { c.from_bank };
+                        (c.item.to_string(), q)
+                    })
+                    .filter(|(_, q)| *q > 0)
                     .collect();
                 if !items.is_empty() { return Need::Withdraw { items }; }
-                match children.iter().find(|c| c.short > 0) {
+                // No lote, desce primeiro no ingrediente que AINDA não tem 1 craft na mão (senão
+                // seguiria coletando o 1º filho até o total da cadeia, sem nunca fabricar).
+                let pending = |c: &&Node<'a>| c.short > 0 && (!self.batch || self.in_hand(c.item) < c.qty / crafts);
+                match children.iter().find(pending).or_else(|| children.iter().find(|c| c.short > 0)) {
                     Some(c) => self.next(c, Some(c.qty / crafts)),
                     None => Need::Craft { item: node.item.to_string(), qty: *crafts },
                 }
@@ -674,5 +683,38 @@ mod tests {
         let k = chain(1, 2, 1);
         let r = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 2);
         assert_eq!(r.next, gather("copper_ore", 3));
+    }
+
+    #[test]
+    fn batched_withdraws_only_one_craft_from_bank() {
+        // 6 ore no banco, adaga = 2 barras × 3 ore: o lote saca só o próximo craft (3), não os 6 —
+        // um saque grande enchia a mochila e travava o saque do ingrediente seguinte.
+        let k = chain(1, 1, 1);
+        let b = bank(&[("copper_ore", 6)]);
+        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1);
+        assert_eq!(r.next, Need::Withdraw { items: vec![("copper_ore".to_string(), 3)] });
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1);
+        assert_eq!(r.next, Need::Withdraw { items: vec![("copper_ore".to_string(), 6)] });
+        // Com o lote completo: nada a sacar, fabrica.
+        let seq = run_batched(&k, &skills1(), &[], &[("copper_ore", 6)], "copper_dagger", 1);
+        assert_eq!(seq.len(), 5, "{seq:?}");
+    }
+
+    #[test]
+    fn batched_gathers_the_missing_ingredient_not_the_one_already_in_hand() {
+        // Barra = 3 ore + 1 coal. Com 3 ore na mão (1 craft), o lote vai buscar o COAL; antes
+        // seguia coletando ore (1º filho com falta) até o total da cadeia — estourava a mochila.
+        let k = Knowledge::build(
+            vec![res("copper_rocks", "copper_ore", 1), res("coal_rocks", "coal", 1)],
+            vec![tile(0, 0, "resource", "copper_rocks"), tile(3, 0, "resource", "coal_rocks"),
+                 tile(1, 0, "workshop", "mining"), tile(2, 0, "workshop", "weaponcrafting")],
+            vec![],
+            vec![raw("copper_ore"), raw("coal"),
+                 crafted("copper_bar", "mining", 1, 1, &[("copper_ore", 3), ("coal", 1)]),
+                 crafted("copper_dagger", "weaponcrafting", 1, 1, &[("copper_bar", 4)])],
+        );
+        let i = inv(&[("copper_ore", 3)]);
+        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1);
+        assert_eq!(r.next, Need::Gather { resource: "coal_rocks".to_string(), item: "coal".to_string(), qty: 1 });
     }
 }

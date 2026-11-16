@@ -471,14 +471,18 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                 // Passo de uma meta de gear falhou (GearCraft/GearGather/GearWithdraw/Train): a
                 // META sai da escolha (ver política em skip_gear_*). Recusa de regra não conta no
                 // circuit-breaker (como o equip). Saque falho também relê o banco (cache velho).
-                if matches!(candidate, crate::brain::utility::Candidate::GearWithdraw { .. }) {
+                if matches!(candidate, crate::brain::utility::Candidate::GearWithdraw { .. } | crate::brain::utility::Candidate::GearStage { .. }) {
                     bank_gear_read_at = None;
                 }
                 if matches!(candidate,
                         crate::brain::utility::Candidate::GearCraft { .. } | crate::brain::utility::Candidate::GearGather { .. }
-                        | crate::brain::utility::Candidate::GearWithdraw { .. } | crate::brain::utility::Candidate::Train { .. })
+                        | crate::brain::utility::Candidate::GearWithdraw { .. } | crate::brain::utility::Candidate::Train { .. }
+                        | crate::brain::utility::Candidate::GearStage { .. })
                     && let Some(item) = crate::brain::utility::gear_goal_item(&state)
                 {
+                    // Intencional: a recusa de um passo INTERMEDIÁRIO (craft de uma barra, um Train,
+                    // um sub-craft do treino) tira a META inteira (o item de gear) pela sessão. Custo
+                    // limitado: só aquela meta sai, e a próxima melhor assume no tick seguinte.
                     if e.is_gear_refusal() {
                         crate::live_log::log_line(&format!(
                             "[{}] {:?} → {:?} ✗ recusado, meta {} fora pela sessão — {}", tick + 1, candidate, step, item, e
