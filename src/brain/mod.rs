@@ -4,5 +4,6 @@ pub mod loadout;
 pub mod plan_state;
 pub mod planner;
 pub mod step;
+pub mod training;
 pub mod utility;
 pub mod profile;

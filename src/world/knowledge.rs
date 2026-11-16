@@ -181,6 +181,12 @@ impl Knowledge {
         self.items.values()
     }
 
+    // Catálogo inteiro de recursos, em ordem ARBITRÁRIA (HashMap) — espelha `items()`; quem
+    // precisa de ordem determinística desempata por código (ver brain/training.rs).
+    pub fn resources(&self) -> impl Iterator<Item = &Resource> {
+        self.resources.values()
+    }
+
     pub fn recipe(&self, code: &str) -> Option<&CraftInfo> {
         self.items.get(code).and_then(|i| i.craft.as_ref())
     }
