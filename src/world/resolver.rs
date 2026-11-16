@@ -38,6 +38,7 @@ pub const MAX_DEPTH: usize = 6;
 // `from_bank` = quanto deste nó é coberto pelo banco (vira Withdraw antes de ser usado).
 struct Node<'a> {
     item: &'a str,
+    qty: i32, // quanto o pai pediu deste nó (o lote decide "1 craft na mão" com qty / crafts do pai)
     from_bank: i32,
     short: i32,
     kind: Kind<'a>,
@@ -73,6 +74,11 @@ struct Expander<'a, 's> {
     // custaria mais (hash + alocação) do que varrer 6 ponteiros.
     path: Vec<&'a str>,
     max_depth: usize,
+    // Modo em lote por craft (resolve_batched): fabrica assim que 1 craft cabe na mão.
+    batch: bool,
+    // Inventário REAL (sem a sobra "a produzir" que o pool ganha): o teste "1 craft na mão"
+    // tem de olhar só o que existe, senão emitiria um craft que a API recusaria (478).
+    real_inv: std::collections::BTreeMap<&'a str, i32>,
 }
 
 impl<'a, 's> Expander<'a, 's> {
@@ -94,7 +100,7 @@ impl<'a, 's> Expander<'a, 's> {
 
     fn expand(&mut self, item: &'a str, qty: i32, depth: usize) -> Node<'a> {
         let (short, from_bank) = self.take(item, qty);
-        let mut node = Node { item, from_bank, short, kind: Kind::Covered };
+        let mut node = Node { item, qty, from_bank, short, kind: Kind::Covered };
         if short <= 0 { return node; }
         if depth > self.max_depth || self.path.contains(&item) {
             self.unresolvable = true;
@@ -150,19 +156,30 @@ impl<'a, 's> Expander<'a, 's> {
     }
 
     // Próxima ação para produzir o `short` de um nó (pós-ordem: filhos antes do pai).
-    fn next(&self, node: &Node<'a>) -> Need {
+    // `per_craft` = quanto 1 craft do PAI consome deste nó (None na raiz); só o lote o usa.
+    fn next(&self, node: &Node<'a>, per_craft: Option<i32>) -> Need {
         match &node.kind {
             Kind::Covered => Need::Done,
             Kind::Unresolvable => Need::Unresolvable,
             Kind::RawBlocked { skill, level } => Need::Blocked { skill: skill.to_string(), level: *level },
-            Kind::Raw { resource } => Need::Gather {
-                resource: resource.to_string(),
-                item: node.item.to_string(),
-                qty: self.gather_totals.get(node.item).copied().unwrap_or(node.short),
-            },
+            Kind::Raw { resource } => {
+                let total = self.gather_totals.get(node.item).copied().unwrap_or(node.short);
+                // Lote: só o que falta para o PRÓXIMO craft do pai (≥ 1), nunca acima do total.
+                let qty = match (self.batch, per_craft) {
+                    (true, Some(per)) => (per - self.in_hand(node.item)).clamp(1, total.max(1)),
+                    _ => total,
+                };
+                Need::Gather { resource: resource.to_string(), item: node.item.to_string(), qty }
+            }
             Kind::Craft { skill, level, gap, crafts, children } => {
                 // Subárvore de uma receita fora do alcance: nada de coletar/sacar para ela.
                 if *gap { return Need::Blocked { skill: skill.to_string(), level: *level }; }
+                // Lote: ingredientes de 1 craft já NA MÃO (inventário real) → fabrica agora, antes
+                // de sacar/coletar o resto. Mantém o inventário pequeno (cadeias maiores que a
+                // capacidade terminam) ao custo de mais idas ao workshop.
+                if self.batch && children.iter().all(|c| self.in_hand(c.item) >= c.qty / crafts) {
+                    return Need::Craft { item: node.item.to_string(), qty: 1 };
+                }
                 // Ingredientes deste craft guardados no banco: um único saque agrupado.
                 let items: Vec<(String, i32)> = children.iter()
                     .filter(|c| c.from_bank > 0)
@@ -170,12 +187,16 @@ impl<'a, 's> Expander<'a, 's> {
                     .collect();
                 if !items.is_empty() { return Need::Withdraw { items }; }
                 match children.iter().find(|c| c.short > 0) {
-                    Some(c) => self.next(c),
+                    Some(c) => self.next(c, Some(c.qty / crafts)),
                     None => Need::Craft { item: node.item.to_string(), qty: *crafts },
                 }
             }
         }
     }
+}
+
+impl<'a, 's> Expander<'a, 's> {
+    fn in_hand(&self, item: &str) -> i32 { self.real_inv.get(item).copied().unwrap_or(0) }
 }
 
 // Resolve "produzir `qty` de `item`" contra o estoque possuído (inventário primeiro, depois
@@ -189,16 +210,34 @@ impl<'a, 's> Expander<'a, 's> {
 // cooldown de segundos (project_cpu_budget_cooldown). Se virar hot path (ex.: avaliar todo o
 // catálogo por tick), memoizar best_drop_source por item dentro do tick.
 pub fn resolve(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32) -> Resolution {
-    resolve_with_depth(k, skills, owned, item, qty, MAX_DEPTH)
+    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, false)
+}
+
+// Igual a `resolve` (mesma árvore, mesmo esforço, mesmas lacunas), mas o `next` trabalha EM
+// LOTE POR CRAFT: um craft cujos ingredientes de 1 unidade de receita já estão no inventário
+// sai primeiro (Craft{qty: 1}), e o Gather pede só o que falta para o próximo craft do pai.
+// É o modo do L1 (staging de capacidade, spec slice 3 Goal 5): o inventário nunca precisa
+// guardar a matéria-prima da cadeia inteira (ex.: 60+ ore) — barras prontas podem ir ao banco
+// e voltam por Withdraw. Custo: mais idas e voltas entre recurso e workshop.
+pub fn resolve_batched(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32) -> Resolution {
+    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, true)
 }
 
 // Igual a `resolve`, com a guarda de profundidade explícita (testes isolam a guarda de ciclo).
+#[cfg(test)]
 fn resolve_with_depth(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize) -> Resolution {
+    resolve_with(k, skills, owned, item, qty, max_depth, false)
+}
+
+fn resolve_with(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize, batch: bool) -> Resolution {
     if qty <= 0 { return Resolution { next: Need::Done, effort: 0.0, needs_skills: vec![] }; }
     let mut pool: std::collections::BTreeMap<&str, (i32, i32)> = std::collections::BTreeMap::new();
     for s in owned.inventory { pool.entry(s.code.as_str()).or_default().0 += s.quantity.max(0); }
     for s in owned.bank { pool.entry(s.code.as_str()).or_default().1 += s.quantity.max(0); }
+    // PERF: um 2º mapa só com o inventário (o pool é mutado na expansão); ~dezenas de códigos.
+    let real_inv = pool.iter().map(|(c, (i, _))| (*c, *i)).collect();
     let mut ex = Expander {
+        batch, real_inv,
         k, skills, pool,
         gather_totals: Default::default(),
         needs_skills: vec![],
@@ -214,7 +253,7 @@ fn resolve_with_depth(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str,
         // O próprio alvo (ou parte dele) está no banco: saca antes de produzir o resto.
         Need::Withdraw { items: vec![(root.item.to_string(), root.from_bank)] }
     } else {
-        ex.next(&root)
+        ex.next(&root, None)
     };
     let effort = if ex.unresolvable { f64::INFINITY } else { ex.effort };
     Resolution { next, effort, needs_skills: ex.needs_skills }
@@ -582,5 +621,58 @@ mod tests {
         let i = inv(&[("copper_bar", 1)]);
         let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "ring", 1);
         assert_eq!(r.next, Need::Blocked { skill: "jewelrycrafting".to_string(), level: 5 });
+    }
+
+    // --- Modo em lote por craft (resolve_batched, Task 5 da slice 3) ---
+
+    // Igual a `run`, mas com resolve_batched.
+    fn run_batched(k: &Knowledge, s: &Skills, inv0: &[(&str, i32)], bank0: &[(&str, i32)], item: &str, qty: i32) -> Vec<Need> {
+        let mut inv: BTreeMap<String, i32> = inv0.iter().map(|(c, q)| (c.to_string(), *q)).collect();
+        let mut bk: BTreeMap<String, i32> = bank0.iter().map(|(c, q)| (c.to_string(), *q)).collect();
+        let mut seq = vec![];
+        for _ in 0..50 {
+            let i: Vec<InventorySlot> = inv.iter().filter(|(_, q)| **q > 0).enumerate()
+                .map(|(n, (c, q))| InventorySlot { slot: n as i32 + 1, code: c.clone(), quantity: *q }).collect();
+            let b: Vec<ItemStack> = bk.iter().filter(|(_, q)| **q > 0)
+                .map(|(c, q)| ItemStack { code: c.clone(), quantity: *q }).collect();
+            let r = resolve_batched(k, s, &Owned { inventory: &i, bank: &b }, item, qty);
+            if r.next == Need::Done { return seq; }
+            apply(k, &r.next, &mut inv, &mut bk);
+            seq.push(r.next);
+        }
+        panic!("resolvedor em lote não convergiu: {seq:?}");
+    }
+
+    #[test]
+    fn batched_crafts_intermediate_as_soon_as_one_craft_is_in_hand() {
+        // 3 ore = 1 barra: o modo em lote fabrica JÁ (não coleta os 6 da cadeia inteira).
+        let k = chain(1, 1, 1);
+        let i = inv(&[("copper_ore", 3)]);
+        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1);
+        assert_eq!(r.next, craft("copper_bar", 1));
+        // O modo normal continua coletando o total (comportamento da Task 2 intacto).
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1);
+        assert_eq!(r.next, gather("copper_ore", 3));
+    }
+
+    #[test]
+    fn batched_gathers_only_what_the_next_craft_needs() {
+        let k = chain(1, 1, 1);
+        let seq = run_batched(&k, &skills1(), &[], &[], "copper_dagger", 1);
+        assert_eq!(seq, vec![gather("copper_ore", 3), craft("copper_bar", 1), gather("copper_ore", 3),
+                             craft("copper_bar", 1), craft("copper_dagger", 1)]);
+        // Mesmo esforço total que o modo normal (só a ordem muda).
+        let a = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1);
+        let b = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1);
+        assert_eq!(a.effort, b.effort);
+    }
+
+    #[test]
+    fn batched_never_counts_virtual_surplus_as_in_hand() {
+        // Barra rende 2: a sobra "a produzir" do 1º craft não pode habilitar um craft que
+        // falharia ao vivo (478). Com 0 ore na mão, nada de Craft.
+        let k = chain(1, 2, 1);
+        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 2);
+        assert_eq!(r.next, gather("copper_ore", 3));
     }
 }

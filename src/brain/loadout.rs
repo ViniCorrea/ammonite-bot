@@ -21,7 +21,7 @@ use crate::world::knowledge::Knowledge;
 use crate::world::models::Monster;
 use crate::world::resolver::{resolve, Need, Owned};
 use crate::world::skills::SkillXp;
-use crate::brain::training::{best_training, TrainPlan};
+use crate::brain::training::{best_training, retarget, TrainPlan};
 
 // De onde vem uma unidade do pool. Worn = já vestido (conta na posse, então pode ficar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,6 +501,17 @@ pub struct ChainEffort {
 // PERF: 1 resolve (O(nós × recursos)) + 1 best_training por lacuna (O(receitas × resolve)).
 // Por item candidato, por tick — dezenas de itens no máximo depois dos filtros baratos.
 pub fn chain_effort(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str) -> Option<ChainEffort> {
+    chain_effort_cached(k, skills, xp, owned, item, &mut TrainCache::new())
+}
+
+// Plano de treino por SKILL (a atividade de best_training independe do nível-alvo; só
+// `actions_to_target` muda, e training::retarget o recalcula). None = skill sem treino possível.
+type TrainCache = BTreeMap<String, Option<TrainPlan>>;
+
+// chain_effort com o cache de treino compartilhado entre os candidatos de best_gear_goal.
+// PERF: sem o cache, best_gear_goal rodava best_training (O(receitas × resolve)) por candidato
+// × lacuna — ~1e4 resolves por tick; com ele, 1 best_training por skill por tick.
+fn chain_effort_cached(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str, cache: &mut TrainCache) -> Option<ChainEffort> {
     let res = resolve(k, skills, owned, item, 1);
     if !res.effort.is_finite() || matches!(res.next, Need::Unresolvable) { return None; }
     let mut gaps = res.needs_skills;
@@ -509,7 +520,9 @@ pub fn chain_effort(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned,
     let mut effort = res.effort;
     let mut first: Option<((String, i32), TrainPlan)> = None;
     for (skill, level) in gaps {
-        let plan = best_training(k, skills, xp, &skill, level, owned.inventory, TRAIN_PROBE_POS)?;
+        let cached = cache.entry(skill.clone())
+            .or_insert_with(|| best_training(k, skills, xp, &skill, level, owned.inventory, TRAIN_PROBE_POS));
+        let plan = retarget(cached.as_ref()?, skills, xp, level);
         if !plan.actions_to_target.is_finite() { return None; }
         effort += plan.actions_to_target;
         if first.is_none() { first = Some(((skill, level), plan)); }
@@ -568,6 +581,7 @@ pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
         ctx.pool.items.iter().any(|(c, q, _)| c == code && *q > 0) || Slot::ALL.iter().any(|s| ctx.current.get(*s) == code)
     };
     let stock = Owned { inventory: ctx.inventory, bank: ctx.bank };
+    let mut train_cache = TrainCache::new();
     let mut cands: Vec<(&crate::world::models::Item, ChainEffort)> = k.items()
         .filter(|it| !Slot::for_item_type(&it.type_).is_empty()
             && it.craft.is_some()
@@ -576,7 +590,7 @@ pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
             && !owned(&it.code)
             && !ctx.skip.contains(&it.code))
         .filter_map(|it| {
-            let c = chain_effort(k, ctx.skills, ctx.skill_xp, &stock, &it.code)?;
+            let c = chain_effort_cached(k, ctx.skills, ctx.skill_xp, &stock, &it.code, &mut train_cache)?;
             (c.effort <= GEAR_MAX_EFFORT_ACTIONS).then_some((it, c))
         })
         .collect();

@@ -118,12 +118,25 @@ pub fn best_training(
         TrainAction::Craft { item: best.code.to_string(), tile: nearest(k.workshop_tiles(skill), pos)? }
     };
 
-    // Personagem legado (max_xp 0 na API) subestimaria o resto do nível: usa a curva do modelo.
+    let actions_to_target = actions_for(skills, xp, skill, target_level, best.xp_per_action);
+    Some(TrainPlan { skill: skill.to_string(), action, xp_per_action: best.xp_per_action, actions_to_target })
+}
+
+// Ações até `target_level` para `skill` ganhando `xp_per_action` (o único pedaço do plano que
+// depende do nível-alvo). Personagem legado (max_xp 0 na API) subestimaria o resto do nível:
+// usa a curva do modelo.
+fn actions_for(skills: &Skills, xp: &SkillXp, skill: &str, target_level: i32, xp_per_action: f64) -> f64 {
+    let level = skills.level(skill);
     let (xp_now, max_now) = xp.of(skill);
     let max_now = if max_now <= 0 { max_xp_at(level) } else { max_now };
-    let actions_to_target = actions_to_level(xp_now, max_now, level, target_level, best.xp_per_action);
+    actions_to_level(xp_now, max_now, level, target_level, xp_per_action)
+}
 
-    Some(TrainPlan { skill: skill.to_string(), action, xp_per_action: best.xp_per_action, actions_to_target })
+// O mesmo plano (mesma atividade, mesmo XP/ação) rumo a outro nível-alvo. A atividade de
+// best_training só depende da skill (e do estado), nunca do alvo — então quem avalia várias
+// lacunas da mesma skill pode cachear o plano e só recalcular `actions_to_target` aqui.
+pub fn retarget(plan: &TrainPlan, skills: &Skills, xp: &SkillXp, target_level: i32) -> TrainPlan {
+    TrainPlan { actions_to_target: actions_for(skills, xp, &plan.skill, target_level, plan.xp_per_action), ..plan.clone() }
 }
 
 #[cfg(test)]
@@ -298,5 +311,15 @@ mod tests {
         // Já no alvo → 0 ações (o plano continua válido; quem chama decide parar).
         let r = best_training(&k, &s, &xp, "mining", 1, &[], (0, 0)).unwrap();
         assert_eq!(r.actions_to_target, 0.0);
+    }
+
+    #[test]
+    fn retarget_matches_fresh_plan_for_other_level() {
+        // O cache por skill de best_gear_goal depende disto: mesma atividade, só o alvo muda.
+        let k = weapon_world();
+        let s = skills(|s| s.weaponcrafting = 5);
+        let at8 = best_training(&k, &s, &xp0(), "weaponcrafting", 8, &[], (0, 0)).unwrap();
+        let at12 = best_training(&k, &s, &xp0(), "weaponcrafting", 12, &[], (0, 0)).unwrap();
+        assert_eq!(retarget(&at8, &s, &xp0(), 12), at12);
     }
 }
