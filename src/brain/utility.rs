@@ -1,10 +1,12 @@
 use crate::brain::step::Step;
+use crate::brain::training::{best_training, TrainAction};
 use crate::brain::profile::CharacterProfile;
 use crate::brain::loadout::{best_gear_goal, plan_swap, potential_target_excluding, GearCtx, GearGoal, GearPool, LoadoutPlan, PotentialTarget};
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::CraftInfo;
+use crate::world::resolver::{resolve_batched, Need, Owned, MAX_DEPTH};
 use crate::world::skills::SkillXp;
 
 pub struct WorldState<'a> {
@@ -18,6 +20,9 @@ pub struct WorldState<'a> {
     pub knowledge: &'a Knowledge,
     pub inventory: &'a [InventorySlot],
     pub bank_items: &'a [ItemStack],
+    // Banco INTEIRO (cache do live_loop, relido a cada N ticks e após depósito/saque): estoque
+    // que a meta de gear e o resolvedor descontam da cadeia (bank_items só cobre o CRAFT_TARGET).
+    pub bank_all: &'a [ItemStack],
     pub task: Option<ActiveTask<'a>>, // task ativa do personagem (None = sem task)
     pub profile: &'a CharacterProfile, // especialidade: quais tipos de task aceitar
     pub loadout: &'a Loadout,          // gear vestido agora (Character::loadout)
@@ -58,9 +63,14 @@ pub enum Candidate {
     TaskCraft { code: String, tile: (i32, i32) },  // code = ITEM a fabricar
     TradeTask { code: String, quantity: i32, tile: (i32, i32) },
     CancelTask { tile: (i32, i32) },
-    // AcquireGear: fabricar/coletar rumo a um gear melhor (cadeia de 1 nível, best_gear_goal).
-    GearCraft { code: String, tile: (i32, i32) },  // code = ITEM de gear a fabricar
+    // AcquireGear: o PRÓXIMO passo da cadeia (qualquer profundidade) da meta de best_gear_goal,
+    // dado pelo resolvedor em lote por craft (resolve_batched) a cada tick.
+    GearCraft { code: String, tile: (i32, i32) },  // code = ITEM a fabricar (intermediário ou o gear)
     GearGather { code: String, tile: (i32, i32) }, // code = RECURSO do ingrediente que falta
+    GearWithdraw { items: Vec<(String, i32)> },    // ingredientes/intermediários da cadeia no banco
+    // Treino de skill (só a serviço da meta de gear): a cadeia está bloqueada por `skill`. A
+    // `action` é a atividade de best_training, com o tile escolhido do pos REAL.
+    Train { skill: String, action: TrainAction },
 }
 
 impl Candidate {
@@ -82,6 +92,8 @@ impl Candidate {
             Candidate::Gather { .. } => 1,
             Candidate::GearCraft { .. } => 3,
             Candidate::GearGather { .. } => 1,
+            Candidate::GearWithdraw { .. } => 3,
+            Candidate::Train { .. } => 1,
         }
     }
 }
@@ -124,12 +136,17 @@ pub const TASK_FIGHT_SCORE: f64 = 0.58;
 // AcquireGear (score efetivo = base × min(1, gain)). Ordem final (maior → menor):
 //   TradeTask 0.9 > TaskCraft 0.85 > CancelTask 0.8 > CompleteTask 0.7 > EquipLoadout 0.65
 //   > Accept/Craft/Withdraw 0.6 > TaskFight/TaskGather 0.58 > RestToFight 0.55
-//   > GearCraft 0.54 > GearGather 0.53 > Fight/Gather 0.5.
+//   > GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5.
 // Rest urgente e Deposit cheio (rampas até 1.0) vencem sempre. Gear só passa de Fight/Gather
 // comuns com ganho ≥ ~0.95 (destravar um monstro): melhora de margem pequena escala para
 // baixo e não rouba o farm. Craft > Gather: com os ingredientes na mão, fabricar fecha o ciclo.
+// Só UM candidato de gear existe por tick (o próximo passo do resolvedor), então a ordem entre
+// eles só importa contra os outros: todos ficam abaixo da linha da slice 2 (task fight 0.58,
+// Accept 0.6, EquipLoadout 0.65). Train é o mais baixo: é o passo mais longo e mais incerto.
+pub const GEAR_WITHDRAW_SCORE: f64 = 0.545;
 pub const GEAR_CRAFT_SCORE: f64 = 0.54;
 pub const GEAR_GATHER_SCORE: f64 = 0.53;
+pub const TRAIN_SCORE: f64 = 0.52;
 
 pub fn ramp_below(x: f64, t: f64) -> f64 {
     0.5 + 0.5 * ((t - x) / t).clamp(-1.0, 1.0)
@@ -357,32 +374,131 @@ fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
     best_gear_goal(s.knowledge, &GearCtx {
         base: &s.base, current: s.loadout, pool: s.gear_pool, target: pt,
         level: s.level, skills: &s.skills, skill_xp: &s.skill_xp, inventory: s.inventory,
-        // v1: só o que o tick já leu do banco (bank_items); a Task 5 passa o banco inteiro.
-        bank: s.bank_items, pos: s.pos, skip: s.skip_gear,
+        bank: s.bank_all, pos: s.pos, skip: s.skip_gear,
     })
 }
 
 // Item de gear que a L1 está perseguindo neste estado (para o live_loop pôr no skip-list
-// quando um passo de GearCraft/GearGather falha — GearGather carrega o RECURSO, não o item).
+// quando um passo de GearCraft/GearGather/GearWithdraw/Train falha — eles carregam o recurso,
+// o intermediário ou a skill, não o item da meta).
 pub fn gear_goal_item(s: &WorldState) -> Option<String> {
     let pt = potential(s);
     gear_goal(s, pt.as_ref()).map(|g| g.item)
 }
 
-// Objetivo → passo reativo de 1 nível (mesmo padrão de item_task_candidates): ingredientes
-// todos no inventário → fabricar no workshop mais perto; senão coletar o 1º que falta na
-// fonte MAIS EFICIENTE (a mesma que o resolvedor de chain_effort usou no custo), no tile mais perto dela.
+// Objetivo → próximo passo da cadeia, recalculado a cada tick pelo resolvedor EM LOTE POR
+// CRAFT (resolve_batched) contra inventário + banco inteiro: coletar (fonte mais eficiente,
+// tile mais perto do pos real), fabricar (intermediário ou o próprio gear, workshop mais perto),
+// sacar do banco (capado ao espaço livre) ou treinar a skill que bloqueia. A ESCOLHA da meta
+// independe do pos (best_gear_goal); o pos só escolhe tiles aqui.
+// PERF: 1 resolve por tick (O(nós × recursos)) + best_training só quando bloqueado; cold path.
 fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
+    let owned = Owned { inventory: s.inventory, bank: s.bank_all };
+    match resolve_batched(s.knowledge, &s.skills, &owned, &goal.item, 1).next {
+        // O resolvedor para de responder Blocked quando a skill chega ao nível: o treino acaba sozinho.
+        Need::Blocked { skill, level } => train_candidate(s, &skill, level),
+        Need::Gather { resource, .. } => nearest_tile(s.knowledge.resource_tiles(&resource), s.pos)
+            .map(|tile| Candidate::GearGather { code: resource, tile }),
+        Need::Craft { item, .. } => workshop_for(s, &item).map(|tile| Candidate::GearCraft { code: item, tile }),
+        Need::Withdraw { items } => gear_withdraw(s, items),
+        Need::Done | Need::Unresolvable => None,
+    }
+}
+
+// Workshop mais perto (pos real) da skill da receita de `item`.
+fn workshop_for(s: &WorldState, item: &str) -> Option<(i32, i32)> {
+    let r = s.knowledge.recipe(item)?;
+    nearest_tile(s.knowledge.workshop_tiles(&r.skill), s.pos)
+}
+
+// Saque da cadeia capado ao espaço até GEAR_WITHDRAW_MAX_FULL (< DEPOSIT_FULL): o que entra
+// nunca dispara o Deposit no tick seguinte (saque → depósito → saque seria livelock). O resto
+// vem num saque posterior, depois que os crafts em lote consumirem o que está na mão.
+// Sem espaço nenhum (ou sem banco) → sem candidato: o resto da L1 segue até o Deposit abrir espaço.
+fn gear_withdraw(s: &WorldState, items: Vec<(String, i32)>) -> Option<Candidate> {
+    s.knowledge.nearest_bank(s.pos)?;
+    let mut free = (GEAR_WITHDRAW_MAX_FULL * s.inv_max as f64).floor() as i64 - s.inv_count as i64;
+    let items: Vec<(String, i32)> = items.into_iter()
+        .filter_map(|(code, q)| {
+            let take = (q as i64).min(free.max(0));
+            free -= take;
+            (take > 0).then_some((code, take as i32))
+        })
+        .collect();
+    (!items.is_empty()).then_some(Candidate::GearWithdraw { items })
+}
+
+// Treino de `skill` rumo a `level`: a atividade de best_training (independe do pos), com o tile
+// do pos REAL. Treino por craft precisa dos insumos: a cadeia do item de treino passa pelo
+// mesmo resolvedor em lote (coleta/sub-craft viram a ação do Train; saque vira GearWithdraw).
+// O produto possuído é tirado do estoque (como best_training faz), senão o resolvedor diria Done.
+// PERF: best_training é O(receitas × resolve); só roda quando a meta está bloqueada.
+fn train_candidate(s: &WorldState, skill: &str, level: i32) -> Option<Candidate> {
     let k = s.knowledge;
-    let r = k.recipe(&goal.item)?;
-    match r.items.iter().find(|i| qty_in(s.inventory, &i.code) < i.quantity) {
-        None => nearest_tile(k.workshop_tiles(&r.skill), s.pos)
-            .map(|tile| Candidate::GearCraft { code: goal.item.clone(), tile }),
-        Some(missing) => {
-            let (res, _) = k.best_drop_source(&missing.code, &s.skills)?;
-            nearest_tile(k.resource_tiles(res), s.pos).map(|tile| Candidate::GearGather { code: res.to_string(), tile })
+    let plan = best_training(k, &s.skills, &s.skill_xp, skill, level, s.inventory, s.pos)?;
+    let train = |action| Some(Candidate::Train { skill: skill.to_string(), action });
+    let TrainAction::Craft { item, .. } = plan.action else { return train(plan.action) };
+    let yield_ = k.recipe(&item)?.quantity;
+    // PERF: clona inventário/banco sem o produto (dezenas de slots); só no ramo de treino por craft.
+    let inv: Vec<InventorySlot> = s.inventory.iter().filter(|x| x.code != item).cloned().collect();
+    let bank: Vec<ItemStack> = s.bank_all.iter().filter(|x| x.code != item).cloned().collect();
+    match resolve_batched(k, &s.skills, &Owned { inventory: &inv, bank: &bank }, &item, yield_).next {
+        Need::Gather { resource, .. } => nearest_tile(k.resource_tiles(&resource), s.pos)
+            .and_then(|tile| train(TrainAction::Gather { resource, tile })),
+        Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| train(TrainAction::Craft { item, tile })),
+        Need::Withdraw { items } => gear_withdraw(s, items),
+        Need::Blocked { .. } | Need::Done | Need::Unresolvable => None,
+    }
+}
+
+// Quanto 1 craft consome de cada código da cadeia de `item` (o maior entre as receitas que o
+// usam), mais o próprio `item` (1). São os códigos que o Deposit poupa enquanto a meta vive.
+// PERF: DFS O(nós da árvore), cada código expandido 1x (também é a guarda de ciclo).
+fn chain_per_craft(k: &Knowledge, item: &str) -> std::collections::BTreeMap<String, i32> {
+    fn walk(k: &Knowledge, item: &str, depth: usize, out: &mut std::collections::BTreeMap<String, i32>) {
+        let Some(r) = k.recipe(item) else { return };
+        if depth > MAX_DEPTH { return; }
+        for ing in &r.items {
+            let first = !out.contains_key(&ing.code);
+            let e = out.entry(ing.code.clone()).or_insert(0);
+            *e = (*e).max(ing.quantity);
+            if first { walk(k, &ing.code, depth + 1, out); }
         }
     }
+    let mut out = std::collections::BTreeMap::new();
+    out.insert(item.to_string(), 1);
+    walk(k, item, 0, &mut out);
+    out
+}
+
+// Deposit com meta de gear ativa (staging, spec slice 3 Goal 5). Camadas:
+//  1. Poupa TUDO da cadeia que está no inventário (ingredientes, intermediários, produto): o
+//     Deposit nunca desfaz o progresso (regressão M1 da slice 2: banco → recoleta).
+//  2. Se só os itens da cadeia já passam de DEPOSIT_FULL, poupar tudo não depositaria nada e o
+//     Deposit (score máximo) repetiria para sempre (classe do livelock do tasks_coin): poupa só
+//     o que 1 craft de cada receita consome; o excedente vai ao banco e o resolvedor o saca de
+//     volta (capado) quando for a vez dele.
+//  3. Ainda acima do limite, ou nada a depositar → Deposit total (garante progresso).
+// Sem meta → o Deposit de sempre.
+// PERF: recalcula a meta de gear (TickCache) só no tick em que deposita (no banco); raro.
+fn deposit_step(s: &WorldState) -> Step {
+    let Some(goal) = TickCache::new(s).goal else { return Step::Deposit };
+    let per = chain_per_craft(s.knowledge, &goal.item);
+    let limit = DEPOSIT_FULL * s.inv_max as f64;
+    let mut keep: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+    for slot in s.inventory.iter().filter(|x| x.quantity > 0 && per.contains_key(&x.code)) {
+        *keep.entry(slot.code.clone()).or_default() += slot.quantity;
+    }
+    let total = |m: &std::collections::BTreeMap<String, i32>| m.values().map(|q| *q as f64).sum::<f64>();
+    if total(&keep) >= limit {
+        for (code, q) in keep.iter_mut() { *q = (*q).min(per[code]); }
+    }
+    let held: i32 = s.inventory.iter().filter(|x| x.code != TASKS_COIN).map(|x| x.quantity.max(0)).sum();
+    let kept: i32 = keep.iter().filter(|(c, _)| *c != TASKS_COIN).map(|(_, q)| *q).sum();
+    if keep.is_empty() || total(&keep) >= limit || held <= kept {
+        return Step::Deposit;
+    }
+    Step::DepositExcept { keep: keep.into_iter().collect() }
 }
 
 // base × min(1, gain): ganho pequeno não passa por cima de Fight/Gather comuns.
@@ -484,7 +600,7 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
             // livelockaria — descansar não baixa o inventário).
             let bank = s.knowledge.nearest_bank(s.pos)
                 .expect("next_step(Deposit) sem banco: candidates() não deveria ter emitido Deposit");
-            if s.pos == bank { Step::Deposit } else { Step::Move { x: bank.0, y: bank.1 } }
+            if s.pos == bank { deposit_step(s) } else { Step::Move { x: bank.0, y: bank.1 } }
         }
         Candidate::Fight { tile, .. } => {
             if s.pos == *tile { Step::Fight } else { Step::Move { x: tile.0, y: tile.1 } }
@@ -511,6 +627,17 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         Candidate::GearGather { tile, .. } => {
             if s.pos == *tile { Step::Gather } else { Step::Move { x: tile.0, y: tile.1 } }
         }
+        Candidate::Train { action: TrainAction::Gather { tile, .. }, .. } => {
+            if s.pos == *tile { Step::Gather } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::Train { action: TrainAction::Craft { item, tile }, .. } => {
+            if s.pos == *tile { Step::Craft { code: item.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::GearWithdraw { items } => {
+            let bank = s.knowledge.nearest_bank(s.pos)
+                .expect("next_step(GearWithdraw) sem banco: gear_withdraw não deveria ter emitido");
+            if s.pos == bank { Step::Withdraw { items: items.clone() } } else { Step::Move { x: bank.0, y: bank.1 } }
+        }
         Candidate::AcceptTask { tile, .. } => {
             if s.pos == *tile { Step::AcceptTask } else { Step::Move { x: tile.0, y: tile.1 } }
         }
@@ -529,7 +656,8 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
 pub fn score(c: &Candidate, s: &WorldState) -> f64 {
     // Só o candidato de gear precisa da meta (cara); os outros não pagam por ela.
     let gain = match c {
-        Candidate::GearCraft { .. } | Candidate::GearGather { .. } => TickCache::new(s).goal.map(|g| g.gain),
+        Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearWithdraw { .. }
+        | Candidate::Train { .. } => TickCache::new(s).goal.map(|g| g.gain),
         _ => None,
     };
     score_with(c, s, gain)
@@ -559,6 +687,8 @@ fn score_with(c: &Candidate, s: &WorldState, gear_gain: Option<f64>) -> f64 {
         Candidate::CancelTask { .. } => CANCEL_TASK_SCORE,
         Candidate::GearCraft { .. } => gear_score(GEAR_CRAFT_SCORE, gear_gain),
         Candidate::GearGather { .. } => gear_score(GEAR_GATHER_SCORE, gear_gain),
+        Candidate::GearWithdraw { .. } => gear_score(GEAR_WITHDRAW_SCORE, gear_gain),
+        Candidate::Train { .. } => gear_score(TRAIN_SCORE, gear_gain),
     }
 }
 
@@ -615,7 +745,7 @@ mod tests {
     fn no_pool() -> &'static GearPool { Box::leak(Box::new(GearPool::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -623,7 +753,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
+            knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
         }
     }
 
@@ -660,7 +790,7 @@ mod tests {
     ) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
+            stats: CombatStats::default(), knowledge: k, inventory, bank_items, bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
         }
     }
 
@@ -749,7 +879,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() };
         assert_eq!(decide(&s), None);
     }
 
@@ -766,7 +896,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -988,7 +1118,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
+            knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
         }
     }
 
@@ -1041,7 +1171,7 @@ mod tests {
         WorldState {
             hp: max_hp, max_hp, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: CombatStats { attack: g.attack, res: g.res, hp: max_hp, max_hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(),
+            knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(),
             loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Default::default(),
         }
@@ -1374,6 +1504,248 @@ mod tests {
         }
     }
 
+    // --- Slice 3 (Task 5): cadeias profundas, treino e staging ---
+    // Cadeia: copper_rocks (2,0) → copper_ore → copper_bar (mining, workshop (1,0), `ore` ore)
+    // → copper_sword (weaponcrafting `sword_lvl`, workshop (1,1), `bars` barras). wc_kit
+    // (weaponcrafting 1, 1 ore, SEM slot) existe só para treinar weaponcrafting. Banco em (5,5).
+    fn deep_world(sword_lvl: i32, bars: i32, ore: i32) -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, RecipeItem};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mon = |code: &str, level: i32, hp: i32| crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: code.to_string(), name: code.to_string(), level, hp,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let craft = |skill: &str, level: i32, ing: &str, q: i32| Some(CraftInfo { skill: skill.into(), level, quantity: 1,
+            items: vec![RecipeItem { code: ing.into(), quantity: q }] });
+        let mut sword = gi("copper_sword", "weapon", &[("attack_earth", 20)]);
+        sword.craft = craft("weaponcrafting", sword_lvl, "copper_bar", bars);
+        let mut bar = gi("copper_bar", "resource", &[]);
+        bar.craft = craft("mining", 1, "copper_ore", ore);
+        let mut kit = gi("wc_kit", "resource", &[]);
+        kit.craft = craft("weaponcrafting", 1, "copper_ore", 1);
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(5, 5, "bank", "bank"),
+                 tile(2, 0, "resource", "copper_rocks"), tile(1, 0, "workshop", "mining"), tile(1, 1, "workshop", "weaponcrafting")],
+            vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
+            vec![gi("wooden_stick", "weapon", &[("attack_earth", 4)]), gi("copper_ore", "resource", &[]), gi("feather", "resource", &[]), bar, sword, kit],
+        )
+    }
+
+    fn slots(m: &std::collections::BTreeMap<String, i32>) -> Vec<InventorySlot> {
+        m.iter().filter(|(_, q)| **q > 0).enumerate()
+            .map(|(i, (c, q))| InventorySlot { slot: i as i32 + 1, code: c.clone(), quantity: *q }).collect()
+    }
+    fn stacks(m: &std::collections::BTreeMap<String, i32>) -> Vec<ItemStack> {
+        m.iter().filter(|(_, q)| **q > 0).map(|(c, q)| ItemStack { code: c.clone(), quantity: *q }).collect()
+    }
+    fn bmap(items: &[(&str, i32)]) -> std::collections::BTreeMap<String, i32> {
+        items.iter().map(|(c, q)| (c.to_string(), *q)).collect()
+    }
+
+    // Estado da cadeia profunda (graveto vestido, skills dadas) com inventário/banco/capacidade.
+    fn deep_state<'a>(k: &'a Knowledge, inventory: &'a [InventorySlot], bank: &'a [ItemStack], pos: (i32, i32), inv_max: u32, skills: Skills) -> WorldState<'a> {
+        let mut s = gear_state(k, worn(&[(Slot::Weapon, "wooden_stick")]), stick_pool(), pos);
+        s.inventory = inventory;
+        s.bank_all = bank;
+        s.inv_max = inv_max;
+        s.inv_count = inventory.iter().map(|x| x.quantity.max(0) as u32).sum();
+        s.skills = skills;
+        s
+    }
+    fn crafter(wc: i32) -> Skills { Skills { mining: 1, weaponcrafting: wc, ..Default::default() } }
+
+    // Simulador mínimo do jogo para a L1: aplica cada Step (como a API faria) até a espada
+    // existir. Panica em qualquer passo que a API recusaria (coleta com inventário cheio,
+    // craft sem ingrediente ou fora do workshop, saque maior que o banco). Devolve os passos
+    // executados (sem os Move) e o banco final.
+    fn simulate(k: &Knowledge, inv_max: u32, inv0: &[(&str, i32)], bank0: &[(&str, i32)], wc: i32, max_ticks: usize)
+        -> (Vec<Step>, std::collections::BTreeMap<String, i32>) {
+        let mut inv = bmap(inv0);
+        let mut bank = bmap(bank0);
+        let mut pos = (0, 0);
+        let mut done = vec![];
+        for _ in 0..max_ticks {
+            if inv.get("copper_sword").copied().unwrap_or(0) > 0 { return (done, bank); }
+            let (i, b) = (slots(&inv), stacks(&bank));
+            let s = deep_state(k, &i, &b, pos, inv_max, crafter(wc));
+            let c = decide(&s).expect("a L1 ficou sem ação");
+            let step = next_step(&c, &s);
+            let count: i32 = inv.values().sum();
+            match &step {
+                Step::Move { x, y } => { pos = (*x, *y); continue; }
+                Step::Gather => {
+                    assert_eq!(pos, (2, 0), "coleta fora do recurso");
+                    assert!(count < inv_max as i32, "coleta com inventário cheio (497): {inv:?}");
+                    *inv.entry("copper_ore".into()).or_default() += 1;
+                }
+                Step::Craft { code } => {
+                    let r = k.recipe(code).unwrap();
+                    assert!(k.workshop_tiles(&r.skill).contains(&pos), "craft fora do workshop");
+                    for ing in &r.items {
+                        let e = inv.entry(ing.code.clone()).or_default();
+                        *e -= ing.quantity;
+                        assert!(*e >= 0, "craft de {code} sem {} (478): {inv:?}", ing.code);
+                    }
+                    *inv.entry(code.clone()).or_default() += r.quantity;
+                }
+                Step::Withdraw { items } => {
+                    assert_eq!(Some(pos), k.nearest_bank(pos));
+                    for (code, q) in items {
+                        let e = bank.entry(code.clone()).or_default();
+                        *e -= q;
+                        assert!(*e >= 0, "saque maior que o banco");
+                        *inv.entry(code.clone()).or_default() += q;
+                    }
+                    assert!(inv.values().sum::<i32>() <= inv_max as i32, "saque estourou o inventário");
+                }
+                Step::Deposit | Step::DepositExcept { .. } => {
+                    let keep = match &step { Step::DepositExcept { keep } => keep.clone(), _ => vec![] };
+                    for (code, q) in inv.iter_mut() {
+                        let spare = keep.iter().find(|(c, _)| c == code).map_or(0, |(_, k)| (*k).min(*q));
+                        *bank.entry(code.clone()).or_default() += *q - spare;
+                        *q = spare;
+                    }
+                }
+                other => panic!("passo inesperado na cadeia: {other:?} (candidato {c:?})"),
+            }
+            done.push(step);
+        }
+        panic!("cadeia não terminou em {max_ticks} ticks (livelock?): {done:?}");
+    }
+
+    #[test]
+    fn deep_goal_emits_gather_then_craft_intermediate_then_craft_target_over_ticks() {
+        // Espada = 2 barras, barra = 3 ore: em lote por craft — 3 coletas, barra, 3, barra, espada.
+        let k = deep_world(1, 2, 3);
+        let s0 = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        assert_eq!(gear_cand(&s0), Some(Candidate::GearGather { code: "copper_rocks".into(), tile: (2, 0) }));
+        let (steps, _) = simulate(&k, 100, &[], &[], 1, 200);
+        let craft = |c: &str| Step::Craft { code: c.into() };
+        assert_eq!(steps, vec![Step::Gather, Step::Gather, Step::Gather, craft("copper_bar"),
+                               Step::Gather, Step::Gather, Step::Gather, craft("copper_bar"), craft("copper_sword")]);
+        // Intermediário na mão: o GearCraft mira a BARRA no workshop de mining (tile pelo pos real).
+        let i = inv(&[("copper_ore", 3)]);
+        let s = deep_state(&k, &i, &[], (9, 9), 100, crafter(1));
+        assert_eq!(gear_cand(&s), Some(Candidate::GearCraft { code: "copper_bar".into(), tile: (1, 0) }));
+    }
+
+    #[test]
+    fn blocked_skill_emits_train_candidate() {
+        // Espada pede weaponcrafting 3; o personagem tem 1 → Train(weaponcrafting) via wc_kit
+        // (craft de weaponcrafting 1). Sem ore: o treino começa coletando o insumo do kit.
+        let k = deep_world(3, 2, 3);
+        let s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        let goal = TickCache::new(&s).goal.expect("meta de gear (treino cabe no teto de esforço)");
+        assert_eq!(goal.blocked_by, Some(("weaponcrafting".to_string(), 3)));
+        let want = Candidate::Train { skill: "weaponcrafting".into(),
+            action: crate::brain::training::TrainAction::Gather { resource: "copper_rocks".into(), tile: (2, 0) } };
+        let got = candidates(&s).find(|c| matches!(c, Candidate::Train { .. }));
+        assert_eq!(got, Some(want.clone()));
+        assert_eq!(decide(&s), Some(want.clone()));
+        assert_eq!(next_step(&want, &s), Step::Move { x: 2, y: 0 });
+        // Com o insumo na mão: craft do kit no workshop de weaponcrafting mais perto do pos REAL.
+        let ore = inv(&[("copper_ore", 1)]);
+        let s = deep_state(&k, &ore, &[], (1, 1), 100, crafter(1));
+        let want = Candidate::Train { skill: "weaponcrafting".into(),
+            action: crate::brain::training::TrainAction::Craft { item: "wc_kit".into(), tile: (1, 1) } };
+        assert_eq!(decide(&s), Some(want.clone()));
+        assert_eq!(next_step(&want, &s), Step::Craft { code: "wc_kit".into() });
+    }
+
+    #[test]
+    fn train_stops_when_target_level_reached() {
+        let k = deep_world(3, 2, 3);
+        let is_train = |s: &WorldState| candidates(s).any(|c| matches!(c, Candidate::Train { .. }));
+        // Nível 2 (< 3): ainda treina.
+        assert!(is_train(&deep_state(&k, &[], &[], (0, 0), 100, crafter(2))));
+        // Nível 3: o resolvedor deixa de responder Blocked → nada de Train, segue a cadeia.
+        let s = deep_state(&k, &[], &[], (0, 0), 100, crafter(3));
+        assert!(!is_train(&s));
+        assert_eq!(gear_cand(&s), Some(Candidate::GearGather { code: "copper_rocks".into(), tile: (2, 0) }));
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // a ordem das constantes É o que se testa
+    fn train_scores_below_task_fight_and_equip_loadout() {
+        // Ordem documentada: EquipLoadout 0.65 > Accept 0.6 > TaskFight 0.58 > RestToFight 0.55
+        //   > GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5.
+        assert!(EQUIP_LOADOUT_SCORE > ACCEPT_TASK_SCORE && ACCEPT_TASK_SCORE > TASK_FIGHT_SCORE);
+        assert!(TASK_FIGHT_SCORE > REST_TO_FIGHT_SCORE && REST_TO_FIGHT_SCORE > GEAR_WITHDRAW_SCORE);
+        assert!(GEAR_WITHDRAW_SCORE > GEAR_CRAFT_SCORE && GEAR_CRAFT_SCORE > GEAR_GATHER_SCORE);
+        assert!(GEAR_GATHER_SCORE > TRAIN_SCORE && TRAIN_SCORE > GATHER_SCORE && TRAIN_SCORE > FIGHT_SCORE);
+        assert!(GEAR_WITHDRAW_SCORE <= 0.55 && TRAIN_SCORE <= 0.55);
+        // Score efetivo do Train com ganho ≥ 1 = TRAIN_SCORE, abaixo de TaskFight e EquipLoadout.
+        let k = deep_world(3, 2, 3);
+        let s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        let t = candidates(&s).find(|c| matches!(c, Candidate::Train { .. })).unwrap();
+        assert!((score(&t, &s) - TRAIN_SCORE).abs() < 1e-9);
+        assert!(score(&t, &s) < TASK_FIGHT_SCORE && score(&t, &s) < EQUIP_LOADOUT_SCORE);
+        let w = Candidate::GearWithdraw { items: vec![("copper_bar".into(), 1)] };
+        assert!((score(&w, &s) - GEAR_WITHDRAW_SCORE).abs() < 1e-9);
+    }
+
+    #[test]
+    fn deposit_keeps_needed_chain_ingredients() {
+        // Regressão M1 da slice 2: inventário cheio de lixo + 5 ore da cadeia, no banco. O
+        // Deposit leva o lixo e POUPA o ore (senão a L1 o recoletaria logo em seguida).
+        let k = deep_world(1, 2, 10);
+        let i = inv(&[("copper_ore", 5), ("copper_bar", 1), ("feather", 80)]);
+        let s = deep_state(&k, &i, &[], (5, 5), 100, crafter(1));
+        assert_eq!(decide(&s), Some(Candidate::Deposit));
+        assert_eq!(next_step(&Candidate::Deposit, &s),
+            Step::DepositExcept { keep: vec![("copper_bar".to_string(), 1), ("copper_ore".to_string(), 5)] });
+        // Sem meta de gear (espada já possuída): o Deposit de sempre.
+        let owned = gpool(&[("wooden_stick", 1, Source::Worn), ("copper_sword", 1, Source::Bank)]);
+        let mut s = deep_state(&k, &i, &[], (5, 5), 100, crafter(1));
+        s.gear_pool = owned;
+        assert_eq!(next_step(&Candidate::Deposit, &s), Step::Deposit);
+    }
+
+    #[test]
+    fn bank_intermediate_is_withdrawn_not_regathered() {
+        // As 2 barras estão no banco: saca (não coleta ore) e depois fabrica a espada.
+        let k = deep_world(1, 2, 3);
+        let b = vec![ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let s = deep_state(&k, &[], &b, (0, 0), 100, crafter(1));
+        let want = Candidate::GearWithdraw { items: vec![("copper_bar".into(), 2)] };
+        assert_eq!(decide(&s), Some(want.clone()));
+        assert_eq!(next_step(&want, &s), Step::Move { x: 5, y: 5 });
+        let at_bank = deep_state(&k, &[], &b, (5, 5), 100, crafter(1));
+        assert_eq!(next_step(&want, &at_bank), Step::Withdraw { items: vec![("copper_bar".into(), 2)] });
+        let (steps, _) = simulate(&k, 100, &[], &[("copper_bar", 2)], 1, 50);
+        assert!(!steps.contains(&Step::Gather), "barra do banco não pode ser recoletada: {steps:?}");
+        assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_sword".into() }));
+    }
+
+    #[test]
+    fn no_livelock_when_chain_exceeds_capacity() {
+        // 3 barras × 10 ore = 30 ore numa mochila de 20 (12 já ocupados por lixo): termina, sem
+        // nenhum passo que a API recusaria (o simulador panica nesses).
+        let k = deep_world(1, 3, 10);
+        let (steps, bank) = simulate(&k, 20, &[("feather", 12)], &[], 1, 400);
+        assert_eq!(steps.iter().filter(|s| **s == Step::Gather).count(), 30);
+        assert_eq!(bank.get("feather"), Some(&12), "o lixo foi ao banco");
+        assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_sword".into() }));
+    }
+
+    #[test]
+    fn deposit_makes_progress_when_only_chain_items_fill_inventory() {
+        // 18 ore (todos da cadeia, que pede 30) numa mochila de 20: poupar "tudo da cadeia" não
+        // deposita nada e o Deposit (score máximo) repetiria para sempre. Poupa só o próximo craft.
+        let k = deep_world(1, 3, 10);
+        let i = inv(&[("copper_ore", 18)]);
+        let s = deep_state(&k, &i, &[], (5, 5), 20, crafter(1));
+        assert_eq!(decide(&s), Some(Candidate::Deposit));
+        assert_eq!(next_step(&Candidate::Deposit, &s), Step::DepositExcept { keep: vec![("copper_ore".to_string(), 10)] });
+        // E a partir daí a cadeia termina.
+        let (steps, _) = simulate(&k, 20, &[("copper_ore", 18)], &[], 1, 400);
+        assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_sword".into() }));
+    }
+
     #[test]
     fn accepts_task_only_when_none_active() {
         let k = task_world();
@@ -1482,7 +1854,7 @@ mod tests {
     fn items_state<'a>(k: &'a Knowledge, inv: &'a [crate::models::InventorySlot], pos: (i32, i32), task: Option<ActiveTask<'a>>, profile: &'a CharacterProfile) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
-            knowledge: k, inventory: inv, bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
+            knowledge: k, inventory: inv, bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
         }
     }

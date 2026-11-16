@@ -204,6 +204,9 @@ struct StepCounts {
     cancel_task: u32,
     accept_task: u32,
     complete_task: u32,
+    // Passos (coleta/craft, não Move) dados a serviço de um Candidate::Train (slice 3). Também
+    // entram em gather/craft: isto só destaca quanto do tempo foi treino de skill.
+    train: u32,
 }
 
 impl StepCounts {
@@ -218,7 +221,7 @@ impl StepCounts {
             Step::Move { .. } => self.move_ += 1,
             Step::Gather => self.gather += 1,
             Step::Rest => self.rest += 1,
-            Step::Deposit => self.deposit += 1,
+            Step::Deposit | Step::DepositExcept { .. } => self.deposit += 1,
             Step::Fight => self.fight += 1,
             Step::Craft { .. } => self.craft += 1,
             Step::Withdraw { .. } => self.withdraw += 1,
@@ -230,11 +233,13 @@ impl StepCounts {
         }
     }
 
+    fn record_train(&mut self) { self.train += 1; }
+
     fn summary(&self) -> String {
         format!(
-            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={}",
+            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={} train={}",
             self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw,
-            self.equip, self.trade_task, self.cancel_task, self.accept_task, self.complete_task
+            self.equip, self.trade_task, self.cancel_task, self.accept_task, self.complete_task, self.train
         )
     }
 }
@@ -311,7 +316,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     // Códigos cujo saque de gear falhou (code, tick): ficam fora do pool por
     // BANK_GEAR_REFRESH_TICKS ticks, para o mesmo plano não ser repetido em seguida.
     let mut skip_withdraw: Vec<(String, usize)> = Vec::new();
-    // Metas de gear (código do ITEM) cujo passo GearCraft/GearGather falhou. Política:
+    // Metas de gear (código do ITEM) cujo passo GearCraft/GearGather/GearWithdraw/Train falhou. Política:
     // recusa de regra (is_gear_refusal: 478 itens faltando, 493 skill, 404/422/496...) → fora
     // pela sessão inteira (repetir não muda nada); erro transitório/de estado (tile, cooldown,
     // inventário...) → fora por BANK_GEAR_REFRESH_TICKS ticks bem-sucedidos (mesma janela do
@@ -351,6 +356,10 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             acc
         };
 
+        // O mesmo cache alimenta a meta de gear e o resolvedor (WorldState.bank_all): uma meta
+        // de gear só existe com monstro conhecido (best_gear_goal avalia contra monstros) e
+        // banco só serve se há banco no mapa — exatamente `gear_matters`, então não há leitura
+        // extra: continua 1 GET a cada BANK_GEAR_REFRESH_TICKS (ou após depósito/saque).
         if gear_matters && bank_gear_read_at.is_none_or(|t| tick >= t + BANK_GEAR_REFRESH_TICKS) {
             match crate::game::bank_items(client, "").await {
                 Ok(items) => bank_gear = items,
@@ -383,6 +392,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             knowledge,
             inventory: &character.inventory,
             bank_items: &bank_items,
+            bank_all: &bank_for_pool,
             task: character.active_task(),
             profile,
             loadout: &loadout,
@@ -415,7 +425,12 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                 let c = outcome.character;
                 crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step));
                 counts.record(&step);
-                if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::Withdraw { .. }) {
+                if matches!(candidate, crate::brain::utility::Candidate::Train { .. })
+                    && !matches!(step, crate::brain::step::Step::Move { .. })
+                {
+                    counts.record_train();
+                }
+                if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. } | crate::brain::step::Step::Withdraw { .. }) {
                     bank_gear_read_at = None; // banco mudou: relê no próximo tick
                 }
                 // Derrota: o passo foi SUCESSO (não conta para o circuit-breaker), mas o par
@@ -453,9 +468,15 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                     skip_equip.push((code, slot));
                     continue;
                 }
-                // Passo de uma meta de gear falhou: a meta sai da escolha (ver política em
-                // skip_gear_*). Recusa de regra não conta no circuit-breaker (como o equip).
-                if matches!(candidate, crate::brain::utility::Candidate::GearCraft { .. } | crate::brain::utility::Candidate::GearGather { .. })
+                // Passo de uma meta de gear falhou (GearCraft/GearGather/GearWithdraw/Train): a
+                // META sai da escolha (ver política em skip_gear_*). Recusa de regra não conta no
+                // circuit-breaker (como o equip). Saque falho também relê o banco (cache velho).
+                if matches!(candidate, crate::brain::utility::Candidate::GearWithdraw { .. }) {
+                    bank_gear_read_at = None;
+                }
+                if matches!(candidate,
+                        crate::brain::utility::Candidate::GearCraft { .. } | crate::brain::utility::Candidate::GearGather { .. }
+                        | crate::brain::utility::Candidate::GearWithdraw { .. } | crate::brain::utility::Candidate::Train { .. })
                     && let Some(item) = crate::brain::utility::gear_goal_item(&state)
                 {
                     if e.is_gear_refusal() {
@@ -1177,6 +1198,88 @@ mod tests {
             "craft(hero)".to_string(),
             "move_character(3,0)".to_string(),
         ]);
+    }
+
+    // Mundo da slice 3 para o live_loop: a espada pede 2 barras (mining) e weaponcrafting 3;
+    // wc_kit (weaponcrafting 1, 1 ore, sem slot) treina weaponcrafting. Sem banco.
+    fn deep_world_for_repl() -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, Effect, Item, Monster, RecipeItem, Resource};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mon = |code: &str, level: i32, hp: i32| Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: code.into(), name: code.into(), level, hp,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let item = |code: &str, type_: &str, attack: i32, craft: Option<(&str, i32, &str, i32)>| Item { conditions: vec![],
+            effects: if attack > 0 { vec![Effect { code: "attack_earth".into(), value: attack }] } else { vec![] },
+            code: code.into(), name: code.into(), level: 1, type_: type_.into(), subtype: String::new(),
+            craft: craft.map(|(skill, level, ing, q)| CraftInfo { skill: skill.into(), level, quantity: 1,
+                items: vec![RecipeItem { code: ing.into(), quantity: q }] }),
+        };
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(2, 0, "resource", "copper_rocks"),
+                 tile(1, 0, "workshop", "mining"), tile(1, 1, "workshop", "weaponcrafting")],
+            vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
+            vec![item("wooden_stick", "weapon", 4, None), item("copper_ore", "resource", 0, None),
+                 item("copper_bar", "resource", 0, Some(("mining", 1, "copper_ore", 3))),
+                 item("copper_sword", "weapon", 20, Some(("weaponcrafting", 3, "copper_bar", 2))),
+                 item("wc_kit", "resource", 0, Some(("weaponcrafting", 1, "copper_ore", 1)))],
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_train_step_goes_to_skip_list_and_loop_survives() {
+        // No recurso, a meta (espada) está bloqueada por weaponcrafting → Train coleta o insumo do
+        // kit. A API recusa a coleta: a META vai para o skip da sessão (sem strike no breaker,
+        // sem backoff/releitura) e o loop segue lutando com o gear atual.
+        let k = deep_world_for_repl();
+        let mut c = stick_character(&[]);
+        (c.x, c.y) = (2, 0);
+        (c.mining_level, c.weaponcrafting_level) = (1, 1);
+        let mock = MockGameClient::new(c);
+        mock.push_gather(Err(GameError::SkillLevelTooLow { message: "skill".into() }));
+        mock.push_move(Ok(move_ok(3, 0)));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "gather()".to_string(),
+            "move_character(3,0)".to_string(),
+        ]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_train_failure_skips_goal_for_a_window() {
+        // Erro não-recusa (5xx): caminho normal de falha (1 strike, backoff, releitura), mas a
+        // meta sai por uma janela — o mesmo passo não é repetido no tick seguinte.
+        let k = deep_world_for_repl();
+        let mut c = stick_character(&[]);
+        (c.x, c.y) = (2, 0);
+        (c.mining_level, c.weaponcrafting_level) = (1, 1);
+        let mock = MockGameClient::new(c);
+        mock.push_gather(Err(GameError::Api { code: 500, message: "boom".into() }));
+        mock.push_move(Ok(move_ok(3, 0)));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "gather()".to_string(),
+            "get_character(hero)".to_string(),
+            "move_character(3,0)".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn step_counts_records_deposit_except_and_train() {
+        let mut counts = StepCounts::default();
+        counts.record(&crate::brain::step::Step::DepositExcept { keep: vec![] });
+        counts.record_train();
+        assert_eq!(counts.deposit, 1);
+        assert!(counts.summary().contains("train=1"), "{}", counts.summary());
     }
 
     #[tokio::test]

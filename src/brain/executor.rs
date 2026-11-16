@@ -40,6 +40,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         Step::Gather => game::gather(client, name).await,
         Step::Rest => game::rest(client, name).await,
         Step::Deposit => game::deposit(client, name).await,
+        Step::DepositExcept { keep } => game::deposit_keeping(client, name, keep).await,
         Step::Fight => {
             // game::fight espera o cooldown e devolve FightData (multi-personagem).
             // Extraímos o Character deste bot por nome (robusto a party; solo → 1 elem).
@@ -313,6 +314,17 @@ mod tests {
                 "deposit_item(ash_wood,8)".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn deposit_except_step_keeps_chain_items() {
+        let mock = MockGameClient::new(character_with_inv(&[("copper_ore", 12), ("ash_wood", 8)]));
+        mock.push_deposit(Ok(deposit_ok()));
+
+        let step = Step::DepositExcept { keep: vec![("copper_ore".to_string(), 12)] };
+        execute_step(&mock, "hero", &step).await.unwrap();
+
+        assert_eq!(mock.calls(), vec!["get_character(hero)".to_string(), "deposit_item(ash_wood,8)".to_string()]);
     }
 
     #[tokio::test]

@@ -49,7 +49,7 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Combate (fight)** | `game::fight` | monstros + `best_fightable` ([ADR-0019](docs/adr/0019-estimador-de-combate.md)) | `Candidate::Fight` (L1) + `Fight` action (L2) | ✅ |
 | **Crafting** | `game::craft` | itens/receitas + `recipe`, `tiles_for_item_drop`, `workshop_tiles` | `Candidate::Craft` (L1) + `plan_craft`/`craft-chain` (L2, encadeamento de 1 nível: coleta → craft intermediário → craft alvo) | ✅ |
 | **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
-| **Equipamento** | `game::equip`, `game::unequip` (com quantidade de utility) | **16 slots** + `Item.effects`/`conditions`; `build_pool` (vestido + inventário + banco), `best_loadout` guiado pelo **simulador de combate** (semente gulosa + hill-climb, histerese de 5% que também aceita a troca que cruza o limiar de vitória segura), `potential_target` (alvo pelo melhor gear possuído, com gate de Monte Carlo P(vitória) ≥ 0,95; monstros com `effects` não simulados ficam de fora), `best_gear_goal` (aquisição de gear por **craft/coleta de 1 nível**, custo por taxa de drop) | `Candidate::EquipLoadout` (aplica o loadout completo, sacando do banco se preciso; equip recusado → skip-list; troca exige espaço no inventário — 497 ao vivo) + `Candidate::GearCraft`/`GearGather` + **feedback de luta perdida** (par monstro × assinatura do gear sai da escolha; quantidade de poção não conta) | ✅ (verificado ao vivo: troca de equip em slot ocupado, unequip, 497 com inventário cheio; **não** verificado: saque de gear do banco, utilities/poções, derrota real) |
+| **Equipamento** | `game::equip`, `game::unequip` (com quantidade de utility) | **16 slots** + `Item.effects`/`conditions`; `build_pool` (vestido + inventário + banco), `best_loadout` guiado pelo **simulador de combate** (semente gulosa + hill-climb, histerese de 5% que também aceita a troca que cruza o limiar de vitória segura), `potential_target` (alvo pelo melhor gear possuído, com gate de Monte Carlo P(vitória) ≥ 0,95; monstros com `effects` não simulados ficam de fora), `best_gear_goal` (aquisição de gear por cadeias de craft de **qualquer profundidade** + treino de skill, custo em ações esperadas com teto de 150) | `Candidate::EquipLoadout` (aplica o loadout completo, sacando do banco se preciso; equip recusado → skip-list; troca exige espaço no inventário — 497 ao vivo) + `Candidate::GearGather`/`GearCraft`/`GearWithdraw`/`Train` (próximo passo do resolvedor, ver abaixo) + **feedback de luta perdida** (par monstro × assinatura do gear sai da escolha; quantidade de poção não conta) | ✅ (verificado ao vivo: troca de equip em slot ocupado, unequip, 497 com inventário cheio; **não** verificado: saque de gear do banco, utilities/poções, derrota real) |
 | **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (monstros e **itens**: viabilidade por skill, entrega em lotes, cancela inviável; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (itens: sem verificação ao vivo) |
 | **Grand Exchange (economia)** | — | preços/ordens | — | ⬜ |
 
@@ -84,6 +84,9 @@ src/
 │   │                 #   best_fightable, nearest_bank
 │   ├── combat.rs     #   estimate_fight (valor esperado, ADR-0019) + simulador com
 │   │                 #   crítico sorteado e win_probability (Monte Carlo semeado)
+│   ├── resolver.rs   #   resolve/resolve_batched: "produzir N de X" → próxima necessidade
+│   │                 #   (coletar/fabricar/sacar/bloqueado por skill) + esforço da cadeia
+│   ├── skills.rs     #   modelo de XP por skill (v1) e ações até um nível
 │   ├── loader.rs     #   carrega do cache em disco / da API
 │   ├── cache.rs      #   persistência em disco (cache/world.json)
 │   └── models.rs     #   Resource (+ DropRate), MapTile, Monster, Item, CraftInfo, ...
@@ -92,11 +95,25 @@ src/
     ├── planner.rs, plan_state.rs, action.rs, step.rs   # L2: plan_gather/plan_fight/
     │                 #   plan_craft (encadeamento de 1 nível) + primitivos
     ├── loadout.rs    #   busca de loadout pelo simulador, alvo potencial, meta de gear
+    ├── training.rs   #   best_training: melhor atividade de XP por ação para uma skill
     └── utility.rs    #   L1: Candidate::{Gather,Rest,Deposit,Fight,Craft,Withdraw,
-                      #   EquipLoadout,GearCraft,GearGather,tasks...}
+                      #   EquipLoadout,GearCraft,GearGather,GearWithdraw,Train,tasks...}
 ```
 
 **Resumo em uma frase:** o bot é hoje um *coletor, lutador e fabricante reativo* competente — sabe decidir entre coletar, descansar, depositar, lutar (com um estimador que só aceita lutas vencíveis), fabricar e sacar do banco por utilidade; sabe planejar com A\* tanto a rota até um recurso/monstro quanto uma cadeia de 1 nível (coleta → craft intermediário → craft alvo), e executa tudo respeitando o cooldown; falta ainda reciclagem decidida por utilidade, tasks e negociação (Grand Exchange) em qualquer camada.
+
+### Gear por cadeias profundas e treino de skill (slice 3)
+
+A meta de gear (`best_gear_goal`) escolhe o item pelo ganho simulado ÷ esforço, **sem depender da posição** do personagem. A cada tick, a L1 pergunta ao resolvedor (`world::resolver::resolve_batched`, contra inventário + **banco inteiro**) qual é o *próximo* passo da cadeia e o transforma num candidato:
+
+- coletar a matéria-prima → `GearGather` (fonte mais eficiente, tile mais perto);
+- fabricar um intermediário ou o próprio gear → `GearCraft` (workshop da skill da receita);
+- ingrediente/intermediário guardado no banco → `GearWithdraw` (saca em vez de recoletar; capado a 75% da mochila);
+- receita (ou recurso) acima da skill → `Train{skill}`: a atividade de mais XP por ação para aquela skill (`brain::training::best_training`), coletando/fabricando os insumos do treino se preciso. O treino para sozinho: quando a skill chega ao nível, o resolvedor deixa de responder "bloqueado".
+
+Scores (todos abaixo da linha da slice 2 — task fight 0.58, aceitar task 0.6, equipar 0.65): `GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52`, escalados por `min(1, ganho)`.
+
+**Staging de capacidade (sem livelock):** o resolvedor trabalha **em lote por craft** — assim que os ingredientes de 1 craft estão na mão, fabrica, em vez de coletar a cadeia inteira (60+ minérios não cabem na mochila). Com uma meta ativa, o `Deposit` vira `Step::DepositExcept`: poupa os itens da cadeia (não desfaz o progresso); se só os itens da cadeia já passam de 80% da mochila, poupa apenas o que 1 craft de cada receita consome e manda o excedente ao banco (o resolvedor o saca de volta depois); em último caso deposita tudo. Um passo de gear/treino que falha tira a **meta** da escolha (recusa de regra → sessão inteira; outro erro → janela de ticks), sem travar o loop.
 
 ---
 

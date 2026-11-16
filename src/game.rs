@@ -89,7 +89,17 @@ pub async fn rest<C: ActionClient>(client: &C, name: &str) -> Result<Character, 
 // Character pelo executor) evitaria a releitura mas invadiria run_plan/gather_loop.
 // O laço é O(slots não-vazios); cada volta é I/O-bound pelo cooldown de qualquer forma.
 pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {
+    deposit_keeping(client, name, &[]).await
+}
+
+// Igual a `deposit`, mas poupa até `keep` unidades de cada código listado (staging da slice 3:
+// ingredientes/intermediários da cadeia de gear ativa não vão ao banco, senão a L1 os
+// recoletaria/sacaria logo depois). A reserva de tasks_coin vale igual. `keep` vazio = `deposit`.
+// PERF: busca linear em `keep` por slot — O(slots × keep), ambos ~dezenas; cold path.
+pub async fn deposit_keeping<C: ActionClient>(client: &C, name: &str, keep: &[(String, i32)]) -> Result<Character, GameError> {
     let mut character = client.get_character(name).await?;
+    // Orçamento por código, consumido slot a slot (o mesmo código pode, em tese, ocupar 2 slots).
+    let mut budget: Vec<(&str, i32)> = keep.iter().map(|(c, q)| (c.as_str(), *q)).collect();
     // Coletamos (code, qty) ANTES do laço: o borrow de `character.inventory` não
     // pode coexistir com a reatribuição de `character` dentro do laço. Clonar os
     // poucos codes é mais simples que dançar com o borrow-checker aqui.
@@ -101,7 +111,12 @@ pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Characte
     // Com reserva 2, o inventário só com a reserva nunca atinge DEPOSIT_FULL (salvo inv_max <= ~2).
     let to_deposit: Vec<(String, i32)> = character.inventory.iter()
         .map(|s| {
-            let keep = if s.code == crate::models::TASKS_COIN { crate::models::TASKS_COIN_RESERVE } else { 0 };
+            let mut keep = if s.code == crate::models::TASKS_COIN { crate::models::TASKS_COIN_RESERVE } else { 0 };
+            if let Some(b) = budget.iter_mut().find(|(c, _)| *c == s.code) {
+                let spared = b.1.clamp(0, (s.quantity - keep).max(0));
+                b.1 -= spared;
+                keep += spared;
+            }
             (s.code.clone(), s.quantity - keep)
         })
         .filter(|(_, q)| *q > 0)
@@ -323,6 +338,33 @@ mod tests {
 
         let deposits: Vec<String> = mock.calls().into_iter().filter(|c| c.starts_with("deposit_item")).collect();
         assert_eq!(deposits, vec!["deposit_item(copper_ore,5)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn deposit_keeping_spares_listed_quantities_and_coin_reserve() {
+        // Staging da slice 3: os ingredientes da cadeia ativa ficam (até a quantidade pedida),
+        // o resto vai ao banco; a reserva de tasks_coin continua valendo.
+        use crate::client::deposit_ok;
+        use crate::models::{InventorySlot, TASKS_COIN};
+        let mut ch = character_at(0, 0);
+        ch.inventory = vec![
+            InventorySlot { slot: 0, code: TASKS_COIN.to_string(), quantity: 3 },
+            InventorySlot { slot: 1, code: "copper_ore".to_string(), quantity: 18 },
+            InventorySlot { slot: 2, code: "copper_bar".to_string(), quantity: 2 },
+            InventorySlot { slot: 3, code: "feather".to_string(), quantity: 4 },
+        ];
+        let mock = MockGameClient::new(ch);
+        for _ in 0..3 { mock.push_deposit(Ok(deposit_ok())); }
+
+        let keep = vec![("copper_ore".to_string(), 10), ("copper_bar".to_string(), 5)];
+        deposit_keeping(&mock, "hero", &keep).await.unwrap();
+
+        let deposits: Vec<String> = mock.calls().into_iter().filter(|c| c.starts_with("deposit_item")).collect();
+        assert_eq!(deposits, vec![
+            "deposit_item(tasks_coin,1)".to_string(),
+            "deposit_item(copper_ore,8)".to_string(),
+            "deposit_item(feather,4)".to_string(),
+        ]);
     }
 
     #[tokio::test]

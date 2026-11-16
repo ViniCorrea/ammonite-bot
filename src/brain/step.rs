@@ -13,6 +13,8 @@ pub enum Step {
     Gather,
     Rest,   // descansa no tile atual: restaura HP, gasta cooldown (L1 Utility)
     Deposit, // deposita TODO o inventário no banco do tile atual (L1 Utility)
+    // Deposita tudo MENOS até `keep` unidades de cada código (cadeia de gear ativa; slice 3).
+    DepositExcept { keep: Vec<(String, i32)> },
     Fight,  // luta no monstro do tile atual (resolve server-side; L1 Utility / L2 GOAP)
     Craft { code: String },
     Withdraw { items: Vec<(String, i32)> },
