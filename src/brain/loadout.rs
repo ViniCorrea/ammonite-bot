@@ -19,6 +19,9 @@ use crate::models::{Character, CombatStats, InventorySlot, ItemStack, Skills};
 use crate::world::combat::{estimate_fight, Outcome};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::Monster;
+use crate::world::resolver::{resolve, Need, Owned};
+use crate::world::skills::SkillXp;
+use crate::brain::training::{best_training, TrainPlan};
 
 // De onde vem uma unidade do pool. Worn = já vestido (conta na posse, então pode ficar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,16 +438,23 @@ pub fn potential_target_excluding(
     k.monsters_by_priority(pos).into_iter().find_map(|(mob, tile)| eval(mob, tile))
 }
 
-// ---- AcquireGear: qual gear vale a pena FABRICAR agora (cadeia de 1 nível) ----
+// ---- AcquireGear: qual gear vale a pena FABRICAR agora (cadeia de qualquer profundidade) ----
 
-// Item de gear a perseguir e o ganho simulado que ele traz (escala do score na L1).
+// Item de gear a perseguir, o ganho simulado que ele traz (escala do score na L1) e o
+// esforço total (cadeia + treino) que justificou a escolha.
+// `blocked_by` = 1ª lacuna de skill da cadeia em ordem estável (skill, nível); `train` = o
+// plano de treino dessa lacuna (None ⇔ blocked_by None). A Task 5 transforma isso em
+// candidatos Train/Gather/Craft/Withdraw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GearGoal {
     pub item: String,
     pub gain: f64,
+    pub effort: f64,
+    pub blocked_by: Option<(String, i32)>,
+    pub train: Option<TrainPlan>,
 }
 
-// Entradas "tipo estado" de best_gear_goal (evita 9 parâmetros soltos).
+// Entradas "tipo estado" de best_gear_goal (evita 11 parâmetros soltos).
 pub struct GearCtx<'a> {
     pub base: &'a GearStats,      // stats sem gear; base.hp = HP máximo sem gear
     pub current: &'a Loadout,     // gear vestido agora
@@ -452,32 +462,63 @@ pub struct GearCtx<'a> {
     pub target: Option<&'a PotentialTarget>, // alvo do EquipLoadout (None = nada vencível)
     pub level: i32,
     pub skills: &'a Skills,
+    pub skill_xp: &'a SkillXp,    // XP atual por skill (custo do treino das lacunas)
     pub inventory: &'a [InventorySlot],
+    pub bank: &'a [ItemStack],    // estoque do banco que o resolvedor desconta da cadeia
     pub pos: (i32, i32),
     pub skip: &'a [String], // metas de gear que falharam ao vivo (live_loop): fora da escolha
 }
 
-// Teto de esforço de uma meta de gear, em AÇÕES esperadas (coletas + craft). Com cooldown
-// típico de ~25–30 s por coleta, 150 ações ≈ 1 h de jogo: o quanto um upgrade de gear vale
-// antes de ser melhor simplesmente lutar/coletar pelo XP. Acima disso o item não vira meta
-// (evita "2 gemas 1-em-500" = ~1000 coletas com score fixo para sempre).
+// Teto de esforço de uma meta de gear, em AÇÕES esperadas (coletas + crafts + TREINO). Com
+// cooldown típico de ~25–30 s por ação, 150 ações ≈ 1 h de jogo: o quanto um upgrade de gear
+// vale antes de ser melhor simplesmente lutar/coletar pelo XP. Acima disso o item não vira
+// meta (evita "2 gemas 1-em-500" = ~1000 coletas, ou treinar 20 níveis por uma espada).
 pub const GEAR_MAX_EFFORT_ACTIONS: f64 = 150.0;
 
-// Ações esperadas para fabricar 1 unidade da receita a partir do inventário atual:
-// 1 craft + Σ (faltante × coletas por unidade da melhor fonte crua). O que já está no
-// inventário não custa. None se falta um ingrediente sem fonte crua (cadeia funda).
-// Independe da posição (fonte escolhida por eficiência, não por distância). O deslocamento
-// não entra (v1): é pequeno frente às coletas de um item raro.
-pub fn gear_effort(k: &Knowledge, r: &crate::world::models::CraftInfo, skills: &Skills, inventory: &[InventorySlot]) -> Option<f64> {
-    let mut actions = 1.0;
-    for ing in &r.items {
-        let have: i32 = inventory.iter().filter(|s| s.code == ing.code).map(|s| s.quantity).sum();
-        let missing = ing.quantity - have;
-        if missing <= 0 { continue; }
-        let (_, per_unit) = k.best_drop_source(&ing.code, skills)?;
-        actions += missing as f64 * per_unit;
+// Posição fixa passada a best_training só para ele escolher um tile: a ESCOLHA da meta não
+// pode variar com a posição do personagem (classe de bug flip-flop da slice 2). O tile real
+// do treino é escolhido de novo, com o `pos` verdadeiro, por quem executa (Task 5).
+const TRAIN_PROBE_POS: (i32, i32) = (0, 0);
+
+// Custo total de obter 1 unidade de um item de gear.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainEffort {
+    pub effort: f64,
+    pub blocked_by: Option<(String, i32)>,
+    pub train: Option<TrainPlan>,
+}
+
+// Esforço esperado (ações) para obter 1 `item` a partir do estoque (inventário + banco):
+// cadeia inteira do resolvedor (coletas + 1 por craft, qualquer profundidade; saques não
+// contam) + as ações de TREINO de cada lacuna de skill da cadeia (best_training rumo ao nível
+// exigido). None se a cadeia é inresolvível (esforço infinito) ou alguma lacuna não tem
+// treino possível / tem custo infinito.
+// Independe da posição: fontes por eficiência (resolvedor) e treino com TRAIN_PROBE_POS.
+// Limitação v1: cada lacuna é treinada a partir dos níveis ATUAIS, independente das outras
+// (treinar mining para uma lacuna não barateia outra lacuna de mining — o resolvedor já
+// agrega o maior nível por skill, então isso só importa entre skills diferentes, que não
+// interagem). O deslocamento não entra (pequeno frente às coletas).
+// PERF: 1 resolve (O(nós × recursos)) + 1 best_training por lacuna (O(receitas × resolve)).
+// Por item candidato, por tick — dezenas de itens no máximo depois dos filtros baratos.
+pub fn chain_effort(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str) -> Option<ChainEffort> {
+    let res = resolve(k, skills, owned, item, 1);
+    if !res.effort.is_finite() || matches!(res.next, Need::Unresolvable) { return None; }
+    let mut gaps = res.needs_skills;
+    // Ordem estável (skill, nível): blocked_by não depende da ordem da DFS do resolvedor.
+    gaps.sort();
+    let mut effort = res.effort;
+    let mut first: Option<((String, i32), TrainPlan)> = None;
+    for (skill, level) in gaps {
+        let plan = best_training(k, skills, xp, &skill, level, owned.inventory, TRAIN_PROBE_POS)?;
+        if !plan.actions_to_target.is_finite() { return None; }
+        effort += plan.actions_to_target;
+        if first.is_none() { first = Some(((skill, level), plan)); }
     }
-    Some(actions)
+    let (blocked_by, train) = match first {
+        Some((b, t)) => (Some(b), Some(t)),
+        None => (None, None),
+    };
+    Some(ChainEffort { effort, blocked_by, train })
 }
 
 // Ganho de destravar um monstro (derrota/vitória apertada → vitória com margem). Domina os
@@ -504,40 +545,39 @@ fn gain_vs(k: &Knowledge, ctx: &GearCtx, mob: &Monster, base_l: &Loadout, base_o
 
 // Melhor gear a fabricar agora. Candidatos: itens com slot, nível ≤ personagem, equipáveis
 // com as skills atuais, NÃO possuídos (vestido/inventário/banco), fora do skip-list (falhou
-// ao vivo), receita com skill suficiente e workshop conhecido, e esforço esperado
-// (`gear_effort`: cada ingrediente no INVENTÁRIO ou com fonte crua — cadeia de 1 nível)
-// ≤ GEAR_MAX_EFFORT_ACTIONS.
+// ao vivo), com receita, e esforço total (`chain_effort`: cadeia de qualquer profundidade +
+// treino das lacunas de skill) ≤ GEAR_MAX_EFFORT_ACTIONS. A skill de craft abaixo da receita
+// e ingredientes não-crus NÃO excluem mais (slice 3): o resolvedor e o treino os custeiam.
 // Avaliação: o pool + o item contra (a) o monstro do NÍVEL do alvo atual do EquipLoadout
 // (melhora de margem) e (b) o "próximo degrau" — o de menor nível ACIMA dele (ou o de menor
 // nível, se nada é vencível): destravá-lo vale UNLOCK_GAIN. gain = soma dos dois.
 // Estabilidade: NADA na escolha depende de `pos` — monstros de mesmo nível desempatam pelo
 // CÓDIGO (não pela distância, senão a meta alternaria conforme o bot anda entre mina e
-// árvore), e o custo usa a fonte mais eficiente, não a mais próxima. O nível do alvo atual
-// também independe da posição (maior nível vencível / monstro da task).
-// Escolha: maior gain / esforço; empate → menor código (lista ordenada; nada depende da
-// ordem do HashMap).
-// Limitação: ingrediente só no BANCO não conta (não há saque de ingrediente para gear nesta
-// fatia — o objetivo ficaria sem passo executável).
-// PERF: até 2 best_loadout por item candidato (+2 de linha de base), milhares de
-// estimate_fight cada. Limitado pelos filtros baratos acima (nível/skill/posse/receita),
-// que deixam poucas dezenas de itens; early-out sem monstros ou sem candidatos. Roda a cada
-// tick (1x: decide() reusa o resultado no score, ver utility::TickCache), dezenas de ms no pior caso — irrelevante frente ao cooldown
-// (ADR-0004); se pesar, cachear por (pool, loadout, skills), que mudam raramente.
+// árvore), o custo usa a fonte mais eficiente, não a mais próxima, e o treino é avaliado numa
+// posição fixa (TRAIN_PROBE_POS). O nível do alvo atual também independe da posição.
+// Escolha: maior gain / max(esforço, 1); empate → menor código (lista ordenada; nada depende
+// da ordem do HashMap).
+// PERF: filtros baratos primeiro (slot, nível, equipável, posse, skip, receita: O(1) cada),
+// depois chain_effort (resolve + best_training por lacuna) e por fim até 2 best_loadout por
+// item que passou (milhares de estimate_fight cada) — o mais caro só para quem sobreviveu.
+// Roda 1x por tick (decide() reusa o resultado no score, ver utility::TickCache): dezenas de
+// ms no pior caso — irrelevante frente ao cooldown (ADR-0004); se pesar, cachear por (pool,
+// loadout, skills, estoque), que mudam raramente.
 pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
     let owned = |code: &str| {
         ctx.pool.items.iter().any(|(c, q, _)| c == code && *q > 0) || Slot::ALL.iter().any(|s| ctx.current.get(*s) == code)
     };
-    let mut cands: Vec<(&crate::world::models::Item, f64)> = k.items()
+    let stock = Owned { inventory: ctx.inventory, bank: ctx.bank };
+    let mut cands: Vec<(&crate::world::models::Item, ChainEffort)> = k.items()
         .filter(|it| !Slot::for_item_type(&it.type_).is_empty()
+            && it.craft.is_some()
             && it.level <= ctx.level
             && it.equippable(ctx.level, ctx.skills)
             && !owned(&it.code)
             && !ctx.skip.contains(&it.code))
         .filter_map(|it| {
-            let r = it.craft.as_ref()?;
-            if r.level > ctx.skills.level(&r.skill) || k.workshop_tiles(&r.skill).is_empty() { return None; }
-            let effort = gear_effort(k, r, ctx.skills, ctx.inventory)?;
-            (effort <= GEAR_MAX_EFFORT_ACTIONS).then_some((it, effort))
+            let c = chain_effort(k, ctx.skills, ctx.skill_xp, &stock, &it.code)?;
+            (c.effort <= GEAR_MAX_EFFORT_ACTIONS).then_some((it, c))
         })
         .collect();
     if cands.is_empty() { return None; }
@@ -559,16 +599,17 @@ pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
     if evals.is_empty() { return None; }
 
     let mut best: Option<(f64, GearGoal)> = None;
-    for (it, effort) in cands {
+    for (it, c) in cands {
         // PERF: clona o pool (dezenas de linhas) por candidato; ruído perto da busca.
         let mut pool_x = ctx.pool.clone();
         pool_x.items.push((it.code.clone(), 1, Source::Inventory));
         let gain: f64 = evals.iter().map(|(m, l, o)| gain_vs(k, ctx, m, l, o, &pool_x, &it.code)).sum();
         if gain <= 0.0 { continue; }
-        let ratio = gain / effort.max(1.0);
+        let ratio = gain / c.effort.max(1.0);
         // Estritamente maior: empate mantém o de menor código (lista já ordenada).
         if best.as_ref().is_none_or(|(r, _)| ratio > *r) {
-            best = Some((ratio, GearGoal { item: it.code.clone(), gain }));
+            // PERF: move (não clona) o TrainPlan do candidato para a meta.
+            best = Some((ratio, GearGoal { item: it.code.clone(), gain, effort: c.effort, blocked_by: c.blocked_by, train: c.train }));
         }
     }
     best.map(|(_, g)| g)
@@ -620,6 +661,8 @@ mod tests {
     use crate::gear::Condition;
     use crate::models::InventorySlot;
     use crate::world::models::{Effect, Item};
+    use crate::world::resolver::Owned;
+    use crate::world::skills::SkillXp;
 
     const HP_BASE: i32 = 100;
 
@@ -1014,12 +1057,21 @@ mod tests {
     }
 
     fn goal_at(k: &Knowledge, p: &GearPool, level: i32, skills: &Skills, inventory: &[InventorySlot], pos: (i32, i32), skip: &[String]) -> Option<GearGoal> {
+        goal_full(k, p, level, skills, inventory, &[], pos, skip)
+    }
+
+    // Como goal_at, com banco explícito (o resolvedor enxerga o estoque do banco). XP de skill
+    // zerado com max_xp 0 → best_training usa a curva do modelo (max_xp_at).
+    #[allow(clippy::too_many_arguments)]
+    fn goal_full(k: &Knowledge, p: &GearPool, level: i32, skills: &Skills, inventory: &[InventorySlot], bank: &[ItemStack], pos: (i32, i32), skip: &[String]) -> Option<GearGoal> {
         let base = GearStats { hp: HP_BASE, ..Default::default() };
         let mut cur = Loadout::default();
         cur.set(Slot::Weapon, "stick".into());
         let pt = potential_target(k, &base, &cur, p, None, pos);
+        let xp = SkillXp::default();
         best_gear_goal(k, &GearCtx {
-            base: &base, current: &cur, pool: p, target: pt.as_ref(), level, skills, inventory, pos, skip,
+            base: &base, current: &cur, pool: p, target: pt.as_ref(), level, skills, skill_xp: &xp,
+            inventory, bank, pos, skip,
         })
     }
 
@@ -1037,13 +1089,15 @@ mod tests {
 
     #[test]
     fn gear_goal_ignores_items_above_skill_or_level() {
+        // Slice 3: lacuna de skill de craft não exclui por si só (o treino entra no esforço);
+        // weaponcrafting 30 a partir de 1 custa milhares de ações de treino → acima do teto.
         let high = craftable("high_sword", "weapon", &[("attack_earth", 20)], 10, "weaponcrafting", 1, &[("copper_ore", 5)]);
-        let skilled = craftable("skill_sword", "weapon", &[("attack_earth", 20)], 1, "weaponcrafting", 5, &[("copper_ore", 5)]);
+        let skilled = craftable("skill_sword", "weapon", &[("attack_earth", 20)], 1, "weaponcrafting", 30, &[("copper_ore", 5)]);
         let k = goal_world(vec![high, skilled]);
         let p = pool(&[("stick", 1, Source::Worn)]);
         assert_eq!(goal_for(&k, &p, 1, &crafter(), &[]), None);
-        // Controle: com nível 10 e weaponcrafting 5 ambos viram candidatos.
-        let pro = Skills { mining: 1, weaponcrafting: 5, ..Default::default() };
+        // Controle: com nível 10 e weaponcrafting 30 ambos viram candidatos.
+        let pro = Skills { mining: 1, weaponcrafting: 30, ..Default::default() };
         assert!(goal_for(&k, &p, 10, &pro, &[]).is_some());
     }
 
@@ -1118,13 +1172,16 @@ mod tests {
     #[test]
     fn cost_uses_drop_rate() {
         // Gema 1-em-10, 1–3 por coleta (média 2): 3 gemas ≈ 3 × 10 / 2 = 15 coletas + 1 craft.
-        let k = goal_world_with(vec![], vec![drop("gem", 10, 1, 3)]);
-        let r = crate::world::models::CraftInfo { skill: "weaponcrafting".into(), level: 1, quantity: 1,
-            items: vec![crate::world::models::RecipeItem { code: "gem".into(), quantity: 3 }] };
-        assert!((gear_effort(&k, &r, &crafter(), &[]).unwrap() - 16.0).abs() < 1e-9);
-        // O que já está no inventário não custa: falta 1 gema → 5 + 1.
+        let k = goal_world_with(vec![ring("gem_ring", &[("gem", 3)])], vec![drop("gem", 10, 1, 3)]);
+        let xp = SkillXp::default();
+        let eff = |inventory: &[InventorySlot], bank: &[ItemStack]| {
+            chain_effort(&k, &crafter(), &xp, &Owned { inventory, bank }, "gem_ring").unwrap().effort
+        };
+        assert!((eff(&[], &[]) - 16.0).abs() < 1e-9);
+        // O que já está no inventário (ou no banco) não custa: falta 1 gema → 5 + 1.
         let one = vec![InventorySlot { slot: 0, code: "gem".into(), quantity: 2 }];
-        assert!((gear_effort(&k, &r, &crafter(), &one).unwrap() - 6.0).abs() < 1e-9);
+        assert!((eff(&one, &[]) - 6.0).abs() < 1e-9);
+        assert!((eff(&[], &[ItemStack { code: "gem".into(), quantity: 2 }]) - 6.0).abs() < 1e-9);
         // Na escolha: 2 gemas raras (1-em-20 → 41 ações) perdem para 5 minérios comuns (6),
         // embora a QUANTIDADE crua de ingredientes seja menor.
         let k = goal_world_with(vec![sword("ore_sword", 20, 5),
@@ -1149,5 +1206,134 @@ mod tests {
         assert_eq!(goal_for(&k, &p, 1, &crafter(), &[]).map(|g| g.item), Some("copper_ring".to_string()));
         // Item no skip-list (falhou ao vivo) sai da escolha.
         assert_eq!(goal_at(&k, &p, 1, &crafter(), &[], (0, 0), &["copper_ring".to_string()]), None);
+    }
+
+    // --- Slice 3: metas com cadeias profundas e treino ---
+
+    // goal_world + workshop de mining (barras), um 2º workshop de armas LONGE (testa que o
+    // tile do treino não depende de `pos`), workshop de gearcrafting sem nenhuma receita
+    // treinável, ferro (mining 5) e a adaga de treino (weaponcrafting 1, pior que o graveto).
+    fn deep_world(mut items: Vec<Item>) -> Knowledge {
+        use crate::world::models::{MapContent, MapInteractions, MapTile, Resource};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mut chicken = mob(30, 5, [0; 4]);
+        chicken.code = "chicken".into();
+        let mut wolf = mob(100, 5, [0; 4]);
+        wolf.code = "wolf".into();
+        wolf.level = 5;
+        items.push(gear("stick", "weapon", &[("attack_earth", 4)]));
+        items.push(gear("copper_ore", "resource", &[]));
+        items.push(gear("iron_ore", "resource", &[]));
+        items.push(craftable("copper_bar", "resource", &[], 1, "mining", 1, &[("copper_ore", 3)]));
+        items.push(sword("training_dagger", 1, 1));
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1, drops: vec![drop("copper_ore", 1, 1, 1)] },
+                 Resource { code: "iron_rocks".into(), skill: "mining".into(), level: 5, drops: vec![drop("iron_ore", 1, 1, 1)] }],
+            vec![tile(1, 0, "monster", "chicken"), tile(9, 9, "monster", "wolf"),
+                 tile(2, 0, "resource", "copper_rocks"), tile(3, 0, "resource", "iron_rocks"),
+                 tile(4, 0, "workshop", "weaponcrafting"), tile(-50, -50, "workshop", "weaponcrafting"),
+                 tile(5, 0, "workshop", "mining"), tile(6, 0, "workshop", "gearcrafting")],
+            vec![chicken, wolf], items,
+        )
+    }
+
+    // Espada de 20 earth (destrava o wolf) com receita arbitrária.
+    fn sword_r(code: &str, skill: &str, skill_lvl: i32, ings: &[(&str, i32)]) -> Item {
+        craftable(code, "weapon", &[("attack_earth", 20)], 1, skill, skill_lvl, ings)
+    }
+
+    fn stick_pool() -> GearPool { pool(&[("stick", 1, Source::Worn)]) }
+
+    #[test]
+    fn depth2_gear_becomes_a_goal() {
+        // bar_sword = 2 barras; barra = 3 minérios (mining 1). Esforço: 1 + 2 crafts de barra
+        // + 6 coletas = 9 — cadeia de 2 níveis que a slice 2 recusava.
+        let k = deep_world(vec![sword_r("bar_sword", "weaponcrafting", 1, &[("copper_bar", 2)])]);
+        let g = goal_for(&k, &stick_pool(), 1, &crafter(), &[]).expect("cadeia funda resolvível vira meta");
+        assert_eq!(g.item, "bar_sword");
+        assert!((g.effort - 9.0).abs() < 1e-9, "effort = {}", g.effort);
+        assert_eq!((g.blocked_by, g.train), (None, None));
+        // Barra no BANCO conta (o resolvedor saca em vez de refazer): 1 + 1 craft + 3 coletas.
+        let bank = vec![ItemStack { code: "copper_bar".into(), quantity: 1 }];
+        let g = goal_full(&k, &stick_pool(), 1, &crafter(), &[], &bank, (0, 0), &[]).unwrap();
+        assert!((g.effort - 5.0).abs() < 1e-9, "effort = {}", g.effort);
+    }
+
+    #[test]
+    fn skill_gated_gear_is_goal_when_training_fits_effort_cap() {
+        // weaponcrafting 2 exigido, personagem tem 1: treino pela adaga (61 XP / 2 ações)
+        // ≈ 150 / 30.5 ≈ 5 ações + cadeia 6 → bem abaixo do teto.
+        let k = deep_world(vec![sword_r("skill_sword", "weaponcrafting", 2, &[("copper_ore", 5)])]);
+        let g = goal_for(&k, &stick_pool(), 1, &crafter(), &[]).expect("lacuna treinável dentro do teto");
+        assert_eq!(g.item, "skill_sword");
+        assert_eq!(g.blocked_by, Some(("weaponcrafting".to_string(), 2)));
+        let t = g.train.expect("plano de treino da lacuna");
+        assert_eq!(t.skill, "weaponcrafting");
+        assert_eq!(t.action, crate::brain::training::TrainAction::Craft { item: "training_dagger".into(), tile: (4, 0) });
+        // Lacuna de skill de COLETA (iron_ore exige mining 5) também é treinável.
+        let k = deep_world(vec![sword_r("iron_sword", "weaponcrafting", 1, &[("iron_ore", 2)])]);
+        let g = goal_for(&k, &stick_pool(), 1, &crafter(), &[]).expect("treino de mining 1→5 cabe no teto");
+        assert_eq!(g.blocked_by, Some(("mining".to_string(), 5)));
+        assert_eq!(g.train.map(|t| t.skill), Some("mining".to_string()));
+    }
+
+    #[test]
+    fn skill_gated_gear_dropped_when_training_exceeds_cap() {
+        // weaponcrafting 10: (150 + Σ max_xp 2..9 = 4950 XP) / 30.5 ≈ 162 ações > 150.
+        let k = deep_world(vec![sword_r("far_sword", "weaponcrafting", 10, &[("copper_ore", 5)])]);
+        assert_eq!(goal_for(&k, &stick_pool(), 1, &crafter(), &[]), None);
+        // Controle: weaponcrafting 3 ((150 + 250) / 30.5 ≈ 13 ações) cabe.
+        let k = deep_world(vec![sword_r("near_sword", "weaponcrafting", 3, &[("copper_ore", 5)])]);
+        assert!(goal_for(&k, &stick_pool(), 1, &crafter(), &[]).is_some());
+        // Lacuna sem NENHUMA atividade que treine a skill (gearcrafting sem receita ≤ nível) → fora.
+        let k = deep_world(vec![sword_r("gc_sword", "gearcrafting", 2, &[("copper_ore", 5)])]);
+        let s = Skills { gearcrafting: 1, ..crafter() };
+        assert_eq!(goal_for(&k, &stick_pool(), 1, &s, &[]), None);
+    }
+
+    #[test]
+    fn goal_includes_training_actions_in_effort() {
+        let k = deep_world(vec![sword_r("skill_sword", "weaponcrafting", 2, &[("copper_ore", 5)])]);
+        // Sem lacuna: só a cadeia (1 craft + 5 coletas).
+        let ok = Skills { weaponcrafting: 2, ..crafter() };
+        let g = goal_for(&k, &stick_pool(), 1, &ok, &[]).unwrap();
+        assert!((g.effort - 6.0).abs() < 1e-9);
+        // Com lacuna: cadeia + ações de treino do plano.
+        let g = goal_for(&k, &stick_pool(), 1, &crafter(), &[]).unwrap();
+        let t = g.train.clone().unwrap();
+        assert!(t.actions_to_target > 0.0);
+        assert!((g.effort - (6.0 + t.actions_to_target)).abs() < 1e-9, "effort = {}", g.effort);
+        // Na escolha: espada SEM lacuna de 7 minérios (8 ações) vence a com lacuna de 5 (6 + ~5),
+        // embora a cadeia desta seja menor — o treino pesa no ratio.
+        let k = deep_world(vec![sword_r("skill_sword", "weaponcrafting", 2, &[("copper_ore", 5)]),
+                                sword_r("plain_sword", "weaponcrafting", 1, &[("copper_ore", 7)])]);
+        assert_eq!(goal_for(&k, &stick_pool(), 1, &crafter(), &[]).map(|g| g.item), Some("plain_sword".to_string()));
+    }
+
+    #[test]
+    fn unresolvable_item_never_a_goal() {
+        // Ingrediente sem fonte; receita cujo workshop não existe no mapa (cooking).
+        let k = deep_world(vec![sword_r("myst_sword", "weaponcrafting", 1, &[("mystery_ore", 1)]),
+                                sword_r("cook_sword", "cooking", 1, &[("copper_ore", 1)])]);
+        let s = Skills { cooking: 1, ..crafter() };
+        assert_eq!(goal_for(&k, &stick_pool(), 1, &s, &[]), None);
+        let xp = SkillXp::default();
+        let none = Owned { inventory: &[], bank: &[] };
+        assert!(chain_effort(&k, &s, &xp, &none, "myst_sword").is_none());
+        assert!(chain_effort(&k, &s, &xp, &none, "cook_sword").is_none());
+    }
+
+    #[test]
+    fn goal_choice_independent_of_position() {
+        // Meta com lacuna (treino pela adaga): dois workshops de armas, um em (4,0) e outro em
+        // (-50,-50). A meta — inclusive o tile do plano de treino — não muda com a posição.
+        let k = deep_world(vec![sword_r("skill_sword", "weaponcrafting", 2, &[("copper_ore", 5)]),
+                                sword_r("bar_sword", "weaponcrafting", 1, &[("copper_bar", 4)])]);
+        let p = stick_pool();
+        let here = goal_at(&k, &p, 1, &crafter(), &[], (0, 0), &[]);
+        assert!(here.as_ref().is_some_and(|g| g.train.is_some()), "{here:?}");
+        for pos in [(-49, -49), (9, 9), (5, 0), (-30, 40)] {
+            assert_eq!(goal_at(&k, &p, 1, &crafter(), &[], pos, &[]), here, "pos {pos:?}");
+        }
     }
 }

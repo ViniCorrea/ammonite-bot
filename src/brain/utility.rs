@@ -5,6 +5,7 @@ use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::CraftInfo;
+use crate::world::skills::SkillXp;
 
 pub struct WorldState<'a> {
     pub hp: i32,
@@ -25,6 +26,7 @@ pub struct WorldState<'a> {
     // (code, slot) que a API recusou nesta sessão (não repetir). code "" = unequip recusado.
     pub skip_equip: &'a [(String, Slot)],
     pub skills: Skills,                // níveis por skill (viabilidade de tasks de item)
+    pub skill_xp: SkillXp,             // XP atual por skill (custo de treino das metas de gear)
     // Itens de gear cuja meta (GearCraft/GearGather) falhou ao vivo: fora de best_gear_goal.
     pub skip_gear: &'a [String],
     // Lutas PERDIDAS (monstro, gear_signature do equipamento vestido na hora): o simulador
@@ -354,7 +356,9 @@ fn equip_loadout_step(plan: &LoadoutPlan, s: &WorldState) -> Step {
 fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
     best_gear_goal(s.knowledge, &GearCtx {
         base: &s.base, current: s.loadout, pool: s.gear_pool, target: pt,
-        level: s.level, skills: &s.skills, inventory: s.inventory, pos: s.pos, skip: s.skip_gear,
+        level: s.level, skills: &s.skills, skill_xp: &s.skill_xp, inventory: s.inventory,
+        // v1: só o que o tick já leu do banco (bank_items); a Task 5 passa o banco inteiro.
+        bank: s.bank_items, pos: s.pos, skip: s.skip_gear,
     })
 }
 
@@ -367,7 +371,7 @@ pub fn gear_goal_item(s: &WorldState) -> Option<String> {
 
 // Objetivo → passo reativo de 1 nível (mesmo padrão de item_task_candidates): ingredientes
 // todos no inventário → fabricar no workshop mais perto; senão coletar o 1º que falta na
-// fonte MAIS EFICIENTE (a mesma que gear_effort usou no custo), no tile mais perto dela.
+// fonte MAIS EFICIENTE (a mesma que o resolvedor de chain_effort usou no custo), no tile mais perto dela.
 fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
     let k = s.knowledge;
     let r = k.recipe(&goal.item)?;
@@ -611,7 +615,7 @@ mod tests {
     fn no_pool() -> &'static GearPool { Box::leak(Box::new(GearPool::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default() }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -619,7 +623,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default(),
+            knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
         }
     }
 
@@ -656,7 +660,7 @@ mod tests {
     ) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
-            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default(),
+            stats: CombatStats::default(), knowledge: k, inventory, bank_items, task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
         }
     }
 
@@ -745,7 +749,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() };
         assert_eq!(decide(&s), None);
     }
 
@@ -762,7 +766,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -984,7 +988,7 @@ mod tests {
         WorldState {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
-            knowledge: k, inventory: &[], bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skills: Default::default(),
+            knowledge: k, inventory: &[], bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
         }
     }
 
@@ -1038,7 +1042,7 @@ mod tests {
             hp: max_hp, max_hp, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: CombatStats { attack: g.attack, res: g.res, hp: max_hp, max_hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], task: None, profile: prof(),
-            loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[], lost_fights: &[],
+            loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Default::default(),
         }
     }
@@ -1478,7 +1482,7 @@ mod tests {
     fn items_state<'a>(k: &'a Knowledge, inv: &'a [crate::models::InventorySlot], pos: (i32, i32), task: Option<ActiveTask<'a>>, profile: &'a CharacterProfile) -> WorldState<'a> {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
-            knowledge: k, inventory: inv, bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[],
+            knowledge: k, inventory: inv, bank_items: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
         }
     }

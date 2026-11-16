@@ -390,6 +390,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             base,
             skip_equip: &skip_equip,
             skills: character.skills(),
+            skill_xp: character.skill_xp(),
             skip_gear: &skip_gear,
             lost_fights: &lost,
         };
