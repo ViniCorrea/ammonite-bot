@@ -86,7 +86,8 @@ src/
 │   │                 #   crítico sorteado e win_probability (Monte Carlo semeado)
 │   ├── resolver.rs   #   resolve/resolve_batched: "produzir N de X" → próxima necessidade
 │   │                 #   (coletar/fabricar/sacar/bloqueado por skill) + esforço da cadeia
-│   ├── skills.rs     #   modelo de XP por skill (v1) e ações até um nível
+│   ├── skills.rs     #   modelo de XP por skill (fórmulas da doc oficial, calibrado com
+│   │                 #   137 amostras reais) e ações até um nível somando o XP de cada nível
 │   ├── loader.rs     #   carrega do cache em disco / da API
 │   ├── cache.rs      #   persistência em disco (cache/world.json)
 │   └── models.rs     #   Resource (+ DropRate), MapTile, Monster, Item, CraftInfo, ...
@@ -111,9 +112,31 @@ A meta de gear (`best_gear_goal`) escolhe o item pelo ganho simulado ÷ esforço
 - ingrediente/intermediário guardado no banco → `GearWithdraw` (saca em vez de recoletar; capado a 75% da mochila);
 - receita (ou recurso) acima da skill → `Train{skill}`: a atividade de mais XP por ação para aquela skill (`brain::training::best_training`), coletando/fabricando os insumos do treino se preciso. O treino para sozinho: quando a skill chega ao nível, o resolvedor deixa de responder "bloqueado".
 
-Scores (todos abaixo da linha da slice 2 — task fight 0.58, aceitar task 0.6, equipar 0.65): `GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52`, escalados por `min(1, ganho)`.
+**Custo do treino:** o XP por coleta/craft **cai** conforme a skill sobe (copper_rocks dá 13/9/8/7 XP com mining 1/2/3/4), então o custo até o nível exigido soma, nível a nível, o XP que falta dividido pelo XP por ação **daquele** nível (`world::skills::actions_to_level_with`). Mining 1→5 custa ≈147 coletas, não ≈92. Uma meta cujo custo real passa do teto de esforço (150 ações) é recusada já no início, em vez de estourar o teto no meio do treino.
 
-**Staging de capacidade (sem livelock):** o resolvedor trabalha **em lote por craft** — assim que os ingredientes de 1 craft estão na mão, fabrica, em vez de coletar a cadeia inteira (60+ minérios não cabem na mochila). Com uma meta ativa, o `Deposit` vira `Step::DepositExcept`: poupa os itens da cadeia (não desfaz o progresso); se só os itens da cadeia já passam de 80% da mochila, poupa apenas o que 1 craft de cada receita consome e manda o excedente ao banco (o resolvedor o saca de volta depois); em último caso deposita tudo. O resolvedor em lote também saca do banco só o **próximo craft**, e um saque que não cabe na mochila vira `GearStage`: ir ao banco e depositar tudo menos o próximo craft de cada receita da cadeia — assim o saque cabe no tick seguinte, em vez de a meta ceder ao farm (que sujava a mochila e reabria o mesmo estado para sempre). Um passo de gear/treino que falha tira a **meta** da escolha (recusa de regra → sessão inteira; outro erro → janela de ticks), sem travar o loop.
+**Preempção de task fights:** a meta de gear tem dois regimes, decididos pela razão ganho ÷ esforço da meta do tick:
+
+- **preempção** (ganho por ação ≥ 1/200 — toda meta de *destravar* um monstro dentro do teto de esforço se qualifica): os candidatos de gear valem ~0.59, **acima** da luta da task (0.58) e abaixo de aceitar task (0.6) e de equipar (0.65). Sem isso o gear nunca rodava enquanto houvesse uma task de monstro vencível;
+- **escalado** (melhora de margem pequena ou cara): `base × min(1, ganho)`, abaixo da task, como antes.
+
+A razão só sobe conforme a cadeia avança (o esforço cai, o ganho fica), então a meta não alterna com a task no meio do caminho. Quando o item é obtido, ou a meta vai para o skip-list porque um passo falhou, o candidato de gear some e as lutas da task voltam no tick seguinte.
+
+Ordem de prioridade da L1 (maior → menor):
+
+| Candidato | Score |
+|---|---|
+| Rest urgente / Deposit com mochila cheia | rampas até 1.0 |
+| TradeTask > TaskCraft > CancelTask | 0.9 > 0.85 > 0.8 |
+| CompleteTask | 0.7 |
+| EquipLoadout | 0.65 |
+| AcceptTask (−0.001 por posição no perfil) / Craft / Withdraw | 0.6 |
+| **Gear em preempção:** GearWithdraw/GearStage > GearCraft > GearGather > Train | 0.5902 > 0.5900 > 0.5898 > 0.5895 |
+| TaskFight / TaskGather | 0.58 |
+| Rest para poder lutar | 0.55 |
+| **Gear escalado:** GearWithdraw/GearStage > GearCraft > GearGather > Train | (0.545 > 0.54 > 0.53 > 0.52) × min(1, ganho) |
+| Fight / Gather comuns | 0.5 |
+
+**Staging de capacidade (sem livelock):** o resolvedor trabalha **em lote por craft** — assim que os ingredientes de 1 craft estão na mão, fabrica, em vez de coletar a cadeia inteira (60+ minérios não cabem na mochila). Com uma meta ativa, o `Deposit` vira `Step::DepositExcept`: poupa os itens da cadeia (não desfaz o progresso); se só os itens da cadeia já passam de 80% da mochila, poupa apenas o que 1 craft de cada receita consome e manda o excedente ao banco (o resolvedor o saca de volta depois); em último caso deposita tudo. O resolvedor em lote também saca do banco só o **próximo craft**, e um saque que não cabe na mochila vira `GearStage`: ir ao banco e depositar tudo menos o próximo craft de cada receita da cadeia — assim o saque cabe no tick seguinte, em vez de a meta ceder ao farm (que sujava a mochila e reabria o mesmo estado para sempre). Um passo de gear/treino que falha tira a **meta** da escolha (recusa de regra → sessão inteira; erro de estado → janela de ticks), sem travar o loop. Um erro **transitório** do servidor (5xx, rede, rate limit) não tira a meta: o mesmo passo é repetido no tick seguinte (o circuit-breaker continua limitando uma pane longa).
 
 ---
 
