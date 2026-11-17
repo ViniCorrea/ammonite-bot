@@ -7,12 +7,14 @@
 //   coleta/sub-craft por craft) — o XP já "paga" as ações de buscar os insumos.
 // - Skill dupla (mining, woodcutting, alchemy — coleta E craft): as duas listas competem pela
 //   mesma métrica.
+// - Custo até o alvo (actions_to_target): soma o XP por ação de CADA nível do caminho (XpModel),
+//   porque o XP por coleta/craft cai conforme a skill sobe.
 // `pos` só escolhe o tile mais perto da atividade JÁ escolhida, nunca a atividade (classe de
 // bug flip-flop da slice 2: a escolha mudava conforme o personagem andava).
 use crate::models::{InventorySlot, Skills};
 use crate::world::knowledge::Knowledge;
 use crate::world::resolver::{resolve, Need, Owned};
-use crate::world::skills::{actions_to_level, craft_xp_for_skill, gather_xp, max_xp_at, SkillXp};
+use crate::world::skills::{actions_to_level_with, craft_xp_for_skill, gather_xp, max_xp_at, SkillXp};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrainAction {
@@ -24,10 +26,35 @@ pub enum TrainAction {
 pub struct TrainPlan {
     pub skill: String,
     pub action: TrainAction,
-    // XP por AÇÃO ESPERADA (no craft, já dividido pelas ações de obter os insumos).
+    // XP por AÇÃO ESPERADA no nível ATUAL (no craft, já dividido pelas ações de obter os insumos).
     pub xp_per_action: f64,
-    // Ações até `target_level` com o XP atual (actions_to_level); 0 se já no alvo.
+    // Ações até `target_level` somando o XP por ação de CADA nível do caminho
+    // (actions_to_level_with + xp_model); 0 se já no alvo.
     pub actions_to_target: f64,
+    // Como o XP por ação da atividade escolhida varia com o nível da skill.
+    pub xp_model: XpModel,
+}
+
+// Parâmetros da atividade que determinam o XP por ação em QUALQUER nível da skill.
+// Simplificação: a MESMA atividade até o alvo (uma melhor pode destravar no caminho → o custo
+// real fica ≤ o estimado: conservador).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum XpModel {
+    Gather { resource_level: i32 },
+    // `actions_per_craft` = 1 + coletas/sub-crafts por craft (esforço do resolvedor), ≥ 1.
+    Craft { item_level: i32, ingredients: i32, actions_per_craft: f64 },
+}
+
+impl XpModel {
+    // XP por ação esperada com a skill no nível `level`.
+    // PERF: aritmética escalar O(1); chamada 1x por nível em actions_to_level_with.
+    pub fn xp_at(&self, skill: &str, level: i32) -> f64 {
+        match *self {
+            XpModel::Gather { resource_level } => gather_xp(resource_level, level),
+            XpModel::Craft { item_level, ingredients, actions_per_craft } =>
+                craft_xp_for_skill(skill, item_level, level, ingredients) / actions_per_craft,
+        }
+    }
 }
 
 // XP mínimo por ação para uma atividade contar como treino. Abaixo disso (a penalidade de
@@ -41,6 +68,7 @@ struct Candidate<'a> {
     code: &'a str,
     gather: bool,
     xp_per_action: f64,
+    model: XpModel,
 }
 
 fn dist(a: (i32, i32), b: (i32, i32)) -> i64 {
@@ -72,7 +100,8 @@ pub fn best_training(
     // PERF: varre todos os recursos (k não indexa por skill); ~dezenas, cold path.
     let gathers = k.resources()
         .filter(|r| r.skill == skill && r.level <= level && !k.resource_tiles(&r.code).is_empty())
-        .map(|r| Candidate { code: r.code.as_str(), gather: true, xp_per_action: gather_xp(r.level, level) });
+        .map(|r| Candidate { code: r.code.as_str(), gather: true, xp_per_action: gather_xp(r.level, level),
+            model: XpModel::Gather { resource_level: r.level } });
 
     // Craft: receitas da skill, dentro do nível, com insumos obteníveis a partir do inventário.
     // O PRODUTO possuído é tirado do inventário: senão o resolvedor responderia Done (esforço 0)
@@ -95,8 +124,8 @@ pub fn best_training(
         // XP por CRAFT (doc): a quantidade produzida não multiplica; o multiplicador depende do
         // total de unidades de insumo consumidas por craft.
         let ingredients: i32 = r.items.iter().map(|i| i.quantity).sum();
-        let xp_craft = craft_xp_for_skill(skill, it.level, level, ingredients);
-        Some(Candidate { code: it.code.as_str(), gather: false, xp_per_action: xp_craft / res.effort.max(1.0) })
+        let model = XpModel::Craft { item_level: it.level, ingredients, actions_per_craft: res.effort.max(1.0) };
+        Some(Candidate { code: it.code.as_str(), gather: false, xp_per_action: model.xp_at(skill, level), model })
     });
 
     for c in gathers.chain(crafts) {
@@ -121,25 +150,25 @@ pub fn best_training(
         TrainAction::Craft { item: best.code.to_string(), tile: nearest(k.workshop_tiles(skill), pos)? }
     };
 
-    let actions_to_target = actions_for(skills, xp, skill, target_level, best.xp_per_action);
-    Some(TrainPlan { skill: skill.to_string(), action, xp_per_action: best.xp_per_action, actions_to_target })
+    let actions_to_target = actions_for(skills, xp, skill, target_level, &best.model);
+    Some(TrainPlan { skill: skill.to_string(), action, xp_per_action: best.xp_per_action, actions_to_target, xp_model: best.model })
 }
 
-// Ações até `target_level` para `skill` ganhando `xp_per_action` (o único pedaço do plano que
-// depende do nível-alvo). Personagem legado (max_xp 0 na API) subestimaria o resto do nível:
-// usa a curva do modelo.
-fn actions_for(skills: &Skills, xp: &SkillXp, skill: &str, target_level: i32, xp_per_action: f64) -> f64 {
+// Ações até `target_level` para `skill` com a atividade de `model` (o único pedaço do plano que
+// depende do nível-alvo), somando o XP de cada nível. Personagem legado (max_xp 0 na API)
+// subestimaria o resto do nível: usa a curva do modelo.
+fn actions_for(skills: &Skills, xp: &SkillXp, skill: &str, target_level: i32, model: &XpModel) -> f64 {
     let level = skills.level(skill);
     let (xp_now, max_now) = xp.of(skill);
     let max_now = if max_now <= 0 { max_xp_at(level) } else { max_now };
-    actions_to_level(xp_now, max_now, level, target_level, xp_per_action)
+    actions_to_level_with(xp_now, max_now, level, target_level, |l| model.xp_at(skill, l))
 }
 
 // O mesmo plano (mesma atividade, mesmo XP/ação) rumo a outro nível-alvo. A atividade de
 // best_training só depende da skill (e do estado), nunca do alvo — então quem avalia várias
 // lacunas da mesma skill pode cachear o plano e só recalcular `actions_to_target` aqui.
 pub fn retarget(plan: &TrainPlan, skills: &Skills, xp: &SkillXp, target_level: i32) -> TrainPlan {
-    TrainPlan { actions_to_target: actions_for(skills, xp, &plan.skill, target_level, plan.xp_per_action), ..plan.clone() }
+    TrainPlan { actions_to_target: actions_for(skills, xp, &plan.skill, target_level, &plan.xp_model), ..plan.clone() }
 }
 
 #[cfg(test)]
@@ -320,14 +349,32 @@ mod tests {
         let mut xp = xp0();
         xp.xp[0] = 50; // índice 0 = mining em Skills::KNOWN
         let p = best_training(&k, &s, &xp, "mining", 3, &[], (0, 0)).unwrap();
-        assert_eq!(p.actions_to_target, actions_to_level(50, 150, 1, 3, gather_xp(1, 1)));
+        // XP por coleta de CADA nível: 100 que faltam no 1 a 13 XP + 250 do 2 a 9 XP.
+        let want = 100.0 / gather_xp(1, 1) + 250.0 / gather_xp(1, 2);
+        assert!((p.actions_to_target - want).abs() < 1e-9, "{}", p.actions_to_target);
         // Personagem legado com max_xp 0: usa a curva do modelo, não subestima.
         xp.max_xp[0] = 0;
         let q = best_training(&k, &s, &xp, "mining", 3, &[], (0, 0)).unwrap();
-        assert_eq!(q.actions_to_target, actions_to_level(50, max_xp_at(1), 1, 3, gather_xp(1, 1)));
+        let want = (max_xp_at(1) - 50) as f64 / gather_xp(1, 1) + max_xp_at(2) as f64 / gather_xp(1, 2);
+        assert!((q.actions_to_target - want).abs() < 1e-9);
         // Já no alvo → 0 ações (o plano continua válido; quem chama decide parar).
         let r = best_training(&k, &s, &xp, "mining", 1, &[], (0, 0)).unwrap();
         assert_eq!(r.actions_to_target, 0.0);
+    }
+
+    #[test]
+    fn craft_training_cost_uses_xp_of_each_level() {
+        // Treino por craft: XP do craft no nível l / ações por craft (insumo coletado = 1 + 1).
+        let k = Knowledge::build(
+            vec![res("sunflower_field", "alchemy", 1, "sunflower")],
+            vec![tile(0, 0, "resource", "sunflower_field"), tile(1, 0, "workshop", "alchemy")],
+            vec![], vec![raw("sunflower"), crafted("small_potion", "alchemy", 1, &[("sunflower", 1)])]);
+        let p = best_training(&k, &skills(|_| {}), &xp0(), "alchemy", 3, &[], (0, 0)).unwrap();
+        assert_eq!(p.action, TrainAction::Craft { item: "small_potion".to_string(), tile: (1, 0) });
+        let at = |l| craft_xp_for_skill("alchemy", 1, l, 1) / 2.0;
+        assert!(at(2) < at(1), "o XP do craft cai com o nível");
+        let want = 150.0 / at(1) + 250.0 / at(2);
+        assert!((p.actions_to_target - want).abs() < 1e-9, "{} vs {want}", p.actions_to_target);
     }
 
     #[test]

@@ -1284,16 +1284,42 @@ mod tests {
         let t = g.train.expect("plano de treino da lacuna");
         assert_eq!(t.skill, "weaponcrafting");
         assert_eq!(t.action, crate::brain::training::TrainAction::Craft { item: "training_dagger".into(), tile: (4, 0) });
-        // Lacuna de skill de COLETA (iron_ore exige mining 5) também é treinável.
+        // Lacuna de skill de COLETA (iron_ore exige mining 3) também é treinável.
         let k = deep_world(vec![sword_r("iron_sword", "weaponcrafting", 1, &[("iron_ore", 2)])]);
-        let g = goal_for(&k, &stick_pool(), 1, &crafter(), &[]).expect("treino de mining 1→5 cabe no teto");
+        let g = goal_for(&k, &stick_pool(), 1, &Skills { mining: 3, ..crafter() }, &[]).expect("treino de mining 3→5 cabe no teto");
         assert_eq!(g.blocked_by, Some(("mining".to_string(), 5)));
         assert_eq!(g.train.map(|t| t.skill), Some("mining".to_string()));
     }
 
     #[test]
+    fn training_cost_sums_xp_per_level_and_drops_goal_at_start() {
+        // Review final (I2): o XP por coleta CAI com o nível da skill (copper_rocks: 13/9/8/7 XP com
+        // mining 1/2/3/4 — fixture + modelo). Mining 1→5 custa 150/13 + 250/9 + 350/8 + 450/7 ≈ 147.4
+        // coletas, não 1200/13 ≈ 92.3. iron_sword (cadeia 3 + treino 147.4 > 150) sai JÁ no início,
+        // em vez de virar meta e estourar o teto no meio do treino.
+        let k = deep_world(vec![sword_r("iron_sword", "weaponcrafting", 1, &[("iron_ore", 2)])]);
+        assert_eq!(goal_for(&k, &stick_pool(), 1, &crafter(), &[]), None);
+        // GearGoal.effort usa a soma por nível: mine_sword (craft de mining 3, 5 minérios).
+        let k = deep_world(vec![sword_r("mine_sword", "mining", 3, &[("copper_ore", 5)])]);
+        let g = goal_for(&k, &stick_pool(), 1, &crafter(), &[]).expect("mining 1→3 cabe");
+        let train = 150.0 / 13.0 + 250.0 / 9.0;
+        assert!((g.effort - (6.0 + train)).abs() < 1e-9, "effort = {}", g.effort);
+        // Consistência: o custo estimado só cai conforme a skill sobe (nunca cruza o teto no meio).
+        let k = deep_world(vec![sword_r("deep_sword", "mining", 5, &[("copper_ore", 1)])]);
+        let xp = SkillXp::default();
+        let none: (&[InventorySlot], &[ItemStack]) = (&[], &[]);
+        let mut last = f64::INFINITY;
+        for lv in 1..5 {
+            let s = Skills { mining: lv, ..crafter() };
+            let e = chain_effort(&k, &s, &xp, &Owned { inventory: none.0, bank: none.1 }, "deep_sword").unwrap().effort;
+            assert!(e < last, "nível {lv}: {e} ≥ {last}");
+            last = e;
+        }
+    }
+
+    #[test]
     fn skill_gated_gear_dropped_when_training_exceeds_cap() {
-        // weaponcrafting 10: (150 + Σ max_xp 2..9 = 4950 XP) / 30.5 ≈ 162 ações > 150.
+        // weaponcrafting 10: (150 + Σ max_xp 2..9 = 4950 XP) / XP-por-ação de cada nível ≥ 162 ações > 150.
         let k = deep_world(vec![sword_r("far_sword", "weaponcrafting", 10, &[("copper_ore", 5)])]);
         assert_eq!(goal_for(&k, &stick_pool(), 1, &crafter(), &[]), None);
         // Controle: weaponcrafting 3 ((150 + 250) / 30.5 ≈ 13 ações) cabe.

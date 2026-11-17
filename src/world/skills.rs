@@ -122,17 +122,25 @@ pub fn max_xp_at(level: i32) -> i32 {
     MAX_XP.get((level.max(1) - 1) as usize).copied().unwrap_or(0)
 }
 
-// Ações necessárias para ir de `from_level` (com `xp_now` de `max_xp_now`) a `to_level`,
-// ganhando `xp_per_action` constante. = (resto do nível atual + Σ max_xp_at dos níveis
-// intermediários) / xp_por_ação. Já no alvo → 0; xp_per_action <= 0 → infinito.
-// Simplificação: XP/ação constante — na prática a coleta rende menos conforme a skill sobe.
-// PERF: laço O(to−from) ≤ 50 iterações, escalar; cold path.
-pub fn actions_to_level(xp_now: i32, max_xp_now: i32, from_level: i32, to_level: i32, xp_per_action: f64) -> f64 {
-    if to_level <= from_level { return 0.0; }
-    if xp_per_action <= 0.0 { return f64::INFINITY; }
-    let rest = (max_xp_now - xp_now).max(0) as i64;
-    let mid: i64 = ((from_level + 1)..to_level).map(|l| max_xp_at(l) as i64).sum();
-    (rest + mid) as f64 / xp_per_action
+// Ações necessárias para ir de `from_level` (com `xp_now` de `max_xp_now`) a `to_level`, com o
+// XP por ação de CADA nível dado por `xp_at_level(l)`: Σ_l (XP que falta no nível l) / xp_at(l).
+// O XP por coleta/craft CAI conforme a skill sobe (o divisor da fórmula é o nível da skill;
+// copper_rocks: 13/9/8/7 com mining 1/2/3/4), então assumir o XP do nível atual para o caminho
+// todo subestimava o custo (mining 1→5: ≈92 em vez de ≈147 coletas) e a meta estourava o teto
+// de esforço no MEIO do treino em vez de ser recusada no início.
+// Já no alvo → 0; algum nível com XP a ganhar e xp_at <= 0 (ou NaN) → infinito.
+// PERF: laço O(to−from) ≤ 50 iterações, 1 chamada da closure por nível (aritmética escalar);
+// genérico (monomorfizado), sem alocação; cold path.
+pub fn actions_to_level_with(xp_now: i32, max_xp_now: i32, from_level: i32, to_level: i32, xp_at_level: impl Fn(i32) -> f64) -> f64 {
+    let mut total = 0.0;
+    for l in from_level..to_level {
+        let need = if l == from_level { (max_xp_now - xp_now).max(0) } else { max_xp_at(l) } as f64;
+        if need <= 0.0 { continue; }
+        let per = xp_at_level(l);
+        if !(per > 0.0) { return f64::INFINITY; }
+        total += need / per;
+    }
+    total
 }
 
 #[cfg(test)]
@@ -219,17 +227,32 @@ mod tests {
 
     #[test]
     fn actions_to_level_zero_when_already_there() {
-        assert_eq!(actions_to_level(10, 150, 3, 3, 13.0), 0.0);
-        assert_eq!(actions_to_level(10, 150, 5, 3, 13.0), 0.0);
+        assert_eq!(actions_to_level_with(10, 150, 3, 3, |_| 13.0), 0.0);
+        assert_eq!(actions_to_level_with(10, 150, 5, 3, |_| 13.0), 0.0);
     }
 
     #[test]
     fn actions_to_level_scales_with_xp_per_action() {
         // Nível 1 com 50/150 → faltam 100 p/ o 2; do 2 ao 3 mais 250 (tabela oficial).
-        assert_eq!(actions_to_level(50, 150, 1, 2, 10.0), 10.0);
-        assert_eq!(actions_to_level(50, 150, 1, 3, 10.0), 35.0);
-        assert_eq!(actions_to_level(50, 150, 1, 3, 20.0), 17.5);
-        assert!(actions_to_level(50, 150, 1, 3, 0.0).is_infinite());
+        assert_eq!(actions_to_level_with(50, 150, 1, 2, |_| 10.0), 10.0);
+        assert_eq!(actions_to_level_with(50, 150, 1, 3, |_| 10.0), 35.0);
+        assert_eq!(actions_to_level_with(50, 150, 1, 3, |_| 20.0), 17.5);
+        assert!(actions_to_level_with(50, 150, 1, 3, |_| 0.0).is_infinite());
+        assert!(actions_to_level_with(50, 150, 1, 3, |_| f64::NAN).is_infinite());
+    }
+
+    #[test]
+    fn actions_to_level_sums_xp_of_each_level() {
+        // Mining 1→5 em copper_rocks (nível 1): XP por coleta 13/9/8/7 nos níveis 1–4 (fixture
+        // tem 13/9/8 reais; 7 é o modelo da doc, round(5 + 8/4)).
+        assert_eq!([1, 2, 3, 4].map(|l| gather_xp(1, l)), [13.0, 9.0, 8.0, 7.0]);
+        let n = actions_to_level_with(0, 150, 1, 5, |l| gather_xp(1, l));
+        let want = 150.0 / 13.0 + 250.0 / 9.0 + 350.0 / 8.0 + 450.0 / 7.0;
+        assert!((n - want).abs() < 1e-9 && (n - 147.35).abs() < 0.01, "{n}");
+        // XP constante do nível 1 subestimaria: 1200 / 13 ≈ 92.3.
+        assert!(n > 1200.0 / 13.0 + 50.0);
+        // Nível no caminho sem XP (penalidade > 10 níveis) → infinito.
+        assert!(actions_to_level_with(0, 150, 1, 4, |l| if l == 3 { 0.0 } else { 10.0 }).is_infinite());
     }
 
     #[test]
