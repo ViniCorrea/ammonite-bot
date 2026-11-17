@@ -322,7 +322,8 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     // (is_transient_server: 5xx, rede, rate limit/cooldown esgotados) → a meta FICA e o passo
     // se repete no próximo tick (só conta strike no circuit-breaker); outro erro de estado
     // (tile, inventário cheio...) → fora por BANK_GEAR_REFRESH_TICKS ticks bem-sucedidos (mesma
-    // janela do skip_withdraw), depois volta a ser considerada.
+    // janela do skip_withdraw), depois volta a ser considerada. Passos que DÃO CERTO sem progresso
+    // são limitados pelo orçamento de ações por meta (`budget`, abaixo): estourou → sessão.
     let mut skip_gear_session: Vec<String> = Vec::new();
     let mut skip_gear_window: Vec<(String, usize)> = Vec::new();
     // Lutas PERDIDAS (monstro, gear_signature): o simulador previu vitória e errou. A L1 exclui
@@ -333,6 +334,9 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
         && !knowledge.monsters_by_priority((0, 0)).is_empty();
     // Última descrição da meta de gear logada: só loga quando muda (observabilidade sem spam).
     let mut last_goal = String::new();
+    // Orçamento de ações por meta de gear (G1, ver brain::budget): um passo de gear que dá certo
+    // sem progredir nunca cai no skip-list; o orçamento tira a meta pela sessão ao estourar.
+    let mut budget = crate::brain::budget::GoalBudget::new();
 
     loop {
         if let Some(max) = max_ticks {
@@ -408,7 +412,16 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             skip_gear: &skip_gear,
             lost_fights: &lost,
         };
-        let goal_line = crate::brain::utility::gear_goal_summary(&state);
+        // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
+        let goal = crate::brain::utility::current_gear_goal(&state);
+        // Meta concluída (item possuído: vestido, inventário ou banco) → orçamento esquecido.
+        budget.forget_owned(|code| gear_pool.items.iter().any(|(c, q, _)| c == code && *q > 0)
+            || crate::gear::Slot::ALL.iter().any(|sl| loadout.get(*sl) == code)
+            || bank_gear.iter().any(|b| b.code == code && b.quantity > 0));
+        if let Some(g) = &goal {
+            budget.observe(&g.item, g.effort, tick);
+        }
+        let goal_line = crate::brain::utility::describe_gear_goal(goal.as_ref());
         if goal_line != last_goal {
             crate::live_log::log_line(&format!("[{}] {}", tick + 1, goal_line));
             last_goal = goal_line;
@@ -441,6 +454,18 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                 }
                 if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. } | crate::brain::step::Step::Withdraw { .. }) {
                     bank_gear_read_at = None; // banco mudou: relê no próximo tick
+                }
+                // Orçamento da meta: só passos de candidatos de gear (Move incluso: viagem é custo
+                // real da meta) contam. Estourou → meta fora pela sessão; a task volta no tick seguinte.
+                if let Some(g) = &goal
+                    && let crate::brain::budget::BudgetVerdict::Exhausted { item, spent, budget: limit, start_tick, effort_at_start } =
+                        budget.record(&g.item, crate::brain::utility::is_gear_candidate(&candidate))
+                {
+                    crate::live_log::log_line(&format!(
+                        "[{}] orçamento da meta {} esgotado: {} ações desde o tick {} (esforço inicial {:.1}, orçamento {}); meta fora pela sessão",
+                        tick + 1, item, spent, start_tick + 1, effort_at_start, limit
+                    ));
+                    if !skip_gear_session.contains(&item) { skip_gear_session.push(item); }
                 }
                 // Derrota: o passo foi SUCESSO (não conta para o circuit-breaker), mas o par
                 // (monstro, equipamento atual) entra na lista de perdidas.
@@ -488,7 +513,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                         crate::brain::utility::Candidate::GearCraft { .. } | crate::brain::utility::Candidate::GearGather { .. }
                         | crate::brain::utility::Candidate::GearWithdraw { .. } | crate::brain::utility::Candidate::Train { .. }
                         | crate::brain::utility::Candidate::GearStage { .. })
-                    && let Some(item) = crate::brain::utility::gear_goal_item(&state)
+                    && let Some(item) = goal.as_ref().map(|g| g.item.clone())
                 {
                     // Intencional: a recusa de um passo INTERMEDIÁRIO (craft de uma barra, um Train,
                     // um sub-craft do treino) tira a META inteira (o item de gear) pela sessão. Custo
@@ -1312,6 +1337,35 @@ mod tests {
             "get_character(hero)".to_string(),
             "gather()".to_string(),
         ]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn budget_exhaustion_skips_goal_and_task_fights_resume() {
+        // G1: a coleta da meta (espada, 10 ore, esforço ~11 → orçamento = piso 40) SEMPRE dá certo
+        // mas o minério nunca chega (drop mal modelado). Sem falha não há skip-list; o orçamento
+        // corta a meta na 41ª ação e a luta da task (chicken) volta no tick seguinte.
+        let k = acquire_world_for_repl();
+        let mut c = stick_character(&[]);
+        (c.x, c.y) = (2, 0);
+        (c.mining_level, c.weaponcrafting_level) = (1, 1);
+        (c.task, c.task_type, c.task_progress, c.task_total) = ("chicken".into(), "monsters".into(), 0, 100);
+        let budget = crate::brain::budget::GEAR_BUDGET_MIN_ACTIONS as usize;
+        let mock = MockGameClient::new(c.clone());
+        for _ in 0..=budget {
+            mock.push_gather(Ok(crate::models::GatherData {
+                cooldown: expired("gathering"),
+                character: c.clone(), // mesmo inventário: nenhum progresso
+                extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 0, items: vec![] } },
+            }));
+        }
+        mock.push_move(Ok(move_ok(3, 0)));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(budget + 2)).await;
+
+        let mut expected = vec!["get_character(hero)".to_string()];
+        expected.extend(std::iter::repeat_n("gather()".to_string(), budget + 1));
+        expected.push("move_character(3,0)".to_string());
+        assert_eq!(mock.calls(), expected);
     }
 
     #[test]

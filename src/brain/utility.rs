@@ -403,8 +403,21 @@ fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
 // quando um passo de GearCraft/GearGather/GearWithdraw/Train falha — eles carregam o recurso,
 // o intermediário ou a skill, não o item da meta).
 pub fn gear_goal_item(s: &WorldState) -> Option<String> {
+    current_gear_goal(s).map(|g| g.item)
+}
+
+// Meta de gear deste estado (a mesma que decide() usa: potencial + best_gear_goal são
+// determinísticos — Monte Carlo com semente fixa). O live_loop calcula 1x por tick e reusa
+// para o log, o orçamento de ações (brain::budget) e o skip-list em caso de falha.
+pub fn current_gear_goal(s: &WorldState) -> Option<GearGoal> {
     let pt = potential(s);
-    gear_goal(s, pt.as_ref()).map(|g| g.item)
+    gear_goal(s, pt.as_ref())
+}
+
+// Candidato a serviço da meta de gear do tick (só esses gastam o orçamento da meta).
+pub fn is_gear_candidate(c: &Candidate) -> bool {
+    matches!(c, Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearWithdraw { .. }
+        | Candidate::Train { .. } | Candidate::GearStage { .. })
 }
 
 // Linha de log da meta de gear (observabilidade do live_loop): qual item, o ganho, o esforço, a
@@ -422,8 +435,7 @@ pub fn describe_gear_goal(g: Option<&GearGoal>) -> String {
 // PERF: recalcula potencial + meta (o TickCache do decide() não sai dele); o live_loop só chama
 // isto 1x por tick e o custo é CPU entre cooldowns (ADR-0004).
 pub fn gear_goal_summary(s: &WorldState) -> String {
-    let pt = potential(s);
-    describe_gear_goal(gear_goal(s, pt.as_ref()).as_ref())
+    describe_gear_goal(current_gear_goal(s).as_ref())
 }
 
 // Objetivo → próximo passo da cadeia, recalculado a cada tick pelo resolvedor EM LOTE POR

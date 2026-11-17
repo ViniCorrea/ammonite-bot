@@ -1,4 +1,5 @@
 pub mod action;
+pub mod budget;
 pub mod executor;
 pub mod loadout;
 pub mod plan_state;
