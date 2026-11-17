@@ -137,16 +137,33 @@ pub const TASK_GATHER_SCORE: f64 = 0.58;
 pub const TRADE_FULLNESS: f64 = 0.5;
 pub const ACCEPT_TASK_SCORE: f64 = 0.6;
 pub const TASK_FIGHT_SCORE: f64 = 0.58;
-// AcquireGear (score efetivo = base × min(1, gain)). Ordem final (maior → menor):
+// AcquireGear. Dois regimes, decididos pela razão ganho/esforço da meta do tick:
+//  - PREEMPÇÃO (ganho / max(esforço, 1) ≥ GEAR_PREEMPT_RATIO, ex.: destravar um monstro por
+//    ≤ 200 ações): o candidato de gear vale GEAR_PREEMPT_SCORE (+ desvio fixo por tipo), ACIMA da
+//    luta da task (0.58). Substitui a regra da slice 2 "gear fica abaixo de task fights": com ela
+//    o gear nunca rodava enquanto houvesse task vencível (copper_helmet ficou em 0.156 ao vivo).
+//  - ESCALADO (resto, ex.: margem pequena por muitas ações): base × min(1, gain), abaixo da task.
+// Ordem final (maior → menor):
 //   TradeTask 0.9 > TaskCraft 0.85 > CancelTask 0.8 > CompleteTask 0.7 > EquipLoadout 0.65
-//   > Accept/Craft/Withdraw 0.6 > TaskFight/TaskGather 0.58 > RestToFight 0.55
-//   > GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5.
-// Rest urgente e Deposit cheio (rampas até 1.0) vencem sempre. Gear só passa de Fight/Gather
-// comuns com ganho ≥ ~0.95 (destravar um monstro): melhora de margem pequena escala para
-// baixo e não rouba o farm. Craft > Gather: com os ingredientes na mão, fabricar fecha o ciclo.
-// Só UM candidato de gear existe por tick (o próximo passo do resolvedor), então a ordem entre
-// eles só importa contra os outros: todos ficam abaixo da linha da slice 2 (task fight 0.58,
-// Accept 0.6, EquipLoadout 0.65). Train é o mais baixo: é o passo mais longo e mais incerto.
+//   > Accept 0.6 (0.599… pela ordem do perfil) / Craft/Withdraw 0.6
+//   > [preempção] GearWithdraw/GearStage 0.5902 > GearCraft 0.5900 > GearGather 0.5898 > Train 0.5895
+//   > TaskFight/TaskGather 0.58 > RestToFight 0.55
+//   > [escalado] GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5.
+// Rest urgente e Deposit cheio (rampas até 1.0) continuam vencendo os dois regimes. Os desvios da
+// preempção ficam estritamente entre 0.58 e 0.599 (o menor Accept) e repetem a ordem do regime
+// escalado: com os itens na mão, sacar/fabricar fecha o ciclo antes de coletar; Train é o passo
+// mais longo e mais incerto. Só UM candidato de gear existe por tick, então a ordem interna só
+// é determinismo; o que importa é a posição do bloco contra os outros.
+// Anti-starvation: a meta some quando o item é obtido (possuído) ou vai ao skip-list (passo
+// falhou ao vivo) — o candidato de gear deixa de existir e a luta da task volta no tick seguinte.
+pub const GEAR_PREEMPT_SCORE: f64 = 0.59;
+// Ganho por ação esperada a partir do qual a meta preempta: 1 destravamento em ≤ 200 ações.
+// Toda meta de destravar (ganho ≥ 1, esforço ≤ GEAR_MAX_EFFORT_ACTIONS 150) se qualifica.
+pub const GEAR_PREEMPT_RATIO: f64 = 1.0 / 200.0;
+const PREEMPT_WITHDRAW: f64 = GEAR_PREEMPT_SCORE + 0.0002;
+const PREEMPT_CRAFT: f64 = GEAR_PREEMPT_SCORE;
+const PREEMPT_GATHER: f64 = GEAR_PREEMPT_SCORE - 0.0002;
+const PREEMPT_TRAIN: f64 = GEAR_PREEMPT_SCORE - 0.0005;
 pub const GEAR_WITHDRAW_SCORE: f64 = 0.545;
 pub const GEAR_CRAFT_SCORE: f64 = 0.54;
 pub const GEAR_GATHER_SCORE: f64 = 0.53;
@@ -391,13 +408,14 @@ pub fn gear_goal_item(s: &WorldState) -> Option<String> {
 }
 
 // Linha de log da meta de gear (observabilidade do live_loop): qual item, o ganho, o esforço, a
-// lacuna de skill e o teto de score que os candidatos de gear podem alcançar (base máxima,
-// GEAR_WITHDRAW_SCORE, × min(1, ganho)) — mostra POR QUE a meta perde (ou não) para Fight/Task.
+// lacuna de skill e o teto de score que os candidatos de gear podem alcançar (o do saque: na
+// preempção ~0.590, senão GEAR_WITHDRAW_SCORE × min(1, ganho)) — mostra POR QUE a meta perde (ou
+// não) para Fight/Task.
 pub fn describe_gear_goal(g: Option<&GearGoal>) -> String {
     let Some(g) = g else { return "meta de gear: nenhuma".to_string() };
     let blocked = g.blocked_by.as_ref().map_or("nenhum".to_string(), |(sk, lv)| format!("{} {}", sk, lv));
     format!("meta de gear: {} (ganho {:.3}, esforço {:.1} ações, bloqueio {}, score até {:.3})",
-        g.item, g.gain, g.effort, blocked, gear_score(GEAR_WITHDRAW_SCORE, Some(g.gain)))
+        g.item, g.gain, g.effort, blocked, gear_score(GEAR_WITHDRAW_SCORE, PREEMPT_WITHDRAW, Some(g)))
 }
 
 // Meta de gear deste estado já descrita (ver describe_gear_goal).
@@ -551,9 +569,17 @@ fn deposit_step(s: &WorldState) -> Step {
     Step::DepositExcept { keep: keep.into_iter().collect() }
 }
 
-// base × min(1, gain): ganho pequeno não passa por cima de Fight/Gather comuns.
-fn gear_score(base: f64, gain: Option<f64>) -> f64 {
-    gain.map_or(0.0, |g| base * g.min(1.0))
+// A meta vale a preempção da task (ver GEAR_PREEMPT_SCORE)? ganho por ação ≥ GEAR_PREEMPT_RATIO.
+// A razão só SOBE conforme a cadeia avança (o esforço cai, o ganho fica): uma meta que começou
+// preemptando não volta para baixo da task no meio do caminho.
+pub fn gear_preempts(g: &GearGoal) -> bool {
+    g.gain / g.effort.max(1.0) >= GEAR_PREEMPT_RATIO
+}
+
+// Score de um candidato de gear: `preempt` se a meta preempta, senão base × min(1, gain)
+// (ganho pequeno não passa por cima de Fight/Gather comuns). Sem meta → 0.
+fn gear_score(base: f64, preempt: f64, goal: Option<&GearGoal>) -> f64 {
+    goal.map_or(0.0, |g| if gear_preempts(g) { preempt } else { base * g.gain.min(1.0) })
 }
 
 // Cálculos caros de um tick, compartilhados por candidates() e score(): o alvo potencial
@@ -711,16 +737,18 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
 // Código idiomático: Utilização do Match ao invés de múltiplos 'if let'.
 pub fn score(c: &Candidate, s: &WorldState) -> f64 {
     // Só o candidato de gear precisa da meta (cara); os outros não pagam por ela.
-    let gain = match c {
+    // PERF: TickCache::new extra só para candidatos de gear; decide() não passa por aqui (usa o
+    // cache do tick via score_with).
+    let goal = match c {
         Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearWithdraw { .. }
-        | Candidate::Train { .. } | Candidate::GearStage { .. } => TickCache::new(s).goal.map(|g| g.gain),
+        | Candidate::Train { .. } | Candidate::GearStage { .. } => TickCache::new(s).goal,
         _ => None,
     };
-    score_with(c, s, gain)
+    score_with(c, s, goal.as_ref())
 }
 
-// `gear_gain` = ganho da meta de gear do tick (None = sem meta); só lido pelos candidatos de gear.
-fn score_with(c: &Candidate, s: &WorldState, gear_gain: Option<f64>) -> f64 {
+// `gear` = meta de gear do tick (None = sem meta); só lida pelos candidatos de gear.
+fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
     match c {
         Candidate::Gather { .. } => GATHER_SCORE,
         Candidate::Rest => {
@@ -741,11 +769,12 @@ fn score_with(c: &Candidate, s: &WorldState, gear_gain: Option<f64>) -> f64 {
         Candidate::TaskCraft { .. } => TASK_CRAFT_SCORE,
         Candidate::TradeTask { .. } => TRADE_TASK_SCORE,
         Candidate::CancelTask { .. } => CANCEL_TASK_SCORE,
-        Candidate::GearCraft { .. } => gear_score(GEAR_CRAFT_SCORE, gear_gain),
-        Candidate::GearGather { .. } => gear_score(GEAR_GATHER_SCORE, gear_gain),
+        Candidate::GearCraft { .. } => gear_score(GEAR_CRAFT_SCORE, PREEMPT_CRAFT, gear),
+        Candidate::GearGather { .. } => gear_score(GEAR_GATHER_SCORE, PREEMPT_GATHER, gear),
         // GearStage é o pré-requisito do saque: mesmo peso.
-        Candidate::GearWithdraw { .. } | Candidate::GearStage { .. } => gear_score(GEAR_WITHDRAW_SCORE, gear_gain),
-        Candidate::Train { .. } => gear_score(TRAIN_SCORE, gear_gain),
+        Candidate::GearWithdraw { .. } | Candidate::GearStage { .. } => gear_score(GEAR_WITHDRAW_SCORE, PREEMPT_WITHDRAW, gear),
+        // Train sempre serve a meta de gear do tick (só nasce de gear_candidate).
+        Candidate::Train { .. } => gear_score(TRAIN_SCORE, PREEMPT_TRAIN, gear),
     }
 }
 
@@ -753,10 +782,9 @@ fn score_with(c: &Candidate, s: &WorldState, gear_gain: Option<f64>) -> f64 {
 pub fn decide(s: &WorldState) -> Option<Candidate> {
     // Cache do tick: potencial + meta de gear calculados UMA vez (ver TickCache).
     let cache = TickCache::new(s);
-    let gear_gain = cache.goal.as_ref().map(|g| g.gain);
     candidates_with(s, &cache)
         .map(|candidate| {
-            let s_score = score_with(&candidate, s, gear_gain);
+            let s_score = score_with(&candidate, s, cache.goal.as_ref());
             (s_score, candidate)
         })
         .filter(|(s_score, _)| *s_score > 0.0) // descarta scores nulos ou negativos
@@ -783,10 +811,11 @@ mod tests {
         let g = GearGoal { item: "copper_helmet".to_string(), gain: 1.0, effort: 35.0,
             blocked_by: Some(("gearcrafting".to_string(), 2)), train: None };
         assert_eq!(describe_gear_goal(Some(&g)),
-            "meta de gear: copper_helmet (ganho 1.000, esforço 35.0 ações, bloqueio gearcrafting 2, score até 0.545)");
-        let g = GearGoal { gain: 0.2, blocked_by: None, ..g };
+            "meta de gear: copper_helmet (ganho 1.000, esforço 35.0 ações, bloqueio gearcrafting 2, score até 0.590)");
+        // 0.2 / 100 < 1/200: sem preempção, escalado (0.545 × 0.2).
+        let g = GearGoal { gain: 0.2, effort: 100.0, blocked_by: None, ..g };
         assert_eq!(describe_gear_goal(Some(&g)),
-            "meta de gear: copper_helmet (ganho 0.200, esforço 35.0 ações, bloqueio nenhum, score até 0.109)");
+            "meta de gear: copper_helmet (ganho 0.200, esforço 100.0 ações, bloqueio nenhum, score até 0.109)");
     }
 
     fn world() -> Knowledge {
@@ -1513,7 +1542,8 @@ mod tests {
         let k = acquire_world(&["copper_sword"]);
         let s = acquire_state(&k, &[], stick_pool(), (0, 0));
         let c = gear_cand(&s).unwrap();
-        assert!((score(&c, &s) - GEAR_GATHER_SCORE).abs() < 1e-9, "gain ≥ 1 → score cheio");
+        // Destravar (ganho ≥ 1) por poucas ações → regime de preempção.
+        assert!((score(&c, &s) - PREEMPT_GATHER).abs() < 1e-9, "destravar → preempção");
         // Rest urgente e Deposit cheio vencem o gear.
         let mut hurt = acquire_state(&k, &[], stick_pool(), (0, 0));
         hurt.hp = 10;
@@ -1521,8 +1551,8 @@ mod tests {
         let mut full = acquire_state(&k, &[], stick_pool(), (0, 0));
         full.inv_count = 95;
         assert_eq!(decide(&full), Some(Candidate::Deposit));
-        // Score efetivo (não só a base) fica abaixo de entregar/aceitar task e de equipar.
-        for above in [COMPLETE_TASK_SCORE, ACCEPT_TASK_SCORE, EQUIP_LOADOUT_SCORE, TASK_FIGHT_SCORE] {
+        // Score efetivo (mesmo na preempção) fica abaixo de entregar/aceitar task e de equipar.
+        for above in [COMPLETE_TASK_SCORE, ACCEPT_TASK_SCORE, EQUIP_LOADOUT_SCORE] {
             assert!(score(&c, &s) < above);
         }
     }
@@ -1755,22 +1785,23 @@ mod tests {
 
     #[test]
     #[allow(clippy::assertions_on_constants)] // a ordem das constantes É o que se testa
-    fn train_scores_below_task_fight_and_equip_loadout() {
-        // Ordem documentada: EquipLoadout 0.65 > Accept 0.6 > TaskFight 0.58 > RestToFight 0.55
-        //   > GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5.
+    fn train_preempts_task_fight_but_stays_below_equip_loadout() {
+        // Ordem documentada: EquipLoadout 0.65 > Accept 0.6 > [preempção 0.5902..0.5895]
+        //   > TaskFight 0.58 > RestToFight 0.55
+        //   > [escalado] GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5.
         assert!(EQUIP_LOADOUT_SCORE > ACCEPT_TASK_SCORE && ACCEPT_TASK_SCORE > TASK_FIGHT_SCORE);
         assert!(TASK_FIGHT_SCORE > REST_TO_FIGHT_SCORE && REST_TO_FIGHT_SCORE > GEAR_WITHDRAW_SCORE);
         assert!(GEAR_WITHDRAW_SCORE > GEAR_CRAFT_SCORE && GEAR_CRAFT_SCORE > GEAR_GATHER_SCORE);
         assert!(GEAR_GATHER_SCORE > TRAIN_SCORE && TRAIN_SCORE > GATHER_SCORE && TRAIN_SCORE > FIGHT_SCORE);
         assert!(GEAR_WITHDRAW_SCORE <= 0.55 && TRAIN_SCORE <= 0.55);
-        // Score efetivo do Train com ganho ≥ 1 = TRAIN_SCORE, abaixo de TaskFight e EquipLoadout.
+        // Train de uma meta de destravar: preempção (acima de TaskFight, abaixo de EquipLoadout).
         let k = deep_world(3, 2, 3);
         let s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
         let t = candidates(&s).find(|c| matches!(c, Candidate::Train { .. })).unwrap();
-        assert!((score(&t, &s) - TRAIN_SCORE).abs() < 1e-9);
-        assert!(score(&t, &s) < TASK_FIGHT_SCORE && score(&t, &s) < EQUIP_LOADOUT_SCORE);
+        assert!((score(&t, &s) - PREEMPT_TRAIN).abs() < 1e-9);
+        assert!(score(&t, &s) > TASK_FIGHT_SCORE && score(&t, &s) < EQUIP_LOADOUT_SCORE);
         let w = Candidate::GearWithdraw { items: vec![("copper_bar".into(), 1)] };
-        assert!((score(&w, &s) - GEAR_WITHDRAW_SCORE).abs() < 1e-9);
+        assert!((score(&w, &s) - PREEMPT_WITHDRAW).abs() < 1e-9);
     }
 
     #[test]
@@ -1860,7 +1891,7 @@ mod tests {
         let s = deep_state(&k, &i, &b, (5, 5), 100, crafter(1));
         let stage = Candidate::GearStage { keep: vec![("copper_ore".into(), 10)] };
         assert_eq!(decide(&s), Some(stage.clone()));
-        assert!((score(&stage, &s) - GEAR_WITHDRAW_SCORE).abs() < 1e-9);
+        assert!((score(&stage, &s) - PREEMPT_WITHDRAW).abs() < 1e-9, "staging pesa como o saque");
         assert_eq!(next_step(&stage, &s), Step::DepositExcept { keep: vec![("copper_ore".into(), 10)] });
         assert_eq!(next_step(&stage, &deep_state(&k, &i, &b, (0, 0), 100, crafter(1))), Step::Move { x: 5, y: 5 });
         // Depois do staging: 10 ore na mão, o saque do iron_bar cabe.
@@ -1881,6 +1912,172 @@ mod tests {
         // Variante com lixo de luta já na mochila (76 = 70 ore + 6 feather) e moedas.
         let (steps, _) = simulate(&k, 100, &[("copper_ore", 66), ("feather", 6), (TASKS_COIN, 4)], &[("iron_bar", 1)], 1, 400);
         assert_eq!(steps.last(), Some(&Step::Craft { code: "copper_sword".into() }));
+    }
+
+    // --- Review final da slice 3 (F1): preempção de task fight por meta de gear de alto valor ---
+    // Estado da cadeia profunda com task de monstro (chicken) ativa.
+    fn task_deep_state<'a>(k: &'a Knowledge, inventory: &'a [InventorySlot], pos: (i32, i32), skills: Skills) -> WorldState<'a> {
+        let mut s = deep_state(k, inventory, &[], pos, 100, skills);
+        s.task = at("chicken", 1, 100);
+        s
+    }
+
+    #[test]
+    fn unlock_goal_preempts_task_fight() {
+        // copper_sword destrava o wolf (ganho 1) por 9 ações: 1/9 ≥ 1/200 → preempta a luta da task.
+        let k = deep_world(1, 2, 3);
+        let s = task_deep_state(&k, &[], (0, 0), crafter(1));
+        assert!(candidates(&s).any(|c| c == Candidate::Fight { code: "chicken".into(), tile: (3, 0) }),
+            "controle: a luta da task existe");
+        let c = decide(&s).unwrap();
+        assert_eq!(c, Candidate::GearGather { code: "copper_rocks".into(), tile: (2, 0) });
+        assert!(score(&c, &s) > TASK_FIGHT_SCORE);
+        // Treino (bloqueio de skill) também preempta.
+        let k = deep_world(3, 2, 3);
+        let s = task_deep_state(&k, &[], (0, 0), crafter(1));
+        assert!(matches!(decide(&s), Some(Candidate::Train { .. })), "{:?}", decide(&s));
+    }
+
+    #[test]
+    fn margin_only_goal_does_not_preempt_task_fight() {
+        // Melhora de margem (ganho 0.3) por 100 ações: 0.003 < 1/200 → escalado, abaixo da task.
+        let k = deep_world(1, 2, 3);
+        let s = task_deep_state(&k, &[], (0, 0), crafter(1));
+        let margin = GearGoal { item: "copper_sword".into(), gain: 0.3, effort: 100.0, blocked_by: None, train: None };
+        assert!(!gear_preempts(&margin));
+        let fight = Candidate::Fight { code: "chicken".into(), tile: (3, 0) };
+        for c in [Candidate::GearGather { code: "copper_rocks".into(), tile: (2, 0) },
+                  Candidate::GearCraft { code: "copper_bar".into(), tile: (1, 0) },
+                  Candidate::GearWithdraw { items: vec![("copper_bar".into(), 1)] },
+                  Candidate::GearStage { keep: vec![] },
+                  Candidate::Train { skill: "mining".into(),
+                      action: crate::brain::training::TrainAction::Gather { resource: "copper_rocks".into(), tile: (2, 0) } }] {
+            let sc = score_with(&c, &s, Some(&margin));
+            assert!(sc < score_with(&fight, &s, Some(&margin)), "{c:?} = {sc}");
+            assert!(sc < TASK_FIGHT_SCORE);
+        }
+        // Fronteira: exatamente 1/200 preempta; logo abaixo, não.
+        let edge = GearGoal { gain: 0.75, effort: 150.0, ..margin.clone() };
+        assert!(gear_preempts(&edge));
+        assert!(!gear_preempts(&GearGoal { effort: 151.0, ..edge }));
+        // Toda meta de destravar dentro do teto de esforço preempta.
+        assert!(gear_preempts(&GearGoal { gain: 1.0, effort: crate::brain::loadout::GEAR_MAX_EFFORT_ACTIONS, ..margin }));
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // a ordem das constantes É o que se testa
+    fn preempt_stays_below_accept_task_and_equip_loadout() {
+        let tier = [PREEMPT_WITHDRAW, PREEMPT_CRAFT, PREEMPT_GATHER, PREEMPT_TRAIN];
+        // Ordem interna determinística: saque/staging > craft > coleta > treino.
+        assert!(tier.windows(2).all(|w| w[0] > w[1]), "{tier:?}");
+        // Todo o bloco estritamente entre TaskFight/TaskGather (0.58) e o menor Accept do perfil.
+        let k = task_world();
+        let both = CharacterProfile::new(vec![TaskKind::Monsters, TaskKind::Items]);
+        let s = task_state(&k, 100, (0, 0), None, &both);
+        let min_accept = [TaskKind::Monsters, TaskKind::Items].iter()
+            .map(|k| accept_task_score(*k, &s)).fold(f64::INFINITY, f64::min);
+        for t in tier {
+            assert!(t > TASK_FIGHT_SCORE && t > TASK_GATHER_SCORE && t > REST_TO_FIGHT_SCORE, "{t}");
+            assert!(t < min_accept && t < ACCEPT_TASK_SCORE && t < CRAFT_SCORE && t < WITHDRAW_SCORE, "{t}");
+            assert!(t < EQUIP_LOADOUT_SCORE && t < COMPLETE_TASK_SCORE && t < CANCEL_TASK_SCORE);
+            assert!(t < TASK_CRAFT_SCORE && t < TRADE_TASK_SCORE);
+        }
+    }
+
+    #[test]
+    fn preempt_stable_as_effort_falls() {
+        // À medida que o minério é coletado o esforço cai e o ganho fica: a razão sobe monotonicamente
+        // e o score do candidato de gear não oscila (nunca devolve o tick para a task no meio da cadeia).
+        let k = deep_world(1, 2, 3);
+        let mut last_ratio = 0.0;
+        for ore in 0..3 {
+            let i = inv(&[("copper_ore", ore)]);
+            let s = task_deep_state(&k, &i, (0, 0), crafter(1));
+            let g = TickCache::new(&s).goal.expect("meta viva");
+            let ratio = g.gain / g.effort.max(1.0);
+            assert!(ratio > last_ratio, "razão tem de subir: {ratio} vs {last_ratio}");
+            last_ratio = ratio;
+            let c = decide(&s).unwrap();
+            assert!(matches!(c, Candidate::GearGather { .. } | Candidate::GearCraft { .. }), "{c:?}");
+            assert!(score(&c, &s) > TASK_FIGHT_SCORE && score(&c, &s) < ACCEPT_TASK_SCORE);
+        }
+    }
+
+    #[test]
+    fn rest_and_urgent_deposit_still_beat_preempt() {
+        let k = deep_world(1, 2, 3);
+        let mut hurt = task_deep_state(&k, &[], (0, 0), crafter(1));
+        hurt.hp = 10;
+        assert_eq!(decide(&hurt), Some(Candidate::Rest));
+        let mut full = task_deep_state(&k, &[], (0, 0), crafter(1));
+        full.inv_count = 95;
+        assert_eq!(decide(&full), Some(Candidate::Deposit));
+    }
+
+    // Simulação multi-tick com task de chicken ativa: aplica os passos (como a API) e conta as lutas
+    // da task. Quando a espada sai, ela é vestida na hora (o equip em si é testado em outro lugar).
+    // `fail_gear_at` = tick em que um passo de gear "falha" ao vivo → o item entra no skip-list.
+    fn simulate_task(k: &Knowledge, ticks: usize, fail_gear_at: Option<usize>) -> Vec<Step> {
+        let mut inv = bmap(&[]);
+        let mut pos = (0, 0);
+        let mut done = vec![];
+        let mut sworded = false;
+        let mut skip: Vec<String> = vec![];
+        for t in 0..ticks {
+            if !sworded && inv.get("copper_sword").copied().unwrap_or(0) > 0 {
+                sworded = true;
+                *inv.get_mut("copper_sword").unwrap() -= 1;
+            }
+            let i = slots(&inv);
+            let mut s = task_deep_state(k, &i, pos, crafter(1));
+            if sworded {
+                s = gear_state(k, worn(&[(Slot::Weapon, "copper_sword")]), gpool(&[("copper_sword", 1, Source::Worn)]), pos);
+                s.inventory = &i;
+                s.task = at("chicken", 1, 100);
+                s.skills = crafter(1);
+            }
+            s.skip_gear = &skip;
+            let c = decide(&s).expect("a L1 ficou sem ação");
+            let step = next_step(&c, &s);
+            let is_gear = matches!(c, Candidate::GearGather { .. } | Candidate::GearCraft { .. }
+                | Candidate::GearWithdraw { .. } | Candidate::GearStage { .. } | Candidate::Train { .. });
+            if is_gear && fail_gear_at.is_some_and(|f| t >= f) {
+                // Passo de gear recusado ao vivo: live_loop põe a meta no skip-list; nada muda no jogo.
+                skip.push("copper_sword".into());
+                done.push(step);
+                continue;
+            }
+            match &step {
+                Step::Move { x, y } => { pos = (*x, *y); continue; }
+                Step::Gather => { *inv.entry("copper_ore".into()).or_default() += 1; }
+                Step::Craft { code } => {
+                    let r = k.recipe(code).unwrap();
+                    for ing in &r.items { *inv.entry(ing.code.clone()).or_default() -= ing.quantity; }
+                    *inv.entry(code.clone()).or_default() += r.quantity;
+                }
+                Step::Fight => assert!(k.monster_tiles("chicken").contains(&pos), "só a luta da task: {pos:?}"),
+                other => panic!("passo inesperado: {other:?} ({c:?})"),
+            }
+            done.push(step);
+        }
+        done
+    }
+
+    #[test]
+    fn task_fights_resume_after_gear_goal_completes_or_is_skipped() {
+        let k = deep_world(1, 2, 3);
+        // Meta completa: primeiro a cadeia inteira (preempção), depois só lutas da task.
+        let steps = simulate_task(&k, 30, None);
+        let craft = |c: &str| Step::Craft { code: c.into() };
+        let sword_at = steps.iter().position(|s| *s == craft("copper_sword")).expect("a espada sai");
+        assert!(!steps[..sword_at].contains(&Step::Fight), "gear preempta a task: {steps:?}");
+        let after = &steps[sword_at + 1..];
+        assert!(after.len() >= 5 && after.iter().all(|s| *s == Step::Fight), "lutas da task voltam: {steps:?}");
+        // Passo de gear falhando: a meta vai ao skip-list e o bot volta às lutas da task.
+        let steps = simulate_task(&k, 20, Some(0));
+        assert!(!steps.contains(&craft("copper_sword")));
+        assert!(steps[1..].iter().all(|s| *s == Step::Fight), "skip devolve à task: {steps:?}");
+        assert!(steps.len() >= 10);
     }
 
     #[test]
