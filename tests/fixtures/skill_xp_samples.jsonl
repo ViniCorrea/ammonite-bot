@@ -1,7 +1,7 @@
-{"skill": "weaponcrafting", "skill_level": 1, "kind": "craft", "code": "apprentice_gloves", "target_level": 1, "quantity": 1, "xp": 61}
+{"skill": "weaponcrafting", "skill_level": 1, "kind": "craft", "code": "apprentice_gloves", "target_level": 1, "quantity": 1, "xp": 61, "ingredients": 6}
 {"skill": "fishing", "skill_level": 1, "kind": "gather", "code": "gudgeon_spot", "target_level": 1, "quantity": 1, "xp": 13}
-{"skill": "cooking", "skill_level": 1, "kind": "craft", "code": "cooked_gudgeon", "target_level": 1, "quantity": 1, "xp": 38}
-{"skill": "weaponcrafting", "skill_level": 1, "kind": "craft", "code": "apprentice_gloves", "target_level": 1, "quantity": 1, "xp": 61}
+{"skill": "cooking", "skill_level": 1, "kind": "craft", "code": "cooked_gudgeon", "target_level": 1, "quantity": 1, "xp": 38, "ingredients": 1}
+{"skill": "weaponcrafting", "skill_level": 1, "kind": "craft", "code": "apprentice_gloves", "target_level": 1, "quantity": 1, "xp": 61, "ingredients": 6}
 {"skill": "woodcutting", "skill_level": 1, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 13}
 {"skill": "woodcutting", "skill_level": 1, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 13}
 {"skill": "woodcutting", "skill_level": 1, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 13}
@@ -37,7 +37,7 @@
 {"skill": "woodcutting", "skill_level": 2, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 9}
 {"skill": "woodcutting", "skill_level": 2, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 9}
 {"skill": "woodcutting", "skill_level": 2, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 9}
-{"skill": "woodcutting", "skill_level": 2, "kind": "craft", "code": "ash_plank", "target_level": 1, "quantity": 3, "xp": 18}
+{"skill": "woodcutting", "skill_level": 2, "kind": "craft", "code": "ash_plank", "target_level": 1, "quantity": 3, "xp": 18, "ingredients": 10}
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
@@ -61,9 +61,42 @@
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
-{"skill": "woodcutting", "skill_level": 3, "kind": "craft", "code": "ash_plank", "target_level": 1, "quantity": 2, "xp": 12}
+{"skill": "woodcutting", "skill_level": 3, "kind": "craft", "code": "ash_plank", "target_level": 1, "quantity": 2, "xp": 12, "ingredients": 10}
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
 {"skill": "woodcutting", "skill_level": 3, "kind": "gather", "code": "ash_tree", "target_level": 1, "quantity": 1, "xp": 8}
-{"skill": "woodcutting", "skill_level": 3, "kind": "craft", "code": "ash_plank", "target_level": 1, "quantity": 1, "xp": 6}
-{"skill": "gearcrafting", "skill_level": 1, "kind": "craft", "code": "wooden_shield", "target_level": 1, "quantity": 1, "xp": 61}
+{"skill": "woodcutting", "skill_level": 3, "kind": "craft", "code": "ash_plank", "target_level": 1, "quantity": 1, "xp": 6, "ingredients": 10}
+{"skill": "gearcrafting", "skill_level": 1, "kind": "craft", "code": "wooden_shield", "target_level": 1, "quantity": 1, "xp": 61, "ingredients": 6}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 1, "kind": "craft", "code": "copper_bar", "target_level": 1, "quantity": 1, "xp": 8, "ingredients": 10}
+{"skill": "mining", "skill_level": 1, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 13}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "craft", "code": "copper_bar", "target_level": 1, "quantity": 1, "xp": 6, "ingredients": 10}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "mining", "skill_level": 2, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 9}
+{"skill": "weaponcrafting", "skill_level": 2, "kind": "craft", "code": "apprentice_gloves", "target_level": 1, "quantity": 1, "xp": 51, "ingredients": 6}

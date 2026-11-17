@@ -1,14 +1,13 @@
 // Modelo de XP e níveis de skill (funções puras, sem rede).
 //
-// Fonte dos dados: 69 respostas reais de POST .../action/gathering e .../action/crafting
-// capturadas em logs/api-capture.jsonl (personagem com wisdom 0), copiadas para
-// tests/fixtures/skill_xp_samples.jsonl. Níveis de recurso/item vêm do catálogo público.
+// Regras: doc oficial (docs.artifactsmmo.com/concepts/skills, lida em 2026-11-17), conferidas
+// contra 102 respostas reais de POST .../action/gathering e .../action/crafting capturadas em
+// logs/api-capture.jsonl e copiadas para tests/fixtures/skill_xp_samples.jsonl (resíduo 0).
 // O nível de skill de cada amostra é o de ANTES da ação (se `<skill>_xp` pós-ação < xp
 // ganho, a ação subiu de nível → nível anterior = atual − 1).
 //
-// Tudo marcado `v1` é aproximação que os dados NÃO fixam; a Task 6 calibra formalmente.
-// Wisdom (bônus de XP) é ignorado: todas as amostras têm wisdom 0, então não há como
-// medir o efeito — o modelo devolve o XP de wisdom 0.
+// Wisdom (bônus de XP, ×(1 + wisdom×0.001)) é ignorado: todas as amostras têm wisdom 0 e o
+// personagem não tem gear com wisdom — o modelo devolve o XP de wisdom 0 (subestima ≤ 0.1%/ponto).
 
 use crate::models::Skills;
 
@@ -31,32 +30,30 @@ impl SkillXp {
 
 // ---- Penalidade por diferença de nível (coleta e craft) ----
 
-// v1: nenhuma penalidade observada até diff 2 (ash_tree nível 1 com woodcutting 3 deu
-// exatamente o previsto pela fórmula sem penalidade; ash_plank idem). A doc do jogo diz
-// que há penalidade "quando o jogador está muito acima", sem número. Hipótese v1: até 10
-// níveis acima = 1.0; daí decai linearmente até 0 em 20 níveis acima. Não verificado.
+// Doc: até 10 níveis acima do recurso/item → 1.0; MAIS de 10 acima → 0 (degrau, não rampa).
+// Confirmado ao vivo só até diff 2 (copper/ash nível 1 com skill 3); o degrau é da doc.
 const PENALTY_FREE_DIFF: i32 = 10;
-const PENALTY_ZERO_DIFF: i32 = 20;
 
 fn level_penalty(target_level: i32, skill_level: i32) -> f64 {
-    let diff = skill_level - target_level;
-    if diff <= PENALTY_FREE_DIFF { return 1.0; }
-    let span = (PENALTY_ZERO_DIFF - PENALTY_FREE_DIFF) as f64;
-    (1.0 - (diff - PENALTY_FREE_DIFF) as f64 / span).max(0.0)
+    if skill_level - target_level > PENALTY_FREE_DIFF { 0.0 } else { 1.0 }
 }
 
 // ---- Coleta ----
 
-// Fórmula documentada: round((base + resource_level/skill_level × 8) × penalidade × wisdom).
-// Ajuste aos dados (63 coletas, todas em recursos nível 1):
-//   woodcutting 1 → 13 (8×), 2 → 9 (27×), 3 → 8 (26×); fishing 1 → 13 (1×).
-//   base = 5 reproduz as 63 EXATAMENTE: 5+8=13, 5+4=9, round(5+2.67)=8. Resíduo 0.
-//   O divisor é o nível da SKILL, não o do personagem: com o nível do personagem (4–5)
-//   ash_tree em woodcutting 1 daria round(5+8/5)=7, não 13.
-// v1: base por nível de recurso. Só base(1)=5 é medido; a doc dá a faixa 5–36, então
-//   interpolamos linearmente de 5 (nível 1) a 36 (nível 50).
+// Doc: round((base + nível_recurso/nível_skill × 8) × penalidade × wisdom).
+// O divisor é o nível da SKILL (não o do personagem) — confirmado: copper_rocks/ash_tree nível 1
+// deram 13/9/8 com a skill em 1/2/3 (5+8, 5+4, round(5+2.67)).
+// Base por faixa de nível do recurso (tabela da doc). Só a faixa <10 (5) é medida ao vivo.
 fn gather_base(resource_level: i32) -> f64 {
-    5.0 + 31.0 * (resource_level - 1).max(0) as f64 / 49.0
+    match resource_level {
+        ..=9 => 5.0,
+        10..=19 => 10.0,
+        20..=29 => 13.0,
+        30..=34 => 16.0,
+        35..=39 => 20.0,
+        40..=44 => 28.0,
+        _ => 36.0,
+    }
 }
 
 // XP de UMA coleta (inteiro, como o jogo devolve). skill_level <= 0 é tratado como 1.
@@ -69,56 +66,60 @@ pub fn gather_xp(resource_level: i32, skill_level: i32) -> f64 {
 
 // ---- Craft ----
 
-// v1: XP de craft por unidade, multiplicador 1.0 (weapon/gear/jewelry).
-// Ajuste: apprentice_gloves (weaponcrafting, 2×) e wooden_shield (gearcrafting, 1×), ambos
-//   item nível 1 com skill 1 → 61. Resíduo 0.
-// SEM termo nível_item/nível_skill: ash_plank deu 6/unidade tanto com woodcutting 2 quanto 3;
-//   um termo à la coleta faria esses valores diferirem (só caberia numa janela de largura
-//   ~0.07 do fator, ajuste frágil). Modelo mais simples consistente: plano até a penalidade.
-// v1: crescimento com o nível do item. Só nível 1 (61) é medido; a doc dá base 50–1000,
-//   então interpolamos linearmente de 61 (nível 1) a 1000 (nível 50).
-fn craft_base(item_level: i32) -> f64 {
-    61.0 + (1000.0 - 61.0) * (item_level - 1).max(0) as f64 / 49.0
-}
-
-fn craft_raw(item_level: i32, skill_level: i32) -> f64 {
-    craft_base(item_level) * level_penalty(item_level, skill_level)
-}
-
-// XP de craft de UMA unidade numa skill de multiplicador 1.0 (inteiro).
-pub fn craft_xp(item_level: i32, skill_level: i32) -> f64 {
-    craft_raw(item_level, skill_level).round()
-}
-
-// Multiplicador de XP de craft por skill (relativo a weapon/gear = 1.0).
-// - cooking: 38/61 — cooked_gudgeon (nível 1, cooking 1) → 38 (1 amostra, ajuste exato).
-// - woodcutting: 6/61 — ash_plank (nível 1) → 18 (×3, wc 2), 12 (×2, wc 3), 6 (×1, wc 3);
-//   6 por unidade nas três (ajuste exato, XP é por unidade produzida).
-// - mining: v1 = 6/61, igual a woodcutting (ambos refino de matéria-prima; a doc diz que
-//   mining tem XP reduzido). Não medido.
-// - alchemy, jewelrycrafting: v1 = 1.0 (não medidos; a doc só cita mining e cooking como reduzidos).
-pub fn craft_skill_factor(skill: &str) -> f64 {
-    match skill {
-        "cooking" => 38.0 / 61.0,
-        "woodcutting" | "mining" => 6.0 / 61.0,
-        _ => 1.0,
+// (base, coeficiente) por faixa de nível do ITEM (tabela da doc). Só a faixa <5 (50, 25) é
+// medida ao vivo (todas as receitas ao alcance são nível 1).
+fn craft_table(item_level: i32) -> (f64, f64) {
+    match item_level {
+        ..=4 => (50.0, 25.0),
+        5..=9 => (100.0, 30.0),
+        10..=14 => (200.0, 35.0),
+        15..=19 => (325.0, 40.0),
+        20..=24 => (450.0, 45.0),
+        25..=29 => (550.0, 50.0),
+        30..=34 => (650.0, 55.0),
+        35..=39 => (750.0, 60.0),
+        40..=44 => (850.0, 65.0),
+        _ => (1000.0, 70.0),
     }
 }
 
-// XP de craft de UMA unidade de um item da skill dada (inteiro). Multiplicar pela
-// quantidade produzida pela receita dá o XP da ação.
-pub fn craft_xp_for_skill(skill: &str, item_level: i32, skill_level: i32) -> f64 {
-    (craft_raw(item_level, skill_level) * craft_skill_factor(skill)).round()
+// Multiplicador de craft. Doc: refino de mining/woodcutting (barras, tábuas) usa 0.1 fixo; as
+// demais skills usam clamp(0.2832 + 0.2171·√max(1, n), 0.50, 1.55), n = TOTAL de unidades de
+// insumo consumidas por 1 craft (não o nº de tipos). Confirmado: 6 penas → 0.815 (61 XP),
+// 1 gudgeon → 0.5003 (38 XP), 10 minérios/madeiras → 0.1 (8/6 XP).
+pub fn craft_multiplier(skill: &str, ingredient_count: i32) -> f64 {
+    match skill {
+        "mining" | "woodcutting" => 0.1,
+        _ => (0.2832 + 0.2171 * (ingredient_count.max(1) as f64).sqrt()).clamp(0.50, 1.55),
+    }
+}
+
+// XP de UM craft (inteiro) de um item da skill dada, com `ingredient_count` unidades de insumo
+// por craft. Doc: round((base + nível_item/nível_skill × coef) × mult × penalidade × wisdom).
+// O XP é por CRAFT, arredondado e somado no lote; a quantidade produzida pela receita NÃO
+// multiplica o XP. Ex. real: apprentice_gloves → 61 (weaponcrafting 1), 51 (weaponcrafting 2).
+// PERF: aritmética escalar O(1), zero alocação.
+pub fn craft_xp_for_skill(skill: &str, item_level: i32, skill_level: i32, ingredient_count: i32) -> f64 {
+    let (base, coef) = craft_table(item_level);
+    let raw = base + item_level as f64 / skill_level.max(1) as f64 * coef;
+    (raw * craft_multiplier(skill, ingredient_count) * level_penalty(item_level, skill_level)).round()
 }
 
 // ---- Curva de níveis ----
 
-// XP necessário para sair do nível `level` (o `max_xp` que a API mostra nesse nível).
-// Observado: nível 1 → 150 (todas as skills), 2 → 250 (weapon/woodcutting), 3 → 350
-// (woodcutting). v1: linear, 50 + 100×nível — exato nos três pontos observados, mas a
-// curva real além do 3 é desconhecida (jogos costumam acelerar; isto pode subestimar).
+// XP para sair do nível `level` (o `max_xp` da API nesse nível): tabela oficial, igual para
+// skills e combate. Confirmado ao vivo: 1 → 150, 2 → 250, 3 → 350 (skills), 5 → 700 (personagem).
+// Nível 50 é o máximo → 0. Nível < 1 → tratado como 1.
+const MAX_XP: [i32; 49] = [
+    150, 250, 350, 450, 700, 950, 1200, 1450, 1700, 2100,
+    2500, 2900, 3300, 3700, 4400, 5100, 5800, 6500, 7200, 8200,
+    9200, 10200, 11200, 12200, 13400, 14600, 15800, 17000, 18200, 19700,
+    21200, 22700, 24200, 25700, 27500, 29300, 31100, 32900, 34700, 36500,
+    38600, 40700, 42800, 44900, 47000, 48800, 50600, 52400, 54200,
+];
+
 pub fn max_xp_at(level: i32) -> i32 {
-    50 + 100 * level.max(1)
+    MAX_XP.get((level.max(1) - 1) as usize).copied().unwrap_or(0)
 }
 
 // Ações necessárias para ir de `from_level` (com `xp_now` de `max_xp_now`) a `to_level`,
@@ -140,38 +141,60 @@ mod tests {
 
     #[test]
     fn gather_xp_decreases_when_skill_far_above_resource() {
-        // Dado real: ash_tree (nível 1) deu 13/9/8 com woodcutting 1/2/3.
+        // Dado real: ash_tree e copper_rocks (nível 1) deram 13/9/8 com a skill em 1/2/3.
         assert_eq!(gather_xp(1, 1), 13.0);
         assert_eq!(gather_xp(1, 2), 9.0);
         assert_eq!(gather_xp(1, 3), 8.0);
-        assert!(gather_xp(1, 15) < gather_xp(1, 3));
-        // v1: além de 10 níveis de diferença o XP decai até zerar.
-        assert!(gather_xp(10, 25) < gather_xp(10, 20));
+        assert!(gather_xp(1, 11) < gather_xp(1, 3));
+        // Doc oficial: até 10 níveis acima → sem penalidade; mais de 10 → 0 XP (degrau).
+        assert_eq!(gather_xp(1, 11), 6.0);
+        assert_eq!(gather_xp(1, 12), 0.0);
+        assert_eq!(gather_xp(10, 21), 0.0);
         assert_eq!(gather_xp(1, 30), 0.0);
     }
 
     #[test]
     fn gather_xp_increases_with_resource_level() {
+        // Tabela de XP base da doc por nível de recurso: <10 → 5, 10–19 → 10, 45+ → 36.
+        assert_eq!(gather_xp(10, 10), 18.0);
+        assert_eq!(gather_xp(20, 20), 21.0);
+        assert_eq!(gather_xp(45, 45), 44.0);
         assert!(gather_xp(5, 10) > gather_xp(1, 10));
         assert!(gather_xp(20, 20) > gather_xp(10, 20));
     }
 
     #[test]
     fn craft_xp_matches_captured_samples() {
-        // Respostas reais: apprentice_gloves (weaponcrafting) e wooden_shield (gearcrafting),
-        // item nível 1, skill 1 → 61; cooked_gudgeon (cooking 1) → 38; ash_plank
-        // (woodcutting 2 e 3) → 6 por unidade. Tolerância 0: o modelo devolve XP inteiro
-        // (round) e os fatores foram ajustados a estas amostras (in-sample, ver doc).
-        assert_eq!(craft_xp(1, 1), 61.0);
-        assert_eq!(craft_xp_for_skill("weaponcrafting", 1, 1), 61.0);
-        assert_eq!(craft_xp_for_skill("gearcrafting", 1, 1), 61.0);
-        assert_eq!(craft_xp_for_skill("cooking", 1, 1), 38.0);
-        assert_eq!(craft_xp_for_skill("woodcutting", 1, 2), 6.0);
-        assert_eq!(craft_xp_for_skill("woodcutting", 1, 3), 6.0);
-        assert!(craft_xp(10, 10) > craft_xp(1, 10));
+        // Respostas reais (tolerância 0, XP inteiro): apprentice_gloves (6 penas) 61 com
+        // weaponcrafting 1 e 51 com weaponcrafting 2; wooden_shield (6 tábuas) 61; cooked_gudgeon
+        // (1 gudgeon) 38; copper_bar (10 minérios) 8 com mining 1 e 6 com mining 2; ash_plank
+        // (10 madeiras) 6 com woodcutting 2 e 3.
+        assert_eq!(craft_xp_for_skill("weaponcrafting", 1, 1, 6), 61.0);
+        assert_eq!(craft_xp_for_skill("weaponcrafting", 1, 2, 6), 51.0);
+        assert_eq!(craft_xp_for_skill("gearcrafting", 1, 1, 6), 61.0);
+        assert_eq!(craft_xp_for_skill("cooking", 1, 1, 1), 38.0);
+        assert_eq!(craft_xp_for_skill("mining", 1, 1, 10), 8.0);
+        assert_eq!(craft_xp_for_skill("mining", 1, 2, 10), 6.0);
+        assert_eq!(craft_xp_for_skill("woodcutting", 1, 2, 10), 6.0);
+        assert_eq!(craft_xp_for_skill("woodcutting", 1, 3, 10), 6.0);
+        // Cresce com o nível do item (tabela base/coeficiente da doc).
+        assert!(craft_xp_for_skill("weaponcrafting", 10, 10, 6) > craft_xp_for_skill("weaponcrafting", 1, 10, 6));
+        // Mais de 10 níveis acima do item → 0.
+        assert!(craft_xp_for_skill("weaponcrafting", 1, 11, 6) > 0.0);
+        assert_eq!(craft_xp_for_skill("weaponcrafting", 1, 12, 6), 0.0);
     }
 
-    // Modelo inteiro contra o fixture de 69 respostas reais (logs/api-capture.jsonl).
+    #[test]
+    fn craft_multiplier_follows_ingredient_count_and_clamps() {
+        // Refino (mining/woodcutting): fixo 0.1. Demais: 0.2832 + 0.2171·√max(1,n), em [0.5, 1.55].
+        assert_eq!(craft_multiplier("mining", 10), 0.1);
+        assert_eq!(craft_multiplier("woodcutting", 3), 0.1);
+        assert!((craft_multiplier("weaponcrafting", 6) - (0.2832 + 0.2171 * 6f64.sqrt())).abs() < 1e-12);
+        assert_eq!(craft_multiplier("cooking", 0), craft_multiplier("cooking", 1));
+        assert_eq!(craft_multiplier("gearcrafting", 100), 1.55);
+    }
+
+    // Modelo inteiro contra o fixture de respostas reais (logs/api-capture.jsonl).
     // Tolerância fixada ANTES de rodar: |modelo×quantidade − real| ≤ 1 XP por unidade.
     #[test]
     fn model_matches_captured_fixture() {
@@ -186,12 +209,12 @@ mod tests {
             let real = s["xp"].as_f64().unwrap();
             let per_unit = match s["kind"].as_str().unwrap() {
                 "gather" => gather_xp(tl, sl),
-                _ => craft_xp_for_skill(skill, tl, sl),
+                _ => craft_xp_for_skill(skill, tl, sl, s["ingredients"].as_i64().unwrap() as i32),
             };
             assert!((per_unit * q - real).abs() <= 1.0 * q, "amostra {line}: modelo {}", per_unit * q);
             n += 1;
         }
-        assert_eq!(n, 69);
+        assert_eq!(n, 102);
     }
 
     #[test]
@@ -211,8 +234,14 @@ mod tests {
 
     #[test]
     fn max_xp_curve_matches_observed_levels() {
-        // Observado nas capturas: nível 1 → 150, 2 → 250, 3 → 350.
+        // Observado nas capturas: nível 1 → 150, 2 → 250, 3 → 350 (skills) e 5 → 700
+        // (personagem). Demais pontos: tabela oficial (vale para skills e combate).
         assert_eq!((max_xp_at(1), max_xp_at(2), max_xp_at(3)), (150, 250, 350));
+        assert_eq!((max_xp_at(4), max_xp_at(5), max_xp_at(6)), (450, 700, 950));
+        assert_eq!((max_xp_at(10), max_xp_at(30), max_xp_at(49)), (2100, 19700, 54200));
+        // Nível 50 é o máximo: nada a ganhar.
+        assert_eq!(max_xp_at(50), 0);
+        assert_eq!(max_xp_at(0), 150);
     }
 
     #[test]

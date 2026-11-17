@@ -30,7 +30,7 @@ pub struct TrainPlan {
     pub actions_to_target: f64,
 }
 
-// XP mínimo por ação para uma atividade contar como treino. Abaixo disso (a penalidade v1 de
+// XP mínimo por ação para uma atividade contar como treino. Abaixo disso (a penalidade de
 // nível zera o XP, ou o arredondamento dá 0) a atividade é descartada — treinar com 0 XP é o
 // livelock "treinar para sempre" dos anti-goals.
 const MIN_XP_PER_ACTION: f64 = 0.0; // estritamente maior que isto
@@ -92,7 +92,10 @@ pub fn best_training(
         }
         // effort = 1 (o próprio craft) + esforço de coleta/sub-craft por craft → XP / effort é
         // exatamente craft_xp / (1 + effort_per_craft). max(1.0) protege contra divisão por < 1.
-        let xp_craft = craft_xp_for_skill(skill, it.level, level) * r.quantity as f64;
+        // XP por CRAFT (doc): a quantidade produzida não multiplica; o multiplicador depende do
+        // total de unidades de insumo consumidas por craft.
+        let ingredients: i32 = r.items.iter().map(|i| i.quantity).sum();
+        let xp_craft = craft_xp_for_skill(skill, it.level, level, ingredients);
         Some(Candidate { code: it.code.as_str(), gather: false, xp_per_action: xp_craft / res.effort.max(1.0) })
     });
 
@@ -200,9 +203,9 @@ mod tests {
                  tile(9, 9, "workshop", "weaponcrafting")],
             vec![],
             vec![raw("copper_ore"), raw("mystery_ore"),
-                 crafted("cheap_dagger", "weaponcrafting", 1, &[("copper_ore", 1)]),   // 61 / 2
-                 crafted("mid_sword", "weaponcrafting", 3, &[("copper_ore", 2)]),      // ~99 / 3
-                 crafted("fancy_sword", "weaponcrafting", 5, &[("copper_ore", 20)]),   // ~138 / 21
+                 crafted("cheap_dagger", "weaponcrafting", 1, &[("copper_ore", 3)]),   // 36 / 4
+                 crafted("mid_sword", "weaponcrafting", 3, &[("copper_ore", 2)]),      // 38 / 3
+                 crafted("fancy_sword", "weaponcrafting", 5, &[("copper_ore", 20)]),   // 163 / 21
                  crafted("mystery_blade", "weaponcrafting", 4, &[("mystery_ore", 1)]), // sem fonte
                  crafted("epic_sword", "weaponcrafting", 6, &[("copper_ore", 1)])])    // acima do nível
     }
@@ -213,16 +216,30 @@ mod tests {
         let s = skills(|s| s.weaponcrafting = 5);
         let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &[], (0, 0)).expect("treinável");
         assert_eq!(p.action, TrainAction::Craft { item: "mid_sword".to_string(), tile: (2, 0) });
-        assert_eq!(p.xp_per_action, craft_xp_for_skill("weaponcrafting", 3, 5) / 3.0);
+        assert_eq!(p.xp_per_action, craft_xp_for_skill("weaponcrafting", 3, 5, 2) / 3.0);
         // Insumos no inventário zeram o esforço de coleta: fancy_sword passa a valer o XP cheio.
         let i = inv(&[("copper_ore", 20)]);
         let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &i, (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Craft { item: "fancy_sword".to_string(), tile: (2, 0) });
-        assert_eq!(p.xp_per_action, craft_xp_for_skill("weaponcrafting", 5, 5));
+        assert_eq!(p.xp_per_action, craft_xp_for_skill("weaponcrafting", 5, 5, 20));
         // Possuir o PRODUTO não torna o craft "de graça" (o resolvedor diria Done).
         let i = inv(&[("fancy_sword", 1)]);
         let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &i, (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Craft { item: "mid_sword".to_string(), tile: (2, 0) });
+    }
+
+    #[test]
+    fn recipe_output_quantity_does_not_multiply_craft_xp() {
+        // Doc oficial: o XP é por CRAFT; a quantidade produzida pela receita não o multiplica.
+        // Receita de 1 tábua → 5 unidades com os insumos na mão: XP/ação = XP de 1 craft.
+        let mut plank = crafted("big_plank", "woodcutting", 1, &[("ash_wood", 4)]);
+        plank.craft.as_mut().unwrap().quantity = 5;
+        let k = Knowledge::build(
+            vec![], vec![tile(1, 0, "workshop", "woodcutting")], vec![],
+            vec![raw("ash_wood"), plank]);
+        let p = best_training(&k, &skills(|_| {}), &xp0(), "woodcutting", 2, &inv(&[("ash_wood", 4)]), (0, 0)).unwrap();
+        assert_eq!(p.action, TrainAction::Craft { item: "big_plank".to_string(), tile: (1, 0) });
+        assert_eq!(p.xp_per_action, craft_xp_for_skill("woodcutting", 1, 1, 4));
     }
 
     #[test]
@@ -236,7 +253,7 @@ mod tests {
             vec![raw("sunflower"), crafted("small_potion", "alchemy", 1, &[("sunflower", 1)])]);
         let p = best_training(&k, &skills(|_| {}), &xp0(), "alchemy", 2, &[], (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Craft { item: "small_potion".to_string(), tile: (1, 0) });
-        // mining: minério (13 XP) vs barra de 3 minérios (fator 6/61 → 6 XP / 4 ações) → coleta.
+        // mining: minério (13 XP) vs barra de 3 minérios (refino ×0.1 → 8 XP / 4 ações) → coleta.
         let k = Knowledge::build(
             vec![res("copper_rocks", "mining", 1, "copper_ore")],
             vec![tile(3, 0, "resource", "copper_rocks"), tile(2, 0, "workshop", "mining")],
@@ -249,14 +266,14 @@ mod tests {
 
     #[test]
     fn never_picks_zero_xp_activity() {
-        // Skill 30 sobre recurso/receita de nível 1: a penalidade v1 zera o XP → nada treina.
+        // Skill 30 sobre recurso/receita de nível 1: a penalidade (> 10 níveis acima) zera o XP.
         let k = Knowledge::build(
             vec![res("ash_tree", "woodcutting", 1, "ash_wood")],
             vec![tile(0, 0, "resource", "ash_tree"), tile(1, 0, "workshop", "woodcutting")],
             vec![],
             vec![raw("ash_wood"), crafted("ash_plank", "woodcutting", 1, &[("ash_wood", 1)])]);
         assert_eq!(gather_xp(1, 30), 0.0);
-        assert_eq!(craft_xp_for_skill("woodcutting", 1, 30), 0.0);
+        assert_eq!(craft_xp_for_skill("woodcutting", 1, 30, 1), 0.0);
         let s = skills(|s| s.woodcutting = 30);
         assert_eq!(best_training(&k, &s, &xp0(), "woodcutting", 31, &[], (0, 0)), None);
     }
