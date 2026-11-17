@@ -1,7 +1,7 @@
 // Modelo de XP e níveis de skill (funções puras, sem rede).
 //
 // Regras: doc oficial (docs.artifactsmmo.com/concepts/skills, lida em 2026-11-17), conferidas
-// contra 102 respostas reais de POST .../action/gathering e .../action/crafting capturadas em
+// contra 137 respostas reais de POST .../action/gathering e .../action/crafting capturadas em
 // logs/api-capture.jsonl e copiadas para tests/fixtures/skill_xp_samples.jsonl (resíduo 0).
 // O nível de skill de cada amostra é o de ANTES da ação (se `<skill>_xp` pós-ação < xp
 // ganho, a ação subiu de nível → nível anterior = atual − 1).
@@ -214,7 +214,7 @@ mod tests {
             assert!((per_unit * q - real).abs() <= 1.0 * q, "amostra {line}: modelo {}", per_unit * q);
             n += 1;
         }
-        assert_eq!(n, 102);
+        assert_eq!(n, 137);
     }
 
     #[test]
