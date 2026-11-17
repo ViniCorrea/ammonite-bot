@@ -1339,6 +1339,60 @@ mod tests {
         ]);
     }
 
+    // Personagem no recurso com a meta espada (acquire_world): o passo de gear é GearGather.
+    fn gear_gatherer() -> Character {
+        let mut c = stick_character(&[]);
+        (c.x, c.y) = (2, 0);
+        (c.mining_level, c.weaponcrafting_level) = (1, 1);
+        c
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_gear_failure_still_counts_breaker_strike() {
+        // G3: o 5xx num passo de gear não tira a meta, mas CONTA no circuit-breaker: strike +
+        // backoff crescente (10s, 20s) + releitura. Prova pelo tempo virtual: 2 falhas seguidas
+        // = 30s de backoff; se o strike não contasse, o backoff seria 0.
+        let k = acquire_world_for_repl();
+        let mock = MockGameClient::new(gear_gatherer());
+        mock.push_gather(Err(GameError::Api { code: 500, message: "boom".into() }));
+        mock.push_gather(Err(GameError::Api { code: 503, message: "busy".into() }));
+        mock.push_gather(Ok(crate::models::GatherData {
+            cooldown: expired("gathering"), character: gear_gatherer(),
+            extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 0, items: vec![] } },
+        }));
+        let t0 = tokio::time::Instant::now();
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(), "gather()".to_string(),
+            "get_character(hero)".to_string(), "gather()".to_string(),
+            "get_character(hero)".to_string(), "gather()".to_string(),
+        ]);
+        let waited = t0.elapsed().as_secs();
+        assert_eq!(waited, FAIL_BACKOFF_SECS * (1 + 2), "backoff de 2 strikes consecutivos");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn five_consecutive_5xx_on_gear_step_trip_circuit_breaker() {
+        // G3: o mesmo passo de gear repetido (a meta fica, F4) não pode girar para sempre numa
+        // pane: MAX_CONSECUTIVE_FAILURES 5xx seguidos disparam o circuit-breaker e o loop para.
+        let k = acquire_world_for_repl();
+        let mock = MockGameClient::new(gear_gatherer());
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            mock.push_gather(Err(GameError::Api { code: 500, message: "boom".into() }));
+        }
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), None).await;
+
+        let mut expected = Vec::new();
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            expected.push("get_character(hero)".to_string());
+            expected.push("gather()".to_string());
+        }
+        assert_eq!(mock.calls(), expected, "5 tentativas do MESMO passo de gear e parada");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn budget_exhaustion_skips_goal_and_task_fights_resume() {
         // G1: a coleta da meta (espada, 10 ore, esforço ~11 → orçamento = piso 40) SEMPRE dá certo
