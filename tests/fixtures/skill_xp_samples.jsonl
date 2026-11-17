@@ -135,3 +135,7 @@
 {"skill": "mining", "skill_level": 3, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 8}
 {"skill": "mining", "skill_level": 3, "kind": "craft", "code": "copper_bar", "target_level": 1, "quantity": 1, "xp": 6, "ingredients": 10}
 {"skill": "gearcrafting", "skill_level": 1, "kind": "craft", "code": "copper_helmet", "target_level": 1, "quantity": 1, "xp": 61, "ingredients": 6}
+{"skill": "mining", "skill_level": 4, "kind": "craft", "code": "copper_bar", "target_level": 1, "quantity": 1, "xp": 6, "ingredients": 10}
+{"skill": "mining", "skill_level": 4, "kind": "craft", "code": "copper_bar", "target_level": 1, "quantity": 5, "xp": 30, "ingredients": 10}
+{"skill": "mining", "skill_level": 4, "kind": "gather", "code": "copper_rocks", "target_level": 1, "quantity": 1, "xp": 7}
+{"skill": "weaponcrafting", "skill_level": 2, "kind": "craft", "code": "copper_dagger", "target_level": 1, "quantity": 1, "xp": 51, "ingredients": 6}

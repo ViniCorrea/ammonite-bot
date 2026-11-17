@@ -153,6 +153,7 @@ mod tests {
         assert_eq!(gather_xp(1, 1), 13.0);
         assert_eq!(gather_xp(1, 2), 9.0);
         assert_eq!(gather_xp(1, 3), 8.0);
+        assert_eq!(gather_xp(1, 4), 7.0); // real: copper_rocks com mining 4
         assert!(gather_xp(1, 11) < gather_xp(1, 3));
         // Doc oficial: até 10 níveis acima → sem penalidade; mais de 10 → 0 XP (degrau).
         assert_eq!(gather_xp(1, 11), 6.0);
@@ -185,6 +186,7 @@ mod tests {
         assert_eq!(craft_xp_for_skill("mining", 1, 2, 10), 6.0);
         assert_eq!(craft_xp_for_skill("woodcutting", 1, 2, 10), 6.0);
         assert_eq!(craft_xp_for_skill("woodcutting", 1, 3, 10), 6.0);
+        assert_eq!(craft_xp_for_skill("mining", 1, 4, 10), 6.0); // real: copper_bar com mining 4
         // Cresce com o nível do item (tabela base/coeficiente da doc).
         assert!(craft_xp_for_skill("weaponcrafting", 10, 10, 6) > craft_xp_for_skill("weaponcrafting", 1, 10, 6));
         // Mais de 10 níveis acima do item → 0.
@@ -222,7 +224,7 @@ mod tests {
             assert!((per_unit * q - real).abs() <= 1.0 * q, "amostra {line}: modelo {}", per_unit * q);
             n += 1;
         }
-        assert_eq!(n, 137);
+        assert_eq!(n, 141);
     }
 
     #[test]
@@ -244,7 +246,7 @@ mod tests {
     #[test]
     fn actions_to_level_sums_xp_of_each_level() {
         // Mining 1→5 em copper_rocks (nível 1): XP por coleta 13/9/8/7 nos níveis 1–4 (fixture
-        // tem 13/9/8 reais; 7 é o modelo da doc, round(5 + 8/4)).
+        // tem os quatro reais; o 7 do mining 4 veio na verificação ao vivo final).
         assert_eq!([1, 2, 3, 4].map(|l| gather_xp(1, l)), [13.0, 9.0, 8.0, 7.0]);
         let n = actions_to_level_with(0, 150, 1, 5, |l| gather_xp(1, l));
         let want = 150.0 / 13.0 + 250.0 / 9.0 + 350.0 / 8.0 + 450.0 / 7.0;
