@@ -1977,10 +1977,13 @@ mod tests {
         let min_accept = [TaskKind::Monsters, TaskKind::Items].iter()
             .map(|k| accept_task_score(*k, &s)).fold(f64::INFINITY, f64::min);
         for t in tier {
-            assert!(t > TASK_FIGHT_SCORE && t > TASK_GATHER_SCORE && t > REST_TO_FIGHT_SCORE, "{t}");
-            assert!(t < min_accept && t < ACCEPT_TASK_SCORE && t < CRAFT_SCORE && t < WITHDRAW_SCORE, "{t}");
-            assert!(t < EQUIP_LOADOUT_SCORE && t < COMPLETE_TASK_SCORE && t < CANCEL_TASK_SCORE);
-            assert!(t < TASK_CRAFT_SCORE && t < TRADE_TASK_SCORE);
+            for below in [TASK_FIGHT_SCORE, TASK_GATHER_SCORE, REST_TO_FIGHT_SCORE] {
+                assert!(t > below, "{t} deveria passar de {below}");
+            }
+            for above in [min_accept, ACCEPT_TASK_SCORE, CRAFT_SCORE, WITHDRAW_SCORE, EQUIP_LOADOUT_SCORE,
+                          COMPLETE_TASK_SCORE, CANCEL_TASK_SCORE, TASK_CRAFT_SCORE, TRADE_TASK_SCORE] {
+                assert!(t < above, "{t} deveria ficar abaixo de {above}");
+            }
         }
     }
 

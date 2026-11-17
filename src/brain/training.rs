@@ -129,7 +129,8 @@ pub fn best_training(
     });
 
     for c in gathers.chain(crafts) {
-        if !(c.xp_per_action > MIN_XP_PER_ACTION) || !c.xp_per_action.is_finite() { continue; }
+        // NaN não é finito: `<=` + is_finite cobre o mesmo que o antigo `!(x > MIN)`.
+        if c.xp_per_action <= MIN_XP_PER_ACTION || !c.xp_per_action.is_finite() { continue; }
         // Maior XP/ação; empate → menor código; empate de código → coleta antes de craft.
         // Independente da ordem de iteração do HashMap (determinístico).
         let better = match &best {

@@ -137,7 +137,7 @@ pub fn actions_to_level_with(xp_now: i32, max_xp_now: i32, from_level: i32, to_l
         let need = if l == from_level { (max_xp_now - xp_now).max(0) } else { max_xp_at(l) } as f64;
         if need <= 0.0 { continue; }
         let per = xp_at_level(l);
-        if !(per > 0.0) { return f64::INFINITY; }
+        if per.is_nan() || per <= 0.0 { return f64::INFINITY; }
         total += need / per;
     }
     total
