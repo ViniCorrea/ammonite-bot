@@ -329,6 +329,8 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     let mut lost: Vec<(String, u64)> = Vec::new();
     let gear_matters = knowledge.nearest_bank((0, 0)).is_some()
         && !knowledge.monsters_by_priority((0, 0)).is_empty();
+    // Última descrição da meta de gear logada: só loga quando muda (observabilidade sem spam).
+    let mut last_goal = String::new();
 
     loop {
         if let Some(max) = max_ticks {
@@ -404,6 +406,11 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             skip_gear: &skip_gear,
             lost_fights: &lost,
         };
+        let goal_line = crate::brain::utility::gear_goal_summary(&state);
+        if goal_line != last_goal {
+            crate::live_log::log_line(&format!("[{}] {}", tick + 1, goal_line));
+            last_goal = goal_line;
+        }
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
             if idle_attempts >= IDLE_MAX_RETRIES {

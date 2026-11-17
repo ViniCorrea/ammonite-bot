@@ -390,6 +390,24 @@ pub fn gear_goal_item(s: &WorldState) -> Option<String> {
     gear_goal(s, pt.as_ref()).map(|g| g.item)
 }
 
+// Linha de log da meta de gear (observabilidade do live_loop): qual item, o ganho, o esforço, a
+// lacuna de skill e o teto de score que os candidatos de gear podem alcançar (base máxima,
+// GEAR_WITHDRAW_SCORE, × min(1, ganho)) — mostra POR QUE a meta perde (ou não) para Fight/Task.
+pub fn describe_gear_goal(g: Option<&GearGoal>) -> String {
+    let Some(g) = g else { return "meta de gear: nenhuma".to_string() };
+    let blocked = g.blocked_by.as_ref().map_or("nenhum".to_string(), |(sk, lv)| format!("{} {}", sk, lv));
+    format!("meta de gear: {} (ganho {:.3}, esforço {:.1} ações, bloqueio {}, score até {:.3})",
+        g.item, g.gain, g.effort, blocked, gear_score(GEAR_WITHDRAW_SCORE, Some(g.gain)))
+}
+
+// Meta de gear deste estado já descrita (ver describe_gear_goal).
+// PERF: recalcula potencial + meta (o TickCache do decide() não sai dele); o live_loop só chama
+// isto 1x por tick e o custo é CPU entre cooldowns (ADR-0004).
+pub fn gear_goal_summary(s: &WorldState) -> String {
+    let pt = potential(s);
+    describe_gear_goal(gear_goal(s, pt.as_ref()).as_ref())
+}
+
 // Objetivo → próximo passo da cadeia, recalculado a cada tick pelo resolvedor EM LOTE POR
 // CRAFT (resolve_batched) contra inventário + banco inteiro: coletar (fonte mais eficiente,
 // tile mais perto do pos real), fabricar (intermediário ou o próprio gear, workshop mais perto),
@@ -758,6 +776,18 @@ mod tests {
     use crate::world::knowledge::Knowledge;
     use crate::world::models::{Resource, MapTile, MapInteractions, MapContent};
     use crate::brain::loadout::Source;
+
+    #[test]
+    fn describe_gear_goal_explains_goal_or_absence() {
+        assert_eq!(describe_gear_goal(None), "meta de gear: nenhuma");
+        let g = GearGoal { item: "copper_helmet".to_string(), gain: 1.0, effort: 35.0,
+            blocked_by: Some(("gearcrafting".to_string(), 2)), train: None };
+        assert_eq!(describe_gear_goal(Some(&g)),
+            "meta de gear: copper_helmet (ganho 1.000, esforço 35.0 ações, bloqueio gearcrafting 2, score até 0.545)");
+        let g = GearGoal { gain: 0.2, blocked_by: None, ..g };
+        assert_eq!(describe_gear_goal(Some(&g)),
+            "meta de gear: copper_helmet (ganho 0.200, esforço 35.0 ações, bloqueio nenhum, score até 0.109)");
+    }
 
     fn world() -> Knowledge {
         Knowledge::build(

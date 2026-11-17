@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn actions_to_level_scales_with_xp_per_action() {
-        // Nível 1 com 50/150 → faltam 100 p/ o 2; do 2 ao 3 mais 250 (curva v1, real).
+        // Nível 1 com 50/150 → faltam 100 p/ o 2; do 2 ao 3 mais 250 (tabela oficial).
         assert_eq!(actions_to_level(50, 150, 1, 2, 10.0), 10.0);
         assert_eq!(actions_to_level(50, 150, 1, 3, 10.0), 35.0);
         assert_eq!(actions_to_level(50, 150, 1, 3, 20.0), 17.5);
