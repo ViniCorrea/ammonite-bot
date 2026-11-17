@@ -156,7 +156,8 @@ pub const TASK_FIGHT_SCORE: f64 = 0.58;
 // mais longo e mais incerto. Só UM candidato de gear existe por tick, então a ordem interna só
 // é determinismo; o que importa é a posição do bloco contra os outros.
 // Anti-starvation: a meta some quando o item é obtido (possuído) ou vai ao skip-list (passo
-// falhou ao vivo) — o candidato de gear deixa de existir e a luta da task volta no tick seguinte.
+// falhou ao vivo, ou o orçamento de ações da meta estourou — brain::budget) — o candidato de gear
+// deixa de existir e a luta da task volta no tick seguinte.
 pub const GEAR_PREEMPT_SCORE: f64 = 0.59;
 // Ganho por ação esperada a partir do qual a meta preempta: 1 destravamento em ≤ 200 ações.
 // Toda meta de destravar (ganho ≥ 1, esforço ≤ GEAR_MAX_EFFORT_ACTIONS 150) se qualifica.
@@ -609,8 +610,11 @@ fn deposit_step(s: &WorldState) -> Step {
 }
 
 // A meta vale a preempção da task (ver GEAR_PREEMPT_SCORE)? ganho por ação ≥ GEAR_PREEMPT_RATIO.
-// A razão só SOBE conforme a cadeia avança (o esforço cai, o ganho fica): uma meta que começou
-// preemptando não volta para baixo da task no meio do caminho.
+// Numa cadeia de COLETA a razão é não-decrescente (o esforço cai, o ganho fica): a meta não volta
+// para baixo da task no meio do caminho. No TREINO POR CRAFT ela pode oscilar: cada craft consome
+// os insumos da mochila e a estimativa de esforço sobe de novo até a próxima coleta. Em qualquer
+// caso o custo total é limitado pelo orçamento de ações por meta (brain::budget::GoalBudget, no
+// live_loop): estourou 2× o esforço inicial, a meta sai pela sessão.
 pub fn gear_preempts(g: &GearGoal) -> bool {
     g.gain / g.effort.max(1.0) >= GEAR_PREEMPT_RATIO
 }
