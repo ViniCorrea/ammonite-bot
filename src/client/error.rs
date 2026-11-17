@@ -83,6 +83,20 @@ impl GameError {
             _ => false,
         }
     }
+
+    // Falha TRANSITÓRIA do servidor/transporte: rede, HTTP 5xx com envelope de erro, rate limit
+    // ou cooldown (estes dois já foram retentados no executor; chegar aqui = orçamento esgotado).
+    // Nada no pedido está errado: repetir o MESMO passo depois é o certo (não é motivo para
+    // abandonar uma meta). Limite: um 5xx com corpo NÃO-JSON (página HTML de proxy) vira Parse e
+    // não entra aqui — fica com o caminho de erro não-transitório.
+    // PERF: teste de discriminante + faixa de i32; zero alocação.
+    pub fn is_transient_server(&self) -> bool {
+        match self {
+            GameError::Network(_) | GameError::RateLimited { .. } | GameError::OnCooldown { .. } => true,
+            GameError::Api { code, .. } => (500..=599).contains(code),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +112,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn transient_server_only_for_5xx_and_throttling() {
+        for code in [500, 502, 503, 504, 599] {
+            assert!(map_error_code(code, String::new()).is_transient_server(), "{code} é transitório");
+        }
+        for code in [404, 429, 499] {
+            // 429/499 chegam como RateLimited/OnCooldown: também transitórios.
+            assert_eq!(map_error_code(code, String::new()).is_transient_server(), code != 404, "{code}");
+        }
+        for code in [422, 462, 478, 486, 490, 493, 497, 498, 600] {
+            assert!(!map_error_code(code, String::new()).is_transient_server(), "{code} não é transitório");
+        }
+    }
 
     #[test]
     fn maps_499_to_on_cooldown_with_message() {

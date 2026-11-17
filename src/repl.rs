@@ -318,9 +318,11 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
     let mut skip_withdraw: Vec<(String, usize)> = Vec::new();
     // Metas de gear (código do ITEM) cujo passo GearCraft/GearGather/GearWithdraw/Train falhou. Política:
     // recusa de regra (is_gear_refusal: 478 itens faltando, 493 skill, 404/422/496...) → fora
-    // pela sessão inteira (repetir não muda nada); erro transitório/de estado (tile, cooldown,
-    // inventário...) → fora por BANK_GEAR_REFRESH_TICKS ticks bem-sucedidos (mesma janela do
-    // skip_withdraw), depois volta a ser considerada. Em ambos o mesmo passo não se repete.
+    // pela sessão inteira (repetir não muda nada); erro transitório do servidor
+    // (is_transient_server: 5xx, rede, rate limit/cooldown esgotados) → a meta FICA e o passo
+    // se repete no próximo tick (só conta strike no circuit-breaker); outro erro de estado
+    // (tile, inventário cheio...) → fora por BANK_GEAR_REFRESH_TICKS ticks bem-sucedidos (mesma
+    // janela do skip_withdraw), depois volta a ser considerada.
     let mut skip_gear_session: Vec<String> = Vec::new();
     let mut skip_gear_window: Vec<(String, usize)> = Vec::new();
     // Lutas PERDIDAS (monstro, gear_signature): o simulador previu vitória e errou. A L1 exclui
@@ -475,8 +477,9 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                     skip_equip.push((code, slot));
                     continue;
                 }
-                // Passo de uma meta de gear falhou (GearCraft/GearGather/GearWithdraw/Train): a
-                // META sai da escolha (ver política em skip_gear_*). Recusa de regra não conta no
+                // Passo de uma meta de gear falhou (GearCraft/GearGather/GearWithdraw/Train): recusa
+                // de regra → META fora pela sessão; erro transitório → nada (repete no próximo
+                // tick); outro erro → META fora por uma janela (ver política em skip_gear_*). Recusa de regra não conta no
                 // circuit-breaker (como o equip). Saque falho também relê o banco (cache velho).
                 if matches!(candidate, crate::brain::utility::Candidate::GearWithdraw { .. } | crate::brain::utility::Candidate::GearStage { .. }) {
                     bank_gear_read_at = None;
@@ -497,7 +500,12 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                         skip_gear_session.push(item);
                         continue;
                     }
-                    skip_gear_window.push((item, tick));
+                    // Transitório (5xx/rede/throttle): a meta continua — o passo é repetido no
+                    // próximo tick (o strike + backoff abaixo ainda limitam uma pane prolongada).
+                    // Só o resto (estado/regra não mapeada) tira a meta por uma janela.
+                    if !e.is_transient_server() {
+                        skip_gear_window.push((item, tick));
+                    }
                 }
                 // Saque de gear falhou (cache do banco velho, inventário...): relê o banco no
                 // próximo tick e tira esses códigos do pool por um tempo — o mesmo plano não
@@ -1263,15 +1271,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn transient_train_failure_skips_goal_for_a_window() {
-        // Erro não-recusa (5xx): caminho normal de falha (1 strike, backoff, releitura), mas a
-        // meta sai por uma janela — o mesmo passo não é repetido no tick seguinte.
+    async fn non_transient_train_failure_skips_goal_for_a_window() {
+        // Erro não-recusa e não-transitório (497): caminho normal de falha (1 strike, backoff,
+        // releitura), e a meta sai por uma janela — o mesmo passo não é repetido no tick seguinte.
         let k = deep_world_for_repl();
         let mut c = stick_character(&[]);
         (c.x, c.y) = (2, 0);
         (c.mining_level, c.weaponcrafting_level) = (1, 1);
         let mock = MockGameClient::new(c);
-        mock.push_gather(Err(GameError::Api { code: 500, message: "boom".into() }));
+        mock.push_gather(Err(GameError::InventoryFull));
         mock.push_move(Ok(move_ok(3, 0)));
 
         live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
@@ -1281,6 +1289,28 @@ mod tests {
             "gather()".to_string(),
             "get_character(hero)".to_string(),
             "move_character(3,0)".to_string(),
+        ]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_server_error_on_gear_step_retries_without_skipping_goal() {
+        // Review final (F4): 5xx/rede num passo de Train/Gear* NÃO tira a meta (nem por janela):
+        // 1 strike + backoff + releitura, e no tick seguinte o MESMO passo é tentado de novo.
+        let k = deep_world_for_repl();
+        let mut c = stick_character(&[]);
+        (c.x, c.y) = (2, 0);
+        (c.mining_level, c.weaponcrafting_level) = (1, 1);
+        let mock = MockGameClient::new(c);
+        mock.push_gather(Err(GameError::Api { code: 500, message: "boom".into() }));
+        mock.push_gather(Ok(gather_ok()));
+
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "gather()".to_string(),
+            "get_character(hero)".to_string(),
+            "gather()".to_string(),
         ]);
     }
 
