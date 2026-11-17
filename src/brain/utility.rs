@@ -127,8 +127,9 @@ pub const EQUIP_LOADOUT_SCORE: f64 = 0.65;
 // com folga: o Deposit (que esvazia TUDO, inclusive a gear sacada) não pode vencer o
 // EquipLoadout no tick seguinte — senão saque → depósito → saque em livelock.
 pub const GEAR_WITHDRAW_MAX_FULL: f64 = 0.75;
-// Tasks de item: entregar > craftar > cancelar... Altos de propósito: o `deposit` varre o
-// inventário inteiro e levaria os materiais da task embora. Rest crítico (até 1.0) ainda vence.
+// Tasks de item: entregar > craftar > cancelar... Altos de propósito: fechar a task antes de um
+// Deposit. O deposit_step poupa os materiais da task (G2), mas na última camada (só os poupados
+// já passam de DEPOSIT_FULL) ainda deposita tudo. Rest crítico (até 1.0) ainda vence.
 pub const TRADE_TASK_SCORE: f64 = 0.9;
 pub const TASK_CRAFT_SCORE: f64 = 0.85;
 pub const CANCEL_TASK_SCORE: f64 = 0.8;
@@ -549,6 +550,23 @@ fn chain_per_craft(k: &Knowledge, item: &str) -> std::collections::BTreeMap<Stri
     out
 }
 
+// Códigos que a task de ITEM ativa (incompleta) ainda consome, com o limite do corte da camada 2
+// do deposit_step: o produto até o que falta entregar, cada insumo da receita até 1 craft (o
+// mesmo critério de chain_per_craft). Sem task de item → vazio.
+// PERF: 1 lookup de receita + BTreeMap de ≤ ~5 entradas; só no tick do depósito.
+fn item_task_per_craft(s: &WorldState) -> std::collections::BTreeMap<String, i32> {
+    let mut per = std::collections::BTreeMap::new();
+    let Some(t) = active_item_task(s) else { return per };
+    per.insert(t.code.to_string(), (t.total - t.progress).max(1));
+    if let Some(r) = s.knowledge.recipe(t.code) {
+        for ing in &r.items {
+            let e = per.entry(ing.code.clone()).or_insert(0);
+            *e = (*e).max(ing.quantity);
+        }
+    }
+    per
+}
+
 // Deposit com meta de gear ativa (staging, spec slice 3 Goal 5). Camadas:
 //  1. Poupa TUDO da cadeia que está no inventário (ingredientes, intermediários, produto): o
 //     Deposit nunca desfaz o progresso (regressão M1 da slice 2: banco → recoleta).
@@ -557,13 +575,22 @@ fn chain_per_craft(k: &Knowledge, item: &str) -> std::collections::BTreeMap<Stri
 //     o que 1 craft de cada receita consome; o excedente vai ao banco e o resolvedor o saca de
 //     volta (capado) quando for a vez dele.
 //  3. Ainda acima do limite, ou nada a depositar → Deposit total (garante progresso).
-// Sem meta → o Deposit de sempre.
+// Os materiais da task de ITEM ativa (o produto e os insumos da receita) entram no mesmo keep
+// (review G2): item_task_candidates só conta o INVENTÁRIO, então o que fosse ao banco seria
+// recoletado/refabricado (progresso perdido). Sem meta de gear E sem task de item → o Deposit de
+// sempre.
 // PERF: TickCache::new extra (potencial + meta de gear: Monte Carlo + best_loadout) porque
 // next_step não recebe o cache do decide(); só no tick em que deposita no banco, raro frente
 // ao cooldown. Passar a meta no Candidate::Deposit evitaria o recálculo (muda a assinatura).
 fn deposit_step(s: &WorldState) -> Step {
-    let Some(goal) = TickCache::new(s).goal else { return Step::Deposit };
-    let per = chain_per_craft(s.knowledge, &goal.item);
+    let mut per = item_task_per_craft(s);
+    if let Some(goal) = TickCache::new(s).goal {
+        for (code, q) in chain_per_craft(s.knowledge, &goal.item) {
+            let e = per.entry(code).or_insert(0);
+            *e = (*e).max(q);
+        }
+    }
+    if per.is_empty() { return Step::Deposit; }
     let limit = DEPOSIT_FULL * s.inv_max as f64;
     let mut keep: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
     for slot in s.inventory.iter().filter(|x| x.quantity > 0 && per.contains_key(&x.code)) {
@@ -1831,6 +1858,43 @@ mod tests {
         let mut s = deep_state(&k, &i, &[], (5, 5), 100, crafter(1));
         s.gear_pool = owned;
         assert_eq!(next_step(&Candidate::Deposit, &s), Step::Deposit);
+    }
+
+    fn item_task<'a>(code: &'a str, progress: i32, total: i32) -> Option<ActiveTask<'a>> {
+        Some(ActiveTask { code, kind: Some(TaskKind::Items), progress, total })
+    }
+
+    #[test]
+    fn deposit_except_keeps_item_task_materials() {
+        // G2: sem meta de gear (espada possuída), task de ITEM copper_bar (receita: ore). O Deposit
+        // leva o lixo e poupa o produto da task e o insumo da receita (senão: banco → recoleta).
+        let k = deep_world(1, 2, 3);
+        let i = inv(&[("copper_ore", 5), ("copper_bar", 1), ("feather", 80)]);
+        let mut s = deep_state(&k, &i, &[], (5, 5), 100, crafter(1));
+        s.gear_pool = gpool(&[("wooden_stick", 1, Source::Worn), ("copper_sword", 1, Source::Bank)]);
+        s.task = item_task("copper_bar", 0, 10);
+        assert_eq!(next_step(&Candidate::Deposit, &s),
+            Step::DepositExcept { keep: vec![("copper_bar".to_string(), 1), ("copper_ore".to_string(), 5)] });
+        // Task de item concluída (só falta entregar no mestre: TradeTask cuida) ou task de monstro:
+        // nada a poupar → o Deposit de sempre.
+        s.task = item_task("copper_bar", 10, 10);
+        assert_eq!(next_step(&Candidate::Deposit, &s), Step::Deposit);
+        s.task = Some(ActiveTask { code: "chicken", kind: Some(TaskKind::Monsters), progress: 0, total: 10 });
+        assert_eq!(next_step(&Candidate::Deposit, &s), Step::Deposit);
+    }
+
+    #[test]
+    fn deposit_except_keeps_both_gear_chain_and_task_materials() {
+        // G2: meta de gear (espada: bar ← ore) E task de item wc_kit. O keep une as duas listas:
+        // antes só a cadeia ficava e os wc_kit da task iam ao banco.
+        let k = deep_world(1, 2, 3);
+        let i = inv(&[("copper_ore", 5), ("copper_bar", 1), ("wc_kit", 2), ("feather", 75)]);
+        let mut s = deep_state(&k, &i, &[], (5, 5), 100, crafter(1));
+        s.task = item_task("wc_kit", 0, 10);
+        assert!(TickCache::new(&s).goal.is_some(), "a espada é a meta de gear");
+        assert_eq!(next_step(&Candidate::Deposit, &s), Step::DepositExcept { keep: vec![
+            ("copper_bar".to_string(), 1), ("copper_ore".to_string(), 5), ("wc_kit".to_string(), 2),
+        ] });
     }
 
     #[test]
