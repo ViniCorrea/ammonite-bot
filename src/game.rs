@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown, FightData, CraftData, WithdrawData, RecycleData, ItemStack}};
+use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown, FightData, CraftData, WithdrawData, RecycleData, ItemStack,
+    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData}, world::models::GeOrder};
 use tokio::time::Instant;
 
 // Quanto esperar por um cooldown. Fonte da verdade da DURAÇÃO: `total_seconds` do
@@ -242,6 +243,84 @@ pub async fn task_cancel<C: ActionClient>(client: &C, name: &str) -> Result<Char
 // `item_code` vazio = banco inteiro.
 pub async fn bank_items<C: ActionClient>(client: &C, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
     client.get_bank_items(item_code).await
+}
+
+// ---- Mercado (slice 4) ----
+// Mesmo protocolo de cooldown de craft/withdraw: marca antes, mede o rtt monotônico, espera
+// `total_seconds - rtt/2`. Devolvem o `…Data` inteiro (não só o Character): quem chama precisa
+// do payload — id da ordem criada (para cancelar depois), total pago/recebido (contabilidade
+// de gasto diário), saldo do banco. Depósito/saque de ouro também pagam o cooldown que a
+// resposta trouxer (o schema sempre traz `cooldown`; se vier 0, wait_for_cooldown não dorme).
+// PERF: as 9 funções repetem as mesmas 4 linhas; um helper genérico sobre um closure async
+// pouparia código, mas exigiria um bound `Fn() -> impl Future` mais difícil de ler — mantido
+// explícito como o resto do arquivo (zero custo em runtime: tudo monomorfizado).
+
+pub async fn ge_buy<C: ActionClient>(client: &C, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
+    let sent = Instant::now();
+    let data = client.ge_buy(name, id, quantity).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+pub async fn ge_create_sell_order<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError> {
+    let sent = Instant::now();
+    let data = client.ge_create_sell_order(name, code, quantity, price).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+pub async fn ge_create_buy_order<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError> {
+    let sent = Instant::now();
+    let data = client.ge_create_buy_order(name, code, quantity, price).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+pub async fn ge_cancel<C: ActionClient>(client: &C, name: &str, id: &str) -> Result<GeTransactionData, GameError> {
+    let sent = Instant::now();
+    let data = client.ge_cancel(name, id).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+pub async fn ge_fill<C: ActionClient>(client: &C, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
+    let sent = Instant::now();
+    let data = client.ge_fill(name, id, quantity).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+pub async fn npc_buy<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
+    let sent = Instant::now();
+    let data = client.npc_buy(name, code, quantity).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+pub async fn npc_sell<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
+    let sent = Instant::now();
+    let data = client.npc_sell(name, code, quantity).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+pub async fn deposit_gold<C: ActionClient>(client: &C, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
+    let sent = Instant::now();
+    let data = client.deposit_gold(name, quantity).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+pub async fn withdraw_gold<C: ActionClient>(client: &C, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
+    let sent = Instant::now();
+    let data = client.withdraw_gold(name, quantity).await?;
+    wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
+    Ok(data)
+}
+
+// Leitura pura das ordens ativas da conta (sem cooldown — espelha bank_items).
+pub async fn my_ge_orders<C: ActionClient>(client: &C) -> Result<Vec<GeOrder>, GameError> {
+    client.get_my_ge_orders().await
 }
 
 #[cfg(test)]

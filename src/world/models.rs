@@ -186,6 +186,67 @@ pub struct Task {
     pub skill: Option<String>,
 }
 
+// ---- Mercado (slice 4) ----
+// Diferente do resto deste arquivo, estes três NÃO são dados estáticos: o livro de ordens e
+// o histórico mudam a cada minuto (overlay dinâmico do mundo) — por isso não entram no cache
+// de disco (cache/world.json); quem os usa relê com uma cadência própria.
+// Lenientes de propósito: `#[serde(default)]` no struct inteiro → um campo ausente vira o
+// Default (""/0/None) em vez de derrubar a página toda. Quem consome (Market, Task 2) trata
+// preço/quantidade 0 como "sem oferta". Serialize existe para o `verify` diffar o JSON real.
+
+// Ordem do Grand Exchange (GEOrderSchema) — GET /grandexchange/orders e /my/grandexchange/orders.
+// `type_` fica String ("sell"|"buy") e não enum: um tipo novo da API não quebra a página
+// inteira; os helpers abaixo são a única comparação de string espalhada pelo código.
+// `account` é nullable no schema → Option.
+// PERF: 4 Strings + Option<String> alocam por ordem; livro de ordens tem ~centenas de
+// entradas e é relido a cada N ticks (MARKET_REFRESH_TICKS) — cold path frente ao cooldown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeOrder {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub account: Option<String>,
+    pub code: String,
+    pub quantity: i32,
+    pub price: i32, // por unidade
+    pub created_at: String,
+}
+
+impl GeOrder {
+    // Ordem de VENDA: alguém vende → nós podemos comprar dela (ge_buy).
+    pub fn is_sell(&self) -> bool { self.type_ == "sell" }
+    // Ordem de COMPRA: alguém compra → nós podemos vender para ela (ge_fill).
+    pub fn is_buy(&self) -> bool { self.type_ == "buy" }
+}
+
+// Venda concluída no GE (GEOrderHistorySchema) — GET /grandexchange/history/{code} (últimos 7 dias).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeHistoryEntry {
+    pub order_id: String,
+    pub seller: String,
+    pub buyer: String,
+    pub code: String,
+    pub quantity: i32,
+    pub price: i32, // por unidade
+    pub sold_at: String,
+}
+
+// Item negociado por um NPC mercador (NPCItemSchema) — GET /npcs/items.
+// `buy_price` = quanto o NPC nos COBRA; `sell_price` = quanto o NPC nos PAGA. Qualquer um pode
+// ser null (o NPC só vende, ou só compra) → Option. `currency` é "gold" ou o código do item-moeda
+// (ex.: "tasks_coin") — preço em outra moeda não é preço em ouro.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NpcItem {
+    pub code: String,
+    pub npc: String,
+    pub currency: String,
+    pub buy_price: Option<i32>,
+    pub sell_price: Option<i32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

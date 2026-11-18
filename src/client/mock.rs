@@ -6,7 +6,10 @@ use crate::models::{
     Character, Cooldown, Empty, GatherData, MoveData, RestData, RestPayload, DepositData,
     FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload, EquipData, TaskTradeData, TaskCancelData, UnequipData,
     SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems, ItemStack,
+    GeTransactionData, GeTransactionPayload, GeTransaction, GeOrderCreatedData, GeOrderCreatedPayload,
+    GeOrderCreated, NpcTransactionData, NpcTransactionPayload, NpcTransaction, BankGoldData, BankGoldPayload, GoldAmount,
 };
+use crate::world::models::{GeOrder, GeHistoryEntry, NpcItem};
 
 // Respostas são consumidas da frente de uma fila (VecDeque = Queue<T> do C# /
 // collections.deque do Python). Guardamos por VALOR e damos pop_front (move de
@@ -28,6 +31,21 @@ pub(crate) struct MockGameClient {
     withdraws: Mutex<VecDeque<Result<WithdrawData, GameError>>>,
     crafts: Mutex<VecDeque<Result<CraftData, GameError>>>,
     bank_items: Mutex<Vec<ItemStack>>,
+    // ---- Mercado (slice 4) ----
+    // Livro do GE visto pelas ações (ordens de OUTRAS contas: ge_buy/ge_fill consultam aqui),
+    // ordens próprias (get_my_ge_orders; create_*/cancel mantêm coerente), tabela de preços
+    // dos NPCs (npc_buy/npc_sell) e ouro no banco. Filas opcionais por ação para injetar
+    // erros/respostas; sem fila, o dublê simula o efeito real no personagem.
+    ge_book: Mutex<Vec<GeOrder>>,
+    my_ge_orders: Mutex<Vec<GeOrder>>,
+    npc_items: Mutex<Vec<NpcItem>>,
+    bank_gold: Mutex<i32>,
+    next_order_id: Mutex<u32>,
+    ge_buys: Mutex<VecDeque<Result<GeTransactionData, GameError>>>,
+    ge_sell_orders: Mutex<VecDeque<Result<GeOrderCreatedData, GameError>>>,
+    ge_cancels: Mutex<VecDeque<Result<GeTransactionData, GameError>>>,
+    npc_buys: Mutex<VecDeque<Result<NpcTransactionData, GameError>>>,
+    npc_sells: Mutex<VecDeque<Result<NpcTransactionData, GameError>>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -45,8 +63,41 @@ impl MockGameClient {
             withdraws: Mutex::new(VecDeque::new()),
             crafts: Mutex::new(VecDeque::new()),
             bank_items: Mutex::new(Vec::new()),
+            ge_book: Mutex::new(Vec::new()),
+            my_ge_orders: Mutex::new(Vec::new()),
+            npc_items: Mutex::new(Vec::new()),
+            bank_gold: Mutex::new(0),
+            next_order_id: Mutex::new(0),
+            ge_buys: Mutex::new(VecDeque::new()),
+            ge_sell_orders: Mutex::new(VecDeque::new()),
+            ge_cancels: Mutex::new(VecDeque::new()),
+            npc_buys: Mutex::new(VecDeque::new()),
+            npc_sells: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
         }
+    }
+
+    // ---- Mercado (slice 4): estado e filas opcionais ----
+    pub(crate) fn set_ge_book(&self, orders: Vec<GeOrder>) { *self.ge_book.lock().unwrap() = orders; }
+    pub(crate) fn set_my_ge_orders(&self, orders: Vec<GeOrder>) { *self.my_ge_orders.lock().unwrap() = orders; }
+    pub(crate) fn set_npc_items(&self, items: Vec<NpcItem>) { *self.npc_items.lock().unwrap() = items; }
+    pub(crate) fn set_bank_gold(&self, gold: i32) { *self.bank_gold.lock().unwrap() = gold; }
+    pub(crate) fn push_ge_buy(&self, r: Result<GeTransactionData, GameError>) { self.ge_buys.lock().unwrap().push_back(r); }
+    pub(crate) fn push_ge_sell_order(&self, r: Result<GeOrderCreatedData, GameError>) { self.ge_sell_orders.lock().unwrap().push_back(r); }
+    pub(crate) fn push_ge_cancel(&self, r: Result<GeTransactionData, GameError>) { self.ge_cancels.lock().unwrap().push_back(r); }
+    pub(crate) fn push_npc_buy(&self, r: Result<NpcTransactionData, GameError>) { self.npc_buys.lock().unwrap().push_back(r); }
+    pub(crate) fn push_npc_sell(&self, r: Result<NpcTransactionData, GameError>) { self.npc_sells.lock().unwrap().push_back(r); }
+
+    // Nova ordem própria (id determinístico "mock-order-N") e devolve o payload de criação.
+    fn post_own_order(&self, type_: &str, code: &str, quantity: i32, price: i32) -> GeOrderCreated {
+        let mut n = self.next_order_id.lock().unwrap();
+        *n += 1;
+        let id = format!("mock-order-{}", *n);
+        self.my_ge_orders.lock().unwrap().push(GeOrder {
+            id: id.clone(), type_: type_.into(), account: Some("mock-account".into()), code: code.into(),
+            quantity, price, created_at: "t".into(),
+        });
+        GeOrderCreated { id, created_at: "t".into(), code: code.into(), quantity, price, total_price: price * quantity }
     }
 
     pub(crate) fn push_move(&self, r: Result<MoveData, GameError>) {
@@ -306,6 +357,177 @@ impl ActionClient for MockGameClient {
         // "" = banco inteiro, como a API sem o filtro item_code.
         Ok(self.bank_items.lock().unwrap().iter().filter(|i| item_code.is_empty() || i.code == item_code).cloned().collect())
     }
+
+    // ---- Mercado (slice 4) ----
+    // Sem fila, cada ação aplica no personagem do mock o efeito que a API real aplicaria e
+    // recusa com o MESMO GameError que map_error_code produziria (404/441/478/492/460).
+    // PERF: clones de Character/ordens por chamada — dublê de teste, irrelevante.
+
+    async fn ge_buy(&self, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
+        self.calls.lock().unwrap().push(format!("ge_buy({name},{id},{quantity})"));
+        if let Some(r) = self.ge_buys.lock().unwrap().pop_front() { return r; }
+        let mut book = self.ge_book.lock().unwrap();
+        let Some(order) = book.iter_mut().find(|o| o.id == id && o.is_sell()) else {
+            return Err(GameError::Api { code: 404, message: "Order not found.".into() });
+        };
+        if order.quantity < quantity {
+            return Err(GameError::GeNotEnoughInOrder { message: "This offer does not contain that many items.".into() });
+        }
+        let total = order.price * quantity;
+        let mut c = self.character.lock().unwrap().clone();
+        if c.gold < total {
+            return Err(GameError::InsufficientGold { message: "The character does not have enough gold.".into() });
+        }
+        c.gold -= total;
+        add_to_inventory(&mut c, &order.code, quantity);
+        order.quantity -= quantity;
+        let tx = GeTransaction { id: id.into(), code: order.code.clone(), quantity, price: order.price, total_price: total };
+        *self.character.lock().unwrap() = c.clone();
+        Ok(GeTransactionData { cooldown: past_cooldown("buy_ge"), character: c, extra: GeTransactionPayload { order: tx } })
+    }
+
+    async fn ge_create_sell_order(&self, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError> {
+        self.calls.lock().unwrap().push(format!("ge_create_sell_order({name},{code},{quantity},{price})"));
+        if let Some(r) = self.ge_sell_orders.lock().unwrap().pop_front() { return r; }
+        let mut c = self.character.lock().unwrap().clone();
+        if c.quantity_of(code) < quantity {
+            return Err(GameError::MissingItems { message: "Missing required item(s).".into() });
+        }
+        take_from_inventory(&mut c, code, quantity);
+        let order = self.post_own_order("sell", code, quantity, price);
+        *self.character.lock().unwrap() = c.clone();
+        Ok(GeOrderCreatedData { cooldown: past_cooldown("sell_ge"), character: c, extra: GeOrderCreatedPayload { order } })
+    }
+
+    async fn ge_create_buy_order(&self, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError> {
+        self.calls.lock().unwrap().push(format!("ge_create_buy_order({name},{code},{quantity},{price})"));
+        let mut c = self.character.lock().unwrap().clone();
+        if c.gold < price * quantity {
+            return Err(GameError::InsufficientGold { message: "The character does not have enough gold.".into() });
+        }
+        c.gold -= price * quantity; // ouro retido na ordem
+        let order = self.post_own_order("buy", code, quantity, price);
+        *self.character.lock().unwrap() = c.clone();
+        Ok(GeOrderCreatedData { cooldown: past_cooldown("buy_order_ge"), character: c, extra: GeOrderCreatedPayload { order } })
+    }
+
+    async fn ge_cancel(&self, name: &str, id: &str) -> Result<GeTransactionData, GameError> {
+        self.calls.lock().unwrap().push(format!("ge_cancel({name},{id})"));
+        if let Some(r) = self.ge_cancels.lock().unwrap().pop_front() { return r; }
+        let mut mine = self.my_ge_orders.lock().unwrap();
+        let Some(pos) = mine.iter().position(|o| o.id == id) else {
+            return Err(GameError::Api { code: 404, message: "Order not found.".into() });
+        };
+        let o = mine.remove(pos);
+        let mut c = self.character.lock().unwrap().clone();
+        // Venda → itens voltam ao inventário; compra → ouro retido volta.
+        if o.is_sell() { add_to_inventory(&mut c, &o.code, o.quantity); } else { c.gold += o.price * o.quantity; }
+        *self.character.lock().unwrap() = c.clone();
+        let tx = GeTransaction { id: o.id, code: o.code, quantity: o.quantity, price: o.price, total_price: o.price * o.quantity };
+        Ok(GeTransactionData { cooldown: past_cooldown("cancel_ge"), character: c, extra: GeTransactionPayload { order: tx } })
+    }
+
+    async fn ge_fill(&self, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
+        self.calls.lock().unwrap().push(format!("ge_fill({name},{id},{quantity})"));
+        let mut book = self.ge_book.lock().unwrap();
+        let Some(order) = book.iter_mut().find(|o| o.id == id && o.is_buy()) else {
+            return Err(GameError::Api { code: 404, message: "Buy order not found.".into() });
+        };
+        if order.quantity < quantity {
+            return Err(GameError::GeNotEnoughInOrder { message: "This offer does not contain that many items.".into() });
+        }
+        let mut c = self.character.lock().unwrap().clone();
+        if c.quantity_of(&order.code) < quantity {
+            return Err(GameError::MissingItems { message: "Missing required item(s).".into() });
+        }
+        take_from_inventory(&mut c, &order.code, quantity);
+        let total = order.price * quantity;
+        c.gold += total;
+        order.quantity -= quantity;
+        let tx = GeTransaction { id: id.into(), code: order.code.clone(), quantity, price: order.price, total_price: total };
+        *self.character.lock().unwrap() = c.clone();
+        Ok(GeTransactionData { cooldown: past_cooldown("fill_ge"), character: c, extra: GeTransactionPayload { order: tx } })
+    }
+
+    async fn npc_buy(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
+        self.calls.lock().unwrap().push(format!("npc_buy({name},{code},{quantity})"));
+        if let Some(r) = self.npc_buys.lock().unwrap().pop_front() { return r; }
+        // buy_price = o que o NPC cobra; null/ausente → o NPC não vende (441).
+        let Some((price, currency)) = self.npc_items.lock().unwrap().iter()
+            .find(|i| i.code == code).and_then(|i| i.buy_price.map(|p| (p, i.currency.clone())))
+        else {
+            return Err(GameError::NpcItemUnavailable { message: "This item is not available for purchase.".into() });
+        };
+        let total = price * quantity;
+        let mut c = self.character.lock().unwrap().clone();
+        if currency == "gold" {
+            if c.gold < total {
+                return Err(GameError::InsufficientGold { message: "The character does not have enough gold.".into() });
+            }
+            c.gold -= total;
+        } else {
+            if c.quantity_of(&currency) < total {
+                return Err(GameError::MissingItems { message: "Missing required item(s).".into() });
+            }
+            take_from_inventory(&mut c, &currency, total);
+        }
+        add_to_inventory(&mut c, code, quantity);
+        *self.character.lock().unwrap() = c.clone();
+        let tx = NpcTransaction { code: code.into(), quantity, currency, price, total_price: total };
+        Ok(NpcTransactionData { cooldown: past_cooldown("buy_npc"), character: c, extra: NpcTransactionPayload { transaction: tx } })
+    }
+
+    async fn npc_sell(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
+        self.calls.lock().unwrap().push(format!("npc_sell({name},{code},{quantity})"));
+        if let Some(r) = self.npc_sells.lock().unwrap().pop_front() { return r; }
+        // sell_price = o que o NPC paga; null/ausente → o NPC não compra (441).
+        let Some((price, currency)) = self.npc_items.lock().unwrap().iter()
+            .find(|i| i.code == code).and_then(|i| i.sell_price.map(|p| (p, i.currency.clone())))
+        else {
+            return Err(GameError::NpcItemUnavailable { message: "This item is not available to be sold.".into() });
+        };
+        let mut c = self.character.lock().unwrap().clone();
+        if c.quantity_of(code) < quantity {
+            return Err(GameError::MissingItems { message: "Missing required item(s).".into() });
+        }
+        take_from_inventory(&mut c, code, quantity);
+        let total = price * quantity;
+        if currency == "gold" { c.gold += total; } else { add_to_inventory(&mut c, &currency, total); }
+        *self.character.lock().unwrap() = c.clone();
+        let tx = NpcTransaction { code: code.into(), quantity, currency, price, total_price: total };
+        Ok(NpcTransactionData { cooldown: past_cooldown("sell_npc"), character: c, extra: NpcTransactionPayload { transaction: tx } })
+    }
+
+    async fn deposit_gold(&self, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
+        self.calls.lock().unwrap().push(format!("deposit_gold({name},{quantity})"));
+        let mut c = self.character.lock().unwrap().clone();
+        if c.gold < quantity {
+            return Err(GameError::InsufficientGold { message: "The character does not have enough gold.".into() });
+        }
+        c.gold -= quantity;
+        let mut bank = self.bank_gold.lock().unwrap();
+        *bank += quantity;
+        *self.character.lock().unwrap() = c.clone();
+        Ok(BankGoldData { cooldown: past_cooldown("deposit_gold"), character: c, extra: BankGoldPayload { bank: GoldAmount { quantity: *bank } } })
+    }
+
+    async fn withdraw_gold(&self, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
+        self.calls.lock().unwrap().push(format!("withdraw_gold({name},{quantity})"));
+        let mut bank = self.bank_gold.lock().unwrap();
+        if *bank < quantity {
+            return Err(GameError::InsufficientBankGold { message: "Insufficient gold in your bank.".into() });
+        }
+        *bank -= quantity;
+        let mut c = self.character.lock().unwrap().clone();
+        c.gold += quantity;
+        *self.character.lock().unwrap() = c.clone();
+        Ok(BankGoldData { cooldown: past_cooldown("withdraw_gold"), character: c, extra: BankGoldPayload { bank: GoldAmount { quantity: *bank } } })
+    }
+
+    async fn get_my_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> {
+        self.calls.lock().unwrap().push("get_my_ge_orders()".to_string());
+        Ok(self.my_ge_orders.lock().unwrap().clone())
+    }
 }
 
 // Inventário do dublê: tira/põe unidades de `code` (slot zerado vira vazio; sem slot, cria).
@@ -383,6 +605,10 @@ pub(crate) struct MockDataClient {
     maps: std::sync::Mutex<Vec<crate::world::models::MapTile>>,
     monsters: std::sync::Mutex<Vec<crate::world::models::Monster>>,
     items: std::sync::Mutex<Vec<crate::world::models::Item>>,
+    // Mercado (slice 4): livro do GE, histórico por código e itens de NPC.
+    ge_orders: std::sync::Mutex<Vec<GeOrder>>,
+    ge_history: std::sync::Mutex<std::collections::HashMap<String, Vec<GeHistoryEntry>>>,
+    npc_items: std::sync::Mutex<Vec<NpcItem>>,
     version: std::sync::Mutex<String>,
     calls: std::sync::Mutex<Vec<String>>,
     version_error: std::sync::Mutex<bool>,
@@ -395,6 +621,9 @@ impl MockDataClient {
             maps: std::sync::Mutex::new(Vec::new()),
             monsters: std::sync::Mutex::new(Vec::new()),
             items: std::sync::Mutex::new(Vec::new()),
+            ge_orders: std::sync::Mutex::new(Vec::new()),
+            ge_history: std::sync::Mutex::new(std::collections::HashMap::new()),
+            npc_items: std::sync::Mutex::new(Vec::new()),
             version: std::sync::Mutex::new("v1".to_string()),
             calls: std::sync::Mutex::new(Vec::new()),
             version_error: std::sync::Mutex::new(false),
@@ -417,6 +646,9 @@ impl MockDataClient {
     pub(crate) fn add_map(&self, t: crate::world::models::MapTile) { self.maps.lock().unwrap().push(t); }
     pub(crate) fn add_monster(&self, m: crate::world::models::Monster) { self.monsters.lock().unwrap().push(m); }
     pub(crate) fn add_item(&self, i: crate::world::models::Item) { self.items.lock().unwrap().push(i); }
+    pub(crate) fn set_ge_orders(&self, o: Vec<GeOrder>) { *self.ge_orders.lock().unwrap() = o; }
+    pub(crate) fn set_ge_history(&self, code: &str, h: Vec<GeHistoryEntry>) { self.ge_history.lock().unwrap().insert(code.to_string(), h); }
+    pub(crate) fn set_npc_items(&self, i: Vec<NpcItem>) { *self.npc_items.lock().unwrap() = i; }
     // PERF: clone() do Vec<String> inteiro (log de chamadas) — igual ao
     // MockGameClient, custo desprezível em teste. Só existe pra devolver por
     // valor sem manter o lock do Mutex emprestado além do escopo da chamada.
@@ -471,6 +703,19 @@ impl crate::client::DataClient for MockDataClient {
         self.calls.lock().unwrap().push("get_tasks".to_string());
         Ok(Vec::new())
     }
+    async fn get_ge_orders(&self) -> Result<Vec<GeOrder>, crate::client::GameError> {
+        self.calls.lock().unwrap().push("get_ge_orders".to_string());
+        Ok(self.ge_orders.lock().unwrap().clone())
+    }
+    // Código sem histórico → vazio (espelha o 404→vazio do HttpGameClient).
+    async fn get_ge_history(&self, code: &str) -> Result<Vec<GeHistoryEntry>, crate::client::GameError> {
+        self.calls.lock().unwrap().push(format!("get_ge_history({code})"));
+        Ok(self.ge_history.lock().unwrap().get(code).cloned().unwrap_or_default())
+    }
+    async fn get_npc_items(&self) -> Result<Vec<NpcItem>, crate::client::GameError> {
+        self.calls.lock().unwrap().push("get_npc_items".to_string());
+        Ok(self.npc_items.lock().unwrap().clone())
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +731,143 @@ mod tests {
 
         assert_eq!(data.character.x, 1);
         assert_eq!(mock.calls(), vec!["move_character(1,0)".to_string()]);
+    }
+
+    // ---- Mercado (slice 4) ----
+
+    use crate::models::InventorySlot;
+    use crate::world::models::{GeOrder, NpcItem, GeHistoryEntry};
+
+    fn order(id: &str, type_: &str, account: &str, code: &str, quantity: i32, price: i32) -> GeOrder {
+        GeOrder { id: id.into(), type_: type_.into(), account: Some(account.into()), code: code.into(),
+                  quantity, price, created_at: "t".into() }
+    }
+
+    fn rich_hero(gold: i32, inv: &[(&str, i32)]) -> Character {
+        let mut c = character_at(5, 1);
+        c.gold = gold;
+        c.inventory = inv.iter().enumerate()
+            .map(|(i, (code, q))| InventorySlot { slot: i as i32, code: code.to_string(), quantity: *q })
+            .collect();
+        c
+    }
+
+    #[tokio::test]
+    async fn mock_ge_buy_takes_gold_and_adds_items_from_book() {
+        let mock = MockGameClient::new(rich_hero(1000, &[]));
+        mock.set_ge_book(vec![order("o1", "sell", "other", "copper_bar", 10, 80)]);
+
+        let d = mock.ge_buy("hero", "o1", 3).await.unwrap();
+
+        assert_eq!(d.extra.order.total_price, 240);
+        assert_eq!(d.character.gold, 760);
+        assert_eq!(d.character.quantity_of("copper_bar"), 3);
+        assert_eq!(mock.calls(), vec!["ge_buy(hero,o1,3)".to_string()]);
+        // Ordem desconhecida → 404 (como a API: "Order not found").
+        assert!(matches!(mock.ge_buy("hero", "nope", 1).await, Err(GameError::Api { code: 404, .. })));
+    }
+
+    #[tokio::test]
+    async fn mock_ge_buy_without_gold_is_refused() {
+        let mock = MockGameClient::new(rich_hero(10, &[]));
+        mock.set_ge_book(vec![order("o1", "sell", "other", "copper_bar", 10, 80)]);
+        assert!(matches!(mock.ge_buy("hero", "o1", 1).await, Err(GameError::InsufficientGold { .. })));
+    }
+
+    #[tokio::test]
+    async fn mock_ge_sell_order_lists_own_order_and_cancel_returns_items() {
+        let mock = MockGameClient::new(rich_hero(0, &[("copper_bar", 5)]));
+
+        let d = mock.ge_create_sell_order("hero", "copper_bar", 5, 80).await.unwrap();
+        assert_eq!(d.character.quantity_of("copper_bar"), 0, "item sai do inventário na criação");
+        let mine = mock.get_my_ge_orders().await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, d.extra.order.id);
+
+        let c = mock.ge_cancel("hero", &d.extra.order.id).await.unwrap();
+        assert_eq!(c.character.quantity_of("copper_bar"), 5, "cancelar devolve os itens");
+        assert!(mock.get_my_ge_orders().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mock_npc_sell_removes_items_and_adds_gold() {
+        let mock = MockGameClient::new(rich_hero(0, &[("feather", 7)]));
+        mock.set_npc_items(vec![NpcItem { code: "feather".into(), npc: "merchant".into(), currency: "gold".into(),
+                                          buy_price: None, sell_price: Some(2) }]);
+
+        let d = mock.npc_sell("hero", "feather", 7).await.unwrap();
+
+        assert_eq!(d.extra.transaction.total_price, 14);
+        assert_eq!(d.character.gold, 14);
+        assert_eq!(d.character.quantity_of("feather"), 0);
+        assert_eq!(mock.calls(), vec!["npc_sell(hero,feather,7)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn mock_npc_buy_unknown_or_null_price_is_refused() {
+        let mock = MockGameClient::new(rich_hero(100, &[]));
+        mock.set_npc_items(vec![NpcItem { code: "feather".into(), npc: "merchant".into(), currency: "gold".into(),
+                                          buy_price: None, sell_price: Some(2) }]);
+        // buy_price null = o NPC não vende → 441 como na API.
+        assert!(matches!(mock.npc_buy("hero", "feather", 1).await, Err(GameError::NpcItemUnavailable { .. })));
+        assert!(matches!(mock.npc_buy("hero", "apple", 1).await, Err(GameError::NpcItemUnavailable { .. })));
+    }
+
+    #[tokio::test]
+    async fn mock_gold_deposit_and_withdraw_move_gold_between_character_and_bank() {
+        let mock = MockGameClient::new(rich_hero(500, &[]));
+        let d = mock.deposit_gold("hero", 300).await.unwrap();
+        assert_eq!((d.character.gold, d.extra.bank.quantity), (200, 300));
+        let w = mock.withdraw_gold("hero", 100).await.unwrap();
+        assert_eq!((w.character.gold, w.extra.bank.quantity), (300, 200));
+        assert!(matches!(mock.withdraw_gold("hero", 999).await, Err(GameError::InsufficientBankGold { .. })));
+        assert!(matches!(mock.deposit_gold("hero", 999).await, Err(GameError::InsufficientGold { .. })));
+    }
+
+    #[tokio::test]
+    async fn mock_market_errors_can_be_queued() {
+        let mock = MockGameClient::new(rich_hero(0, &[("feather", 1)]));
+        mock.push_npc_sell(Err(GameError::NotOnTile { message: "NPC not found on this map.".into() }));
+        assert!(matches!(mock.npc_sell("hero", "feather", 1).await, Err(GameError::NotOnTile { .. })));
+    }
+
+    #[tokio::test]
+    async fn mock_market_queues_and_state_setters_take_effect() {
+        // Filas têm prioridade sobre a simulação; setters de estado alimentam a simulação.
+        let mock = MockGameClient::new(rich_hero(0, &[]));
+        let refused = || GameError::NotOnTile { message: "Grand Exchange not found on this map.".into() };
+        mock.push_ge_buy(Err(refused()));
+        mock.push_ge_sell_order(Err(refused()));
+        mock.push_ge_cancel(Err(refused()));
+        mock.push_npc_buy(Err(refused()));
+        assert!(matches!(mock.ge_buy("hero", "o1", 1).await, Err(GameError::NotOnTile { .. })));
+        assert!(matches!(mock.ge_create_sell_order("hero", "x", 1, 1).await, Err(GameError::NotOnTile { .. })));
+        assert!(matches!(mock.ge_cancel("hero", "o1").await, Err(GameError::NotOnTile { .. })));
+        assert!(matches!(mock.npc_buy("hero", "x", 1).await, Err(GameError::NotOnTile { .. })));
+
+        mock.set_my_ge_orders(vec![order("mine", "buy", "me", "ash_plank", 4, 10)]);
+        assert_eq!(mock.get_my_ge_orders().await.unwrap().len(), 1);
+        // Cancelar uma ordem de COMPRA devolve o ouro retido.
+        assert_eq!(mock.ge_cancel("hero", "mine").await.unwrap().character.gold, 40);
+        mock.set_bank_gold(70);
+        assert_eq!(mock.withdraw_gold("hero", 70).await.unwrap().character.gold, 110);
+    }
+
+    #[tokio::test]
+    async fn mock_data_client_serves_market_data() {
+        use crate::client::DataClient;
+        let data = MockDataClient::new();
+        data.set_ge_orders(vec![order("o1", "sell", "other", "copper_bar", 1, 80)]);
+        data.set_npc_items(vec![NpcItem { code: "apple".into(), npc: "m".into(), currency: "gold".into(),
+                                          buy_price: Some(10), sell_price: None }]);
+        data.set_ge_history("copper_bar", vec![GeHistoryEntry { order_id: "h".into(), seller: "s".into(), buyer: "b".into(),
+            code: "copper_bar".into(), quantity: 1, price: 70, sold_at: "t".into() }]);
+
+        assert_eq!(data.get_ge_orders().await.unwrap().len(), 1);
+        assert_eq!(data.get_npc_items().await.unwrap()[0].buy_price, Some(10));
+        assert_eq!(data.get_ge_history("copper_bar").await.unwrap()[0].price, 70);
+        assert!(data.get_ge_history("unknown").await.unwrap().is_empty());
+        assert_eq!(data.calls(), vec!["get_ge_orders", "get_npc_items", "get_ge_history(copper_bar)", "get_ge_history(unknown)"]);
     }
 
     #[tokio::test]

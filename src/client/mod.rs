@@ -5,7 +5,8 @@ mod http;
 pub use error::GameError;
 pub use http::HttpGameClient;
 
-use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData};
+use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
+    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData};
 
 // Decisão consciente: usamos `async fn` puro na trait. O lint alerta que o
 // Future gerado não é garantidamente `Send` — o que só importaria se fôssemos
@@ -50,9 +51,32 @@ pub trait ActionClient {
     async fn task_trade(&self, name: &str, code: &str, quantity: i32) -> Result<TaskTradeData, GameError>;
     // Cancela a task ativa (custa 1 tasks_coin; no mestre do tipo da task).
     async fn task_cancel(&self, name: &str) -> Result<TaskCancelData, GameError>;
+
+    // ---- Mercado (slice 4). Todas exigem estar no tile (GE: `grand_exchange`; NPC: o tile do
+    // mercador; ouro: um banco) — fora dele a API responde 598 (GameError::NotOnTile). ----
+    // Compra `quantity` (1–100) de uma ordem de VENDA `id` de outra conta. Os itens vão direto
+    // para o inventário (a resposta lista 497 inventário cheio entre os erros possíveis).
+    async fn ge_buy(&self, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError>;
+    // Cria uma ordem de VENDA: os itens saem do inventário já na criação (478 se faltar).
+    async fn ge_create_sell_order(&self, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError>;
+    // Cria uma ordem de COMPRA: price×quantity em ouro fica retido; os itens chegam como
+    // pending items quando alguém a preenche.
+    async fn ge_create_buy_order(&self, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError>;
+    // Cancela uma ordem PRÓPRIA: venda → itens voltam ao inventário; compra → ouro devolvido.
+    async fn ge_cancel(&self, name: &str, id: &str) -> Result<GeTransactionData, GameError>;
+    // Vende `quantity` (1–100) para uma ordem de COMPRA `id` de outra conta; o ouro vem na hora.
+    async fn ge_fill(&self, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError>;
+    async fn npc_buy(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError>;
+    async fn npc_sell(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError>;
+    async fn deposit_gold(&self, name: &str, quantity: i32) -> Result<BankGoldData, GameError>;
+    async fn withdraw_gold(&self, name: &str, quantity: i32) -> Result<BankGoldData, GameError>;
+    // Ordens ativas da CONTA (GET /my/grandexchange/orders, paginado). Sem `name`: a rota é
+    // por conta, não por personagem. Fica aqui (não em DataClient) pelo mesmo motivo do banco:
+    // estado volátil da conta, autenticado (ADR-0011).
+    async fn get_my_ge_orders(&self) -> Result<Vec<GeOrder>, GameError>;
 }
 
-use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task};
+use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem};
 
 // GETs do mundo (dados estáticos). Segregado de ActionClient (ADR-0011): o
 // carregador de conhecimento/planejador depende só disto. Mesmo padrão de
@@ -66,6 +90,14 @@ pub trait DataClient {
     async fn get_monsters(&self) -> Result<Vec<Monster>, GameError>;
     async fn get_npcs(&self) -> Result<Vec<Npc>, GameError>;
     async fn get_tasks(&self) -> Result<Vec<Task>, GameError>;
+    // ---- Mercado (slice 4): GETs PÚBLICOS, mas voláteis (overlay dinâmico — nunca vão para o
+    // cache de disco do mundo). Todos paginados como os demais catálogos. ----
+    // Livro de ordens inteiro do GE (venda e compra, todas as contas).
+    async fn get_ge_orders(&self) -> Result<Vec<GeOrder>, GameError>;
+    // Vendas concluídas de `code` nos últimos 7 dias. Sem histórico (404 da API) → Vec vazio.
+    async fn get_ge_history(&self, code: &str) -> Result<Vec<GeHistoryEntry>, GameError>;
+    // Todos os itens que os NPCs mercadores vendem/compram, com preço (nullable) e moeda.
+    async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError>;
 }
 
 // Dublê de teste (equivalente a um Mock<IGameClient> do Moq em C#, ou um

@@ -1,4 +1,4 @@
-use crate::client::ActionClient;
+use crate::client::{ActionClient, DataClient};
 use crate::world::knowledge::Knowledge;
 
 // Um enum é um "tipo soma": um valor que é EXATAMENTE UMA das variantes abaixo.
@@ -28,6 +28,15 @@ pub enum Command {
     TaskCancel,   // cancela a task ativa (1 tasks_coin)
     TaskNew,      // aceita uma task no Tasks Master do tile atual
     TaskComplete, // entrega a task concluída no Tasks Master do tile atual
+    // ---- Mercado (slice 4). Ações exigem estar no tile (GE / NPC / banco). ----
+    GeOrders { code: String },                           // GET: livro + histórico recente de um item
+    GeBuy { id: String, quantity: i32 },                 // compra de uma ordem de venda
+    GeSell { code: String, quantity: i32, price: i32 },  // cria ordem de venda (itens saem do inventário)
+    GeCancel { id: String },                             // cancela uma ordem própria
+    NpcBuy { code: String, quantity: i32 },              // compra do NPC do tile atual
+    NpcSell { code: String, quantity: i32 },             // vende ao NPC do tile atual
+    GoldDeposit { quantity: i32 },                       // deposita ouro no banco
+    GoldWithdraw { quantity: i32 },                      // saca ouro do banco
 }
 
 // Fonte ÚNICA de verdade dos comandos: (sintaxe, descrição). Tanto `help` quanto o
@@ -57,6 +66,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("craft-chain <code> <n>", "planeja (coleta+craft intermediario+craft) e executa n unidades do alvo"),
     ("withdraw <code> <n>", "saca n unidades do banco"),
     ("recycle <code> <n>", "recicla n unidades de um item"),
+    ("ge-orders <code>",  "mostra ordens do Grand Exchange e vendas recentes de um item"),
+    ("ge-buy <order_id> <n>", "compra n unidades de uma ordem de venda (no tile do GE; n 1-100)"),
+    ("ge-sell <code> <n> <preco>", "cria ordem de venda de n itens a preco/unidade (no tile do GE)"),
+    ("ge-cancel <order_id>", "cancela uma ordem sua (venda: itens voltam; compra: ouro volta)"),
+    ("npc-buy <code> <n>", "compra n unidades do NPC mercador do tile atual"),
+    ("npc-sell <code> <n>", "vende n unidades ao NPC mercador do tile atual"),
+    ("gold-deposit <n>",  "deposita n de ouro no banco (no tile do banco)"),
+    ("gold-withdraw <n>", "saca n de ouro do banco (no tile do banco)"),
     ("help",              "mostra esta ajuda"),
     ("quit / exit",       "sai do REPL"),
 ];
@@ -74,6 +91,18 @@ fn help_text() -> String {
         out.push_str(&format!("  {:<largura$}  {}\n", sintaxe, descricao));
     }
     out
+}
+
+// Teto de quantidade por transação no GE (GEBuyOrderSchema/GEOrderCreationSchema/GEFillBuyOrderSchema: 1–100).
+const GE_MAX_QUANTITY: i32 = 100;
+
+// Inteiro positivo em 1..=max: quantidades/preços do mercado. Rejeitar aqui dá uma mensagem
+// clara em vez de um 422 da API (e nunca manda uma ação de mercado com 0/negativo).
+fn parse_count(s: &str, max: i32) -> Result<i32, String> {
+    match s.parse::<i32>() {
+        Ok(n) if (1..=max).contains(&n) => Ok(n),
+        _ => Err(format!("Valor inválido: {} (esperado inteiro entre 1 e {})", s, max)),
+    }
 }
 
 fn parse_command(input: &str) -> Result<Command, String> {
@@ -161,6 +190,18 @@ fn parse_command(input: &str) -> Result<Command, String> {
             let n = n.parse::<u32>().map_err(|_| format!("Invalid count: {}", n))?;
             Ok(Command::CraftChain { code: code.to_string(), n })
         }
+        ["ge-orders", code] => Ok(Command::GeOrders { code: code.to_string() }),
+        ["ge-buy", id, n] => Ok(Command::GeBuy { id: id.to_string(), quantity: parse_count(n, GE_MAX_QUANTITY)? }),
+        ["ge-sell", code, n, price] => Ok(Command::GeSell {
+            code: code.to_string(),
+            quantity: parse_count(n, GE_MAX_QUANTITY)?,
+            price: parse_count(price, i32::MAX)?,
+        }),
+        ["ge-cancel", id] => Ok(Command::GeCancel { id: id.to_string() }),
+        ["npc-buy", code, n] => Ok(Command::NpcBuy { code: code.to_string(), quantity: parse_count(n, i32::MAX)? }),
+        ["npc-sell", code, n] => Ok(Command::NpcSell { code: code.to_string(), quantity: parse_count(n, i32::MAX)? }),
+        ["gold-deposit", n] => Ok(Command::GoldDeposit { quantity: parse_count(n, i32::MAX)? }),
+        ["gold-withdraw", n] => Ok(Command::GoldWithdraw { quantity: parse_count(n, i32::MAX)? }),
         ["help"] => Ok(Command::Help),
         // qualquer outra coisa (inclui a lista vazia []) cai aqui. A dica pro `help`
         // só aparece AQUI (comando desconhecido), não nos erros de parse específicos
@@ -608,7 +649,45 @@ pub async fn run_craft_chain<C: ActionClient>(client: &C, name: &str, knowledge:
     }
 }
 
-pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile) {
+// `DataClient` também: `ge-orders` lê o livro público do GE (GETs de mercado ficam em DataClient,
+// ADR-0011). Em produção é o mesmo HttpGameClient, que implementa as duas traits.
+// `ge-orders <code>`: livro do GE filtrado no cliente + as últimas vendas (somente leitura).
+// Vendas ordenadas do mais barato; compras do mais caro (o melhor negócio primeiro).
+// PERF: get_ge_orders lê o livro INTEIRO para mostrar um item — desperdício num comando manual
+// (a API aceita ?code=), mas reusa o mesmo método que o refresh do Market (Task 2/5) usa;
+// cold path de comando humano, então fica simples. O sort é O(n log n) sobre poucas ordens.
+async fn show_ge_orders<C: DataClient>(client: &C, code: &str) {
+    match client.get_ge_orders().await {
+        Ok(orders) => {
+            let mut sells: Vec<_> = orders.iter().filter(|o| o.code == code && o.is_sell()).collect();
+            let mut buys: Vec<_> = orders.iter().filter(|o| o.code == code && o.is_buy()).collect();
+            sells.sort_by_key(|o| o.price);
+            buys.sort_by_key(|o| std::cmp::Reverse(o.price));
+            println!("GE {}: {} ordens de venda, {} de compra", code, sells.len(), buys.len());
+            for o in &sells {
+                println!("  VENDE  {:>4} x {:>6} ouro  id={}  conta={}", o.quantity, o.price, o.id, o.account.as_deref().unwrap_or("?"));
+            }
+            for o in &buys {
+                println!("  COMPRA {:>4} x {:>6} ouro  id={}  conta={}", o.quantity, o.price, o.id, o.account.as_deref().unwrap_or("?"));
+            }
+        }
+        Err(e) => eprintln!("Error fetching GE orders: {}", e),
+    }
+    match client.get_ge_history(code).await {
+        Ok(h) if h.is_empty() => println!("  sem vendas nos últimos 7 dias"),
+        Ok(h) => {
+            // Últimas 5 vendas (a API não garante ordem; ordenamos por sold_at ISO, que ordena lexicograficamente).
+            let mut h = h;
+            h.sort_by(|a, b| b.sold_at.cmp(&a.sold_at));
+            for e in h.iter().take(5) {
+                println!("  vendido {:>4} x {:>6} ouro em {}", e.quantity, e.price, e.sold_at);
+            }
+        }
+        Err(e) => eprintln!("Error fetching GE history: {}", e),
+    }
+}
+
+pub async fn run<C: ActionClient + DataClient>(client: &C, character_name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile) {
     use std::io::{self, Write};
 
     // Banner de boas-vindas: contexto (quem você é) + o empurrão pro `help`.
@@ -869,6 +948,56 @@ pub async fn run<C: ActionClient>(client: &C, character_name: &str, knowledge: &
                         println!("Recycle: itens=[{}] gold={}", items.join(", "), data.extra.details.gold);
                     }
                     Err(e) => eprintln!("Error recycling: {}", e),
+                }
+            }
+            Ok(Command::GeOrders { code }) => show_ge_orders(client, &code).await,
+            Ok(Command::GeBuy { id, quantity }) => {
+                match crate::game::ge_buy(client, character_name, &id, quantity).await {
+                    Ok(d) => println!("GE compra: {}x{} a {} = {} ouro (ouro agora {})",
+                        d.extra.order.code, d.extra.order.quantity, d.extra.order.price, d.extra.order.total_price, d.character.gold),
+                    Err(e) => eprintln!("Error buying on GE: {}", e),
+                }
+            }
+            Ok(Command::GeSell { code, quantity, price }) => {
+                match crate::game::ge_create_sell_order(client, character_name, &code, quantity, price).await {
+                    Ok(d) => println!("GE ordem de venda {} criada: {}x{} a {} (total {})",
+                        d.extra.order.id, d.extra.order.code, d.extra.order.quantity, d.extra.order.price, d.extra.order.total_price),
+                    Err(e) => eprintln!("Error creating sell order: {}", e),
+                }
+            }
+            Ok(Command::GeCancel { id }) => {
+                match crate::game::ge_cancel(client, character_name, &id).await {
+                    Ok(d) => println!("GE ordem {} cancelada: {}x{} devolvido (ouro agora {})",
+                        d.extra.order.id, d.extra.order.code, d.extra.order.quantity, d.character.gold),
+                    Err(e) => eprintln!("Error cancelling order: {}", e),
+                }
+            }
+            Ok(Command::NpcBuy { code, quantity }) => {
+                match crate::game::npc_buy(client, character_name, &code, quantity).await {
+                    Ok(d) => println!("NPC compra: {}x{} por {} {} (ouro agora {})",
+                        d.extra.transaction.code, d.extra.transaction.quantity, d.extra.transaction.total_price,
+                        d.extra.transaction.currency, d.character.gold),
+                    Err(e) => eprintln!("Error buying from NPC: {}", e),
+                }
+            }
+            Ok(Command::NpcSell { code, quantity }) => {
+                match crate::game::npc_sell(client, character_name, &code, quantity).await {
+                    Ok(d) => println!("NPC venda: {}x{} por {} {} (ouro agora {})",
+                        d.extra.transaction.code, d.extra.transaction.quantity, d.extra.transaction.total_price,
+                        d.extra.transaction.currency, d.character.gold),
+                    Err(e) => eprintln!("Error selling to NPC: {}", e),
+                }
+            }
+            Ok(Command::GoldDeposit { quantity }) => {
+                match crate::game::deposit_gold(client, character_name, quantity).await {
+                    Ok(d) => println!("Ouro depositado: {} (banco {}, personagem {})", quantity, d.extra.bank.quantity, d.character.gold),
+                    Err(e) => eprintln!("Error depositing gold: {}", e),
+                }
+            }
+            Ok(Command::GoldWithdraw { quantity }) => {
+                match crate::game::withdraw_gold(client, character_name, quantity).await {
+                    Ok(d) => println!("Ouro sacado: {} (banco {}, personagem {})", quantity, d.extra.bank.quantity, d.character.gold),
+                    Err(e) => eprintln!("Error withdrawing gold: {}", e),
                 }
             }
             Ok(Command::Help) => {
@@ -1704,6 +1833,31 @@ mod tests {
     #[test]
     fn parses_rest_command() {
         assert_eq!(parse_command("rest"), Ok(Command::Rest));
+    }
+
+    #[test]
+    fn parses_ge_and_npc_market_commands() {
+        assert_eq!(parse_command("ge-orders copper_bar"), Ok(Command::GeOrders { code: "copper_bar".to_string() }));
+        assert_eq!(parse_command("ge-buy 6740a1b2 5"), Ok(Command::GeBuy { id: "6740a1b2".to_string(), quantity: 5 }));
+        assert_eq!(
+            parse_command("ge-sell copper_bar 5 80"),
+            Ok(Command::GeSell { code: "copper_bar".to_string(), quantity: 5, price: 80 })
+        );
+        assert_eq!(parse_command("ge-cancel 6740a1b2"), Ok(Command::GeCancel { id: "6740a1b2".to_string() }));
+        assert_eq!(parse_command("npc-buy apple 3"), Ok(Command::NpcBuy { code: "apple".to_string(), quantity: 3 }));
+        assert_eq!(parse_command("npc-sell feather 7"), Ok(Command::NpcSell { code: "feather".to_string(), quantity: 7 }));
+        assert_eq!(parse_command("gold-deposit 250"), Ok(Command::GoldDeposit { quantity: 250 }));
+        assert_eq!(parse_command("gold-withdraw 100"), Ok(Command::GoldWithdraw { quantity: 100 }));
+    }
+
+    #[test]
+    fn rejects_ge_market_commands_with_bad_numbers() {
+        // Não-numérico, zero/negativo e fora do 1–100 do GE são erro de parse (melhor que um 422 da API).
+        for bad in ["ge-sell copper_bar x 80", "ge-sell copper_bar 5 0", "ge-sell copper_bar 101 80",
+                    "ge-buy o1 0", "ge-buy o1 abc", "npc-buy apple -1", "npc-sell feather 0",
+                    "gold-deposit 0", "gold-withdraw x", "ge-orders", "ge-cancel"] {
+            assert!(parse_command(bad).is_err(), "deveria rejeitar '{bad}'");
+        }
     }
 
     #[test]

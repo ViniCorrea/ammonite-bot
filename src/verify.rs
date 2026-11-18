@@ -3,7 +3,7 @@
 // que o modelo descarta. Nenhuma ação é enviada (só GETs).
 use crate::client::HttpGameClient;
 use crate::models::Character;
-use crate::world::models::{Item, MapTile, Monster, Npc, Resource, Task};
+use crate::world::models::{GeHistoryEntry, GeOrder, Item, MapTile, Monster, Npc, NpcItem, Resource, Task};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -79,7 +79,22 @@ pub async fn run(client: &HttpGameClient, character: &str) -> String {
         check_endpoint::<MapTile>(client, "maps", "maps").await,
         check_endpoint::<Npc>(client, "npcs", "npcs/details").await,
         check_endpoint::<Task>(client, "tasks", "tasks/list").await,
+        check_endpoint::<NpcItem>(client, "npc_items", "npcs/items").await,
     ];
+    // Mercado (slice 4): o livro do GE é lido UMA vez e serve para duas checagens — as ordens
+    // e o histórico do código da 1ª ordem (o histórico é por item; sem ordens não há um código
+    // representativo, então essa linha vira SKIP).
+    match client.get_raw_pages("grandexchange/orders").await {
+        Ok(raws) => {
+            lines.push(check::<GeOrder>("ge_orders", &raws));
+            match raws.first().and_then(|o| o.get("code")).and_then(|c| c.as_str()) {
+                Some(code) => lines.push(check_endpoint::<GeHistoryEntry>(
+                    client, "ge_history", &format!("grandexchange/history/{code}")).await),
+                None => lines.push("SKIP ge_history (livro do GE vazio)".to_string()),
+            }
+        }
+        Err(e) => lines.push(format!("FAIL ge_orders (GET grandexchange/orders) {e}")),
+    }
     lines.push(match client.get_raw_data(&format!("characters/{character}")).await {
         Ok(raw) => check::<Character>("character", &[raw]),
         Err(e) => format!("FAIL character {e}"),

@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
-use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData};
-use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task};
+use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
+    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData};
+use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem};
 
 pub struct HttpGameClient {
     // PERF (já aplicado): guardamos UM reqwest::Client e reusamos em toda request.
@@ -77,6 +78,18 @@ impl HttpGameClient {
             page += 1;
         }
         Ok(all)
+    }
+
+    // POST de AÇÃO com corpo JSON objeto e resposta `{data: T}` — o formato de todas as ações
+    // do mercado (slice 4). Mesmo caminho das demais: retry em 429 + `handle` (captura /action/).
+    // PERF: json! monta um serde_json::Value dinâmico antes de serializar (mesma nota de
+    // move_character); um struct `#[derive(Serialize)]` por corpo evitaria a árvore. Cold path
+    // (1 req por cooldown) — o Value é aceitável e mantém cada método numa linha.
+    async fn post_action<T: DeserializeOwned>(&self, name: &str, route: &str, body: serde_json::Value) -> Result<T, GameError> {
+        let url = format!("{}/my/{}/action/{}", self.base_url, name, route);
+        let resp = self.send_with_retry(|| self.http.post(&url).bearer_auth(&self.token).json(&body)).await?;
+        let envelope: Envelope<T> = self.handle(resp).await?;
+        Ok(envelope.data)
     }
 
     // Envia uma request com retry em 429 (rate-limit). Recebe uma CLOSURE que
@@ -339,6 +352,52 @@ impl ActionClient for HttpGameClient {
         }
         Ok(all)
     }
+
+    // ---- Mercado (slice 4) — rotas e corpos conforme o OpenAPI (GEBuyOrderSchema,
+    // GEOrderCreationSchema, GEBuyOrderCreationSchema, GECancelOrderSchema, GEFillBuyOrderSchema,
+    // NpcMerchantBuySchema, DepositWithdrawGoldSchema). Corpos são OBJETOS (não arrays). ----
+    async fn ge_buy(&self, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
+        self.post_action(name, "grandexchange/buy", serde_json::json!({ "id": id, "quantity": quantity })).await
+    }
+
+    async fn ge_create_sell_order(&self, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError> {
+        self.post_action(name, "grandexchange/create_sell_order",
+            serde_json::json!({ "code": code, "quantity": quantity, "price": price })).await
+    }
+
+    async fn ge_create_buy_order(&self, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError> {
+        self.post_action(name, "grandexchange/create_buy_order",
+            serde_json::json!({ "code": code, "quantity": quantity, "price": price })).await
+    }
+
+    async fn ge_cancel(&self, name: &str, id: &str) -> Result<GeTransactionData, GameError> {
+        self.post_action(name, "grandexchange/cancel", serde_json::json!({ "id": id })).await
+    }
+
+    async fn ge_fill(&self, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
+        self.post_action(name, "grandexchange/fill", serde_json::json!({ "id": id, "quantity": quantity })).await
+    }
+
+    async fn npc_buy(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
+        self.post_action(name, "npc/buy", serde_json::json!({ "code": code, "quantity": quantity })).await
+    }
+
+    async fn npc_sell(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
+        self.post_action(name, "npc/sell", serde_json::json!({ "code": code, "quantity": quantity })).await
+    }
+
+    async fn deposit_gold(&self, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
+        self.post_action(name, "bank/deposit/gold", serde_json::json!({ "quantity": quantity })).await
+    }
+
+    async fn withdraw_gold(&self, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
+        self.post_action(name, "bank/withdraw/gold", serde_json::json!({ "quantity": quantity })).await
+    }
+
+    async fn get_my_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> {
+        // Autenticada (bearer anexado por get_all_pages como em todo GET).
+        self.get_all_pages("my/grandexchange/orders").await
+    }
 }
 
 impl DataClient for HttpGameClient {
@@ -378,6 +437,26 @@ impl DataClient for HttpGameClient {
     // Verificado ao vivo: `tasks` bare 404; a rota real é `tasks/list`.
     async fn get_tasks(&self) -> Result<Vec<Task>, GameError> {
         self.get_all_pages("tasks/list").await
+    }
+
+    // PERF: lê o livro INTEIRO (todas as contas/itens) em vez de filtrar por `code` na query:
+    // 1 leitura paginada serve a todos os itens da cadeia num refresh (Market, Task 2/5) — N
+    // GETs filtrados custariam N× o rate limit de dados (200/min por IP).
+    async fn get_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> {
+        self.get_all_pages("grandexchange/orders").await
+    }
+
+    async fn get_ge_history(&self, code: &str) -> Result<Vec<GeHistoryEntry>, GameError> {
+        // OpenAPI: 404 "item history not found" — sem vendas nos últimos 7 dias (ou código
+        // inexistente). Para o bot é "sem histórico" (preço sem referência): Vec vazio, não erro.
+        match self.get_all_pages(&format!("grandexchange/history/{}", code)).await {
+            Err(GameError::Api { code: 404, .. }) => Ok(Vec::new()),
+            other => other,
+        }
+    }
+
+    async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> {
+        self.get_all_pages("npcs/items").await
     }
 }
 
@@ -705,6 +784,267 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].code, "copper_ore");
         assert_eq!(items[0].quantity, 42);
+    }
+
+    // ---- Mercado (slice 4): GE + NPC + ouro no banco ----
+
+    fn cd_json(reason: &str) -> serde_json::Value {
+        serde_json::json!({ "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": reason })
+    }
+
+    fn hero_json(gold: i32) -> serde_json::Value {
+        serde_json::json!({ "name": "A", "level": 5, "hp": 10, "max_hp": 10, "x": 5, "y": 1, "gold": gold })
+    }
+
+    fn ge_order_json(id: &str, type_: &str, account: Option<&str>, code: &str, quantity: i32, price: i32) -> serde_json::Value {
+        serde_json::json!({ "id": id, "type": type_, "account": account, "code": code,
+                            "quantity": quantity, "price": price, "created_at": "2026-11-18T00:00:00Z" })
+    }
+
+    #[tokio::test]
+    async fn get_ge_orders_aggregates_pages() {
+        let server = MockServer::start().await;
+        let p1 = serde_json::json!({ "data": [ ge_order_json("o1", "sell", Some("acc1"), "copper_bar", 5, 80) ],
+                                     "total": 2, "page": 1, "size": 1, "pages": 2 });
+        // Conta de ordem pode vir null (o schema marca `account` como nullable).
+        let p2 = serde_json::json!({ "data": [ ge_order_json("o2", "buy", None, "ash_plank", 10, 12) ],
+                                     "total": 2, "page": 2, "size": 1, "pages": 2 });
+        Mock::given(method("GET")).and(path("/grandexchange/orders")).and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(p1)).mount(&server).await;
+        Mock::given(method("GET")).and(path("/grandexchange/orders")).and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(p2)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let orders = client.get_ge_orders().await.unwrap();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0].id, "o1");
+        assert!(orders[0].is_sell());
+        assert_eq!(orders[0].account.as_deref(), Some("acc1"));
+        assert_eq!(orders[0].price, 80);
+        assert!(orders[1].is_buy());
+        assert_eq!(orders[1].account, None);
+    }
+
+    #[tokio::test]
+    async fn get_ge_history_reads_code_route_and_pages() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ {
+            "order_id": "o9", "seller": "s", "buyer": "b", "code": "copper_bar",
+            "quantity": 3, "price": 75, "sold_at": "2026-11-17T10:00:00Z"
+        } ], "total": 1, "page": 1, "size": 100, "pages": 1 });
+        Mock::given(method("GET")).and(path("/grandexchange/history/copper_bar"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let h = client.get_ge_history("copper_bar").await.unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].order_id, "o9");
+        assert_eq!(h[0].price, 75);
+        assert_eq!(h[0].quantity, 3);
+    }
+
+    #[tokio::test]
+    async fn get_ge_history_404_is_empty_history() {
+        // OpenAPI: 404 "item history not found" — item sem vendas nos últimos 7 dias. Para o bot
+        // isso é "sem histórico" (preço sem referência), não um erro que derruba o refresh.
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/grandexchange/history/rare_thing"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!(
+                { "error": { "code": 404, "message": "Item history not found." } })))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        assert!(client.get_ge_history("rare_thing").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_npc_items_parses_null_prices() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [
+            { "code": "apple", "npc": "fish_merchant", "currency": "gold", "buy_price": 10, "sell_price": null },
+            { "code": "tasks_ring", "npc": "tasks_trader", "currency": "tasks_coin", "buy_price": null, "sell_price": 3 }
+        ], "total": 2, "page": 1, "size": 100, "pages": 1 });
+        Mock::given(method("GET")).and(path("/npcs/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let items = client.get_npc_items().await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].buy_price, Some(10));
+        assert_eq!(items[0].sell_price, None);
+        assert_eq!(items[1].currency, "tasks_coin");
+        assert_eq!(items[1].buy_price, None);
+        assert_eq!(items[1].sell_price, Some(3));
+    }
+
+    #[tokio::test]
+    async fn get_my_ge_orders_reads_account_route() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ ge_order_json("mine1", "sell", Some("me"), "copper_bar", 2, 90) ],
+                                       "total": 1, "page": 1, "size": 100, "pages": 1 });
+        Mock::given(method("GET")).and(path("/my/grandexchange/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let mine = client.get_my_ge_orders().await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, "mine1");
+    }
+
+    // GETransactionListSchema: cooldown + order(GETransactionSchema) + character.
+    fn ge_tx_body(id: &str, code: &str, quantity: i32, price: i32, gold: i32) -> serde_json::Value {
+        serde_json::json!({ "data": {
+            "cooldown": cd_json("buy_ge"),
+            "order": { "id": id, "code": code, "quantity": quantity, "price": price, "total_price": quantity * price },
+            "character": hero_json(gold)
+        }})
+    }
+
+    #[tokio::test]
+    async fn ge_buy_sends_id_and_quantity_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/grandexchange/buy"))
+            .and(body_json(serde_json::json!({ "id": "o1", "quantity": 5 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ge_tx_body("o1", "copper_bar", 5, 80, 600)))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.ge_buy("A", "o1", 5).await.unwrap();
+        assert_eq!(d.extra.order.id, "o1");
+        assert_eq!(d.extra.order.total_price, 400);
+        assert_eq!(d.character.gold, 600);
+    }
+
+    #[tokio::test]
+    async fn ge_create_sell_order_body() {
+        let server = MockServer::start().await;
+        // GEOrderTransactionSchema: cooldown + order(GEOrderCreatedSchema) + character.
+        let body = serde_json::json!({ "data": {
+            "cooldown": cd_json("sell_ge"),
+            "order": { "id": "new1", "created_at": "2026-11-18T00:00:00Z", "code": "copper_bar",
+                       "quantity": 5, "price": 80, "total_price": 400 },
+            "character": hero_json(100)
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/grandexchange/create_sell_order"))
+            .and(body_json(serde_json::json!({ "code": "copper_bar", "quantity": 5, "price": 80 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.ge_create_sell_order("A", "copper_bar", 5, 80).await.unwrap();
+        assert_eq!(d.extra.order.id, "new1");
+        assert_eq!(d.extra.order.total_price, 400);
+    }
+
+    #[tokio::test]
+    async fn ge_create_buy_order_body() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({ "data": {
+            "cooldown": cd_json("buy_order_ge"),
+            "order": { "id": "b1", "created_at": "t", "code": "ash_plank", "quantity": 10, "price": 12, "total_price": 120 },
+            "character": hero_json(880)
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/grandexchange/create_buy_order"))
+            .and(body_json(serde_json::json!({ "code": "ash_plank", "quantity": 10, "price": 12 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.ge_create_buy_order("A", "ash_plank", 10, 12).await.unwrap();
+        assert_eq!(d.extra.order.id, "b1");
+        assert_eq!(d.character.gold, 880);
+    }
+
+    #[tokio::test]
+    async fn ge_cancel_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/grandexchange/cancel"))
+            .and(body_json(serde_json::json!({ "id": "new1" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ge_tx_body("new1", "copper_bar", 5, 80, 100)))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.ge_cancel("A", "new1").await.unwrap();
+        assert_eq!(d.extra.order.quantity, 5);
+    }
+
+    #[tokio::test]
+    async fn ge_fill_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/grandexchange/fill"))
+            .and(body_json(serde_json::json!({ "id": "b9", "quantity": 3 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ge_tx_body("b9", "ash_plank", 3, 12, 136)))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.ge_fill("A", "b9", 3).await.unwrap();
+        assert_eq!(d.extra.order.total_price, 36);
+    }
+
+    // NpcMerchantTransactionSchema: cooldown + transaction(NpcItemTransactionSchema) + character.
+    fn npc_tx_body(code: &str, quantity: i32, price: i32, gold: i32) -> serde_json::Value {
+        serde_json::json!({ "data": {
+            "cooldown": cd_json("npc"),
+            "transaction": { "code": code, "quantity": quantity, "currency": "gold", "price": price, "total_price": quantity * price },
+            "character": hero_json(gold)
+        }})
+    }
+
+    #[tokio::test]
+    async fn npc_buy_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/npc/buy"))
+            .and(body_json(serde_json::json!({ "code": "apple", "quantity": 4 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(npc_tx_body("apple", 4, 10, 60)))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.npc_buy("A", "apple", 4).await.unwrap();
+        assert_eq!(d.extra.transaction.total_price, 40);
+        assert_eq!(d.extra.transaction.currency, "gold");
+    }
+
+    #[tokio::test]
+    async fn npc_sell_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/npc/sell"))
+            .and(body_json(serde_json::json!({ "code": "feather", "quantity": 7 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(npc_tx_body("feather", 7, 2, 114)))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.npc_sell("A", "feather", 7).await.unwrap();
+        assert_eq!(d.extra.transaction.quantity, 7);
+        assert_eq!(d.character.gold, 114);
+    }
+
+    // BankGoldTransactionSchema: cooldown + bank(GoldSchema{quantity}) + character.
+    fn gold_body(bank: i32, gold: i32) -> serde_json::Value {
+        serde_json::json!({ "data": { "cooldown": cd_json("deposit_gold"), "bank": { "quantity": bank }, "character": hero_json(gold) } })
+    }
+
+    #[tokio::test]
+    async fn deposit_gold_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/bank/deposit/gold"))
+            .and(body_json(serde_json::json!({ "quantity": 250 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(gold_body(1250, 50)))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.deposit_gold("A", 250).await.unwrap();
+        assert_eq!(d.extra.bank.quantity, 1250);
+        assert_eq!(d.character.gold, 50);
+    }
+
+    #[tokio::test]
+    async fn withdraw_gold_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/bank/withdraw/gold"))
+            .and(body_json(serde_json::json!({ "quantity": 100 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(gold_body(900, 400)))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.withdraw_gold("A", 100).await.unwrap();
+        assert_eq!(d.extra.bank.quantity, 900);
+    }
+
+    #[tokio::test]
+    async fn ge_buy_wrong_tile_maps_to_not_on_tile_refusal() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/grandexchange/buy"))
+            .respond_with(ResponseTemplate::new(598).set_body_json(serde_json::json!(
+                { "error": { "code": 598, "message": "Grand Exchange not found on this map." } })))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let err = client.ge_buy("A", "o1", 1).await.unwrap_err();
+        assert!(matches!(err, GameError::NotOnTile { .. }), "{err:?}");
+        assert!(err.is_market_refusal());
     }
 
     #[tokio::test]

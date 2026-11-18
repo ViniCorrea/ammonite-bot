@@ -58,3 +58,26 @@ async fn verify_run_reports_fail_and_continues() {
     assert!(report.contains("FAIL npcs"), "{report}");
     assert!(report.contains("OK tasks"), "{report}");
 }
+
+#[tokio::test]
+async fn verify_run_diffs_market_endpoints_read_only() {
+    // Slice 4: o verify também confere GE (ordens + histórico do código da 1ª ordem) e itens de NPC.
+    let server = MockServer::start().await;
+    mount_all(&server, page(serde_json::json!([]))).await;
+    mount_get(&server, "/grandexchange/orders", page(serde_json::json!([
+        {"id":"o1","type":"sell","account":"a","code":"copper_bar","quantity":1,"price":80,
+         "created_at":"2026-11-18T00:00:00Z","extra_ge":1}]))).await;
+    mount_get(&server, "/grandexchange/history/copper_bar", page(serde_json::json!([
+        {"order_id":"o0","seller":"s","buyer":"b","code":"copper_bar","quantity":1,"price":75,"sold_at":"t"}]))).await;
+    mount_get(&server, "/npcs/items", page(serde_json::json!([
+        {"code":"apple","npc":"m","currency":"gold","buy_price":null,"sell_price":3}]))).await;
+    let client = HttpGameClient::new(server.uri(), "t");
+    let report = verify::run(&client, "X").await;
+    for r in server.received_requests().await.unwrap() {
+        assert_eq!(r.method.as_str(), "GET", "verify só pode enviar GET");
+    }
+    assert!(report.contains("OK ge_orders"), "{report}");
+    assert!(report.contains("extra_ge"), "campo não modelado da ordem deve aparecer: {report}");
+    assert!(report.contains("OK ge_history"), "{report}");
+    assert!(report.contains("OK npc_items n=1 unmodeled={}"), "null de preço não é campo perdido: {report}");
+}

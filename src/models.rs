@@ -437,6 +437,60 @@ pub type CraftData    = ActionData<SkillPayload>;
 pub type RecycleData  = ActionData<RecyclePayload>;
 pub type WithdrawData = ActionData<BankPayload>;
 
+// --- mercado (slice 4): GE, NPC e ouro no banco — shapes do OpenAPI ---
+// Todos são cooldown + character + um payload; reusam o genérico ActionData<T>.
+// PERF: cada payload aloca 1–3 Strings por resposta — cold path (1 por ação), ADR-0004.
+
+// GETransactionSchema — `order` de grandexchange/buy, /cancel e /fill.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GeTransaction {
+    pub id: String,
+    pub code: String,
+    pub quantity: i32,
+    pub price: i32,
+    pub total_price: i32,
+}
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GeTransactionPayload { pub order: GeTransaction }
+// buy (compra de uma ordem de VENDA), cancel (devolve itens/ouro) e fill (vende numa ordem de COMPRA).
+pub type GeTransactionData = ActionData<GeTransactionPayload>;
+
+// GEOrderCreatedSchema — `order` de create_sell_order e create_buy_order.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GeOrderCreated {
+    pub id: String,
+    #[serde(default)]
+    pub created_at: String,
+    pub code: String,
+    pub quantity: i32,
+    pub price: i32,
+    pub total_price: i32,
+}
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GeOrderCreatedPayload { pub order: GeOrderCreated }
+// create_sell_order (itens saem do inventário na criação) e create_buy_order (ouro fica retido).
+pub type GeOrderCreatedData = ActionData<GeOrderCreatedPayload>;
+
+// NpcItemTransactionSchema — `transaction` de npc/buy e npc/sell.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NpcTransaction {
+    pub code: String,
+    pub quantity: i32,
+    pub currency: String,
+    pub price: i32,
+    pub total_price: i32,
+}
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NpcTransactionPayload { pub transaction: NpcTransaction }
+pub type NpcTransactionData = ActionData<NpcTransactionPayload>;
+
+// GoldSchema — `bank` de bank/deposit/gold e bank/withdraw/gold: o saldo de ouro do BANCO após a ação.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GoldAmount { pub quantity: i32 }
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BankGoldPayload { pub bank: GoldAmount }
+pub type BankGoldData = ActionData<BankGoldPayload>;
+
 // --- fight: EXCEÇÃO ao genérico (multi-personagem, sem character singular) ---
 #[derive(Debug, Clone, Deserialize)]
 pub struct FightData {
