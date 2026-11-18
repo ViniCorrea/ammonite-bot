@@ -134,6 +134,21 @@ fn is_transient(err: &GameError) -> bool {
     )
 }
 
+// Pode retentar ESTE passo depois DESTE erro? Passos de mercado (compra, venda, cancelamento)
+// NÃO são idempotentes: um erro de REDE pode chegar depois de o servidor ter executado (a resposta
+// se perdeu) — retentar compraria/venderia de novo (visto na review: 2× abaixo da reserva). Para
+// eles só vale retentar o que o servidor rejeitou ANTES de processar: rate limit (429, também já
+// retentado na camada HTTP) e cooldown (499). Os demais passos seguem is_transient.
+pub(crate) fn retryable(step: &Step, err: &GameError) -> bool {
+    let market = matches!(step, Step::GeBuy { .. } | Step::NpcBuy { .. } | Step::GeCreateSell { .. }
+        | Step::NpcSell { .. } | Step::GeCancel { .. });
+    if market {
+        matches!(err, GameError::RateLimited { .. } | GameError::OnCooldown { .. })
+    } else {
+        is_transient(err)
+    }
+}
+
 // Executa um passo com resiliência. Laço de retry com backoff limitado.
 pub(crate) async fn execute_step_resilient<C: ActionClient>(
     client: &C,
@@ -161,7 +176,7 @@ pub(crate) async fn execute_step_resilient_outcome<C: ActionClient>(
             }
 
             // Transitório e ainda dentro do orçamento de tentativas: espera e retenta.
-            Err(ref e) if is_transient(e) && attempts < MAX_RETRIES => {
+            Err(ref e) if retryable(step, e) && attempts < MAX_RETRIES => {
                 attempts += 1;
                 // PERF: tokio::time::sleep NÃO ocupa CPU — registra um timer e
                 // devolve a thread ao runtime (é I/O-bound puro). Zero busy-wait.
@@ -656,6 +671,27 @@ mod tests {
         let res = execute_step_resilient_outcome(&mock, "hero", &Step::GeBuy { id: "gone".into(), quantity: 1 }).await;
         assert!(matches!(res, Err(ref e) if e.is_market_refusal()));
         assert_eq!(mock.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_error_on_buy_is_not_retried() {
+        // Compra NÃO é idempotente: a conexão pode cair depois de o servidor comprar. Retentar
+        // compraria de novo (abaixo da reserva). Um erro de rede num passo de mercado = 1 tentativa.
+        use crate::client::network_error;
+        let mock = MockGameClient::new(market_hero(1000, &[]));
+        mock.set_ge_book(vec![sell_order("o1", "copper_bar", 10, 80)]);
+        mock.push_ge_buy(Err(network_error()));
+        let res = execute_step_resilient_outcome(&mock, "hero", &Step::GeBuy { id: "o1".into(), quantity: 1 }).await;
+        assert!(matches!(res, Err(GameError::Network(_))));
+        assert_eq!(mock.calls(), vec!["ge_buy(hero,o1,1)".to_string()]);
+        for step in [Step::NpcBuy { code: "a".into(), quantity: 1 }, Step::NpcSell { code: "a".into(), quantity: 1 },
+                     Step::GeCreateSell { code: "a".into(), quantity: 1, price: 1 }, Step::GeCancel { id: "o".into() }] {
+            assert!(!retryable(&step, &network_error()), "{step:?}");
+            // Rate limit/cooldown = pedido rejeitado ANTES de processar: retentar é seguro.
+            assert!(retryable(&step, &GameError::RateLimited { message: "x".into() }), "{step:?}");
+        }
+        // Passos idempotentes continuam retentando rede.
+        assert!(retryable(&Step::Gather, &network_error()));
     }
 
     #[tokio::test]

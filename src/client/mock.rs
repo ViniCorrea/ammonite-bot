@@ -42,6 +42,8 @@ pub(crate) struct MockGameClient {
     bank_gold: Mutex<i32>,
     next_order_id: Mutex<u32>,
     ge_buys: Mutex<VecDeque<Result<GeTransactionData, GameError>>>,
+    // Compra que o SERVIDOR executa mas cuja resposta se perde: aplica o efeito e devolve o erro.
+    ge_buys_lost: Mutex<VecDeque<GameError>>,
     ge_sell_orders: Mutex<VecDeque<Result<GeOrderCreatedData, GameError>>>,
     ge_cancels: Mutex<VecDeque<Result<GeTransactionData, GameError>>>,
     npc_buys: Mutex<VecDeque<Result<NpcTransactionData, GameError>>>,
@@ -75,6 +77,7 @@ impl MockGameClient {
             bank_gold: Mutex::new(0),
             next_order_id: Mutex::new(0),
             ge_buys: Mutex::new(VecDeque::new()),
+            ge_buys_lost: Mutex::new(VecDeque::new()),
             ge_sell_orders: Mutex::new(VecDeque::new()),
             ge_cancels: Mutex::new(VecDeque::new()),
             npc_buys: Mutex::new(VecDeque::new()),
@@ -104,6 +107,7 @@ impl MockGameClient {
     pub(crate) fn set_npc_items(&self, items: Vec<NpcItem>) { *self.npc_items.lock().unwrap() = items; }
     pub(crate) fn set_bank_gold(&self, gold: i32) { *self.bank_gold.lock().unwrap() = gold; }
     pub(crate) fn push_ge_buy(&self, r: Result<GeTransactionData, GameError>) { self.ge_buys.lock().unwrap().push_back(r); }
+    pub(crate) fn push_ge_buy_lost(&self, e: GameError) { self.ge_buys_lost.lock().unwrap().push_back(e); }
     pub(crate) fn push_ge_sell_order(&self, r: Result<GeOrderCreatedData, GameError>) { self.ge_sell_orders.lock().unwrap().push_back(r); }
     pub(crate) fn push_ge_cancel(&self, r: Result<GeTransactionData, GameError>) { self.ge_cancels.lock().unwrap().push_back(r); }
     pub(crate) fn push_npc_buy(&self, r: Result<NpcTransactionData, GameError>) { self.npc_buys.lock().unwrap().push_back(r); }
@@ -404,6 +408,7 @@ impl ActionClient for MockGameClient {
         order.quantity -= quantity;
         let tx = GeTransaction { id: id.into(), code: order.code.clone(), quantity, price: order.price, total_price: total };
         *self.character.lock().unwrap() = c.clone();
+        if let Some(e) = self.ge_buys_lost.lock().unwrap().pop_front() { return Err(e); }
         Ok(GeTransactionData { cooldown: past_cooldown("buy_ge"), character: c, extra: GeTransactionPayload { order: tx } })
     }
 
@@ -603,6 +608,11 @@ fn add_to_inventory(c: &mut Character, code: &str, q: i32) {
 }
 
 // ---- Helpers de construção (fábricas de dados de teste) ----
+
+// GameError::Network de verdade SEM rede: um reqwest::Error de URL inválida (falha no build).
+pub(crate) fn network_error() -> GameError {
+    GameError::Network(reqwest::Client::new().get("::url inválida::").build().unwrap_err())
+}
 
 pub(crate) fn character_at(x: i32, y: i32) -> Character {
     Character {

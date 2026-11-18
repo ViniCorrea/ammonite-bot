@@ -468,6 +468,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
         let spent_today = economy.spent_today(clock());
         let stale = economy.stale_order(tick);
         let recent = economy.recently_bought(tick);
+        let blocked = economy.buy_blocked(&character.inventory, tick);
 
         // Snapshot puro que a L1 lê.
         let state = crate::brain::utility::WorldState {
@@ -499,6 +500,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
             own_orders: economy.own_orders(),
             stale_order: stale.as_deref(),
             recently_bought: &recent,
+            buy_blocked: &blocked,
         };
         // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
         let goal = crate::brain::utility::current_gear_goal(&state);
@@ -540,10 +542,21 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
             crate::brain::utility::Candidate::BuyItem { qty, offer, .. } => offer.unit_price.saturating_mul(*qty),
             _ => 0,
         };
+        // Código do item de mercado do passo (compra: o item da meta; venda: o do passo) e quanto
+        // havia dele antes — para checar se a compra chegou ao inventário (pending items).
+        let market_code: Option<String> = match (&candidate, &step) {
+            (crate::brain::utility::Candidate::BuyItem { item, .. }, _) => Some(item.clone()),
+            (_, crate::brain::step::Step::NpcSell { code, .. } | crate::brain::step::Step::GeCreateSell { code, .. }) => Some(code.clone()),
+            _ => None,
+        };
+        let qty_before = market_code.as_deref().map_or(0, |c| character.quantity_of(c));
         match crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await {
             Ok(outcome) => {
                 let c = outcome.character;
                 log_market_success(&mut economy, &step, outcome.trade.as_ref(), planned_cost, gold_before, &c, tick, clock());
+                if let (crate::brain::step::Step::GeBuy { .. } | crate::brain::step::Step::NpcBuy { .. }, Some(code)) = (&step, &market_code) {
+                    economy.track_delivery(code, qty_before, c.quantity_of(code), tick);
+                }
                 crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step));
                 counts.record(&step);
                 if matches!(candidate, crate::brain::utility::Candidate::Train { .. })
@@ -587,6 +600,14 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
                 // sai do snapshot já. Recusa de regra (is_market_refusal: tile, ouro, ordem sumida,
                 // item ausente...) → sessão, sem strike nem backoff (o mesmo pedido não volta).
                 // Outro erro → janela de ticks + o caminho normal de falha/breaker abaixo.
+                // Passo de mercado falhou (qualquer erro): relê o personagem JÁ e contabiliza uma
+                // queda de ouro (a ação pode ter acontecido com a resposta perdida) + relê o book.
+                if crate::brain::economy::market_key(&step).is_some()
+                    && let Ok(c) = crate::game::status(client, name).await
+                {
+                    economy.book_failed_market_step(&step, market_code.as_deref(), gold_before, c.gold, tick, clock());
+                    character = c;
+                }
                 if economy.on_failure(&step, &e, tick) == Some(true) {
                     crate::live_log::log_line(&format!(
                         "[{}] {:?} → {:?} ✗ recusado, no skip-list do mercado — {}", tick + 1, candidate, step, e
@@ -2154,6 +2175,8 @@ mod tests {
             "get_character(hero)".to_string(),
             "get_my_ge_orders()".to_string(),
             "ge_buy(hero,o1,2)".to_string(),
+            "get_character(hero)".to_string(), // releitura pós-falha de mercado (fix I1)
+            "get_my_ge_orders()".to_string(),  // falha de mercado invalida o snapshot (fix I1)
             "move_character(2,0)".to_string(),
         ]);
     }
@@ -2247,5 +2270,64 @@ mod tests {
         let actions = |m: &MockGameClient| m.calls().into_iter().filter(|c| c != "get_my_ge_orders()").collect::<Vec<_>>();
         assert_eq!(actions(&on), actions(&off));
         assert!(off.data_calls().is_empty(), "economia desligada não lê mercado");
+    }
+
+    // --- Fix da review (Task 5): compra não idempotente e entrega ---
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_buy_charges_observed_gold_drop_to_ledger() {
+        // O servidor compra (ouro −4, barras na mochila) mas a resposta se perde (rede). Sem
+        // retentativa: 1 ge_buy só; o personagem é relido, a queda de ouro vai para o gasto do dia
+        // e o book é relido.
+        let k = econ_world_for_repl();
+        let mock = MockGameClient::new(trader(1_000, 5, 1));
+        bar_book(&mock);
+        mock.push_ge_buy_lost(crate::client::network_error());
+        let mut with_bars = Character { gold: 996, ..trader(1_000, 5, 1) };
+        with_bars.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 2 }];
+        mock.push_move(Ok(moved(&with_bars, 1, 1)));
+
+        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+
+        assert_eq!(n_calls(&mock.calls(), "ge_buy("), 1, "{:?}", mock.calls());
+        assert_eq!(spent, 4);
+        assert_eq!(n_calls(&mock.data_calls(), "get_ge_orders"), 2);
+        assert_eq!(n_calls(&mock.calls(), "move_character(1,1)"), 1, "com as barras na mão, vai fabricar");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buy_never_drops_gold_below_reserve_even_after_network_error() {
+        // 304 de ouro: comprar 2 a 2 deixa exatamente 300. A resposta da compra se perde; antes,
+        // o executor retentava a compra (rede = transitório) e comprava de novo abaixo da reserva.
+        let k = econ_world_for_repl();
+        let mock = MockGameClient::new(trader(crate::world::market::GOLD_RESERVE + 4, 5, 1));
+        bar_book(&mock);
+        for _ in 0..6 { mock.push_ge_buy_lost(crate::client::network_error()); }
+        let mut post = trader(crate::world::market::GOLD_RESERVE, 5, 1);
+        post.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 2 }];
+        for _ in 0..3 { mock.push_move(Ok(moved(&post, 1, 1))); }
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(2), &fixed_clock).await;
+        let after = crate::client::ActionClient::get_character(&mock, "hero").await.unwrap();
+        assert_eq!(n_calls(&mock.calls(), "ge_buy("), 1, "{:?}", mock.calls());
+        assert!(after.gold >= crate::world::market::GOLD_RESERVE, "ouro {}", after.gold);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_second_buy_when_first_did_not_land_in_inventory() {
+        // A compra "deu certo" mas as barras não apareceram no inventário (pending items): o
+        // resolvedor pediria de novo a cada tick; o bloqueio impede a segunda compra.
+        let k = econ_world_for_repl();
+        let hero = trader(1_000, 5, 1);
+        let mock = MockGameClient::new(hero.clone());
+        bar_book(&mock);
+        let poorer = Character { gold: 996, ..hero.clone() };
+        mock.push_ge_buy(Ok(crate::models::GeTransactionData { cooldown: expired("buy_ge"), character: poorer,
+            extra: crate::models::GeTransactionPayload { order: crate::models::GeTransaction {
+                id: "o1".into(), code: "copper_bar".into(), quantity: 2, price: 2, total_price: 4 } } }));
+        let poorer_now = Character { gold: 996, ..hero.clone() };
+        mock.push_move(Ok(moved(&poorer_now, 3, 0)));
+        mock.push_move(Ok(moved(&poorer_now, 3, 0)));
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(3), &fixed_clock).await;
+        assert_eq!(n_calls(&mock.calls(), "ge_buy("), 1, "{:?}", mock.calls());
     }
 }
