@@ -1,0 +1,6 @@
+{
+ "error": {
+  "code": 492,
+  "message": "The character does not have enough gold."
+ }
+}

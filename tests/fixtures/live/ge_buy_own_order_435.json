@@ -1,0 +1,6 @@
+{
+ "error": {
+  "code": 435,
+  "message": "You cannot trade with yourself."
+ }
+}

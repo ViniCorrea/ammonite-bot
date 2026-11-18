@@ -1,0 +1,242 @@
+{
+ "data": [
+  {
+   "id": "6afdce7bf45b23e69d54c6b6",
+   "type": "sell",
+   "account": "eruphoria",
+   "code": "raw_chicken",
+   "quantity": 9,
+   "price": 13,
+   "created_at": "2026-11-18T16:12:43.325Z"
+  },
+  {
+   "id": "6afdc1ba8e97b8f64e67e70c",
+   "type": "sell",
+   "account": "eruphoria",
+   "code": "raw_chicken",
+   "quantity": 1,
+   "price": 13,
+   "created_at": "2026-11-18T15:18:18.162Z"
+  },
+  {
+   "id": "6afdc16bd0a7dacfe565ec55",
+   "type": "sell",
+   "account": "eruphoria",
+   "code": "raw_chicken",
+   "quantity": 4,
+   "price": 13,
+   "created_at": "2026-11-18T15:16:59.649Z"
+  },
+  {
+   "id": "6afdf2d570ee9e47f339717b",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T18:47:49.827Z"
+  },
+  {
+   "id": "6afdef7f8e97b8f64e68265b",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T18:33:35.821Z"
+  },
+  {
+   "id": "6afde50e70ee9e47f339602d",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T17:49:02.849Z"
+  },
+  {
+   "id": "6afddf3fd0a7dacfe5660eb4",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T17:24:15.499Z"
+  },
+  {
+   "id": "6afddc4310cec9a420859036",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T17:11:31.862Z"
+  },
+  {
+   "id": "6afdd94d10cec9a420858af2",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T16:58:53.787Z"
+  },
+  {
+   "id": "6afdd176f2e1ad97f651156a",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T16:25:26.560Z"
+  },
+  {
+   "id": "6afdc6cc619e86e75c006c0b",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T15:39:56.165Z"
+  },
+  {
+   "id": "6afdc3b8975075f9d0f8d4d8",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T15:26:48.545Z"
+  },
+  {
+   "id": "6afdbd188e97b8f64e67e2ae",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T14:58:32.556Z"
+  },
+  {
+   "id": "6afd9a55f45b23e69d5483c3",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T12:30:13.470Z"
+  },
+  {
+   "id": "6afd9614f2e1ad97f650c963",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T12:12:04.050Z"
+  },
+  {
+   "id": "6afd8df5acaabca3295aa1ed",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 14,
+   "created_at": "2026-11-18T11:37:25.926Z"
+  },
+  {
+   "id": "6afdb890648fc1633fdf8ae4",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 15,
+   "created_at": "2026-11-18T14:39:12.206Z"
+  },
+  {
+   "id": "6afdb484f45b23e69d54a571",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 15,
+   "created_at": "2026-11-18T14:21:56.860Z"
+  },
+  {
+   "id": "6afdb1648b2b252c847dd10e",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 15,
+   "created_at": "2026-11-18T14:08:36.761Z"
+  },
+  {
+   "id": "6afdab04f2e1ad97f650e445",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 15,
+   "created_at": "2026-11-18T13:41:24.776Z"
+  },
+  {
+   "id": "6afda801f2e1ad97f650dfc4",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 15,
+   "created_at": "2026-11-18T13:28:33.014Z"
+  },
+  {
+   "id": "6afda3c0d0a7dacfe565c6ec",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 15,
+   "created_at": "2026-11-18T13:10:24.031Z"
+  },
+  {
+   "id": "6afd9dd4619e86e75c002c8e",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 15,
+   "created_at": "2026-11-18T12:45:08.322Z"
+  },
+  {
+   "id": "6afd8ae4acaabca3295a9d00",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 15,
+   "created_at": "2026-11-18T11:24:20.843Z"
+  },
+  {
+   "id": "6afdc024f2e1ad97f650fddf",
+   "type": "sell",
+   "account": "Skyeaa_",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 16,
+   "created_at": "2026-11-18T15:11:32.305Z"
+  },
+  {
+   "id": "6afdf691f2e1ad97f65147eb",
+   "type": "sell",
+   "account": "Vangorime",
+   "code": "raw_chicken",
+   "quantity": 2,
+   "price": 13,
+   "created_at": "2026-11-18T19:03:45.018Z"
+  }
+ ],
+ "total": 26,
+ "page": 1,
+ "size": 100,
+ "pages": 1
+}

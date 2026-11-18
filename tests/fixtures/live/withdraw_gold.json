@@ -1,0 +1,201 @@
+{
+ "data": {
+  "bank": {
+   "quantity": 0
+  },
+  "character": {
+   "account": "Vangorime",
+   "alchemy_level": 1,
+   "alchemy_max_xp": 150,
+   "alchemy_xp": 0,
+   "amulet_slot": "",
+   "artifact1_slot": "",
+   "artifact2_slot": "",
+   "artifact3_slot": "",
+   "attack_air": 0,
+   "attack_earth": 8,
+   "attack_fire": 0,
+   "attack_water": 0,
+   "bag_slot": "",
+   "body_armor_slot": "",
+   "boots_slot": "",
+   "cooking_level": 1,
+   "cooking_max_xp": 150,
+   "cooking_xp": 38,
+   "cooldown": 3,
+   "cooldown_expiration": "2026-11-18T19:06:39.372Z",
+   "critical_strike": 5,
+   "dmg": 3,
+   "dmg_air": 0,
+   "dmg_earth": 0,
+   "dmg_fire": 0,
+   "dmg_water": 0,
+   "effects": [],
+   "fishing_level": 1,
+   "fishing_max_xp": 150,
+   "fishing_xp": 13,
+   "gearcrafting_level": 1,
+   "gearcrafting_max_xp": 150,
+   "gearcrafting_xp": 122,
+   "gold": 1389,
+   "haste": 0,
+   "helmet_slot": "copper_helmet",
+   "hp": 175,
+   "initiative": 100,
+   "inventory": [
+    {
+     "code": "raw_chicken",
+     "quantity": 30,
+     "slot": 1
+    },
+    {
+     "code": "feather",
+     "quantity": 6,
+     "slot": 2
+    },
+    {
+     "code": "copper_ore",
+     "quantity": 5,
+     "slot": 3
+    },
+    {
+     "code": "tasks_coin",
+     "quantity": 4,
+     "slot": 4
+    },
+    {
+     "code": "egg",
+     "quantity": 8,
+     "slot": 5
+    },
+    {
+     "code": "apple",
+     "quantity": 5,
+     "slot": 6
+    },
+    {
+     "code": "green_slimeball",
+     "quantity": 4,
+     "slot": 7
+    },
+    {
+     "code": "apprentice_gloves",
+     "quantity": 1,
+     "slot": 8
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 9
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 10
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 11
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 12
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 13
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 14
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 15
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 16
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 17
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 18
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 19
+    },
+    {
+     "code": "",
+     "quantity": 0,
+     "slot": 20
+    }
+   ],
+   "inventory_max_items": 114,
+   "jewelrycrafting_level": 1,
+   "jewelrycrafting_max_xp": 150,
+   "jewelrycrafting_xp": 0,
+   "layer": "overworld",
+   "leg_armor_slot": "",
+   "level": 8,
+   "map_id": 334,
+   "max_hp": 175,
+   "max_xp": 1450,
+   "mining_level": 4,
+   "mining_max_xp": 450,
+   "mining_xp": 360,
+   "name": "Vangorime",
+   "prospecting": 0,
+   "res_air": 2,
+   "res_earth": 2,
+   "res_fire": 2,
+   "res_water": 2,
+   "ring1_slot": "",
+   "ring2_slot": "",
+   "rune_slot": "",
+   "shield_slot": "wooden_shield",
+   "skin": "men1",
+   "speed": 100,
+   "task": "sheep",
+   "task_progress": 0,
+   "task_total": 214,
+   "task_type": "monsters",
+   "threat": 0,
+   "utility1_slot": "",
+   "utility1_slot_quantity": 0,
+   "utility2_slot": "",
+   "utility2_slot_quantity": 0,
+   "weapon_slot": "wooden_staff",
+   "weaponcrafting_level": 2,
+   "weaponcrafting_max_xp": 250,
+   "weaponcrafting_xp": 183,
+   "wisdom": 0,
+   "woodcutting_level": 3,
+   "woodcutting_max_xp": 350,
+   "woodcutting_xp": 243,
+   "x": 4,
+   "xp": 742,
+   "y": 1
+  },
+  "cooldown": {
+   "expiration": "2026-11-18T19:06:39.372177Z",
+   "reason": "withdraw_gold",
+   "remaining_seconds": 3,
+   "started_at": "2026-11-18T19:06:36.409444Z",
+   "total_seconds": 3
+  }
+ }
+}

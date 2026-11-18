@@ -1,0 +1,6 @@
+{
+ "error": {
+  "code": 460,
+  "message": "Insufficient gold in your bank."
+ }
+}
