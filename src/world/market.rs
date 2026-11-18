@@ -33,6 +33,13 @@ const NO_HISTORY_OUTLIER_FACTOR: i64 = 3;
 /// (do histórico, ou das listagens atuais sem histórico). Protege contra listagem-isca a 1 ouro
 /// que, com "mais barata − 1", faria o bot anunciar 100 unidades a 1.
 pub const SELL_FLOOR_FACTOR: f64 = 0.5;
+/// Sem mediana de histórico, a cotação de venda no GE só é confiável com pelo menos 3 ordens de
+/// venda de outras contas, vindas de ≥ `MIN_ACCOUNTS_FOR_SELL` contas distintas. Com 1–2
+/// listagens a "mediana das listagens" inclui a própria isca (uma ordem a 1 ouro → piso 0,5 →
+/// cotação 1), então ela não protege nada.
+pub const MIN_LISTINGS_FOR_SELL: usize = 3;
+/// Contas distintas exigidas junto com `MIN_LISTINGS_FOR_SELL` (uma conta só pode semear o book).
+const MIN_ACCOUNTS_FOR_SELL: usize = 2;
 
 /// Taxa de câmbio ouro → ações (v1; re-medida na Task 6 do slice 4).
 ///
@@ -99,6 +106,7 @@ pub struct SellQuote {
 #[derive(Debug, Clone)]
 struct Listing {
     id: String,
+    account: Option<String>,
     price: i32,
     qty: i32,
 }
@@ -123,6 +131,9 @@ struct ItemMarket {
     // Mediana dos preços das listagens de outras contas (uma por ordem, sem peso de quantidade);
     // referência do piso de venda quando não há histórico.
     listing_median: Option<f64>,
+    // Nº de contas distintas entre as listagens (todas as `None` contam como UMA conta — viés
+    // conservador: não sabemos se são a mesma).
+    listing_accounts: usize,
 }
 
 /// Snapshot imutável do mercado. Construído a cada `MARKET_REFRESH_TICKS`, consultado por tick.
@@ -167,6 +178,7 @@ impl Market {
             // ~600 ordens por refresh é irrelevante (I/O-bound), então fica a forma simples.
             items.entry(o.code.clone()).or_default().listings.push(Listing {
                 id: o.id.clone(),
+                account: o.account.as_deref().map(|a| a.trim().to_ascii_lowercase()),
                 price: o.price,
                 qty: o.quantity,
             });
@@ -177,6 +189,11 @@ impl Market {
             // da lista já ordenada, mas a clareza vale mais aqui (refresh a cada 20 ticks).
             let prices: Vec<i32> = m.listings.iter().map(|l| l.price).collect();
             m.listing_median = median_of_sorted(&prices);
+            // PERF: Vec + sort + dedup por item; poucas ordens por item, refresh a cada 20 ticks.
+            let mut accounts: Vec<Option<&str>> = m.listings.iter().map(|l| l.account.as_deref()).collect();
+            accounts.sort_unstable();
+            accounts.dedup();
+            m.listing_accounts = accounts.len();
         }
 
         for n in npc_items {
@@ -292,7 +309,8 @@ impl Market {
     ///   `PRICE_CAP_FACTOR × mediana` (arredondado para baixo) quando há mediana.
     /// - Piso de sanidade: o preço do GE precisa ser ≥ `SELL_FLOOR_FACTOR × referência`, onde a
     ///   referência é a mediana do histórico (≥ 3 vendas) ou, sem ela, a mediana das listagens
-    ///   atuais de outras contas. Abaixo disso o GE é descartado: vende ao NPC se houver, senão
+    ///   atuais de outras contas — esta última só com ≥ `MIN_LISTINGS_FOR_SELL` ordens de ≥ 2
+    ///   contas distintas (senão não há referência e o GE é descartado). Abaixo disso o GE é descartado: vende ao NPC se houver, senão
     ///   `None` (não vende). Evita seguir uma listagem-isca a 1 ouro.
     /// - O GE só é escolhido se pagar ESTRITAMENTE mais que o NPC; empate ou abaixo do piso NPC →
     ///   NPC (venda imediata, sem ordem parada nem risco de não vender).
@@ -313,8 +331,17 @@ impl Market {
             }
             p
         });
-        let reference = m.median.or(m.listing_median);
-        let ge_price = ge_price.filter(|p| reference.is_none_or(|r| *p as f64 >= SELL_FLOOR_FACTOR * r));
+        let reference = match m.median {
+            Some(med) => Some(med),
+            // Sem histórico: só confia nas listagens se houver book suficiente; senão descarta o GE.
+            None if m.listings.len() >= MIN_LISTINGS_FOR_SELL
+                && m.listing_accounts >= MIN_ACCOUNTS_FOR_SELL =>
+            {
+                m.listing_median
+            }
+            None => None,
+        };
+        let ge_price = ge_price.filter(|p| reference.is_some_and(|r| *p as f64 >= SELL_FLOOR_FACTOR * r));
 
         match (ge_price, m.npc_sell.as_ref()) {
             (Some(p), Some(n)) if p <= n.price => Some(npc_route(n)),
@@ -627,11 +654,13 @@ mod tests {
     #[test]
     fn sell_quote_undercuts_competitor_by_one_but_not_below_npc_floor() {
         let npcs = [npc("raw_chicken", "merchant", "gold", None, Some(5))];
+        // Histórico [20,20,20] para a cotação de GE ser confiável (sem histórico exige ≥ 3 listagens).
+        let h = hist("raw_chicken", &[20, 20, 20]);
         // Concorrente a 20 → GE 19 (> piso 5).
-        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 20)], &npcs, &HashMap::new());
+        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 20)], &npcs, &h);
         assert_eq!(m.sell_quote("raw_chicken", 1).unwrap().route, SellRoute::Ge { price: 19 });
         // Concorrente a 5 → 4 seria abaixo do piso → vende ao NPC por 5.
-        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 5)], &npcs, &HashMap::new());
+        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 5)], &npcs, &h);
         assert_eq!(
             m.sell_quote("raw_chicken", 1).unwrap().route,
             SellRoute::Npc { npc: "merchant".into(), tile: (2, 3), price: 5 }
@@ -641,7 +670,7 @@ mod tests {
     #[test]
     fn sell_quote_ignores_own_orders_as_competitors() {
         let orders = [sell("mine", Some(ME), "raw_chicken", 5, 3), sell("a", Some("x"), "raw_chicken", 5, 20)];
-        let m = market(&orders, &[], &HashMap::new());
+        let m = market(&orders, &[], &hist("raw_chicken", &[20, 20, 20]));
         assert_eq!(m.sell_quote("raw_chicken", 1).unwrap().route, SellRoute::Ge { price: 19 });
     }
 
@@ -654,7 +683,7 @@ mod tests {
 
     #[test]
     fn sell_quote_ge_price_at_least_one() {
-        let m = market(&[sell("a", Some("x"), "feather", 5, 1)], &[], &HashMap::new());
+        let m = market(&[sell("a", Some("x"), "feather", 5, 1)], &[], &hist("feather", &[1, 1, 1]));
         assert_eq!(m.sell_quote("feather", 1).unwrap().route, SellRoute::Ge { price: 1 });
     }
 
@@ -798,5 +827,52 @@ mod tests {
                 SellRoute::Npc { npc: "alpha".into(), tile: (1, 1), price: 3 }
             );
         }
+    }
+
+    // --- review fix 2: venda sem histórico exige listagens suficientes ----------------------
+
+    #[test]
+    fn sell_quote_single_bait_listing_without_history_is_none() {
+        let m = market(&[sell("bait", Some("x"), "raw_chicken", 1, 1)], &[], &HashMap::new());
+        assert_eq!(m.sell_quote("raw_chicken", 100), None);
+        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 80)], &[], &HashMap::new());
+        assert_eq!(m.sell_quote("raw_chicken", 1), None);
+    }
+
+    #[test]
+    fn sell_quote_two_bait_listings_without_history_is_none() {
+        let orders = [sell("b1", Some("x"), "raw_chicken", 1, 1), sell("b2", Some("y"), "raw_chicken", 1, 1)];
+        let m = market(&orders, &[], &HashMap::new());
+        assert_eq!(m.sell_quote("raw_chicken", 100), None);
+    }
+
+    #[test]
+    fn sell_quote_three_listings_two_accounts_ok_without_history() {
+        let orders = [
+            sell("a", Some("x"), "raw_chicken", 5, 50),
+            sell("b", Some("x"), "raw_chicken", 5, 60),
+            sell("c", Some("y"), "raw_chicken", 5, 70),
+        ];
+        let m = market(&orders, &[], &HashMap::new());
+        assert_eq!(m.sell_quote("raw_chicken", 1).unwrap().route, SellRoute::Ge { price: 49 });
+        // 3 ordens de UMA conta só → não confiável.
+        let orders = [
+            sell("a", Some("x"), "raw_chicken", 5, 50),
+            sell("b", Some("x"), "raw_chicken", 5, 60),
+            sell("c", Some("x"), "raw_chicken", 5, 70),
+        ];
+        let m = market(&orders, &[], &HashMap::new());
+        assert_eq!(m.sell_quote("raw_chicken", 1), None);
+    }
+
+    #[test]
+    fn sell_quote_single_listing_with_npc_floor_falls_back_to_npc() {
+        // GE 79 pagaria mais que o NPC (5), mas uma listagem só, sem histórico → NPC.
+        let npcs = [npc("raw_chicken", "merchant", "gold", None, Some(5))];
+        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 80)], &npcs, &HashMap::new());
+        assert_eq!(
+            m.sell_quote("raw_chicken", 1).unwrap().route,
+            SellRoute::Npc { npc: "merchant".into(), tile: (2, 3), price: 5 }
+        );
     }
 }
