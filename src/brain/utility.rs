@@ -6,7 +6,8 @@ use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::CraftInfo;
-use crate::world::resolver::{resolve_batched, Need, Owned, MAX_DEPTH};
+use crate::world::market::Market;
+use crate::world::resolver::{resolve_batched, MarketCtx, Need, Owned, MAX_DEPTH};
 use crate::world::skills::SkillXp;
 
 pub struct WorldState<'a> {
@@ -38,6 +39,11 @@ pub struct WorldState<'a> {
     // previu vitória e errou. Excluídas enquanto a assinatura for a mesma; trocar de gear
     // muda a assinatura e o monstro volta a ser elegível automaticamente.
     pub lost_fights: &'a [(String, u64)],
+    // Economia (slice 4): snapshot do mercado (None = sem mercado → slice 3 exata), ouro do
+    // personagem e quanto já foi gasto hoje (0 por enquanto; a Task 5 liga a contabilidade).
+    pub market: Option<&'a Market>,
+    pub gold: i32,
+    pub spent_today: i32,
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -394,11 +400,17 @@ fn equip_loadout_step(plan: &LoadoutPlan, s: &WorldState) -> Step {
 
 // Objetivo de gear deste tick (ver loadout::best_gear_goal). `pt` = alvo do EquipLoadout.
 fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
+    let market = market_ctx(s);
     best_gear_goal(s.knowledge, &GearCtx {
         base: &s.base, current: s.loadout, pool: s.gear_pool, target: pt,
         level: s.level, skills: &s.skills, skill_xp: &s.skill_xp, inventory: s.inventory,
-        bank: s.bank_all, pos: s.pos, skip: s.skip_gear,
+        bank: s.bank_all, pos: s.pos, skip: s.skip_gear, market: market.as_ref(),
     })
+}
+
+// Entrada de mercado do resolvedor a partir do estado do tick (None sem snapshot de mercado).
+fn market_ctx<'a>(s: &WorldState<'a>) -> Option<MarketCtx<'a>> {
+    s.market.map(|market| MarketCtx { market, gold: s.gold, spent_today: s.spent_today })
 }
 
 // Item de gear que a L1 está perseguindo neste estado (para o live_loop pôr no skip-list
@@ -448,13 +460,20 @@ pub fn gear_goal_summary(s: &WorldState) -> String {
 // PERF: 1 resolve por tick (O(nós × recursos)) + best_training só quando bloqueado; cold path.
 fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
     let owned = Owned { inventory: s.inventory, bank: s.bank_all };
-    match resolve_batched(s.knowledge, &s.skills, &owned, &goal.item, 1).next {
+    // Mesmo mercado da escolha da meta (best_gear_goal): o passo segue o caminho que o esforço
+    // da meta assumiu (comprar onde comprar venceu).
+    let market = market_ctx(s);
+    match resolve_batched(s.knowledge, &s.skills, &owned, &goal.item, 1, market.as_ref()).next {
         // O resolvedor para de responder Blocked quando a skill chega ao nível: o treino acaba sozinho.
         Need::Blocked { skill, level } => train_candidate(s, goal, &skill, level),
         Need::Gather { resource, .. } => nearest_tile(s.knowledge.resource_tiles(&resource), s.pos)
             .map(|tile| Candidate::GearGather { code: resource, tile }),
         Need::Craft { item, .. } => workshop_for(s, &item).map(|tile| Candidate::GearCraft { code: item, tile }),
         Need::Withdraw { items } => gear_withdraw(s, goal, items),
+        // Comprar ainda não vira candidato: a Task 5 do slice 4 liga Need::Buy a um candidato da
+        // L1 (ir ao GE/NPC e comprar). Até lá, sem passo — e sem mercado (WorldState.market None,
+        // como o live_loop passa hoje) o resolvedor nunca devolve Buy.
+        Need::Buy { .. } => None,
         Need::Done | Need::Unresolvable => None,
     }
 }
@@ -522,12 +541,14 @@ fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> 
     // PERF: clona inventário/banco sem o produto (dezenas de slots); só no ramo de treino por craft.
     let inv: Vec<InventorySlot> = s.inventory.iter().filter(|x| x.code != item).cloned().collect();
     let bank: Vec<ItemStack> = s.bank_all.iter().filter(|x| x.code != item).cloned().collect();
-    match resolve_batched(k, &s.skills, &Owned { inventory: &inv, bank: &bank }, &item, yield_).next {
+    // Treino sem mercado: os insumos do item de treino são produzidos (o XP vem de produzir;
+    // comprar o item de treino não treinaria nada).
+    match resolve_batched(k, &s.skills, &Owned { inventory: &inv, bank: &bank }, &item, yield_, None).next {
         Need::Gather { resource, .. } => nearest_tile(k.resource_tiles(&resource), s.pos)
             .and_then(|tile| train(TrainAction::Gather { resource, tile })),
         Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| train(TrainAction::Craft { item, tile })),
         Need::Withdraw { items } => gear_withdraw(s, goal, items),
-        Need::Blocked { .. } | Need::Done | Need::Unresolvable => None,
+        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
     }
 }
 
@@ -886,7 +907,7 @@ mod tests {
     fn no_pool() -> &'static GearPool { Box::leak(Box::new(GearPool::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0 }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -895,6 +916,7 @@ mod tests {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
+            market: None, gold: 0, spent_today: 0,
         }
     }
 
@@ -932,6 +954,7 @@ mod tests {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: CombatStats::default(), knowledge: k, inventory, bank_items, bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
+            market: None, gold: 0, spent_today: 0,
         }
     }
 
@@ -1020,7 +1043,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0 };
         assert_eq!(decide(&s), None);
     }
 
@@ -1037,7 +1060,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default() };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0 };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -1260,6 +1283,7 @@ mod tests {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
+            market: None, gold: 0, spent_today: 0,
         }
     }
 
@@ -1315,6 +1339,7 @@ mod tests {
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(),
             loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Default::default(),
+            market: None, gold: 0, spent_today: 0,
         }
     }
 
@@ -2273,6 +2298,7 @@ mod tests {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
             knowledge: k, inventory: inv, bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
+            market: None, gold: 0, spent_today: 0,
         }
     }
     fn items_task<'a>(code: &'a str, progress: i32, total: i32) -> Option<ActiveTask<'a>> {

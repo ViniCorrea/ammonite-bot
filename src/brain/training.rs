@@ -113,7 +113,7 @@ pub fn best_training(
         if r.skill != skill || r.level > level || r.quantity <= 0 { return None; }
         let inv: Vec<InventorySlot> = inventory.iter().filter(|s| s.code != it.code).cloned().collect();
         // Um craft = `quantity` unidades → o resolvedor calcula exatamente 1 craft.
-        let res = resolve(k, skills, &Owned { inventory: &inv, bank: &[] }, &it.code, r.quantity);
+        let res = resolve(k, skills, &Owned { inventory: &inv, bank: &[] }, &it.code, r.quantity, None);
         // Lacuna de skill em qualquer nó (inclusive coleta de insumo) ou cadeia inresolvível → fora.
         if matches!(res.next, Need::Blocked { .. } | Need::Unresolvable | Need::Done)
             || !res.needs_skills.is_empty() || !res.effort.is_finite() {

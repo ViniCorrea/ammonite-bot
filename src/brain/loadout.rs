@@ -19,7 +19,7 @@ use crate::models::{Character, CombatStats, InventorySlot, ItemStack, Skills};
 use crate::world::combat::{estimate_fight, Outcome};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::Monster;
-use crate::world::resolver::{resolve, Need, Owned};
+use crate::world::resolver::{resolve, MarketCtx, Need, Owned};
 use crate::world::skills::SkillXp;
 use crate::brain::training::{best_training, retarget, TrainPlan};
 
@@ -467,6 +467,9 @@ pub struct GearCtx<'a> {
     pub bank: &'a [ItemStack],    // estoque do banco que o resolvedor desconta da cadeia
     pub pos: (i32, i32),
     pub skip: &'a [String], // metas de gear que falharam ao vivo (live_loop): fora da escolha
+    // Mercado (snapshot + ouro + gasto do dia): o resolvedor compara fabricar × comprar em cada
+    // nó da cadeia, e o esforço da meta cai quando comprar vence. None = slice 3 exata.
+    pub market: Option<&'a MarketCtx<'a>>,
 }
 
 // Teto de esforço de uma meta de gear, em AÇÕES esperadas (coletas + crafts + TREINO). Com
@@ -501,7 +504,7 @@ pub struct ChainEffort {
 // PERF: 1 resolve (O(nós × recursos)) + 1 best_training por lacuna (O(receitas × resolve)).
 // Por item candidato, por tick — dezenas de itens no máximo depois dos filtros baratos.
 pub fn chain_effort(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str) -> Option<ChainEffort> {
-    chain_effort_cached(k, skills, xp, owned, item, &mut TrainCache::new())
+    chain_effort_cached(k, skills, xp, owned, item, None, &mut TrainCache::new())
 }
 
 // Plano de treino por SKILL (a atividade de best_training independe do nível-alvo; só
@@ -511,8 +514,11 @@ type TrainCache = BTreeMap<String, Option<TrainPlan>>;
 // chain_effort com o cache de treino compartilhado entre os candidatos de best_gear_goal.
 // PERF: sem o cache, best_gear_goal rodava best_training (O(receitas × resolve)) por candidato
 // × lacuna — ~1e4 resolves por tick; com ele, 1 best_training por skill por tick.
-fn chain_effort_cached(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str, cache: &mut TrainCache) -> Option<ChainEffort> {
-    let res = resolve(k, skills, owned, item, 1);
+// `market`: com Some, o resolvedor pode trocar nós da cadeia por compra (esforço menor e, se a
+// compra cobre o nó com lacuna de skill, sem o treino dela). A escolha continua independente
+// da posição: o esforço de compra é 1 ação + ouro/GOLD_PER_ACTION, sem deslocamento.
+fn chain_effort_cached(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str, market: Option<&MarketCtx>, cache: &mut TrainCache) -> Option<ChainEffort> {
+    let res = resolve(k, skills, owned, item, 1, market);
     if !res.effort.is_finite() || matches!(res.next, Need::Unresolvable) { return None; }
     let mut gaps = res.needs_skills;
     // Ordem estável (skill, nível): blocked_by não depende da ordem da DFS do resolvedor.
@@ -590,7 +596,7 @@ pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
             && !owned(&it.code)
             && !ctx.skip.contains(&it.code))
         .filter_map(|it| {
-            let c = chain_effort_cached(k, ctx.skills, ctx.skill_xp, &stock, &it.code, &mut train_cache)?;
+            let c = chain_effort_cached(k, ctx.skills, ctx.skill_xp, &stock, &it.code, ctx.market, &mut train_cache)?;
             (c.effort <= GEAR_MAX_EFFORT_ACTIONS).then_some((it, c))
         })
         .collect();
@@ -1085,7 +1091,7 @@ mod tests {
         let xp = SkillXp::default();
         best_gear_goal(k, &GearCtx {
             base: &base, current: &cur, pool: p, target: pt.as_ref(), level, skills, skill_xp: &xp,
-            inventory, bank, pos, skip,
+            inventory, bank, pos, skip, market: None,
         })
     }
 
@@ -1375,5 +1381,45 @@ mod tests {
         for pos in [(-49, -49), (9, 9), (5, 0), (-30, 40)] {
             assert_eq!(goal_at(&k, &p, 1, &crafter(), &[], pos, &[]), here, "pos {pos:?}");
         }
+    }
+
+    // --- Slice 4 (Task 3): mercado no esforço da meta ---
+
+    #[test]
+    fn effort_drops_when_buy_wins_and_goal_enters_cap() {
+        use crate::world::market::Market;
+        use crate::world::models::NpcItem;
+        use crate::world::resolver::MarketCtx;
+        use std::collections::HashMap;
+        // bar_sword = 40 barras; barra = 3 minérios: 1 + 40 crafts + 120 coletas = 161 > 150 → fora.
+        let k = deep_world(vec![sword_r("bar_sword", "weaponcrafting", 1, &[("copper_bar", 40)])]);
+        assert_eq!(goal_for(&k, &stick_pool(), 1, &crafter(), &[]), None);
+        // Barra a 2 ouro no NPC: comprar 40 = 1 + 80 = 81 ações (contra 160 fabricando) → 82 ≤ 150.
+        let npc = NpcItem { code: "copper_bar".into(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(2), sell_price: None };
+        let m = Market::build(&[], &[npc], &HashMap::new(), "me", None, &HashMap::from([("merchant".to_string(), (7, 7))]));
+        let mc = MarketCtx { market: &m, gold: 1_000, spent_today: 0 };
+        let base = GearStats { hp: HP_BASE, ..Default::default() };
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "stick".into());
+        let p = stick_pool();
+        let xp = SkillXp::default();
+        let goal_at_pos = |pos: (i32, i32), market: Option<&MarketCtx>| {
+            let pt = potential_target(&k, &base, &cur, &p, None, pos);
+            best_gear_goal(&k, &GearCtx {
+                base: &base, current: &cur, pool: &p, target: pt.as_ref(), level: 1, skills: &crafter(), skill_xp: &xp,
+                inventory: &[], bank: &[], pos, skip: &[], market,
+            })
+        };
+        assert_eq!(goal_at_pos((0, 0), None), None);
+        let g = goal_at_pos((0, 0), Some(&mc)).expect("comprar as barras põe a meta sob o teto");
+        assert_eq!(g.item, "bar_sword");
+        assert!((g.effort - 82.0).abs() < 1e-9, "effort = {}", g.effort);
+        // A escolha continua independente da posição.
+        for pos in [(-49, -49), (9, 9), (7, 7)] {
+            assert_eq!(goal_at_pos(pos, Some(&mc)), Some(g.clone()), "pos {pos:?}");
+        }
+        // Sem ouro acima da reserva: volta ao esforço de fabricar (fora do teto).
+        let poor = MarketCtx { market: &m, gold: 300, spent_today: 0 };
+        assert_eq!(goal_at_pos((0, 0), Some(&poor)), None);
     }
 }

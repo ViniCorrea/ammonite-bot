@@ -452,6 +452,11 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             skill_xp: character.skill_xp(),
             skip_gear: &skip_gear,
             lost_fights: &lost,
+            // Mercado ainda desligado no live_loop: a Task 5 do slice 4 monta o snapshot (a cada
+            // MARKET_REFRESH_TICKS) e liga Need::Buy a um candidato. Com None a L1 é a da slice 3.
+            market: None,
+            gold: character.gold,
+            spent_today: 0,
         };
         // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
         let goal = crate::brain::utility::current_gear_goal(&state);

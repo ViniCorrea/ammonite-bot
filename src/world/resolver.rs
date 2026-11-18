@@ -3,6 +3,7 @@
 // esforço esperado (em ações) da cadeia INTEIRA restante. Puro: sem I/O, sem async.
 use crate::models::{InventorySlot, ItemStack, Skills};
 use crate::world::knowledge::Knowledge;
+use crate::world::market::{buy_effort, may_spend, BuyOffer, Market};
 
 // Estoque possuído: inventário + banco. Emprestado (sem cópia) do estado do tick.
 pub struct Owned<'a> {
@@ -16,8 +17,18 @@ pub enum Need {
     Craft { item: String, qty: i32 },
     Withdraw { items: Vec<(String, i32)> },
     Blocked { skill: String, level: i32 },
+    // Comprar `qty` (exatamente o que falta depois do estoque) pela oferta `offer` do mercado.
+    Buy { item: String, qty: i32, offer: BuyOffer },
     Unresolvable,
     Done,
+}
+
+// Entrada de mercado do resolvedor (evita 3 parâmetros soltos): o snapshot, o ouro atual do
+// personagem e quanto já foi gasto hoje (teto diário). `None` no lugar dele = slice 3 exata.
+pub struct MarketCtx<'a> {
+    pub market: &'a Market,
+    pub gold: i32,
+    pub spent_today: i32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +62,21 @@ enum Kind<'a> {
     RawBlocked { skill: &'a str, level: i32 },
     Craft { skill: &'a str, level: i32, gap: bool, crafts: i32, children: Vec<Node<'a>> },
     Unresolvable,                  // sem fonte / ciclo / profundidade / sem workshop
+    // Comprar o `short` inteiro: mais barato que fabricar (ou única fonte). Filhos não expandidos.
+    Buy { offer: BuyOffer },
+}
+
+// Cópia do estado mutável da expansão, tirada antes de expandir o caminho "fabricar" de um nó:
+// se comprar vence, a subárvore inteira é desfeita (estoque alocado, coletas, lacunas, esforço,
+// compras aninhadas e o orçamento que elas consumiram).
+struct Snapshot<'a> {
+    pool: std::collections::BTreeMap<&'a str, (i32, i32)>,
+    gather_totals: std::collections::BTreeMap<&'a str, i32>,
+    needs_skills: Vec<(String, i32)>,
+    effort: f64,
+    unresolvable: bool,
+    gold: i32,
+    spent: i32,
 }
 
 // Estado mutável da expansão (um passe depth-first).
@@ -79,6 +105,12 @@ struct Expander<'a, 's> {
     // Inventário REAL (sem a sobra "a produzir" que o pool ganha): o teste "1 craft na mão"
     // tem de olhar só o que existe, senão emitiria um craft que a API recusaria (478).
     real_inv: std::collections::BTreeMap<&'a str, i32>,
+    // Mercado (None = slice 3 exata: nenhuma oferta é consultada nem snapshot tirado).
+    market: Option<&'s Market>,
+    // Orçamento CORRENTE da resolução: cada compra escolhida desconta do ouro e soma ao gasto do
+    // dia, então a 2ª compra é checada (may_spend) contra o que a 1ª já consumiu.
+    gold: i32,
+    spent: i32,
 }
 
 impl<'a, 's> Expander<'a, 's> {
@@ -98,16 +130,74 @@ impl<'a, 's> Expander<'a, 's> {
         }
     }
 
+    // Nó = estoque primeiro (inventário, depois banco); o que falta (`short`) vem do caminho
+    // mais barato entre FABRICAR (receita/coleta, slice 3) e COMPRAR (mercado). Comprar é
+    // considerado em todo nó não coberto — folha crua, intermediário ou o item final — e só
+    // vence se for ESTRITAMENTE mais barato (empate → fabrica) e couber no orçamento corrente.
+    // Compra-se exatamente o `short`: o que o banco tem já saiu dele (vira Withdraw), nunca é
+    // comprado de novo.
+    // PERF: com mercado, cada nó não coberto tira um Snapshot (clona 2 BTreeMaps de ~dezenas de
+    // códigos + needs_skills) e faz 1 buy_offer (HashMap + varredura das ordens do item). Árvores
+    // têm ~10 nós e best_gear_goal resolve ~dezenas de itens 1x por tick (TickCache): bem abaixo
+    // de 1 ms frente a um cooldown de segundos. Sem mercado nada disso roda.
     fn expand(&mut self, item: &'a str, qty: i32, depth: usize) -> Node<'a> {
         let (short, from_bank) = self.take(item, qty);
         let mut node = Node { item, qty, from_bank, short, kind: Kind::Covered };
         if short <= 0 { return node; }
+        let snap = self.market.is_some().then(|| self.snapshot());
+        node.kind = self.make(item, short, depth);
+        if let Some(snap) = snap {
+            // Esforço de fabricar = o que a subárvore somou; inresolvível nela → infinito.
+            let make_eff = if self.unresolvable && !snap.unresolvable { f64::INFINITY } else { self.effort - snap.effort };
+            if let Some((offer, buy_eff, cost)) = self.buy_option(item, short, &snap)
+                && buy_eff < make_eff
+            {
+                self.restore(snap);
+                self.effort += buy_eff;
+                self.gold -= cost;
+                self.spent += cost;
+                node.kind = Kind::Buy { offer };
+            }
+        }
+        node
+    }
+
+    // Oferta de compra de `short` unidades que cabe no orçamento ANTERIOR à subárvore (se o nó
+    // for comprado, as compras aninhadas dela são desfeitas): (oferta, esforço, custo em ouro).
+    fn buy_option(&self, item: &str, short: i32, snap: &Snapshot) -> Option<(BuyOffer, f64, i32)> {
+        let offer = self.market?.buy_offer(item, short)?;
+        if !may_spend(snap.gold, offer.unit_price, short, snap.spent) { return None; }
+        // may_spend já garantiu que o produto não estoura i32.
+        let cost = offer.unit_price * short;
+        let eff = buy_effort(offer.unit_price, short);
+        Some((offer, eff, cost))
+    }
+
+    fn snapshot(&self) -> Snapshot<'a> {
+        Snapshot {
+            pool: self.pool.clone(), gather_totals: self.gather_totals.clone(),
+            needs_skills: self.needs_skills.clone(), effort: self.effort,
+            unresolvable: self.unresolvable, gold: self.gold, spent: self.spent,
+        }
+    }
+
+    fn restore(&mut self, s: Snapshot<'a>) {
+        self.pool = s.pool;
+        self.gather_totals = s.gather_totals;
+        self.needs_skills = s.needs_skills;
+        self.effort = s.effort;
+        self.unresolvable = s.unresolvable;
+        self.gold = s.gold;
+        self.spent = s.spent;
+    }
+
+    // Caminho "fabricar" (slice 3): receita, coleta, lacuna de skill ou inresolvível.
+    fn make(&mut self, item: &'a str, short: i32, depth: usize) -> Kind<'a> {
         if depth > self.max_depth || self.path.contains(&item) {
             self.unresolvable = true;
-            node.kind = Kind::Unresolvable;
-            return node;
+            return Kind::Unresolvable;
         }
-        node.kind = match self.k.recipe(item) {
+        match self.k.recipe(item) {
             Some(r) if r.quantity > 0 && !self.k.workshop_tiles(&r.skill).is_empty() => {
                 let gap = r.level > self.skills.level(&r.skill);
                 if gap { self.gap(&r.skill, r.level); }
@@ -151,8 +241,7 @@ impl<'a, 's> Expander<'a, 's> {
                     None => { self.unresolvable = true; Kind::Unresolvable }
                 },
             },
-        };
-        node
+        }
     }
 
     // Próxima ação para produzir o `short` de um nó (pós-ordem: filhos antes do pai).
@@ -161,6 +250,7 @@ impl<'a, 's> Expander<'a, 's> {
         match &node.kind {
             Kind::Covered => Need::Done,
             Kind::Unresolvable => Need::Unresolvable,
+            Kind::Buy { offer } => Need::Buy { item: node.item.to_string(), qty: node.short, offer: offer.clone() },
             Kind::RawBlocked { skill, level } => Need::Blocked { skill: skill.to_string(), level: *level },
             Kind::Raw { resource } => {
                 let total = self.gather_totals.get(node.item).copied().unwrap_or(node.short);
@@ -218,8 +308,8 @@ impl<'a, 's> Expander<'a, 's> {
 // recursos. Árvores reais têm ~10 nós e o catálogo ~50 recursos: microssegundos, contra um
 // cooldown de segundos (project_cpu_budget_cooldown). Se virar hot path (ex.: avaliar todo o
 // catálogo por tick), memoizar best_drop_source por item dentro do tick.
-pub fn resolve(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32) -> Resolution {
-    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, false)
+pub fn resolve(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, market: Option<&MarketCtx>) -> Resolution {
+    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, false, market)
 }
 
 // Igual a `resolve` (mesma árvore, mesmo esforço, mesmas lacunas), mas o `next` trabalha EM
@@ -228,17 +318,18 @@ pub fn resolve(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i
 // É o modo do L1 (staging de capacidade, spec slice 3 Goal 5): o inventário nunca precisa
 // guardar a matéria-prima da cadeia inteira (ex.: 60+ ore) — barras prontas podem ir ao banco
 // e voltam por Withdraw. Custo: mais idas e voltas entre recurso e workshop.
-pub fn resolve_batched(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32) -> Resolution {
-    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, true)
+pub fn resolve_batched(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, market: Option<&MarketCtx>) -> Resolution {
+    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, true, market)
 }
 
 // Igual a `resolve`, com a guarda de profundidade explícita (testes isolam a guarda de ciclo).
 #[cfg(test)]
 fn resolve_with_depth(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize) -> Resolution {
-    resolve_with(k, skills, owned, item, qty, max_depth, false)
+    resolve_with(k, skills, owned, item, qty, max_depth, false, None)
 }
 
-fn resolve_with(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize, batch: bool) -> Resolution {
+#[allow(clippy::too_many_arguments)]
+fn resolve_with(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize, batch: bool, market: Option<&MarketCtx>) -> Resolution {
     if qty <= 0 { return Resolution { next: Need::Done, effort: 0.0, needs_skills: vec![] }; }
     let mut pool: std::collections::BTreeMap<&str, (i32, i32)> = std::collections::BTreeMap::new();
     for s in owned.inventory { pool.entry(s.code.as_str()).or_default().0 += s.quantity.max(0); }
@@ -254,6 +345,9 @@ fn resolve_with(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: 
         unresolvable: false,
         path: vec![],
         max_depth,
+        market: market.map(|m| m.market),
+        gold: market.map_or(0, |m| m.gold),
+        spent: market.map_or(0, |m| m.spent_today),
     };
     let root = ex.expand(item, qty, 0);
     let next = if ex.unresolvable {
@@ -334,6 +428,8 @@ mod tests {
                 }
                 *inv.entry(item.clone()).or_default() += r.quantity * qty;
             }
+            // Compra: o item chega ao inventário (o ouro/gasto é contabilizado por quem chama).
+            Need::Buy { item, qty, .. } => *inv.entry(item.clone()).or_default() += qty,
             Need::Withdraw { items } => for (c, q) in items {
                 let b = bank.get_mut(c).expect("saque de item ausente no banco");
                 *b -= q;
@@ -353,7 +449,7 @@ mod tests {
                 .map(|(n, (c, q))| InventorySlot { slot: n as i32 + 1, code: c.clone(), quantity: *q }).collect();
             let b: Vec<ItemStack> = bk.iter().filter(|(_, q)| **q > 0)
                 .map(|(c, q)| ItemStack { code: c.clone(), quantity: *q }).collect();
-            let r = resolve(k, s, &Owned { inventory: &i, bank: &b }, item, qty);
+            let r = resolve(k, s, &Owned { inventory: &i, bank: &b }, item, qty, None);
             if r.next == Need::Done { return seq; }
             apply(k, &r.next, &mut inv, &mut bk);
             seq.push(r.next);
@@ -364,7 +460,7 @@ mod tests {
     #[test]
     fn depth1_missing_raw_returns_gather() {
         let k = chain(1, 1, 1);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_bar", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_bar", 1, None);
         assert_eq!(r.next, gather("copper_ore", 3));
         assert!(r.needs_skills.is_empty());
         assert_eq!(r.effort, 4.0); // 3 coletas + 1 craft
@@ -381,13 +477,13 @@ mod tests {
     fn owned_stock_is_subtracted() {
         let k = chain(1, 1, 1);
         let i = inv(&[("copper_bar", 1), ("copper_ore", 2)]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, None);
         // falta 1 bar → 3 ore, tenho 2 → coleta 1
         assert_eq!(r.next, gather("copper_ore", 1));
         assert_eq!(r.effort, 3.0); // 1 coleta + 1 craft bar + 1 craft dagger
         // o próprio alvo possuído também conta
         let i = inv(&[("copper_dagger", 1)]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, None);
         assert_eq!(r.next, Need::Done);
         assert_eq!(r.effort, 0.0);
     }
@@ -396,7 +492,7 @@ mod tests {
     fn bank_stock_returns_withdraw_before_gathering() {
         let k = chain(1, 1, 1);
         let b = bank(&[("copper_ore", 4)]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_bar", 2);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_bar", 2, None);
         assert_eq!(r.next, Need::Withdraw { items: vec![("copper_ore".to_string(), 4)] });
         assert_eq!(r.effort, 4.0); // 2 coletas + 2 crafts (o saque não é contado)
         let seq = run(&k, &skills1(), &[], &[("copper_ore", 4)], "copper_bar", 2);
@@ -404,14 +500,14 @@ mod tests {
                              gather("copper_ore", 2), craft("copper_bar", 2)]);
         // inventário é consumido antes do banco: só o que falta sai do banco
         let i = inv(&[("copper_ore", 5)]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &b }, "copper_bar", 2);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &b }, "copper_bar", 2, None);
         assert_eq!(r.next, Need::Withdraw { items: vec![("copper_ore".to_string(), 1)] });
     }
 
     #[test]
     fn craft_quantity_per_craft_rounds_up() {
         let k = chain(1, 3, 1); // 1 craft de bar rende 3
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_bar", 4);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_bar", 4, None);
         assert_eq!(r.next, gather("copper_ore", 6)); // ceil(4/3)=2 crafts × 3 ore
         assert_eq!(r.effort, 8.0);
         let seq = run(&k, &skills1(), &[], &[], "copper_bar", 4);
@@ -421,21 +517,21 @@ mod tests {
     #[test]
     fn effort_sums_gathers_and_crafts() {
         let k = chain(2, 1, 1); // ore rate 1-em-2 → 2 coletas por unidade
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1, None);
         assert_eq!(r.effort, 6.0 * 2.0 + 2.0 + 1.0);
     }
 
     #[test]
     fn skill_gap_returns_blocked_and_lists_needs_skills() {
         let k = chain(1, 1, 5); // dagger exige weaponcrafting 5; tenho 1
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1, None);
         assert_eq!(r.next, Need::Blocked { skill: "weaponcrafting".to_string(), level: 5 });
         assert_eq!(r.needs_skills, vec![("weaponcrafting".to_string(), 5)]);
         assert_eq!(r.effort, 9.0); // calculado como se a skill estivesse satisfeita
         // lacuna num nó intermediário também bloqueia (a subárvore inteira)
         let mut s = skills1();
         s.mining = 0;
-        let r = resolve(&k, &s, &Owned { inventory: &[], bank: &[] }, "copper_bar", 1);
+        let r = resolve(&k, &s, &Owned { inventory: &[], bank: &[] }, "copper_bar", 1, None);
         assert!(r.needs_skills.contains(&("mining".to_string(), 1)));
     }
 
@@ -445,7 +541,7 @@ mod tests {
             crafted("a", "mining", 1, 1, &[("b", 1)]),
             crafted("b", "mining", 1, 1, &[("a", 1)]),
         ]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "a", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "a", 1, None);
         assert_eq!(r.next, Need::Unresolvable);
         assert!(r.effort.is_infinite());
     }
@@ -456,10 +552,10 @@ mod tests {
         let mut items: Vec<Item> = (0..8).map(|n| crafted(&format!("i{n}"), "mining", 1, 1, &[(&format!("i{}", n + 1), 1)])).collect();
         items.push(raw("i8"));
         let k = Knowledge::build(vec![res("copper_rocks", "i8", 1)], maps(), vec![], items);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "i0", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "i0", 1, None);
         assert_eq!(r.next, Need::Unresolvable);
         // dentro da guarda resolve normalmente
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "i3", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "i3", 1, None);
         assert_eq!(r.next, gather("i8", 1));
     }
 
@@ -467,21 +563,21 @@ mod tests {
     fn item_without_source_is_unresolvable() {
         let k = Knowledge::build(vec![], maps(), vec![], vec![
             raw("mystery_ore"), crafted("mystery_bar", "mining", 1, 1, &[("mystery_ore", 2)])]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "mystery_bar", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "mystery_bar", 1, None);
         assert_eq!(r.next, Need::Unresolvable);
         // ...a menos que o estoque possuído cubra a folha
         let i = inv(&[("mystery_ore", 2)]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "mystery_bar", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "mystery_bar", 1, None);
         assert_eq!(r.next, craft("mystery_bar", 1));
         // item desconhecido do catálogo
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "nope", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "nope", 1, None);
         assert_eq!(r.next, Need::Unresolvable);
     }
 
     #[test]
     fn qty_non_positive_is_done() {
         let k = chain(1, 1, 1);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 0);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 0, None);
         assert_eq!(r, Resolution { next: Need::Done, effort: 0.0, needs_skills: vec![] });
     }
 
@@ -500,8 +596,8 @@ mod tests {
             Knowledge::build(rs, ms, vec![], its)
         };
         let o = Owned { inventory: &[], bank: &[] };
-        let r1 = resolve(&build(false), &skills1(), &o, "copper_dagger", 1);
-        let r2 = resolve(&build(true), &skills1(), &o, "copper_dagger", 1);
+        let r1 = resolve(&build(false), &skills1(), &o, "copper_dagger", 1, None);
+        let r2 = resolve(&build(true), &skills1(), &o, "copper_dagger", 1, None);
         assert_eq!(r1, r2);
         assert_eq!(r1.next, Need::Gather { resource: "a_rocks".to_string(), item: "copper_ore".to_string(), qty: 6 });
     }
@@ -530,7 +626,7 @@ mod tests {
     #[test]
     fn gathering_skill_gap_returns_blocked_with_needs_skills() {
         let k = gathering_world();
-        let r = resolve(&k, &skills_mining(10), &Owned { inventory: &[], bank: &[] }, "mithril_bar", 1);
+        let r = resolve(&k, &skills_mining(10), &Owned { inventory: &[], bank: &[] }, "mithril_bar", 1, None);
         assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20 }); // menor nível, não 30
         assert!(r.needs_skills.contains(&("mining".to_string(), 20)));
         assert!(r.effort.is_finite());
@@ -542,7 +638,7 @@ mod tests {
         // Recurso existe mas sem tile conhecido → não há fonte em NENHUM nível.
         let k = Knowledge::build(vec![res_at("ghost_rocks", "ghost_ore", 20)], maps(), vec![],
             vec![raw("ghost_ore"), crafted("ghost_bar", "mining", 1, 1, &[("ghost_ore", 1)])]);
-        let r = resolve(&k, &skills_mining(10), &Owned { inventory: &[], bank: &[] }, "ghost_bar", 1);
+        let r = resolve(&k, &skills_mining(10), &Owned { inventory: &[], bank: &[] }, "ghost_bar", 1, None);
         assert_eq!(r.next, Need::Unresolvable);
         assert!(r.needs_skills.is_empty());
         assert!(r.effort.is_infinite());
@@ -552,11 +648,11 @@ mod tests {
     fn blocked_gathering_gap_does_not_hide_earlier_gatherable_sibling() {
         let k = gathering_world();
         let s = skills_mining(10);
-        let r = resolve(&k, &s, &Owned { inventory: &[], bank: &[] }, "alloy", 1);
+        let r = resolve(&k, &s, &Owned { inventory: &[], bank: &[] }, "alloy", 1, None);
         assert_eq!(r.next, gather("copper_ore", 2)); // irmão anterior coletável vem primeiro
         assert_eq!(r.needs_skills, vec![("mining".to_string(), 20)]);
         let i = inv(&[("copper_ore", 2)]);
-        let r = resolve(&k, &s, &Owned { inventory: &i, bank: &[] }, "alloy", 1);
+        let r = resolve(&k, &s, &Owned { inventory: &i, bank: &[] }, "alloy", 1, None);
         assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20 });
     }
 
@@ -571,7 +667,7 @@ mod tests {
             crafted("right", "weaponcrafting", 1, 1, &[("shared", 1)]),
             crafted("root", "weaponcrafting", 1, 1, &[("left", 1), ("right", 1)]),
         ]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "root", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "root", 1, None);
         assert_eq!(r.next, gather("copper_ore", 3));
         assert_eq!(r.effort, 3.0 + 1.0 + 1.0 + 1.0 + 1.0);
         let seq = run(&k, &skills1(), &[], &[], "root", 1);
@@ -585,7 +681,7 @@ mod tests {
             crafted("right", "weaponcrafting", 1, 1, &[("shared", 3)]),
             crafted("root", "weaponcrafting", 1, 1, &[("left", 1), ("right", 1)]),
         ]);
-        let r = resolve(&k2, &skills1(), &Owned { inventory: &[], bank: &[] }, "root", 1);
+        let r = resolve(&k2, &skills1(), &Owned { inventory: &[], bank: &[] }, "root", 1, None);
         assert_eq!(r.next, gather("copper_ore", 9));
         assert_eq!(r.effort, 9.0 + 3.0 + 3.0);
     }
@@ -609,7 +705,7 @@ mod tests {
         let k = Knowledge::build(vec![res("copper_rocks", "copper_ore", 1)],
             vec![tile(0, 0, "resource", "copper_rocks")], vec![],
             vec![raw("copper_ore"), crafted("copper_bar", "mining", 1, 1, &[("copper_ore", 3)])]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_bar", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_bar", 1, None);
         assert_eq!(r.next, Need::Unresolvable);
     }
 
@@ -624,11 +720,11 @@ mod tests {
                  crafted("gem", "jewelrycrafting", 5, 1, &[("copper_ore", 1)]),
                  crafted("ring", "jewelrycrafting", 1, 1, &[("copper_bar", 1), ("gem", 1)])]);
         let i = inv(&[("copper_ore", 3)]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "ring", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "ring", 1, None);
         assert_eq!(r.next, craft("copper_bar", 1));
         assert_eq!(r.needs_skills, vec![("jewelrycrafting".to_string(), 5)]);
         let i = inv(&[("copper_bar", 1)]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "ring", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "ring", 1, None);
         assert_eq!(r.next, Need::Blocked { skill: "jewelrycrafting".to_string(), level: 5 });
     }
 
@@ -644,7 +740,7 @@ mod tests {
                 .map(|(n, (c, q))| InventorySlot { slot: n as i32 + 1, code: c.clone(), quantity: *q }).collect();
             let b: Vec<ItemStack> = bk.iter().filter(|(_, q)| **q > 0)
                 .map(|(c, q)| ItemStack { code: c.clone(), quantity: *q }).collect();
-            let r = resolve_batched(k, s, &Owned { inventory: &i, bank: &b }, item, qty);
+            let r = resolve_batched(k, s, &Owned { inventory: &i, bank: &b }, item, qty, None);
             if r.next == Need::Done { return seq; }
             apply(k, &r.next, &mut inv, &mut bk);
             seq.push(r.next);
@@ -657,10 +753,10 @@ mod tests {
         // 3 ore = 1 barra: o modo em lote fabrica JÁ (não coleta os 6 da cadeia inteira).
         let k = chain(1, 1, 1);
         let i = inv(&[("copper_ore", 3)]);
-        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1);
+        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, None);
         assert_eq!(r.next, craft("copper_bar", 1));
         // O modo normal continua coletando o total (comportamento da Task 2 intacto).
-        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, None);
         assert_eq!(r.next, gather("copper_ore", 3));
     }
 
@@ -671,8 +767,8 @@ mod tests {
         assert_eq!(seq, vec![gather("copper_ore", 3), craft("copper_bar", 1), gather("copper_ore", 3),
                              craft("copper_bar", 1), craft("copper_dagger", 1)]);
         // Mesmo esforço total que o modo normal (só a ordem muda).
-        let a = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1);
-        let b = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1);
+        let a = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1, None);
+        let b = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1, None);
         assert_eq!(a.effort, b.effort);
     }
 
@@ -681,7 +777,7 @@ mod tests {
         // Barra rende 2: a sobra "a produzir" do 1º craft não pode habilitar um craft que
         // falharia ao vivo (478). Com 0 ore na mão, nada de Craft.
         let k = chain(1, 2, 1);
-        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 2);
+        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 2, None);
         assert_eq!(r.next, gather("copper_ore", 3));
     }
 
@@ -691,9 +787,9 @@ mod tests {
         // um saque grande enchia a mochila e travava o saque do ingrediente seguinte.
         let k = chain(1, 1, 1);
         let b = bank(&[("copper_ore", 6)]);
-        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1);
+        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1, None);
         assert_eq!(r.next, Need::Withdraw { items: vec![("copper_ore".to_string(), 3)] });
-        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1, None);
         assert_eq!(r.next, Need::Withdraw { items: vec![("copper_ore".to_string(), 6)] });
         // Com o lote completo: nada a sacar, fabrica.
         let seq = run_batched(&k, &skills1(), &[], &[("copper_ore", 6)], "copper_dagger", 1);
@@ -714,7 +810,306 @@ mod tests {
                  crafted("copper_dagger", "weaponcrafting", 1, 1, &[("copper_bar", 4)])],
         );
         let i = inv(&[("copper_ore", 3)]);
-        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1);
+        let r = resolve_batched(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, None);
         assert_eq!(r.next, Need::Gather { resource: "coal_rocks".to_string(), item: "coal".to_string(), qty: 1 });
+    }
+
+    // --- Slice 4 (Task 3): o mercado como fonte — comprar × fabricar em cada nó ---
+
+    use crate::world::market::{OfferSource, GOLD_RESERVE, DAILY_SPEND_CAP};
+    use crate::world::models::{GeOrder, NpcItem};
+    use std::collections::HashMap;
+
+    const NPC_TILE: (i32, i32) = (9, 9);
+    const GE_TILE: (i32, i32) = (8, 8);
+
+    // Mercado só com NPCs (moeda ouro): `prices` = (item, preço de compra).
+    fn npc_market(prices: &[(&str, i32)]) -> Market {
+        let npcs: Vec<NpcItem> = prices.iter().map(|(c, p)| NpcItem {
+            code: c.to_string(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(*p), sell_price: None,
+        }).collect();
+        let tiles = HashMap::from([("merchant".to_string(), NPC_TILE)]);
+        Market::build(&[], &npcs, &HashMap::new(), "me", Some(GE_TILE), &tiles)
+    }
+    fn npc_offer(price: i32) -> BuyOffer {
+        BuyOffer { source: OfferSource::Npc { npc: "merchant".into(), tile: NPC_TILE }, unit_price: price, tile: NPC_TILE }
+    }
+    fn ctx(m: &Market, gold: i32, spent_today: i32) -> MarketCtx<'_> { MarketCtx { market: m, gold, spent_today } }
+    fn buy(item: &str, qty: i32, price: i32) -> Need {
+        Need::Buy { item: item.to_string(), qty, offer: npc_offer(price) }
+    }
+    fn none_owned() -> Owned<'static> { Owned { inventory: &[], bank: &[] } }
+    // Ouro de sobra e nada gasto: só o preço decide.
+    const RICH: i32 = 100_000;
+
+    #[test]
+    fn buying_intermediate_beats_gathering_when_cheap() {
+        // Minério 1-em-20 → barra = 60 coletas + 1 craft. 2 barras a 40 ouro = 80 ouro → 81 ações
+        // contra 122 fabricando: compra. Os filhos (minério) não entram no esforço.
+        let k = chain(20, 1, 1);
+        let m = npc_market(&[("copper_bar", 40)]);
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_dagger", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, buy("copper_bar", 2, 40));
+        assert_eq!(r.effort, 81.0 + 1.0); // compra das barras + craft da adaga
+        assert!(r.needs_skills.is_empty());
+        // Em lote também (o L1 usa resolve_batched).
+        let r = resolve_batched(&k, &skills1(), &none_owned(), "copper_dagger", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, buy("copper_bar", 2, 40));
+        // Depois da compra: só o craft da adaga.
+        let i = inv(&[("copper_bar", 2)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, Some(&ctx(&m, RICH, 80)));
+        assert_eq!(r.next, craft("copper_dagger", 1));
+        // O próprio item final também pode ser comprado (nó raiz).
+        let m = npc_market(&[("copper_dagger", 10)]);
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_dagger", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, buy("copper_dagger", 1, 10));
+        assert_eq!(r.effort, 11.0);
+    }
+
+    #[test]
+    fn buying_loses_when_expensive() {
+        // copper_bar a 81 ouro (preço real do GE) = 82 ações contra 60 coletas + 1 craft = 61.
+        let k = chain(20, 1, 1);
+        let m = npc_market(&[("copper_bar", 81)]);
+        let with = resolve(&k, &skills1(), &none_owned(), "copper_bar", 1, Some(&ctx(&m, RICH, 0)));
+        let without = resolve(&k, &skills1(), &none_owned(), "copper_bar", 1, None);
+        assert_eq!(with, without);
+        assert_eq!(with.next, gather("copper_ore", 3));
+        assert_eq!(with.effort, 61.0);
+        // Empate → fabrica: barra a 60 ouro = 61 ações = 61 fabricando.
+        let m = npc_market(&[("copper_bar", 60)]);
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_bar", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, gather("copper_ore", 3));
+    }
+
+    #[test]
+    fn buy_not_considered_below_gold_reserve() {
+        // 2 barras a 40 = 80 ouro: com 300 + 79 de ouro a compra furaria a reserva → fabrica.
+        let k = chain(20, 1, 1);
+        let m = npc_market(&[("copper_bar", 40)]);
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_dagger", 1, Some(&ctx(&m, GOLD_RESERVE + 79, 0)));
+        assert_eq!(r.next, gather("copper_ore", 6));
+        assert_eq!(r.effort, 120.0 + 3.0);
+        // Exatamente na reserva depois da compra: pode.
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_dagger", 1, Some(&ctx(&m, GOLD_RESERVE + 80, 0)));
+        assert_eq!(r.next, buy("copper_bar", 2, 40));
+    }
+
+    #[test]
+    fn buy_respects_daily_cap() {
+        let k = chain(20, 1, 1);
+        let m = npc_market(&[("copper_bar", 40)]);
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_dagger", 1, Some(&ctx(&m, RICH, DAILY_SPEND_CAP - 79)));
+        assert_eq!(r.next, gather("copper_ore", 6));
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_dagger", 1, Some(&ctx(&m, RICH, DAILY_SPEND_CAP - 80)));
+        assert_eq!(r.next, buy("copper_bar", 2, 40));
+    }
+
+    // kit = [bar_a 1, bar_b 1]; cada barra = 3 minérios 1-em-100 (300 coletas + 1 craft).
+    fn kit_world() -> Knowledge {
+        Knowledge::build(vec![res("copper_rocks", "copper_ore", 100)], maps(), vec![], vec![
+            raw("copper_ore"),
+            crafted("bar_a", "mining", 1, 1, &[("copper_ore", 3)]),
+            crafted("bar_b", "mining", 1, 1, &[("copper_ore", 3)]),
+            crafted("kit", "weaponcrafting", 1, 1, &[("bar_a", 1), ("bar_b", 1)]),
+        ])
+    }
+
+    #[test]
+    fn second_buy_respects_cumulative_budget() {
+        let k = kit_world();
+        // Barra a 250 ouro = 251 ações contra 301 fabricando: cada uma, sozinha, compensa comprar.
+        let m = npc_market(&[("bar_a", 250), ("bar_b", 250)]);
+        // Folga para as duas: 500 ouro → 251 + 251 + 1.
+        let r = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, buy("bar_a", 1, 250));
+        assert_eq!(r.effort, 251.0 + 251.0 + 1.0);
+        // Teto diário: 600 já gastos → a 1ª compra (850) cabe, a 2ª (1100) não → bar_b é fabricada.
+        let r = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m, RICH, 600)));
+        assert_eq!(r.next, buy("bar_a", 1, 250));
+        assert_eq!(r.effort, 251.0 + 301.0 + 1.0);
+        // Ouro: 300 + 499 → a 1ª compra deixa 549, a 2ª furaria a reserva (299).
+        let r = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m, GOLD_RESERVE + 499, 0)));
+        assert_eq!(r.next, buy("bar_a", 1, 250));
+        assert_eq!(r.effort, 251.0 + 301.0 + 1.0);
+        // Depois da 1ª compra (o chamador atualiza ouro e gasto): bar_b fabricada.
+        let i = inv(&[("bar_a", 1)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "kit", 1, Some(&ctx(&m, RICH, 850)));
+        assert_eq!(r.next, gather("copper_ore", 3));
+    }
+
+    #[test]
+    fn buy_never_for_items_in_inventory_or_bank() {
+        let k = chain(20, 1, 1);
+        // Barra e minério baratíssimos (a adaga NÃO está à venda: aqui só importa a barra).
+        let m = npc_market(&[("copper_bar", 1), ("copper_ore", 1)]);
+        let mc = ctx(&m, RICH, 0);
+        // Barras no banco: saca, não compra.
+        let b = bank(&[("copper_bar", 2)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1, Some(&mc));
+        assert_eq!(r.next, Need::Withdraw { items: vec![("copper_bar".to_string(), 2)] });
+        assert_eq!(r.effort, 1.0);
+        // Barras no inventário: fabrica.
+        let i = inv(&[("copper_bar", 2)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, Some(&mc));
+        assert_eq!(r.next, craft("copper_dagger", 1));
+        // 1 barra no banco: saca essa primeiro; compra só a que falta (1, não 2).
+        let b = bank(&[("copper_bar", 1)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1, Some(&mc));
+        assert_eq!(r.next, Need::Withdraw { items: vec![("copper_bar".to_string(), 1)] });
+        let i = inv(&[("copper_bar", 1)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, Some(&mc));
+        assert_eq!(r.next, buy("copper_bar", 1, 1));
+        // Produto final já possuído (inventário ou banco): nada a comprar, mesmo à venda barato.
+        let m = npc_market(&[("copper_bar", 1), ("copper_dagger", 1), ("copper_ore", 1)]);
+        let mc = ctx(&m, RICH, 0);
+        let i = inv(&[("copper_dagger", 1)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, Some(&mc));
+        assert_eq!(r.next, Need::Done);
+        let b = bank(&[("copper_dagger", 1)]);
+        let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &b }, "copper_dagger", 1, Some(&mc));
+        assert_eq!(r.next, Need::Withdraw { items: vec![("copper_dagger".to_string(), 1)] });
+        assert_eq!(r.effort, 0.0);
+    }
+
+    #[test]
+    fn buy_offer_quantity_insufficient_falls_back_to_make() {
+        // GE: duas ordens de 1 barra (contas distintas). 1 barra → compra; 2 barras → nenhuma
+        // ordem sozinha cobre (v1 não soma ordens) → fabrica.
+        let order = |id: &str, acc: &str| GeOrder { id: id.into(), type_: "sell".into(), account: Some(acc.into()),
+            code: "copper_bar".into(), quantity: 1, price: 5, created_at: String::new() };
+        let m = Market::build(&[order("o1", "a"), order("o2", "b")], &[], &HashMap::new(), "me", Some(GE_TILE), &HashMap::new());
+        let k = chain(20, 1, 1);
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_bar", 1, Some(&ctx(&m, RICH, 0)));
+        assert!(matches!(&r.next, Need::Buy { item, qty: 1, offer } if item == "copper_bar"
+            && offer.source == OfferSource::Ge { order_id: "o1".into(), available: 1 }), "{:?}", r.next);
+        let r = resolve(&k, &skills1(), &none_owned(), "copper_dagger", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, gather("copper_ore", 6));
+    }
+
+    #[test]
+    fn only_buyable_item_is_not_unresolvable() {
+        let k = Knowledge::build(vec![], maps(), vec![], vec![
+            raw("mystery_ore"), crafted("mystery_bar", "mining", 1, 1, &[("mystery_ore", 2)])]);
+        let m = npc_market(&[("mystery_ore", 7)]);
+        let r = resolve(&k, &skills1(), &none_owned(), "mystery_bar", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, buy("mystery_ore", 2, 7));
+        assert_eq!(r.effort, 15.0 + 1.0);
+        // Sem ouro para a compra: volta a ser inresolvível.
+        let r = resolve(&k, &skills1(), &none_owned(), "mystery_bar", 1, Some(&ctx(&m, GOLD_RESERVE, 0)));
+        assert_eq!(r.next, Need::Unresolvable);
+        assert!(r.effort.is_infinite());
+        // Lacuna de skill de coleta (mithril 1-em-10, mining 20): comprar o minério elimina a
+        // lacuna e o Blocked quando é mais barato que coletar (30 coletas × 3 ouro + 1).
+        let mut ms = maps();
+        ms.push(tile(3, 3, "resource", "mithril_rocks"));
+        let k = Knowledge::build(vec![Resource { level: 20, ..res("mithril_rocks", "mithril_ore", 10) }], ms, vec![],
+            vec![raw("mithril_ore"), crafted("mithril_bar", "mining", 1, 1, &[("mithril_ore", 3)])]);
+        let m = npc_market(&[("mithril_ore", 1)]);
+        let r = resolve(&k, &skills_mining(10), &none_owned(), "mithril_bar", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, buy("mithril_ore", 3, 1));
+        assert!(r.needs_skills.is_empty());
+        assert_eq!(r.effort, 4.0 + 1.0);
+        // Empate (esforço da lacuna calculado como se fechasse: 3 + 1 vs 1 + 3 ouro) → fabrica.
+        let k = gathering_world();
+        let r = resolve(&k, &skills_mining(10), &none_owned(), "mithril_bar", 1, Some(&ctx(&m, RICH, 0)));
+        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20 });
+    }
+
+    #[test]
+    fn buy_sequence_converges() {
+        // Iterando (compra → inventário), a cadeia termina: compra das barras e craft da adaga.
+        let k = chain(20, 1, 1);
+        let m = npc_market(&[("copper_bar", 40)]);
+        let mut inv_m: BTreeMap<String, i32> = BTreeMap::new();
+        let mut bk: BTreeMap<String, i32> = BTreeMap::new();
+        let mut seq = vec![];
+        for _ in 0..10 {
+            let i: Vec<InventorySlot> = inv_m.iter().filter(|(_, q)| **q > 0).enumerate()
+                .map(|(n, (c, q))| InventorySlot { slot: n as i32 + 1, code: c.clone(), quantity: *q }).collect();
+            let r = resolve_batched(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "copper_dagger", 1, Some(&ctx(&m, RICH, 0)));
+            if r.next == Need::Done { break; }
+            apply(&k, &r.next, &mut inv_m, &mut bk);
+            seq.push(r.next);
+        }
+        assert_eq!(seq, vec![buy("copper_bar", 2, 40), craft("copper_dagger", 1)]);
+    }
+
+    // Fixtures da slice 3 (mundo, skills, estoque, item, qty) para comparar com/sem mercado.
+    type Fixture = (Knowledge, Skills, Vec<InventorySlot>, Vec<ItemStack>, &'static str, i32);
+    fn slice3_fixtures() -> Vec<Fixture> {
+        let shared = Knowledge::build(vec![res("copper_rocks", "copper_ore", 1)], maps(), vec![], vec![
+            raw("copper_ore"),
+            crafted("shared", "mining", 1, 2, &[("copper_ore", 3)]),
+            crafted("left", "weaponcrafting", 1, 1, &[("shared", 2)]),
+            crafted("right", "weaponcrafting", 1, 1, &[("shared", 3)]),
+            crafted("root", "weaponcrafting", 1, 1, &[("left", 1), ("right", 1)]),
+        ]);
+        let cyc = Knowledge::build(vec![], maps(), vec![], vec![
+            crafted("a", "mining", 1, 1, &[("b", 1)]), crafted("b", "mining", 1, 1, &[("a", 1)])]);
+        vec![
+            (chain(1, 1, 1), skills1(), vec![], vec![], "copper_dagger", 1),
+            (chain(2, 3, 1), skills1(), inv(&[("copper_ore", 2)]), bank(&[("copper_bar", 1)]), "copper_dagger", 2),
+            (chain(1, 1, 5), skills1(), vec![], vec![], "copper_dagger", 1),
+            (chain(1, 1, 1), skills1(), inv(&[("copper_ore", 3)]), bank(&[("copper_ore", 6)]), "copper_dagger", 1),
+            (gathering_world(), skills_mining(10), vec![], vec![], "alloy", 1),
+            (gathering_world(), skills_mining(10), vec![], vec![], "mithril_bar", 1),
+            (shared, skills1(), vec![], vec![], "root", 1),
+            (cyc, skills1(), vec![], vec![], "a", 1),
+            (chain(1, 1, 1), skills1(), vec![], vec![], "nope", 1),
+        ]
+    }
+
+    #[test]
+    fn market_none_identical_to_slice3() {
+        // Com None, com mercado vazio e com mercado sem ouro (abaixo da reserva) o resultado é
+        // exatamente o da slice 3 — normal e em lote.
+        let full = npc_market(&[("copper_bar", 1), ("copper_ore", 1), ("copper_dagger", 1), ("mithril_ore", 1),
+                                ("shared", 1), ("a", 1), ("b", 1), ("root", 1), ("nope", 1)]);
+        let empty = Market::default();
+        for (k, s, i, b, item, qty) in slice3_fixtures() {
+            let o = Owned { inventory: &i, bank: &b };
+            for f in [resolve, resolve_batched] {
+                let base = f(&k, &s, &o, item, qty, None);
+                assert_eq!(f(&k, &s, &o, item, qty, Some(&ctx(&empty, RICH, 0))), base, "{item} (vazio)");
+                assert_eq!(f(&k, &s, &o, item, qty, Some(&ctx(&full, GOLD_RESERVE, 0))), base, "{item} (sem ouro)");
+                assert_eq!(f(&k, &s, &o, item, qty, Some(&ctx(&full, RICH, DAILY_SPEND_CAP))), base, "{item} (teto)");
+            }
+        }
+    }
+
+    #[test]
+    fn buy_resolution_deterministic() {
+        // Mesmo mercado montado de entradas em ordens opostas (dois NPCs empatados no preço,
+        // ordens do GE embaralhadas): mesma Resolution, sempre o NPC de menor nome.
+        let build = |rev: bool| {
+            let mut npcs = vec![
+                NpcItem { code: "bar_a".into(), npc: "zed".into(), currency: "gold".into(), buy_price: Some(250), sell_price: None },
+                NpcItem { code: "bar_a".into(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(250), sell_price: None },
+                NpcItem { code: "bar_b".into(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(250), sell_price: None },
+            ];
+            let mut orders: Vec<GeOrder> = ["g2", "g1", "g3"].iter().map(|id| GeOrder { id: id.to_string(), type_: "sell".into(),
+                account: Some(format!("acc_{id}")), code: "bar_b".into(), quantity: 5, price: 240, created_at: String::new() }).collect();
+            if rev { npcs.reverse(); orders.reverse(); }
+            let tiles = HashMap::from([("merchant".to_string(), NPC_TILE), ("zed".to_string(), (1, 1))]);
+            Market::build(&orders, &npcs, &HashMap::new(), "me", Some(GE_TILE), &tiles)
+        };
+        let k = kit_world();
+        let (m1, m2) = (build(false), build(true));
+        for _ in 0..3 {
+            // 600 gastos: bar_a (250) cabe, bar_b (GE 240) estouraria o teto → fabricada.
+            let r1 = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m1, RICH, 600)));
+            let r2 = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m2, RICH, 600)));
+            assert_eq!(r1, r2);
+            assert_eq!(r1.next, buy("bar_a", 1, 250));
+            assert_eq!(r1.effort, 251.0 + 301.0 + 1.0);
+            let i = inv(&[("bar_a", 1)]);
+            let o = Owned { inventory: &i, bank: &[] };
+            let r1 = resolve(&k, &skills1(), &o, "kit", 1, Some(&ctx(&m1, RICH, 0)));
+            let r2 = resolve(&k, &skills1(), &o, "kit", 1, Some(&ctx(&m2, RICH, 0)));
+            assert_eq!(r1, r2);
+            assert!(matches!(&r1.next, Need::Buy { offer, .. }
+                if offer.source == OfferSource::Ge { order_id: "g1".into(), available: 5 }), "{:?}", r1.next);
+        }
     }
 }
