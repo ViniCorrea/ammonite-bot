@@ -24,4 +24,10 @@ pub enum Step {
     TradeTask { code: String, quantity: i32 }, // entrega itens ao mestre de ITENS (L1)
     CancelTask,   // cancela a task ativa (custa 1 tasks_coin)
     CompleteTask, // entrega a task concluída no Tasks Master do tile atual (L1)
+    // ---- Mercado (slice 4). Todos exigem estar no tile (GE ou o NPC); a L1 move antes. ----
+    GeBuy { id: String, quantity: i32 },                    // compra de uma ordem de VENDA alheia
+    GeCreateSell { code: String, quantity: i32, price: i32 }, // posta ordem de venda (itens saem já)
+    GeCancel { id: String },                                // cancela ordem própria (itens voltam)
+    NpcBuy { code: String, quantity: i32 },                 // compra do NPC do tile
+    NpcSell { code: String, quantity: i32 },                // vende ao NPC do tile
 }

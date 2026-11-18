@@ -56,6 +56,11 @@ pub struct Knowledge {
     items: HashMap<String, Item>,                    // catálogo de itens (receitas de craft)
     workshop_tiles: HashMap<String, Vec<(i32, i32)>>, // "onde": tiles com content workshop, por skill
     task_master_tiles: HashMap<String, Vec<(i32, i32)>>, // tiles tasks_master, por code (monsters|items)
+    // Economia (slice 4): tile do Grand Exchange (content `grand_exchange`) e de cada NPC
+    // mercador (content `npc`, code = código do NPC). Um tile por NPC: o menor (x, y), para não
+    // depender da ordem do mapa. Vêm do mesmo `maps` do cache — sem mudança de schema.
+    ge_tile: Option<(i32, i32)>,
+    npc_tiles: HashMap<String, (i32, i32)>,
 }
 
 impl Knowledge {
@@ -94,6 +99,8 @@ impl Knowledge {
         let mut workshop_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         let mut task_master_tiles: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         let mut bank_tiles: Vec<(i32, i32)> = Vec::new();
+        let mut ge_tile: Option<(i32, i32)> = None;
+        let mut npc_tiles: HashMap<String, (i32, i32)> = HashMap::new();
         for tile in maps {
             if let Some(content) = &tile.interactions.content {
                 match content.type_.as_str() {
@@ -112,6 +119,16 @@ impl Knowledge {
                     "workshop" => { workshop_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y)); }
                     // Tasks Master: o code é o TIPO de task que ele emite (monsters|items).
                     "tasks_master" => { task_master_tiles.entry(content.code.clone()).or_default().push((tile.x, tile.y)); }
+                    // GE e NPCs: guarda o menor (x, y) — determinístico com vários tiles.
+                    "grand_exchange" => {
+                        let t = (tile.x, tile.y);
+                        ge_tile = Some(ge_tile.map_or(t, |g| g.min(t)));
+                    }
+                    "npc" => {
+                        let t = (tile.x, tile.y);
+                        let e = npc_tiles.entry(content.code.clone()).or_insert(t);
+                        *e = (*e).min(t);
+                    }
                     _ => {} // outros tipos de conteúdo — fora de escopo
                 }
             }
@@ -132,7 +149,17 @@ impl Knowledge {
             }
         }
 
-        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles, task_master_tiles }
+        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles, task_master_tiles, ge_tile, npc_tiles }
+    }
+
+    // Tile do Grand Exchange, se o mapa conhecido tiver um.
+    pub fn ge_tile(&self) -> Option<(i32, i32)> {
+        self.ge_tile
+    }
+
+    // NPC mercador (código) → tile. Entrada de Market::build.
+    pub fn npc_tiles(&self) -> &HashMap<String, (i32, i32)> {
+        &self.npc_tiles
     }
 
     // Devolve &Resource (empréstimo): o dono continua sendo o Knowledge; quem
@@ -836,5 +863,21 @@ mod tests {
         // untiled_rocks (nv 5) sem tile não conta; empate nv 20 → código "a_rocks".
         assert_eq!(k.lowest_level_source("mithril_ore").map(|r| r.code.as_str()), Some("a_rocks"));
         assert!(k.lowest_level_source("nope").is_none());
+    }
+
+    #[test]
+    fn indexes_grand_exchange_and_npc_tiles() {
+        let t = |x, y, ty: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: ty.into(), code: c.into() }) } };
+        let k = Knowledge::build(vec![], vec![
+            t(5, 1, "grand_exchange", "grand_exchange"), t(9, 9, "grand_exchange", "grand_exchange"),
+            t(3, 3, "npc", "tailor"), t(-1, 0, "npc", "tailor"), t(6, 5, "npc", "sorceress"),
+        ], vec![], vec![]);
+        // Determinístico: o menor (x, y) quando há vários (não depende da ordem do mapa).
+        assert_eq!(k.ge_tile(), Some((5, 1)));
+        assert_eq!(k.npc_tiles().get("tailor"), Some(&(-1, 0)));
+        assert_eq!(k.npc_tiles().get("sorceress"), Some(&(6, 5)));
+        let empty = Knowledge::build(vec![], vec![], vec![], vec![]);
+        assert_eq!(empty.ge_tile(), None);
+        assert!(empty.npc_tiles().is_empty());
     }
 }

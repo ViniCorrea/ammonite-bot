@@ -6,7 +6,9 @@ use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::CraftInfo;
-use crate::world::market::Market;
+use crate::world::market::{may_spend, BuyOffer, Market, OfferSource, SellRoute, DAILY_SPEND_CAP, GOLD_RESERVE};
+use crate::world::models::GeOrder;
+use crate::brain::selling::{ingredient_codes, surplus_to_sell, SellPlan};
 use crate::world::resolver::{resolve_batched, MarketCtx, Need, Owned, MAX_DEPTH};
 use crate::world::skills::SkillXp;
 
@@ -44,6 +46,12 @@ pub struct WorldState<'a> {
     pub market: Option<&'a Market>,
     pub gold: i32,
     pub spent_today: i32,
+    // Ordens PRÓPRIAS ativas no GE (conta inteira; relidas a cada refresh do mercado), a ordem de
+    // venda velha/furada a cancelar neste tick (selling::stale_order, calculada no live_loop, que
+    // tem o tick e o first_seen) e os códigos comprados há pouco (nunca revender o que comprou).
+    pub own_orders: &'a [GeOrder],
+    pub stale_order: Option<&'a str>,
+    pub recently_bought: &'a [String],
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -80,6 +88,15 @@ pub enum Candidate {
     // Staging: o saque da cadeia não cabe → ir ao banco e depositar tudo menos `keep` (o próximo
     // craft de cada receita da cadeia). Ver stage_room.
     GearStage { keep: Vec<(String, i32)> },
+    // ---- Economia (slice 4) ----
+    // Comprar `qty` de `item` pela `offer` (GE ou NPC): o PRÓXIMO passo da meta de gear quando o
+    // resolvedor diz que comprar sai mais barato que fabricar (Need::Buy). qty já capada (ver
+    // buy_candidate). Ir ao tile da oferta, depois GeBuy/NpcBuy.
+    BuyItem { item: String, qty: i32, offer: BuyOffer },
+    // Vender um excedente (brain::selling::surplus_to_sell) no tile da rota (NPC ou GE).
+    SellSurplus { plan: SellPlan, tile: (i32, i32) },
+    // Cancelar uma ordem de venda própria velha/furada (selling::stale_order) no tile do GE.
+    CancelStaleOrder { id: String, tile: (i32, i32) },
 }
 
 impl Candidate {
@@ -104,6 +121,9 @@ impl Candidate {
             Candidate::GearWithdraw { .. } => 3,
             Candidate::Train { .. } => 1,
             Candidate::GearStage { .. } => 4,
+            Candidate::BuyItem { .. } => 3,
+            Candidate::SellSurplus { .. } => 2,
+            Candidate::CancelStaleOrder { .. } => 2,
         }
     }
 }
@@ -155,7 +175,15 @@ pub const TASK_FIGHT_SCORE: f64 = 0.58;
 //   > Accept 0.6 (0.599… pela ordem do perfil) / Craft/Withdraw 0.6
 //   > [preempção] GearWithdraw/GearStage 0.5902 > GearCraft 0.5900 > GearGather 0.5898 > Train 0.5895
 //   > TaskFight/TaskGather 0.58 > RestToFight 0.55
-//   > [escalado] GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5.
+//   > [escalado] GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5
+//   > SellSurplus 0.45 > CancelStaleOrder 0.44.
+// Economia (slice 4): BuyItem é um passo da meta de gear (serve Need::Buy) e herda o regime dela:
+// 0.5901 na preempção (entre GearWithdraw 0.5902 e GearCraft 0.5900 — comprar fecha o passo sem
+// coletar) e GEAR_BUY_SCORE 0.542 no escalado (entre 0.545 e 0.54). Como só existe UM candidato de
+// gear por tick, a posição interna é só determinismo. Venda e cancelamento são FAXINA: abaixo de
+// Fight/Gather (rodam quando nada melhor existe), e somem com HP urgente ou mochila ≥ DEPOSIT_FULL
+// (aí o Deposit cuida do espaço). Nenhum candidato de economia passa de Rest urgente, Deposit cheio,
+// EquipLoadout (0.65) ou das tasks (≥ 0.58 / 0.6+).
 // Rest urgente e Deposit cheio (rampas até 1.0) continuam vencendo os dois regimes. Os desvios da
 // preempção ficam estritamente entre 0.58 e 0.599 (o menor Accept) e repetem a ordem do regime
 // escalado: com os itens na mão, sacar/fabricar fecha o ciclo antes de coletar; Train é o passo
@@ -169,6 +197,7 @@ pub const GEAR_PREEMPT_SCORE: f64 = 0.59;
 // Toda meta de destravar (ganho ≥ 1, esforço ≤ GEAR_MAX_EFFORT_ACTIONS 150) se qualifica.
 pub const GEAR_PREEMPT_RATIO: f64 = 1.0 / 200.0;
 const PREEMPT_WITHDRAW: f64 = GEAR_PREEMPT_SCORE + 0.0002;
+const PREEMPT_BUY: f64 = GEAR_PREEMPT_SCORE + 0.0001;
 const PREEMPT_CRAFT: f64 = GEAR_PREEMPT_SCORE;
 const PREEMPT_GATHER: f64 = GEAR_PREEMPT_SCORE - 0.0002;
 const PREEMPT_TRAIN: f64 = GEAR_PREEMPT_SCORE - 0.0005;
@@ -176,6 +205,11 @@ pub const GEAR_WITHDRAW_SCORE: f64 = 0.545;
 pub const GEAR_CRAFT_SCORE: f64 = 0.54;
 pub const GEAR_GATHER_SCORE: f64 = 0.53;
 pub const TRAIN_SCORE: f64 = 0.52;
+pub const GEAR_BUY_SCORE: f64 = 0.542;
+pub const SELL_SCORE: f64 = 0.45;
+pub const CANCEL_ORDER_SCORE: f64 = 0.44;
+// Venda que rende menos que isto (ouro cotado total) não vale a viagem até o NPC/GE.
+pub const SELL_MIN_VALUE: i32 = 20;
 
 pub fn ramp_below(x: f64, t: f64) -> f64 {
     0.5 + 0.5 * ((t - x) / t).clamp(-1.0, 1.0)
@@ -429,9 +463,10 @@ pub fn current_gear_goal(s: &WorldState) -> Option<GearGoal> {
 }
 
 // Candidato a serviço da meta de gear do tick (só esses gastam o orçamento da meta).
+// BuyItem conta: comprar é um passo da meta (GoalBudget gasta o orçamento dela).
 pub fn is_gear_candidate(c: &Candidate) -> bool {
     matches!(c, Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearWithdraw { .. }
-        | Candidate::Train { .. } | Candidate::GearStage { .. })
+        | Candidate::Train { .. } | Candidate::GearStage { .. } | Candidate::BuyItem { .. })
 }
 
 // Linha de log da meta de gear (observabilidade do live_loop): qual item, o ganho, o esforço, a
@@ -470,12 +505,85 @@ fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
             .map(|tile| Candidate::GearGather { code: resource, tile }),
         Need::Craft { item, .. } => workshop_for(s, &item).map(|tile| Candidate::GearCraft { code: item, tile }),
         Need::Withdraw { items } => gear_withdraw(s, goal, items),
-        // Comprar ainda não vira candidato: a Task 5 do slice 4 liga Need::Buy a um candidato da
-        // L1 (ir ao GE/NPC e comprar). Até lá, sem passo — e sem mercado (WorldState.market None,
-        // como o live_loop passa hoje) o resolvedor nunca devolve Buy.
-        Need::Buy { .. } => None,
+        // Comprar: só com o guarda de gasto re-checado AGORA (ouro e gasto do dia atuais) e a
+        // quantidade capada (ver buy_candidate). Sem mercado o resolvedor nunca devolve Buy.
+        Need::Buy { item, qty, offer } => buy_candidate(s, goal, item, qty, offer),
         Need::Done | Need::Unresolvable => None,
     }
+}
+
+// HP urgente: a mesma linha do Rest urgente (ramp_below passa de 0.5 abaixo de REST_HP). Nenhuma
+// ação de economia COMEÇA assim (descansar vem antes de andar até o mercado).
+fn hp_urgent(s: &WorldState) -> bool { hp_frac(s) < REST_HP }
+
+// Need::Buy → BuyItem, com defesa em profundidade (o resolvedor já filtrou pela mesma regra, mas
+// com os números da escolha da meta; aqui vale o estado deste tick). A quantidade é o MENOR de:
+//   - o que o resolvedor pediu (nunca compra a mais);
+//   - o disponível na ordem do GE (`available` do snapshot);
+//   - o espaço até GEAR_WITHDRAW_MAX_FULL (0.75 < DEPOSIT_FULL): a compra nunca faz o Deposit vencer
+//     no tick seguinte (mesma regra do saque de gear, contra livelock compra → depósito);
+//   - o que may_spend permite (reserva GOLD_RESERVE e teto DAILY_SPEND_CAP).
+// Compra parcial é ok: o resolvedor re-planeja a cada tick. Sem espaço nenhum → staging (como o
+// saque). Preço ≤ 0, HP urgente, ou nada sobra → sem candidato. O guarda final é may_spend (o único
+// lugar da regra de gasto).
+// PERF: aritmética inteira O(1); só roda quando o resolvedor devolve Buy.
+fn buy_candidate(s: &WorldState, goal: &GearGoal, item: String, qty: i32, offer: BuyOffer) -> Option<Candidate> {
+    if hp_urgent(s) || offer.unit_price <= 0 || qty <= 0 {
+        return None;
+    }
+    let mut q = qty as i64;
+    if let OfferSource::Ge { available, .. } = &offer.source {
+        q = q.min(*available as i64);
+    }
+    let free = (GEAR_WITHDRAW_MAX_FULL * s.inv_max as f64).floor() as i64 - s.inv_count as i64;
+    if free < 1 {
+        return stage_room(s, goal);
+    }
+    let price = offer.unit_price as i64;
+    let by_reserve = (s.gold as i64 - GOLD_RESERVE as i64) / price;
+    let by_cap = (DAILY_SPEND_CAP as i64 - s.spent_today as i64) / price;
+    q = q.min(free).min(by_reserve).min(by_cap);
+    let q = i32::try_from(q).ok().filter(|q| *q >= 1)?;
+    may_spend(s.gold, offer.unit_price, q, s.spent_today).then_some(Candidate::BuyItem { item, qty: q, offer })
+}
+
+// Venda e cancelamento (faxina da economia). Só com mercado, HP não urgente e mochila abaixo de
+// DEPOSIT_FULL. Keep da venda = cadeia da meta de gear + task de item (needed_codes) + a cadeia do
+// CRAFT_TARGET legado (o Craft/Withdraw da slice 1 conta com ela). Cancelar devolve os itens ao
+// inventário: só se couberem sob GEAR_WITHDRAW_MAX_FULL.
+// PERF: needed_codes (DFS) + ingredient_codes (catálogo inteiro × árvore) + surplus_to_sell por
+// tick com mercado — CPU entre cooldowns (ADR-0004); cachear por nível seria o próximo passo.
+fn economy_candidates(s: &WorldState, goal: Option<&GearGoal>) -> Vec<Candidate> {
+    let Some(m) = s.market else { return Vec::new() };
+    if hp_urgent(s) || fullness(s) >= DEPOSIT_FULL {
+        return Vec::new();
+    }
+    let k = s.knowledge;
+    let mut out = Vec::new();
+    let room = (GEAR_WITHDRAW_MAX_FULL * s.inv_max as f64).floor() as i64 - s.inv_count as i64;
+    if let (Some(id), Some(tile)) = (s.stale_order, m.ge_tile())
+        && let Some(o) = s.own_orders.iter().find(|o| o.id == id && o.is_sell())
+        && o.quantity as i64 <= room
+    {
+        out.push(Candidate::CancelStaleOrder { id: o.id.clone(), tile });
+    }
+    let mut keep = needed_codes(k, goal.map(|g| g.item.as_str()), s.task);
+    keep.extend(chain_per_craft(k, CRAFT_TARGET).into_keys());
+    // PERF: HashSet a partir do slice (dezenas de códigos) por tick com mercado.
+    let recent: std::collections::HashSet<String> = s.recently_bought.iter().cloned().collect();
+    let ingredients = ingredient_codes(k, s.level);
+    if let Some(plan) = surplus_to_sell(s.inventory, &keep, s.loadout, s.gear_pool, m, s.own_orders,
+        s.own_orders.len(), SELL_MIN_VALUE, &recent, &ingredients)
+    {
+        let tile = match &plan.quote.route {
+            SellRoute::Npc { tile, .. } => Some(*tile),
+            SellRoute::Ge { .. } => m.ge_tile(),
+        };
+        if let Some(tile) = tile {
+            out.push(Candidate::SellSurplus { plan, tile });
+        }
+    }
+    out
 }
 
 // Workshop mais perto (pos real) da skill da receita de `item`.
@@ -601,8 +709,6 @@ fn task_per_craft(k: &Knowledge, task: Option<ActiveTask>) -> std::collections::
 // venda, qualquer unidade de um código da cadeia é protegida (o depósito é que corta por craft).
 // Recebe as entradas explícitas (não o WorldState) para o selling ficar desacoplado do tick.
 // PERF: DFS da cadeia + 1 receita; HashSet de dezenas de Strings; 1x por decisão de venda.
-// dead_code: o live_loop só passa a chamar isto quando a venda for ligada à L1 (Task 5 do slice 4).
-#[allow(dead_code)]
 pub(crate) fn needed_codes(k: &Knowledge, goal_item: Option<&str>, item_task: Option<ActiveTask>)
     -> std::collections::HashSet<String>
 {
@@ -753,9 +859,11 @@ fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<It
     // Alvo potencial e meta de gear vêm do cache do tick (calculados 1x por decide()).
     let gear = cache.goal.as_ref().and_then(|g| gear_candidate(s, g));
     let equip = equip_loadout_candidate(s, cache.pt.as_ref());
+    let economy = economy_candidates(s, cache.goal.as_ref());
 
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
         .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s)).chain(gear)
+        .chain(economy)
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -826,6 +934,23 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
                 .expect("next_step(Withdraw) sem banco: candidates() não deveria ter emitido Withdraw");
             if s.pos == bank { Step::Withdraw { items: items.clone() } } else { Step::Move { x: bank.0, y: bank.1 } }
         }
+        Candidate::BuyItem { item, qty, offer } => {
+            if s.pos != offer.tile { return Step::Move { x: offer.tile.0, y: offer.tile.1 }; }
+            match &offer.source {
+                OfferSource::Ge { order_id, .. } => Step::GeBuy { id: order_id.clone(), quantity: *qty },
+                OfferSource::Npc { .. } => Step::NpcBuy { code: item.clone(), quantity: *qty },
+            }
+        }
+        Candidate::SellSurplus { plan, tile } => {
+            if s.pos != *tile { return Step::Move { x: tile.0, y: tile.1 }; }
+            match &plan.quote.route {
+                SellRoute::Npc { .. } => Step::NpcSell { code: plan.item.clone(), quantity: plan.qty },
+                SellRoute::Ge { price } => Step::GeCreateSell { code: plan.item.clone(), quantity: plan.qty, price: *price },
+            }
+        }
+        Candidate::CancelStaleOrder { id, tile } => {
+            if s.pos == *tile { Step::GeCancel { id: id.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
     }
 }
 
@@ -836,7 +961,7 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
     // cache do tick via score_with).
     let goal = match c {
         Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearWithdraw { .. }
-        | Candidate::Train { .. } | Candidate::GearStage { .. } => TickCache::new(s).goal,
+        | Candidate::Train { .. } | Candidate::GearStage { .. } | Candidate::BuyItem { .. } => TickCache::new(s).goal,
         _ => None,
     };
     score_with(c, s, goal.as_ref())
@@ -870,6 +995,10 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
         Candidate::GearWithdraw { .. } | Candidate::GearStage { .. } => gear_score(GEAR_WITHDRAW_SCORE, PREEMPT_WITHDRAW, gear),
         // Train sempre serve a meta de gear do tick (só nasce de gear_candidate).
         Candidate::Train { .. } => gear_score(TRAIN_SCORE, PREEMPT_TRAIN, gear),
+        // A compra serve a meta de gear do tick (só nasce de gear_candidate): mesmo regime dela.
+        Candidate::BuyItem { .. } => gear_score(GEAR_BUY_SCORE, PREEMPT_BUY, gear),
+        Candidate::SellSurplus { .. } => SELL_SCORE,
+        Candidate::CancelStaleOrder { .. } => CANCEL_ORDER_SCORE,
     }
 }
 
@@ -938,7 +1067,7 @@ mod tests {
     fn no_pool() -> &'static GearPool { Box::leak(Box::new(GearPool::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0 }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[] }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -947,7 +1076,7 @@ mod tests {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[],
         }
     }
 
@@ -985,7 +1114,7 @@ mod tests {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: CombatStats::default(), knowledge: k, inventory, bank_items, bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[],
         }
     }
 
@@ -1074,7 +1203,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0 };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[] };
         assert_eq!(decide(&s), None);
     }
 
@@ -1091,7 +1220,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0 };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[] };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -1314,7 +1443,7 @@ mod tests {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[],
         }
     }
 
@@ -1370,7 +1499,7 @@ mod tests {
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(),
             loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Default::default(),
-            market: None, gold: 0, spent_today: 0,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[],
         }
     }
 
@@ -1712,6 +1841,10 @@ mod tests {
     // Igual, com a receita da espada dada (ex.: barras de cobre + 1 iron_bar, que só existe no
     // banco: sem receita nem fonte).
     fn deep_world_with(sword_lvl: i32, sword_ings: &[(&str, i32)], ore: i32) -> Knowledge {
+        deep_world_extra(sword_lvl, sword_ings, ore, vec![])
+    }
+    // deep_world_with + tiles extras (ex.: GE e NPC mercador da economia).
+    fn deep_world_extra(sword_lvl: i32, sword_ings: &[(&str, i32)], ore: i32, extra: Vec<MapTile>) -> Knowledge {
         use crate::world::models::{CraftInfo, DropRate, RecipeItem};
         let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
         let mon = |code: &str, level: i32, hp: i32| crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
@@ -1732,8 +1865,8 @@ mod tests {
         Knowledge::build(
             vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
                 drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
-            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(5, 5, "bank", "bank"),
-                 tile(2, 0, "resource", "copper_rocks"), tile(1, 0, "workshop", "mining"), tile(1, 1, "workshop", "weaponcrafting")],
+            [vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(5, 5, "bank", "bank"),
+                 tile(2, 0, "resource", "copper_rocks"), tile(1, 0, "workshop", "mining"), tile(1, 1, "workshop", "weaponcrafting")], extra].concat(),
             vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
             vec![gi("wooden_stick", "weapon", &[("attack_earth", 4)]), gi("copper_ore", "resource", &[]), gi("feather", "resource", &[]), gi("iron_bar", "resource", &[]), bar, sword, kit],
         )
@@ -2329,7 +2462,7 @@ mod tests {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
             knowledge: k, inventory: inv, bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
-            market: None, gold: 0, spent_today: 0,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[],
         }
     }
     fn items_task<'a>(code: &'a str, progress: i32, total: i32) -> Option<ActiveTask<'a>> {
@@ -2475,5 +2608,390 @@ mod tests {
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.contains(&wolf), "ban sobrevive ao consumo de poções");
         assert!(!cs.iter().any(|c| matches!(c, Candidate::EquipLoadout { target, .. } if target == "wolf")));
+    }
+
+    // --- Slice 4 (Task 5): economia na L1 (compra, venda, cancelamento) ---
+    // Cadeia profunda: espada = 2 barras, barra = 3 minérios (fabricar 2 barras = 8 ações). GE em
+    // (5,1) e NPC "merchant" em (2,3). Barras à venda no GE por OUTRAS contas: comprar 2 a 1 ouro
+    // = 1 + 2 = 3 ações → comprar vence (Task 3).
+    const GE_TILE: (i32, i32) = (5, 1);
+    const SHOP: (i32, i32) = (2, 3);
+
+    fn econ_tiles() -> Vec<MapTile> {
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        vec![tile(GE_TILE.0, GE_TILE.1, "grand_exchange", "grand_exchange"), tile(SHOP.0, SHOP.1, "npc", "merchant")]
+    }
+    fn econ_world() -> Knowledge { deep_world_extra(1, &[("copper_bar", 2)], 3, econ_tiles()) }
+
+    fn ge_sell(id: &str, account: &str, code: &str, qty: i32, price: i32) -> GeOrder {
+        GeOrder { id: id.into(), type_: "sell".into(), account: Some(account.into()), code: code.into(),
+            quantity: qty, price, created_at: "t".into() }
+    }
+    fn npc_item(code: &str, buy: Option<i32>, sell: Option<i32>) -> crate::world::models::NpcItem {
+        crate::world::models::NpcItem { code: code.into(), npc: "merchant".into(), currency: "gold".into(), buy_price: buy, sell_price: sell }
+    }
+    fn mk_market(orders: &[GeOrder], npcs: &[crate::world::models::NpcItem]) -> &'static Market {
+        let tiles = std::collections::HashMap::from([("merchant".to_string(), SHOP)]);
+        Box::leak(Box::new(Market::build(orders, npcs, &std::collections::HashMap::new(), "me", Some(GE_TILE), &tiles)))
+    }
+    // Barras no GE: "o1" a `price` (10 un.) e "o2" a price+1 (referência anti-outlier sem histórico).
+    fn bar_market(price: i32, available: i32) -> &'static Market {
+        mk_market(&[ge_sell("o1", "other", "copper_bar", available, price), ge_sell("o2", "other2", "copper_bar", 10, price + 1)], &[])
+    }
+    fn econ_state<'a>(k: &'a Knowledge, inventory: &'a [InventorySlot], m: &'a Market, gold: i32, spent: i32, pos: (i32, i32)) -> WorldState<'a> {
+        let mut s = deep_state(k, inventory, &[], pos, 100, crafter(1));
+        s.market = Some(m);
+        s.gold = gold;
+        s.spent_today = spent;
+        s
+    }
+    fn buy_of(s: &WorldState) -> Option<Candidate> {
+        candidates(s).find(|c| matches!(c, Candidate::BuyItem { .. }))
+    }
+    fn econ_of(s: &WorldState) -> Vec<Candidate> {
+        candidates(s).filter(|c| matches!(c, Candidate::BuyItem { .. } | Candidate::SellSurplus { .. } | Candidate::CancelStaleOrder { .. })).collect()
+    }
+    fn o1_offer(price: i32, available: i32) -> BuyOffer {
+        BuyOffer { source: OfferSource::Ge { order_id: "o1".into(), available }, unit_price: price, tile: GE_TILE }
+    }
+    fn goal_of(s: &WorldState) -> GearGoal { current_gear_goal(s).expect("meta de gear") }
+
+    #[test]
+    fn buy_candidate_emitted_when_resolver_says_buy_and_affordable() {
+        let k = econ_world();
+        let s = econ_state(&k, &[], bar_market(1, 10), 1_000, 0, (0, 0));
+        let want = Candidate::BuyItem { item: "copper_bar".into(), qty: 2, offer: o1_offer(1, 10) };
+        assert_eq!(buy_of(&s), Some(want.clone()));
+        assert_eq!(decide(&s), Some(want.clone()), "comprar vence fabricar e a luta comum");
+        // Controle: sem mercado é a slice 3 (coleta do minério).
+        let mut off = econ_state(&k, &[], bar_market(1, 10), 1_000, 0, (0, 0));
+        off.market = None;
+        assert_eq!(buy_of(&off), None);
+        assert!(matches!(decide(&off), Some(Candidate::GearGather { .. })));
+    }
+
+    #[test]
+    fn buy_not_emitted_below_gold_reserve() {
+        let k = econ_world();
+        // 2 barras a 1 ouro com 301 de ouro → sobrariam 299 < GOLD_RESERVE.
+        let s = econ_state(&k, &[], bar_market(1, 10), GOLD_RESERVE + 1, 0, (0, 0));
+        assert_eq!(buy_of(&s), None);
+        assert!(matches!(decide(&s), Some(Candidate::GearGather { .. })), "sem ouro, fabrica");
+        // Defesa em profundidade: mesmo que o resolvedor pedisse, a emissão re-checa may_spend.
+        let rich = econ_state(&k, &[], bar_market(1, 10), 1_000, 0, (0, 0));
+        let goal = goal_of(&rich);
+        let poor = econ_state(&k, &[], bar_market(1, 10), GOLD_RESERVE, 0, (0, 0));
+        assert_eq!(buy_candidate(&poor, &goal, "copper_bar".into(), 2, o1_offer(1, 10)), None);
+        // Com ouro para 1 só, compra 1 (parcial; o resolvedor re-planeja no tick seguinte).
+        let one = econ_state(&k, &[], bar_market(1, 10), GOLD_RESERVE + 1, 0, (0, 0));
+        assert_eq!(buy_candidate(&one, &goal, "copper_bar".into(), 2, o1_offer(1, 10)),
+            Some(Candidate::BuyItem { item: "copper_bar".into(), qty: 1, offer: o1_offer(1, 10) }));
+    }
+
+    #[test]
+    fn buy_not_emitted_when_daily_cap_reached() {
+        let k = econ_world();
+        let s = econ_state(&k, &[], bar_market(1, 10), 1_000, DAILY_SPEND_CAP, (0, 0));
+        assert_eq!(buy_of(&s), None);
+        let goal = goal_of(&econ_state(&k, &[], bar_market(1, 10), 1_000, 0, (0, 0)));
+        for spent in [DAILY_SPEND_CAP, DAILY_SPEND_CAP + 50] {
+            let s = econ_state(&k, &[], bar_market(1, 10), 1_000, spent, (0, 0));
+            assert_eq!(buy_candidate(&s, &goal, "copper_bar".into(), 2, o1_offer(1, 10)), None);
+        }
+        // Falta 1 ouro de teto → compra só 1.
+        let s = econ_state(&k, &[], bar_market(1, 10), 1_000, DAILY_SPEND_CAP - 1, (0, 0));
+        assert!(matches!(buy_candidate(&s, &goal, "copper_bar".into(), 2, o1_offer(1, 10)), Some(Candidate::BuyItem { qty: 1, .. })));
+    }
+
+    #[test]
+    fn buy_qty_capped_by_free_inventory_and_order_availability() {
+        let k = econ_world();
+        let m = bar_market(1, 10);
+        let goal = goal_of(&econ_state(&k, &[], m, 1_000, 0, (0, 0)));
+        let qty_for = |inv_count: u32, need: i32, available: i32| {
+            let mut s = econ_state(&k, &[], m, 1_000, 0, (0, 0));
+            s.inv_max = 10;
+            s.inv_count = inv_count;
+            match buy_candidate(&s, &goal, "copper_bar".into(), need, o1_offer(1, available)) {
+                Some(Candidate::BuyItem { qty, .. }) => Some(qty),
+                _ => None,
+            }
+        };
+        // Teto de 75% (GEAR_WITHDRAW_MAX_FULL) de 10 = 7: com 5 ocupados cabem 2.
+        assert_eq!(qty_for(5, 5, 10), Some(2));
+        // A ordem só tem 1.
+        assert_eq!(qty_for(0, 5, 1), Some(1));
+        // Nunca mais que o pedido.
+        assert_eq!(qty_for(0, 3, 10), Some(3));
+        // Sem espaço sob o teto: nenhuma compra (a compra nunca leva a mochila a DEPOSIT_FULL).
+        assert_eq!(qty_for(7, 5, 10), None);
+        assert_eq!(qty_for(9, 5, 10), None);
+        // Oferta degenerada (preço 0) → nada.
+        let s = econ_state(&k, &[], m, 1_000, 0, (0, 0));
+        assert_eq!(buy_candidate(&s, &goal, "copper_bar".into(), 2, o1_offer(0, 10)), None);
+    }
+
+    #[test]
+    fn move_to_ge_tile_then_buy() {
+        let k = econ_world();
+        let m = bar_market(1, 10);
+        let c = Candidate::BuyItem { item: "copper_bar".into(), qty: 2, offer: o1_offer(1, 10) };
+        assert_eq!(next_step(&c, &econ_state(&k, &[], m, 1_000, 0, (0, 0))), Step::Move { x: 5, y: 1 });
+        assert_eq!(next_step(&c, &econ_state(&k, &[], m, 1_000, 0, GE_TILE)), Step::GeBuy { id: "o1".into(), quantity: 2 });
+        // Oferta do NPC: vai ao tile do NPC e compra dele.
+        let npc = BuyOffer { source: OfferSource::Npc { npc: "merchant".into(), tile: SHOP }, unit_price: 1, tile: SHOP };
+        let c = Candidate::BuyItem { item: "copper_bar".into(), qty: 2, offer: npc };
+        assert_eq!(next_step(&c, &econ_state(&k, &[], m, 1_000, 0, (0, 0))), Step::Move { x: 2, y: 3 });
+        assert_eq!(next_step(&c, &econ_state(&k, &[], m, 1_000, 0, SHOP)), Step::NpcBuy { code: "copper_bar".into(), quantity: 2 });
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // a ordem das constantes É o que se testa
+    fn buy_ranks_above_gather_in_gear_tier_and_below_equip_loadout() {
+        // Preempção: Withdraw 0.5902 > Buy 0.5901 > Craft 0.5900 > Gather 0.5898.
+        assert!(PREEMPT_WITHDRAW > PREEMPT_BUY && PREEMPT_BUY > PREEMPT_CRAFT && PREEMPT_CRAFT > PREEMPT_GATHER);
+        assert!(PREEMPT_BUY > TASK_FIGHT_SCORE && PREEMPT_BUY < ACCEPT_TASK_SCORE - 0.001 * 2.0);
+        // Escalado: Withdraw 0.545 > Buy 0.542 > Craft 0.54.
+        assert!(GEAR_WITHDRAW_SCORE > GEAR_BUY_SCORE && GEAR_BUY_SCORE > GEAR_CRAFT_SCORE);
+        // Venda/cancelamento: faxina abaixo de Fight/Gather; nunca acima de nada urgente.
+        assert!(SELL_SCORE < GATHER_SCORE && SELL_SCORE < FIGHT_SCORE && CANCEL_ORDER_SCORE < SELL_SCORE);
+        let k = econ_world();
+        let s = econ_state(&k, &[], bar_market(1, 10), 1_000, 0, (0, 0));
+        let c = buy_of(&s).unwrap();
+        assert!((score(&c, &s) - PREEMPT_BUY).abs() < 1e-9, "a compra herda o regime da meta (preempção)");
+        for above in [EQUIP_LOADOUT_SCORE, COMPLETE_TASK_SCORE, ACCEPT_TASK_SCORE, TRADE_TASK_SCORE, CANCEL_TASK_SCORE, TASK_CRAFT_SCORE] {
+            assert!(score(&c, &s) < above);
+        }
+        // Rest urgente e Deposit cheio vencem a compra.
+        let mut full = econ_state(&k, &[], bar_market(1, 10), 1_000, 0, (0, 0));
+        full.inv_count = 95;
+        assert_eq!(decide(&full), Some(Candidate::Deposit));
+    }
+
+    #[test]
+    fn buy_never_when_item_or_final_gear_already_owned() {
+        let k = econ_world();
+        let m = bar_market(1, 10);
+        // Barras na mão: o passo é fabricar a espada, não comprar.
+        let bars = inv(&[("copper_bar", 2)]);
+        let s = econ_state(&k, &bars, m, 1_000, 0, (0, 0));
+        assert_eq!(buy_of(&s), None);
+        assert!(matches!(decide(&s), Some(Candidate::GearCraft { .. })));
+        // Barras no banco: saca, não compra.
+        let bank = vec![ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let mut s = econ_state(&k, &[], m, 1_000, 0, (0, 0));
+        s.bank_all = &bank;
+        assert_eq!(buy_of(&s), None);
+        // Espada possuída: sem meta, sem compra.
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("copper_sword", 1, Source::Bank)]);
+        let mut s = econ_state(&k, &[], m, 1_000, 0, (0, 0));
+        s.gear_pool = pool;
+        assert_eq!(buy_of(&s), None);
+    }
+
+    // Mundo só de mercado (sem recurso/monstro/banco): nada compete com a venda.
+    fn shop_world() -> Knowledge {
+        Knowledge::build(vec![], econ_tiles(), vec![], vec![gi("feather", "resource", &[]), gi("copper_ore", "resource", &[])])
+    }
+    fn shop_state<'a>(k: &'a Knowledge, inventory: &'a [InventorySlot], m: &'a Market, pos: (i32, i32)) -> WorldState<'a> {
+        let mut s = state_with_inv(k, pos, inventory, &[]);
+        s.inv_count = inventory.iter().map(|x| x.quantity.max(0) as u32).sum();
+        s.market = Some(m);
+        s.gold = 500;
+        s
+    }
+
+    #[test]
+    fn sell_surplus_moves_to_npc_then_sells() {
+        let k = shop_world();
+        let m = mk_market(&[], &[npc_item("feather", None, Some(2))]);
+        let feathers = inv(&[("feather", 30)]);
+        let s = shop_state(&k, &feathers, m, (0, 0));
+        let c = decide(&s).expect("vende o excedente");
+        let Candidate::SellSurplus { plan, tile } = &c else { panic!("esperava venda: {c:?}") };
+        assert_eq!((plan.item.as_str(), plan.qty, *tile), ("feather", 20, SHOP), "teto de 20 unidades por ciclo");
+        assert!((score(&c, &s) - SELL_SCORE).abs() < 1e-9);
+        assert_eq!(next_step(&c, &s), Step::Move { x: 2, y: 3 });
+        assert_eq!(next_step(&c, &shop_state(&k, &feathers, m, SHOP)), Step::NpcSell { code: "feather".into(), quantity: 20 });
+        // Rota GE: posta a ordem no tile do GE.
+        let book = [ge_sell("a", "x", "feather", 5, 10), ge_sell("b", "y", "feather", 5, 11), ge_sell("c", "z", "feather", 5, 12)];
+        let m = mk_market(&book, &[]);
+        let s = shop_state(&k, &feathers, m, GE_TILE);
+        let c = decide(&s).unwrap();
+        assert!(matches!(&c, Candidate::SellSurplus { tile, .. } if *tile == GE_TILE), "{c:?}");
+        assert!(matches!(next_step(&c, &s), Step::GeCreateSell { ref code, price: 9, .. } if code == "feather"));
+    }
+
+    #[test]
+    fn sell_does_not_run_when_chain_needs_item() {
+        // copper_ore é da cadeia da espada (meta ativa): nunca vendido, nem com NPC pagando bem.
+        let k = econ_world();
+        let m = mk_market(&[], &[npc_item("copper_ore", None, Some(30)), npc_item("feather", None, Some(30))]);
+        let stuff = inv(&[("copper_ore", 2), ("feather", 2)]);
+        let s = econ_state(&k, &stuff, m, 1_000, 0, (0, 0));
+        assert!(current_gear_goal(&s).is_some());
+        let sells: Vec<_> = econ_of(&s).into_iter().filter(|c| matches!(c, Candidate::SellSurplus { .. })).collect();
+        assert_eq!(sells.len(), 1);
+        assert!(matches!(&sells[0], Candidate::SellSurplus { plan, .. } if plan.item == "feather"), "{sells:?}");
+        // Gear vestido/no pool nunca é vendido.
+        let k = shop_world();
+        let m = mk_market(&[], &[npc_item("feather", None, Some(30))]);
+        let mut s = shop_state(&k, &stuff, m, (0, 0));
+        s.gear_pool = gpool(&[("feather", 2, Source::Inventory)]);
+        assert!(!econ_of(&s).iter().any(|c| matches!(c, Candidate::SellSurplus { plan, .. } if plan.item == "feather")));
+    }
+
+    #[test]
+    fn bought_item_is_not_sold_next_tick() {
+        let k = shop_world();
+        let m = mk_market(&[], &[npc_item("feather", None, Some(2))]);
+        let feathers = inv(&[("feather", 30)]);
+        let recent = vec!["feather".to_string()];
+        let mut s = shop_state(&k, &feathers, m, (0, 0));
+        s.recently_bought = &recent;
+        assert!(econ_of(&s).is_empty());
+    }
+
+    #[test]
+    fn stale_order_cancel_candidate_and_step() {
+        let k = shop_world();
+        let m = mk_market(&[], &[]);
+        let mine = vec![ge_sell("m1", "me", "feather", 5, 10)];
+        let mut s = shop_state(&k, &[], m, (0, 0));
+        s.own_orders = &mine;
+        s.stale_order = Some("m1");
+        let c = decide(&s).expect("cancela a ordem velha");
+        assert_eq!(c, Candidate::CancelStaleOrder { id: "m1".into(), tile: GE_TILE });
+        assert!((score(&c, &s) - CANCEL_ORDER_SCORE).abs() < 1e-9);
+        assert_eq!(next_step(&c, &s), Step::Move { x: 5, y: 1 });
+        let mut at = shop_state(&k, &[], m, GE_TILE);
+        at.own_orders = &mine;
+        at.stale_order = Some("m1");
+        assert_eq!(next_step(&c, &at), Step::GeCancel { id: "m1".into() });
+        // Os itens voltam ao inventário: sem espaço sob 75%, não cancela.
+        let mut tight = shop_state(&k, &[], m, (0, 0));
+        tight.own_orders = &mine;
+        tight.stale_order = Some("m1");
+        tight.inv_count = 71;
+        assert!(econ_of(&tight).is_empty());
+        // Sem ordem velha → nada.
+        let mut none = shop_state(&k, &[], m, (0, 0));
+        none.own_orders = &mine;
+        assert!(econ_of(&none).is_empty());
+    }
+
+    #[test]
+    fn no_economy_action_when_hp_urgent() {
+        let k = econ_world();
+        let m = mk_market(&[ge_sell("o1", "other", "copper_bar", 10, 1), ge_sell("o2", "other2", "copper_bar", 10, 2)],
+            &[npc_item("feather", None, Some(30))]);
+        let feathers = inv(&[("feather", 30)]);
+        let mine = vec![ge_sell("m1", "me", "feather", 5, 10)];
+        let mut s = econ_state(&k, &feathers, m, 1_000, 0, (0, 0));
+        s.own_orders = &mine;
+        s.stale_order = Some("m1");
+        assert!(!econ_of(&s).is_empty(), "controle: com HP cheio há ações de economia");
+        s.hp = (REST_HP * s.max_hp as f64) as i32 - 1;
+        assert!(econ_of(&s).is_empty());
+        assert_eq!(decide(&s), Some(Candidate::Rest));
+    }
+
+    #[test]
+    fn no_sell_or_cancel_when_inventory_at_deposit_full() {
+        let k = shop_world();
+        let m = mk_market(&[], &[npc_item("feather", None, Some(2))]);
+        let feathers = inv(&[("feather", 80)]);
+        let s = shop_state(&k, &feathers, m, (0, 0));
+        assert!(fullness(&s) >= DEPOSIT_FULL);
+        assert!(econ_of(&s).is_empty(), "cheio: o Deposit cuida do espaço");
+    }
+
+    #[test]
+    fn economy_off_when_market_none_identical_to_slice3() {
+        // Mercado vazio (falha/refresh sem dados) decide EXATAMENTE como sem mercado.
+        let empty = Market::default();
+        let kd = econ_world();
+        let ka = acquire_world(&["copper_sword"]);
+        let kt = task_world();
+        let ks = shop_world();
+        let ore = inv(&[("copper_ore", 10)]);
+        let bars = inv(&[("copper_bar", 2)]);
+        let feathers = inv(&[("feather", 30)]);
+        let prof_m = CharacterProfile::default();
+        let mut hurt = acquire_state(&ka, &[], stick_pool(), (0, 0));
+        hurt.hp = 10;
+        let mut full = deep_state(&kd, &ore, &[], (0, 0), 100, crafter(1));
+        full.inv_count = 95;
+        let states = vec![
+            deep_state(&kd, &[], &[], (0, 0), 100, crafter(1)),
+            deep_state(&kd, &bars, &[], (1, 1), 100, crafter(1)),
+            deep_state(&kd, &[], &[], (0, 0), 100, crafter(0)),
+            full,
+            acquire_state(&ka, &[], stick_pool(), (0, 0)),
+            acquire_state(&ka, &ore, stick_pool(), (1, 1)),
+            hurt,
+            task_state(&kt, 100, (0, 0), at("chicken", 0, 10), &prof_m),
+            task_state(&kt, 100, (0, 0), None, &prof_m),
+            state_with_inv(&ks, (0, 0), &feathers, &[]),
+        ];
+        for mut s in states {
+            s.gold = 1_000;
+            let off = (decide(&s), decide(&s).map(|c| next_step(&c, &s)));
+            s.market = Some(&empty);
+            let on = (decide(&s), decide(&s).map(|c| next_step(&c, &s)));
+            assert_eq!(on, off);
+        }
+    }
+
+    #[test]
+    fn buy_counts_as_gear_candidate_for_goal_budget() {
+        let c = Candidate::BuyItem { item: "copper_bar".into(), qty: 2, offer: o1_offer(1, 10) };
+        assert!(is_gear_candidate(&c));
+        let sell = Candidate::CancelStaleOrder { id: "x".into(), tile: GE_TILE };
+        assert!(!is_gear_candidate(&sell));
+    }
+
+    #[test]
+    fn buy_then_craft_simulation_reaches_goal_without_selling_back() {
+        // Multi-tick (puro): compra as 2 barras no GE, vai ao workshop, fabrica a espada. O ouro
+        // gasto é exatamente o preço; nada comprado é vendido; a meta some com a espada possuída.
+        let k = econ_world();
+        let m = mk_market(&[ge_sell("o1", "other", "copper_bar", 10, 3), ge_sell("o2", "other2", "copper_bar", 10, 4)],
+            &[npc_item("copper_bar", None, Some(50))]);
+        let mut items: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+        let (mut pos, mut gold, mut spent) = ((0, 0), 1_000, 0);
+        let mut recent: Vec<String> = vec![];
+        let mut steps = vec![];
+        for _ in 0..20 {
+            if items.get("copper_sword").copied().unwrap_or(0) > 0 { break; }
+            let i = slots(&items);
+            let mut s = econ_state(&k, &i, m, gold, spent, pos);
+            s.recently_bought = &recent;
+            let c = decide(&s).expect("ação");
+            let step = next_step(&c, &s);
+            match &step {
+                Step::Move { x, y } => pos = (*x, *y),
+                Step::GeBuy { id, quantity } => {
+                    assert_eq!((id.as_str(), pos), ("o1", GE_TILE));
+                    let cost = 3 * quantity;
+                    assert!(may_spend(gold, 3, *quantity, spent));
+                    gold -= cost; spent += cost;
+                    *items.entry("copper_bar".into()).or_default() += quantity;
+                    recent.push("copper_bar".into());
+                }
+                Step::Craft { code } => {
+                    for ing in &k.recipe(code).unwrap().items {
+                        *items.get_mut(&ing.code).unwrap() -= ing.quantity;
+                    }
+                    *items.entry(code.clone()).or_default() += 1;
+                }
+                Step::NpcSell { .. } | Step::GeCreateSell { .. } => panic!("vendeu na cadeia: {c:?}"),
+                other => panic!("passo inesperado {other:?} ({c:?})"),
+            }
+            steps.push(step);
+        }
+        assert_eq!(items.get("copper_sword"), Some(&1), "{steps:?}");
+        assert_eq!((gold, spent), (994, 6));
+        assert!(steps.contains(&Step::GeBuy { id: "o1".into(), quantity: 2 }));
     }
 }

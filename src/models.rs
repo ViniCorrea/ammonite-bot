@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Character {
     pub name: String,
+    // Conta dona do personagem (a API manda `account`). A economia usa para excluir as ordens
+    // PRÓPRIAS do book do GE (nunca "comprar de si mesmo"). serde(default): shapes legados → "";
+    // com "" a economia fica desligada (sem saber a conta, não dá para excluir as próprias).
+    #[serde(default)]
+    pub account: String,
     pub level: i32,
     pub hp: i32,
     pub max_hp: i32,
@@ -626,6 +631,15 @@ mod tests {
     #[test]
     fn active_task_with_zero_total_is_never_done() {
         assert!(!char_with_task("chicken", "monsters", 0, 0).active_task().unwrap().is_done());
+    }
+
+    #[test]
+    fn character_reads_account_name_or_defaults_to_empty() {
+        // Conta do personagem (exclusão das ordens próprias no GE). Shape legado sem o campo → "".
+        let c: Character = serde_json::from_str(r#"{"name":"a","account":"Vangorime","level":1,"hp":1,"max_hp":1,"x":0,"y":0}"#).unwrap();
+        assert_eq!(c.account, "Vangorime");
+        let c: Character = serde_json::from_str(r#"{"name":"a","level":1,"hp":1,"max_hp":1,"x":0,"y":0}"#).unwrap();
+        assert_eq!(c.account, "");
     }
 
     #[test]

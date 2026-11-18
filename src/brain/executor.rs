@@ -24,10 +24,23 @@ pub(crate) async fn execute_step<C: ActionClient>(
 pub(crate) struct StepOutcome {
     pub character: Character,
     pub fight_won: Option<bool>,
+    // Só passos de mercado: o que a API disse que aconteceu (contabilidade de gasto, ordens
+    // próprias, log). None nos demais passos.
+    pub trade: Option<Trade>,
+}
+
+// Resumo de uma transação de mercado, tirado da RESPOSTA da API (não do plano): é o valor real
+// cobrado/recebido. `order_id`: a ordem comprada/cancelada, ou a criada (GeCreateSell); None no NPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Trade {
+    pub code: String,
+    pub quantity: i32,
+    pub total_price: i32,
+    pub order_id: Option<String>,
 }
 
 impl From<Character> for StepOutcome {
-    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None } }
+    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, trade: None } }
 }
 
 pub(crate) async fn execute_step_outcome<C: ActionClient>(
@@ -50,7 +63,33 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
             let won = data.fight.result == "win";
             let character = data.characters.into_iter().find(|c| c.name == name)
                 .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })?;
-            return Ok(StepOutcome { character, fight_won: Some(won) });
+            return Ok(StepOutcome { character, fight_won: Some(won), trade: None });
+        }
+        // Mercado: devolve o personagem E a transação (PERF: move os campos da resposta, sem clone).
+        Step::GeBuy { id, quantity } => {
+            let d = game::ge_buy(client, name, id, *quantity).await?;
+            let o = d.extra.order;
+            return Ok(market_outcome(d.character, o.code, o.quantity, o.total_price, Some(o.id)));
+        }
+        Step::GeCancel { id } => {
+            let d = game::ge_cancel(client, name, id).await?;
+            let o = d.extra.order;
+            return Ok(market_outcome(d.character, o.code, o.quantity, o.total_price, Some(o.id)));
+        }
+        Step::GeCreateSell { code, quantity, price } => {
+            let d = game::ge_create_sell_order(client, name, code, *quantity, *price).await?;
+            let o = d.extra.order;
+            return Ok(market_outcome(d.character, o.code, o.quantity, o.total_price, Some(o.id)));
+        }
+        Step::NpcBuy { code, quantity } => {
+            let d = game::npc_buy(client, name, code, *quantity).await?;
+            let t = d.extra.transaction;
+            return Ok(market_outcome(d.character, t.code, t.quantity, t.total_price, None));
+        }
+        Step::NpcSell { code, quantity } => {
+            let d = game::npc_sell(client, name, code, *quantity).await?;
+            let t = d.extra.transaction;
+            return Ok(market_outcome(d.character, t.code, t.quantity, t.total_price, None));
         }
         Step::Craft { code } => game::craft(client, name, code, 1).await.map(|d| d.character),
         Step::Withdraw { items } => game::withdraw_many(client, name, items).await,
@@ -62,6 +101,10 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         Step::CancelTask => game::task_cancel(client, name).await,
     }?;
     Ok(character.into())
+}
+
+fn market_outcome(character: Character, code: String, quantity: i32, total_price: i32, order_id: Option<String>) -> StepOutcome {
+    StepOutcome { character, fight_won: None, trade: Some(Trade { code, quantity, total_price, order_id }) }
 }
 
 // Quantas vezes retentamos um erro transitório antes de desistir, e quanto
@@ -554,6 +597,65 @@ mod tests {
         let c = execute_step(&mock, "hero", &Step::Craft { code: "copper_dagger".to_string() }).await.unwrap();
         assert_eq!((c.x, c.y), (0, 0));
         assert!(mock.calls().iter().any(|c| c == "craft(hero)"));
+    }
+
+    // ---- Mercado (slice 4, Task 5): cada Step chama o método certo e devolve a transação ----
+
+    fn market_hero(gold: i32, inv: &[(&str, i32)]) -> crate::models::Character {
+        let mut c = character_with_inv(inv);
+        c.gold = gold;
+        c
+    }
+
+    fn sell_order(id: &str, code: &str, qty: i32, price: i32) -> crate::world::models::GeOrder {
+        crate::world::models::GeOrder { id: id.into(), type_: "sell".into(), account: Some("other".into()),
+            code: code.into(), quantity: qty, price, created_at: "t".into() }
+    }
+
+    #[tokio::test]
+    async fn ge_buy_step_buys_and_reports_trade() {
+        let mock = MockGameClient::new(market_hero(1000, &[]));
+        mock.set_ge_book(vec![sell_order("o1", "copper_bar", 10, 80)]);
+        let out = execute_step_outcome(&mock, "hero", &Step::GeBuy { id: "o1".into(), quantity: 3 }).await.unwrap();
+        assert_eq!(mock.calls(), vec!["ge_buy(hero,o1,3)".to_string()]);
+        assert_eq!(out.character.gold, 760);
+        assert_eq!(out.trade, Some(Trade { code: "copper_bar".into(), quantity: 3, total_price: 240, order_id: Some("o1".into()) }));
+    }
+
+    #[tokio::test]
+    async fn npc_buy_and_sell_steps_call_npc_and_report_trade() {
+        let mock = MockGameClient::new(market_hero(100, &[("feather", 7)]));
+        mock.set_npc_items(vec![crate::world::models::NpcItem { code: "feather".into(), npc: "m".into(),
+            currency: "gold".into(), buy_price: Some(5), sell_price: Some(2) }]);
+        let out = execute_step_outcome(&mock, "hero", &Step::NpcSell { code: "feather".into(), quantity: 7 }).await.unwrap();
+        assert_eq!(out.trade, Some(Trade { code: "feather".into(), quantity: 7, total_price: 14, order_id: None }));
+        let out = execute_step_outcome(&mock, "hero", &Step::NpcBuy { code: "feather".into(), quantity: 2 }).await.unwrap();
+        assert_eq!(out.trade.unwrap().total_price, 10);
+        assert_eq!(out.character.gold, 104);
+        assert_eq!(mock.calls(), vec!["npc_sell(hero,feather,7)".to_string(), "npc_buy(hero,feather,2)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn ge_sell_and_cancel_steps_post_and_cancel_own_order() {
+        let mock = MockGameClient::new(market_hero(0, &[("copper_bar", 5)]));
+        let step = Step::GeCreateSell { code: "copper_bar".into(), quantity: 5, price: 80 };
+        let out = execute_step_outcome(&mock, "hero", &step).await.unwrap();
+        let t = out.trade.unwrap();
+        assert_eq!((t.code.as_str(), t.quantity, t.total_price), ("copper_bar", 5, 400));
+        let id = t.order_id.expect("ordem criada tem id");
+        let out = execute_step_outcome(&mock, "hero", &Step::GeCancel { id: id.clone() }).await.unwrap();
+        assert_eq!(out.character.quantity_of("copper_bar"), 5);
+        assert_eq!(out.trade.unwrap().order_id, Some(id.clone()));
+        assert_eq!(mock.calls(), vec!["ge_create_sell_order(hero,copper_bar,5,80)".to_string(), format!("ge_cancel(hero,{id})")]);
+    }
+
+    #[tokio::test]
+    async fn market_refusal_bubbles_without_retry() {
+        let mock = MockGameClient::new(market_hero(1000, &[]));
+        // Ordem que não existe → 404 (recusa de mercado): não é transitório, não retenta.
+        let res = execute_step_resilient_outcome(&mock, "hero", &Step::GeBuy { id: "gone".into(), quantity: 1 }).await;
+        assert!(matches!(res, Err(ref e) if e.is_market_refusal()));
+        assert_eq!(mock.calls().len(), 1);
     }
 
     #[tokio::test]

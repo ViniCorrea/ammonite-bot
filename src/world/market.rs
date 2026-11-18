@@ -134,6 +134,9 @@ struct ItemMarket {
     // Nº de contas distintas entre as listagens (todas as `None` contam como UMA conta — viés
     // conservador: não sabemos se são a mesma).
     listing_accounts: usize,
+    // Venda deste item recusada ao vivo (skip-list da L1): sem cotação de venda até o próximo
+    // snapshot sem a exclusão. A compra não é afetada.
+    no_sell: bool,
 }
 
 /// Snapshot imutável do mercado. Construído a cada `MARKET_REFRESH_TICKS`, consultado por tick.
@@ -231,6 +234,29 @@ impl Market {
         Market { items, ge_tile }
     }
 
+    /// Skip-list da L1 (Task 5): a ordem `id` (compra falhou: sumiu, esgotou, recusada) sai do
+    /// book deste snapshot — nem oferta de compra nem referência de preço. Código desconhecido = no-op.
+    // PERF: O(itens × listagens) por exclusão; raras (só em falha) e o book tem ~600 ordens.
+    pub fn exclude_order(&mut self, id: &str) {
+        for m in self.items.values_mut() {
+            m.listings.retain(|l| l.id != id);
+        }
+    }
+
+    /// Skip-list da L1: o NPC recusou vender `item` → sem oferta NPC de compra neste snapshot.
+    pub fn exclude_npc_buy(&mut self, item: &str) {
+        if let Some(m) = self.items.get_mut(item) {
+            m.npc_buy = None;
+        }
+    }
+
+    /// Skip-list da L1: a venda de `item` falhou → sem cotação de venda (GE e NPC) neste snapshot.
+    pub fn exclude_sell(&mut self, item: &str) {
+        if let Some(m) = self.items.get_mut(item) {
+            m.no_sell = true;
+        }
+    }
+
     /// Tile do Grand Exchange (onde ordens são compradas/criadas/canceladas), se conhecido.
     pub fn ge_tile(&self) -> Option<(i32, i32)> {
         self.ge_tile
@@ -321,7 +347,7 @@ impl Market {
         if qty <= 0 {
             return None;
         }
-        let m = self.items.get(item)?;
+        let m = self.items.get(item).filter(|m| !m.no_sell)?;
         match (self.ge_price_of(m), m.npc_sell.as_ref()) {
             (Some(p), Some(n)) if p <= n.price => Some(npc_route(n)),
             (Some(p), _) => Some(SellQuote { route: SellRoute::Ge { price: p } }),
@@ -334,7 +360,7 @@ impl Market {
     /// sanidade — as mesmas regras de `sell_quote`), ou `None` se o GE não é cotável (sem tile,
     /// sem listagem, book fino, ou abaixo do piso). É a régua do undercut em `selling::stale_order`.
     pub fn ge_sell_price(&self, item: &str) -> Option<i32> {
-        self.ge_price_of(self.items.get(item)?)
+        self.ge_price_of(self.items.get(item).filter(|m| !m.no_sell)?)
     }
 
     /// Maior sinal de preço do item no GE: o máximo entre a mediana do histórico e a listagem mais
@@ -377,7 +403,7 @@ impl Market {
     /// Só a rota NPC de venda (o piso NPC de `sell_quote`), mesmo quando o GE pagaria mais. Usada
     /// quando postar no GE não é permitido (limite de ordens ativas atingido).
     pub fn npc_sell_quote(&self, item: &str) -> Option<SellQuote> {
-        self.items.get(item)?.npc_sell.as_ref().map(npc_route)
+        self.items.get(item).filter(|m| !m.no_sell)?.npc_sell.as_ref().map(npc_route)
     }
 
     /// Preço da listagem de venda mais barata de OUTRA conta (as nossas são filtradas no build).
@@ -910,5 +936,49 @@ mod tests {
             m.sell_quote("raw_chicken", 1).unwrap().route,
             SellRoute::Npc { npc: "merchant".into(), tile: (2, 3), price: 5 }
         );
+    }
+
+    // --- exclusões (skip-list da L1, Task 5) ----------------------------------------------
+
+    #[test]
+    fn excluded_order_is_never_offered_again() {
+        let orders = [
+            sell("a", Some("x"), "copper_bar", 10, 80),
+            sell("b", Some("y"), "copper_bar", 10, 90),
+        ];
+        let mut m = market(&orders, &[], &HashMap::new());
+        m.exclude_order("a");
+        // Sem "a", sobra só "b" — listagem única sem histórico/NPC → rejeitada (regra da Task 2).
+        assert_eq!(m.buy_offer("copper_bar", 1), None);
+        assert_eq!(m.cheapest_listing("copper_bar"), Some(90));
+    }
+
+    #[test]
+    fn excluded_npc_buy_falls_back_to_ge_or_none() {
+        let npcs = [npc("apple", "merchant", "gold", Some(10), None)];
+        let mut m = market(&[], &npcs, &HashMap::new());
+        assert!(m.buy_offer("apple", 1).is_some());
+        m.exclude_npc_buy("apple");
+        assert_eq!(m.buy_offer("apple", 1), None);
+    }
+
+    #[test]
+    fn excluded_sell_item_has_no_quote_but_buy_still_works() {
+        let npcs = [npc("apple", "merchant", "gold", Some(10), Some(4))];
+        let mut m = market(&[], &npcs, &HashMap::new());
+        m.exclude_sell("apple");
+        assert_eq!(m.sell_quote("apple", 1), None);
+        assert_eq!(m.npc_sell_quote("apple"), None);
+        assert_eq!(m.ge_sell_price("apple"), None);
+        assert!(m.buy_offer("apple", 1).is_some());
+    }
+
+    #[test]
+    fn exclusions_on_unknown_codes_are_noops() {
+        let mut m = Market::default();
+        m.exclude_order("nope");
+        m.exclude_npc_buy("nope");
+        m.exclude_sell("nope");
+        assert_eq!(m.buy_offer("nope", 1), None);
     }
 }

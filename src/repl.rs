@@ -248,6 +248,12 @@ struct StepCounts {
     // Passos (coleta/craft, não Move) dados a serviço de um Candidate::Train (slice 3). Também
     // entram em gather/craft: isto só destaca quanto do tempo foi treino de skill.
     train: u32,
+    // Mercado (slice 4): compras, vendas e cancelamentos executados.
+    ge_buy: u32,
+    npc_buy: u32,
+    ge_sell: u32,
+    npc_sell: u32,
+    ge_cancel: u32,
 }
 
 impl StepCounts {
@@ -271,6 +277,11 @@ impl StepCounts {
             Step::CancelTask => self.cancel_task += 1,
             Step::AcceptTask => self.accept_task += 1,
             Step::CompleteTask => self.complete_task += 1,
+            Step::GeBuy { .. } => self.ge_buy += 1,
+            Step::NpcBuy { .. } => self.npc_buy += 1,
+            Step::GeCreateSell { .. } => self.ge_sell += 1,
+            Step::NpcSell { .. } => self.npc_sell += 1,
+            Step::GeCancel { .. } => self.ge_cancel += 1,
         }
     }
 
@@ -278,9 +289,10 @@ impl StepCounts {
 
     fn summary(&self) -> String {
         format!(
-            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={} train={}",
+            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={} train={} ge_buy={} npc_buy={} ge_sell={} npc_sell={} ge_cancel={}",
             self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw,
-            self.equip, self.trade_task, self.cancel_task, self.accept_task, self.complete_task, self.train
+            self.equip, self.trade_task, self.cancel_task, self.accept_task, self.complete_task, self.train,
+            self.ge_buy, self.npc_buy, self.ge_sell, self.npc_sell, self.ge_cancel
         )
     }
 }
@@ -457,6 +469,9 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             market: None,
             gold: character.gold,
             spent_today: 0,
+            own_orders: &[],
+            stale_order: None,
+            recently_bought: &[],
         };
         // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
         let goal = crate::brain::utility::current_gear_goal(&state);
@@ -1563,6 +1578,19 @@ mod tests {
         counts.record_train();
         assert_eq!(counts.deposit, 1);
         assert!(counts.summary().contains("train=1"), "{}", counts.summary());
+    }
+
+    #[test]
+    fn step_counts_records_market_steps() {
+        use crate::brain::step::Step;
+        let mut counts = StepCounts::default();
+        counts.record(&Step::GeBuy { id: "o".into(), quantity: 1 });
+        counts.record(&Step::NpcBuy { code: "a".into(), quantity: 1 });
+        counts.record(&Step::GeCreateSell { code: "a".into(), quantity: 1, price: 2 });
+        counts.record(&Step::NpcSell { code: "a".into(), quantity: 1 });
+        counts.record(&Step::NpcSell { code: "a".into(), quantity: 1 });
+        counts.record(&Step::GeCancel { id: "o".into() });
+        assert!(counts.summary().ends_with("ge_buy=1 npc_buy=1 ge_sell=1 npc_sell=2 ge_cancel=1"), "{}", counts.summary());
     }
 
     #[tokio::test]
