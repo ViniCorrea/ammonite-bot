@@ -179,6 +179,11 @@ impl Economy {
     pub(crate) fn own_orders(&self) -> &[GeOrder] { &self.own_orders }
     pub(crate) fn spent_today(&mut self, now: DateTime<Utc>) -> i32 { self.ledger.spent(now) }
     pub(crate) fn bank_gold(&self) -> i32 { self.bank_gold }
+    /// Ouro do banco que conta na riqueza (reserva/may_spend): o saldo lido SÓ se confiável.
+    /// Nunca lido, ou incerto (saque falhou e ainda não houve releitura OK) → 0: um saque que
+    /// chegou ao servidor com a resposta perdida já está na mão; contar o banco velho
+    /// superestimaria a riqueza nesse valor (review). Subestimar é seguro.
+    pub(crate) fn bank_for_wealth(&self) -> i32 { if self.bank_known { self.bank_gold } else { 0 } }
     pub(crate) fn sales_income(&self) -> i32 { self.sales_income }
     pub(crate) fn bought_cost(&self) -> &[(String, i32)] { &self.bought_cost }
 
@@ -189,7 +194,7 @@ impl Economy {
             return String::new();
         }
         format!(" economia: banco={} vendas_creditadas_sessão={} gasto_hoje={}/{}",
-            self.bank_gold, self.sales_income(), self.ledger.spent(now), crate::world::market::DAILY_SPEND_CAP)
+            self.bank_gold(), self.sales_income(), self.ledger.spent(now), crate::world::market::DAILY_SPEND_CAP)
     }
 
     /// Saque de ouro (para uma compra) recusado/falhou: a COMPRA (`buy`) sai por uma janela de
@@ -255,10 +260,10 @@ impl Economy {
             return;
         }
         // Ouro do banco: +1 leitura por refresh (ou quando um saque deixou o saldo incerto).
+        // A pendência só sai com leitura OK: falhou → tenta de novo no próximo tick (1 por tick).
         if scheduled || self.bank_due {
-            self.bank_due = false;
             match client.get_bank_details().await {
-                Ok(b) => self.observe_bank(b.gold),
+                Ok(b) => { self.observe_bank(b.gold); self.bank_due = false; }
                 Err(e) => self.log_failure("ouro do banco", &e),
             }
         }
@@ -974,6 +979,43 @@ mod tests {
         e.refresh(&mock, 41, &[]).await;
         assert_eq!(e.bank_gold(), 1500);
         assert_eq!(e.sales_income(), 240);
+    }
+
+    #[tokio::test]
+    async fn bank_due_stays_set_when_bank_read_fails() {
+        let mock = mock_with_book();
+        mock.set_bank_gold(1_000);
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        e.bank_uncertain();
+        mock.fail_market_reads(true);
+        e.refresh(&mock, 1, &[]).await;
+        e.refresh(&mock, 2, &[]).await;
+        // Uma tentativa por tick enquanto falha (não desiste depois da 1ª falha).
+        assert_eq!(count(&mock, "get_bank_details"), 3);
+        mock.fail_market_reads(false);
+        e.refresh(&mock, 3, &[]).await;
+        e.refresh(&mock, 4, &[]).await;
+        assert_eq!(count(&mock, "get_bank_details"), 4, "leu com sucesso: pendência limpa");
+    }
+
+    #[tokio::test]
+    async fn wealth_counts_hand_only_while_bank_balance_uncertain() {
+        let mock = mock_with_book();
+        mock.set_bank_gold(1_000);
+        let mut e = Economy::new(&world(), ACC);
+        assert_eq!(e.bank_for_wealth(), 0, "nunca lido: não conta");
+        e.refresh(&mock, 0, &[]).await;
+        assert_eq!(e.bank_for_wealth(), 1_000);
+        e.bank_uncertain();
+        assert_eq!(e.bank_for_wealth(), 0, "saldo incerto: só a mão conta");
+        mock.fail_market_reads(true);
+        e.refresh(&mock, 1, &[]).await;
+        assert_eq!(e.bank_for_wealth(), 0);
+        mock.fail_market_reads(false);
+        mock.set_bank_gold(990);
+        e.refresh(&mock, 2, &[]).await;
+        assert_eq!(e.bank_for_wealth(), 990);
     }
 
     #[tokio::test]

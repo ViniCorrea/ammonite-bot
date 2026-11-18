@@ -45,6 +45,9 @@ pub(crate) struct MockGameClient {
     // Compra que o SERVIDOR executa mas cuja resposta se perde: aplica o efeito e devolve o erro.
     ge_buys_lost: Mutex<VecDeque<GameError>>,
     withdraw_golds: Mutex<VecDeque<Result<BankGoldData, GameError>>>,
+    // Saque que o SERVIDOR executa com a resposta perdida; ao consumir, as leituras de mercado
+    // (inclusive GET /my/bank) passam a falhar — o pior caso da review.
+    withdraw_golds_lost: Mutex<VecDeque<GameError>>,
     ge_sell_orders: Mutex<VecDeque<Result<GeOrderCreatedData, GameError>>>,
     ge_cancels: Mutex<VecDeque<Result<GeTransactionData, GameError>>>,
     npc_buys: Mutex<VecDeque<Result<NpcTransactionData, GameError>>>,
@@ -80,6 +83,7 @@ impl MockGameClient {
             ge_buys: Mutex::new(VecDeque::new()),
             ge_buys_lost: Mutex::new(VecDeque::new()),
             withdraw_golds: Mutex::new(VecDeque::new()),
+            withdraw_golds_lost: Mutex::new(VecDeque::new()),
             ge_sell_orders: Mutex::new(VecDeque::new()),
             ge_cancels: Mutex::new(VecDeque::new()),
             npc_buys: Mutex::new(VecDeque::new()),
@@ -110,6 +114,7 @@ impl MockGameClient {
     pub(crate) fn set_bank_gold(&self, gold: i32) { *self.bank_gold.lock().unwrap() = gold; }
     pub(crate) fn push_ge_buy(&self, r: Result<GeTransactionData, GameError>) { self.ge_buys.lock().unwrap().push_back(r); }
     pub(crate) fn push_ge_buy_lost(&self, e: GameError) { self.ge_buys_lost.lock().unwrap().push_back(e); }
+    pub(crate) fn push_withdraw_gold_lost_then_reads_fail(&self, e: GameError) { self.withdraw_golds_lost.lock().unwrap().push_back(e); }
     pub(crate) fn push_withdraw_gold(&self, r: Result<BankGoldData, GameError>) { self.withdraw_golds.lock().unwrap().push_back(r); }
     pub(crate) fn push_ge_sell_order(&self, r: Result<GeOrderCreatedData, GameError>) { self.ge_sell_orders.lock().unwrap().push_back(r); }
     pub(crate) fn push_ge_cancel(&self, r: Result<GeTransactionData, GameError>) { self.ge_cancels.lock().unwrap().push_back(r); }
@@ -551,6 +556,10 @@ impl ActionClient for MockGameClient {
         let mut c = self.character.lock().unwrap().clone();
         c.gold += quantity;
         *self.character.lock().unwrap() = c.clone();
+        if let Some(e) = self.withdraw_golds_lost.lock().unwrap().pop_front() {
+            *self.fail_market_reads.lock().unwrap() = true;
+            return Err(e);
+        }
         Ok(BankGoldData { cooldown: past_cooldown("withdraw_gold"), character: c, extra: BankGoldPayload { bank: GoldAmount { quantity: *bank } } })
     }
 

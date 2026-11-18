@@ -499,7 +499,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
             // Economia: None (desligada / nunca leu) → L1 da slice 3 exata.
             market: economy.market(),
             // Riqueza total (mão + banco): a reserva vale sobre ela. Economia desligada → banco 0.
-            gold: character.gold.saturating_add(economy.bank_gold()),
+            gold: character.gold.saturating_add(economy.bank_for_wealth()),
             hand_gold: character.gold,
             bought_cost: economy.bought_cost(),
             spent_today,
@@ -2433,5 +2433,24 @@ mod tests {
         mock.push_move(Ok(move_ok(2, 0)));
         live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await;
         assert_eq!(n_calls(&mock.calls(), "withdraw_gold(") + n_calls(&mock.calls(), "ge_buy("), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_error_withdraw_then_failed_reread_never_dips_below_reserve() {
+        // Mão 2, banco 1000. O saque de 2 chega ao servidor (mão 4, banco 998) mas a resposta se
+        // perde, e daí em diante toda leitura do banco falha. Com o banco incerto, a riqueza é só
+        // a mão (4 < reserva): nenhuma compra — antes contava o banco velho (1000) e comprava.
+        let k = econ_bank_world_for_repl();
+        let mock = MockGameClient::new(trader(2, 4, 4));
+        mock.set_bank_gold(1_000);
+        bar_book(&mock);
+        mock.push_withdraw_gold_lost_then_reads_fail(crate::client::network_error());
+        for _ in 0..4 { mock.push_move(Ok(moved(&Character { gold: 4, ..trader(4, 4, 4) }, 2, 0))); }
+        for _ in 0..4 { mock.push_gather(Ok(crate::client::gather_ok())); }
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(2), &fixed_clock).await;
+        let calls = mock.calls();
+        assert_eq!(n_calls(&calls, "withdraw_gold("), 1, "{calls:?}");
+        assert_eq!(n_calls(&calls, "ge_buy("), 0, "{calls:?}");
+        assert!(n_calls(&mock.data_calls(), "get_bank_details") >= 3, "relê o banco a cada tick: {:?}", mock.data_calls());
     }
 }
