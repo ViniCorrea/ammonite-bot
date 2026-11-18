@@ -47,6 +47,12 @@ pub(crate) struct MockGameClient {
     npc_buys: Mutex<VecDeque<Result<NpcTransactionData, GameError>>>,
     npc_sells: Mutex<VecDeque<Result<NpcTransactionData, GameError>>>,
     calls: Mutex<Vec<String>>,
+    // DataClient do dublê (live_loop lê o mercado pelo MESMO cliente): histórico por código,
+    // log de chamadas de DADOS separado de `calls` (os testes antigos comparam `calls` exatas) e
+    // uma chave para simular falha de leitura do mercado.
+    ge_history: Mutex<std::collections::HashMap<String, Vec<GeHistoryEntry>>>,
+    data_calls: Mutex<Vec<String>>,
+    fail_market_reads: Mutex<bool>,
 }
 
 impl MockGameClient {
@@ -74,7 +80,22 @@ impl MockGameClient {
             npc_buys: Mutex::new(VecDeque::new()),
             npc_sells: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
+            ge_history: Mutex::new(std::collections::HashMap::new()),
+            data_calls: Mutex::new(Vec::new()),
+            fail_market_reads: Mutex::new(false),
         }
+    }
+
+    // DataClient do dublê (slice 4, Task 5).
+    pub(crate) fn set_ge_history(&self, code: &str, h: Vec<GeHistoryEntry>) { self.ge_history.lock().unwrap().insert(code.to_string(), h); }
+    pub(crate) fn data_calls(&self) -> Vec<String> { self.data_calls.lock().unwrap().clone() }
+    pub(crate) fn fail_market_reads(&self, fail: bool) { *self.fail_market_reads.lock().unwrap() = fail; }
+    fn market_read(&self, call: String) -> Result<(), GameError> {
+        self.data_calls.lock().unwrap().push(call);
+        if *self.fail_market_reads.lock().unwrap() {
+            return Err(GameError::Api { code: 503, message: "mercado indisponível (mock)".into() });
+        }
+        Ok(())
     }
 
     // ---- Mercado (slice 4): estado e filas opcionais ----
@@ -526,7 +547,38 @@ impl ActionClient for MockGameClient {
 
     async fn get_my_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> {
         self.calls.lock().unwrap().push("get_my_ge_orders()".to_string());
+        if *self.fail_market_reads.lock().unwrap() {
+            return Err(GameError::Api { code: 503, message: "mercado indisponível (mock)".into() });
+        }
         Ok(self.my_ge_orders.lock().unwrap().clone())
+    }
+}
+
+// O live_loop lê o mercado pelo mesmo cliente das ações (HttpGameClient implementa as duas
+// traits). Catálogos do mundo: vazios (o Knowledge dos testes é montado à mão). Mercado: o book
+// público = ordens alheias (`ge_book`) + as próprias (`my_ge_orders`, conta "mock-account"), como
+// a API real (que lista todas as contas). Chamadas vão para `data_calls`.
+impl crate::client::DataClient for MockGameClient {
+    async fn get_resources(&self) -> Result<Vec<crate::world::models::Resource>, GameError> { Ok(Vec::new()) }
+    async fn get_maps(&self) -> Result<Vec<crate::world::models::MapTile>, GameError> { Ok(Vec::new()) }
+    async fn get_server_version(&self) -> Result<String, GameError> { Ok("mock".into()) }
+    async fn get_items(&self) -> Result<Vec<crate::world::models::Item>, GameError> { Ok(Vec::new()) }
+    async fn get_monsters(&self) -> Result<Vec<crate::world::models::Monster>, GameError> { Ok(Vec::new()) }
+    async fn get_npcs(&self) -> Result<Vec<crate::world::models::Npc>, GameError> { Ok(Vec::new()) }
+    async fn get_tasks(&self) -> Result<Vec<crate::world::models::Task>, GameError> { Ok(Vec::new()) }
+    async fn get_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> {
+        self.market_read("get_ge_orders".into())?;
+        let mut all = self.ge_book.lock().unwrap().clone();
+        all.extend(self.my_ge_orders.lock().unwrap().iter().cloned());
+        Ok(all)
+    }
+    async fn get_ge_history(&self, code: &str) -> Result<Vec<GeHistoryEntry>, GameError> {
+        self.market_read(format!("get_ge_history({code})"))?;
+        Ok(self.ge_history.lock().unwrap().get(code).cloned().unwrap_or_default())
+    }
+    async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> {
+        self.market_read("get_npc_items".into())?;
+        Ok(self.npc_items.lock().unwrap().clone())
     }
 }
 

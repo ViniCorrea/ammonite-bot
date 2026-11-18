@@ -1,0 +1,593 @@
+// Estado da economia no live_loop (slice 4, Task 5): o snapshot de mercado e tudo que precisa
+// sobreviver entre ticks — ordens próprias, gasto do dia, compras recentes, skip-list de mercado.
+//
+// A L1 (brain::utility) continua SEM estado: lê `market()`, `own_orders()`, `stale_order()`,
+// `recently_bought()` e `spent_today()` daqui a cada tick, pelo WorldState. Este módulo é o único
+// que fala com a API de DADOS do mercado, e com cadência controlada (rate limit: dados 200/min):
+//   - book do GE: 1 GET paginado a cada MARKET_REFRESH_TICKS (ou 1 extra depois de uma compra /
+//     ordem sumida — o book mudou);
+//   - ordens próprias (GET /my/grandexchange/orders): junto com o book;
+//   - itens de NPC: 1 vez por sessão (tabela estática; repete só se falhou);
+//   - histórico: só itens da cadeia da meta + inventário que TÊM listagem no book, no máximo
+//     MAX_HISTORY_CALLS por refresh (e um complemento único quando a meta muda).
+// Falha de leitura: mantém o snapshot anterior, loga uma vez, não conta no circuit-breaker.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, NaiveDate, Utc};
+
+use crate::brain::executor::Trade;
+use crate::brain::step::Step;
+use crate::client::{ActionClient, DataClient, GameError};
+use crate::models::{InventorySlot, TASKS_COIN};
+use crate::world::knowledge::Knowledge;
+#[cfg(test)]
+use crate::world::market::{may_spend, DAILY_SPEND_CAP, STALE_ORDER_TICKS};
+use crate::world::market::{Market, MARKET_REFRESH_TICKS};
+use crate::world::models::{GeHistoryEntry, GeOrder, NpcItem};
+
+/// Um código comprado não é vendido nos próximos N ticks (anti compra → revenda).
+pub(crate) const RECENT_BUY_TICKS: usize = 100;
+/// Teto de GETs de histórico por refresh (rate limit de dados: 200/min por IP).
+pub(crate) const MAX_HISTORY_CALLS: usize = 10;
+/// Falha de mercado que NÃO é recusa de regra: a chave sai por esta janela de ticks.
+pub(crate) const MARKET_SKIP_WINDOW: usize = 20;
+
+/// Gasto do dia (UTC). Zera quando o dia vira PARA FRENTE; relógio voltando não zera (um ajuste
+/// de relógio não pode liberar um teto novo). Custos negativos não descontam.
+#[derive(Debug, Default)]
+pub(crate) struct SpendLedger {
+    day: Option<NaiveDate>,
+    spent: i32,
+}
+
+impl SpendLedger {
+    pub(crate) fn spent(&mut self, now: DateTime<Utc>) -> i32 {
+        self.roll(now);
+        self.spent
+    }
+
+    pub(crate) fn add(&mut self, now: DateTime<Utc>, cost: i32) {
+        self.roll(now);
+        self.spent = self.spent.saturating_add(cost.max(0));
+    }
+
+    fn roll(&mut self, now: DateTime<Utc>) {
+        let d = now.date_naive();
+        if self.day.is_none_or(|day| d > day) {
+            self.day = Some(d);
+            self.spent = 0;
+        }
+    }
+}
+
+/// Chave do skip-list de mercado: o que exatamente falhou.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MarketKey {
+    Order(String),  // compra de uma ordem do GE
+    NpcBuy(String), // compra de um item do NPC
+    Sell(String),   // venda de um item (NPC ou GE)
+    Cancel(String), // cancelamento de uma ordem própria
+}
+
+/// O passo é de mercado? Então a chave do skip-list dele.
+pub(crate) fn market_key(step: &Step) -> Option<MarketKey> {
+    match step {
+        Step::GeBuy { id, .. } => Some(MarketKey::Order(id.clone())),
+        Step::NpcBuy { code, .. } => Some(MarketKey::NpcBuy(code.clone())),
+        Step::GeCreateSell { code, .. } | Step::NpcSell { code, .. } => Some(MarketKey::Sell(code.clone())),
+        Step::GeCancel { id } => Some(MarketKey::Cancel(id.clone())),
+        _ => None,
+    }
+}
+
+/// Códigos cujo histórico interessa: a cadeia da meta de gear (o que pode ser COMPRADO; ordem
+/// do BTreeMap = determinística) e depois o inventário (o que pode ser VENDIDO), sem tasks_coin,
+/// sem repetição. O corte (só listados, no máximo MAX_HISTORY_CALLS) é feito no refresh.
+// PERF: DFS da cadeia + varredura do inventário; 1x por tick, dezenas de códigos.
+pub(crate) fn history_wanted(k: &Knowledge, goal_item: Option<&str>, inventory: &[InventorySlot]) -> Vec<String> {
+    let mut out: Vec<String> = goal_item
+        .map(|g| crate::brain::utility::chain_per_craft(k, g).into_keys().collect())
+        .unwrap_or_default();
+    let mut inv: Vec<&str> = inventory.iter()
+        .filter(|s| s.quantity > 0 && !s.code.is_empty() && s.code != TASKS_COIN)
+        .map(|s| s.code.as_str()).collect();
+    inv.sort_unstable();
+    for c in inv {
+        if !out.iter().any(|o| o == c) {
+            out.push(c.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) struct Economy {
+    enabled: bool,
+    account: String,
+    ge_tile: Option<(i32, i32)>,
+    npc_tiles: HashMap<String, (i32, i32)>,
+    // Dados crus da última leitura bem-sucedida (o snapshot é reconstruído a partir deles).
+    orders: Vec<GeOrder>,
+    npc_items: Option<Vec<NpcItem>>,
+    history: HashMap<String, Vec<GeHistoryEntry>>,
+    market: Option<Market>,
+    orders_read_at: Option<usize>,
+    orders_due: bool,
+    history_due: bool,
+    history_goals: HashSet<String>,
+    own_orders: Vec<GeOrder>,
+    first_seen: HashMap<String, usize>,
+    recent: Vec<(String, usize)>,
+    // (chave, None = sessão inteira | Some(tick) = janela de MARKET_SKIP_WINDOW a partir do tick).
+    skips: Vec<(MarketKey, Option<usize>)>,
+    ledger: SpendLedger,
+    failing: bool,
+}
+
+impl Economy {
+    /// Ligada só com a conta conhecida (exclusão das ordens próprias) e algum tile de mercado.
+    pub(crate) fn new(k: &Knowledge, account: &str) -> Economy {
+        let account = account.trim().to_string();
+        let enabled = !account.is_empty() && (k.ge_tile().is_some() || !k.npc_tiles().is_empty());
+        Economy {
+            enabled, account, ge_tile: k.ge_tile(), npc_tiles: k.npc_tiles().clone(),
+            orders: Vec::new(), npc_items: None, history: HashMap::new(), market: None,
+            orders_read_at: None, orders_due: false, history_due: false, history_goals: HashSet::new(),
+            own_orders: Vec::new(), first_seen: HashMap::new(), recent: Vec::new(), skips: Vec::new(),
+            ledger: SpendLedger::default(), failing: false,
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool { self.enabled }
+    pub(crate) fn market(&self) -> Option<&Market> { self.market.as_ref() }
+    pub(crate) fn own_orders(&self) -> &[GeOrder] { &self.own_orders }
+    pub(crate) fn spent_today(&mut self, now: DateTime<Utc>) -> i32 { self.ledger.spent(now) }
+
+    /// Meta de gear do tick. Meta NOVA (nunca vista nesta sessão) pede um complemento de histórico
+    /// no próximo refresh — uma vez por meta, sem reler o book.
+    pub(crate) fn note_goal(&mut self, item: Option<&str>) {
+        if let Some(item) = item
+            && self.enabled
+            && self.history_goals.insert(item.to_string())
+        {
+            self.history_due = true;
+        }
+    }
+
+    /// Lê o que estiver vencido (ver cabeçalho) e reconstrói o snapshot. Nunca falha: erro de
+    /// leitura mantém os dados anteriores e só é logado na primeira vez de uma sequência.
+    pub(crate) async fn refresh<C: ActionClient + DataClient>(&mut self, client: &C, tick: usize, wanted: &[String]) {
+        if !self.enabled {
+            return;
+        }
+        let scheduled = self.orders_read_at.is_none_or(|t| tick >= t + MARKET_REFRESH_TICKS);
+        if !(scheduled || self.orders_due || self.history_due) {
+            return;
+        }
+        let mut changed = false;
+        if scheduled || self.orders_due {
+            // Falha também conta como leitura: não martela a API a cada tick.
+            self.orders_read_at = Some(tick);
+            self.orders_due = false;
+            match client.get_ge_orders().await {
+                Ok(o) => { self.orders = o; changed = true; self.failing = false; }
+                Err(e) => self.log_failure("book do GE", &e),
+            }
+            if self.ge_tile.is_some() {
+                match client.get_my_ge_orders().await {
+                    Ok(mine) => {
+                        for o in &mine {
+                            self.first_seen.entry(o.id.clone()).or_insert(tick);
+                        }
+                        self.first_seen.retain(|id, _| mine.iter().any(|o| &o.id == id));
+                        self.own_orders = mine;
+                    }
+                    Err(e) => self.log_failure("ordens próprias", &e),
+                }
+            }
+            if self.npc_items.is_none() && !self.npc_tiles.is_empty() {
+                match client.get_npc_items().await {
+                    Ok(items) => { self.npc_items = Some(items); changed = true; }
+                    Err(e) => self.log_failure("itens de NPC", &e),
+                }
+            }
+        }
+        if scheduled || self.history_due {
+            self.history_due = false;
+            // Só códigos com listagem de OUTRA conta no book (sem listagem, a mediana não muda
+            // nenhuma decisão de compra nem de venda no GE).
+            let own = self.account.to_ascii_lowercase();
+            let listed = |code: &str| self.orders.iter().any(|o| o.is_sell() && o.code == code
+                && o.account.as_deref().is_none_or(|a| a.trim().to_ascii_lowercase() != own));
+            let codes: Vec<String> = wanted.iter().filter(|c| listed(c)).take(MAX_HISTORY_CALLS).cloned().collect();
+            for code in codes {
+                match client.get_ge_history(&code).await {
+                    Ok(h) => { self.history.insert(code, h); changed = true; }
+                    Err(e) => { self.log_failure("histórico", &e); break; }
+                }
+            }
+        }
+        self.skips.retain(|(_, t)| t.is_none_or(|t| tick < t + MARKET_SKIP_WINDOW));
+        if changed || self.market.is_some() {
+            self.rebuild();
+        }
+    }
+
+    fn log_failure(&mut self, what: &str, e: &GameError) {
+        if !self.failing {
+            crate::live_log::log_line(&format!("economia: falha lendo {what} (mantém o snapshot anterior): {e}"));
+        }
+        self.failing = true;
+    }
+
+    // Snapshot a partir dos dados crus + exclusões vigentes do skip-list.
+    // PERF: Market::build O(ordens log ordens) — só quando algo foi lido (≤ 1x a cada ~20 ticks).
+    fn rebuild(&mut self) {
+        let npcs = self.npc_items.as_deref().unwrap_or(&[]);
+        let mut m = Market::build(&self.orders, npcs, &self.history, &self.account, self.ge_tile, &self.npc_tiles);
+        for (k, _) in &self.skips {
+            exclude(&mut m, k);
+        }
+        self.market = Some(m);
+    }
+
+    /// Ordem de venda própria a cancelar agora (selling::stale_order), fora as que já falharam.
+    pub(crate) fn stale_order(&self, tick: usize) -> Option<String> {
+        let m = self.market.as_ref()?;
+        let blocked = |id: &str| self.skips.iter().any(|(k, _)| matches!(k, MarketKey::Cancel(c) if c == id));
+        // PERF: clona as ordens próprias não bloqueadas (≤ 100) por tick; cold path.
+        let open: Vec<GeOrder> = self.own_orders.iter().filter(|o| !blocked(&o.id)).cloned().collect();
+        crate::brain::selling::stale_order(&open, m, tick, &self.first_seen)
+    }
+
+    /// Códigos comprados nos últimos RECENT_BUY_TICKS ticks (esquece os mais velhos).
+    pub(crate) fn recently_bought(&mut self, tick: usize) -> Vec<String> {
+        self.recent.retain(|(_, t)| tick < t + RECENT_BUY_TICKS);
+        let mut out: Vec<String> = self.recent.iter().map(|(c, _)| c.clone()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Passo de mercado deu certo. Compra: contabiliza o custo (o MAIOR entre o total da
+    /// resposta, o custo planejado e a queda de ouro — na dúvida conta mais, nunca menos), marca
+    /// como comprado agora e, se foi no GE, relê o book no próximo tick. Venda no GE: a ordem
+    /// criada entra nas ordens próprias (sem esperar o refresh: evita postar o mesmo item de novo).
+    /// Cancelamento: sai das ordens próprias. Devolve o custo contabilizado (só compras).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_success(&mut self, step: &Step, trade: Option<&Trade>, planned_cost: i32,
+        gold_before: i32, gold_after: i32, tick: usize, now: DateTime<Utc>) -> Option<i32>
+    {
+        match step {
+            Step::GeBuy { .. } | Step::NpcBuy { .. } => {
+                let reported = trade.map_or(0, |t| t.total_price);
+                let cost = reported.max(planned_cost).max(gold_before.saturating_sub(gold_after)).max(0);
+                self.ledger.add(now, cost);
+                let code = match (step, trade) {
+                    (_, Some(t)) => Some(t.code.clone()),
+                    (Step::NpcBuy { code, .. }, None) => Some(code.clone()),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    self.recent.push((code, tick));
+                }
+                if matches!(step, Step::GeBuy { .. }) {
+                    self.orders_due = true;
+                }
+                Some(cost)
+            }
+            Step::GeCreateSell { code, quantity, price } => {
+                if let Some(id) = trade.and_then(|t| t.order_id.clone()) {
+                    self.first_seen.insert(id.clone(), tick);
+                    self.own_orders.push(GeOrder {
+                        id, type_: "sell".into(), account: Some(self.account.clone()), code: code.clone(),
+                        quantity: *quantity, price: *price, created_at: String::new(),
+                    });
+                }
+                None
+            }
+            Step::GeCancel { id } => {
+                self.own_orders.retain(|o| &o.id != id);
+                self.first_seen.remove(id);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Passo de mercado falhou. `None` = não é passo de mercado (o live_loop segue o caminho de
+    /// sempre). `Some(true)` = recusa de regra (is_market_refusal): chave fora pela SESSÃO, sem
+    /// strike no circuit-breaker. `Some(false)` = outro erro: chave fora por MARKET_SKIP_WINDOW
+    /// ticks e o caminho normal de falha/breaker. Em ambos a exclusão vale já no snapshot atual.
+    /// Compra no GE cuja ordem sumiu/esgotou (404 / quantidade insuficiente) → relê o book.
+    pub(crate) fn on_failure(&mut self, step: &Step, err: &GameError, tick: usize) -> Option<bool> {
+        let key = market_key(step)?;
+        let refusal = err.is_market_refusal();
+        let vanished = matches!(step, Step::GeBuy { .. })
+            && matches!(err, GameError::Api { code: 404, .. } | GameError::GeNotEnoughInOrder { .. });
+        if vanished {
+            self.orders_due = true;
+        }
+        if let Some(m) = self.market.as_mut() {
+            exclude(m, &key);
+        }
+        if !self.skips.iter().any(|(k, _)| *k == key) {
+            self.skips.push((key, if refusal { None } else { Some(tick) }));
+        }
+        Some(refusal)
+    }
+}
+
+fn exclude(m: &mut Market, key: &MarketKey) {
+    match key {
+        MarketKey::Order(id) => m.exclude_order(id),
+        MarketKey::NpcBuy(code) => m.exclude_npc_buy(code),
+        MarketKey::Sell(code) => m.exclude_sell(code),
+        MarketKey::Cancel(_) => {} // filtrado em stale_order
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{character_at, MockGameClient};
+    use crate::models::InventorySlot;
+    use crate::world::models::{GeHistoryEntry, MapContent, MapInteractions, MapTile, NpcItem};
+    use chrono::TimeZone;
+
+    const ACC: &str = "mock-account";
+
+    fn tile(x: i32, y: i32, t: &str, c: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } }
+    }
+    fn world() -> Knowledge {
+        Knowledge::build(vec![], vec![tile(5, 1, "grand_exchange", "grand_exchange"), tile(2, 3, "npc", "merchant")], vec![], vec![])
+    }
+    fn order(id: &str, account: &str, code: &str, qty: i32, price: i32) -> GeOrder {
+        GeOrder { id: id.into(), type_: "sell".into(), account: Some(account.into()), code: code.into(), quantity: qty, price, created_at: "t".into() }
+    }
+    fn hist(code: &str, price: i32) -> Vec<GeHistoryEntry> {
+        (0..3).map(|i| GeHistoryEntry { order_id: format!("h{i}"), seller: "s".into(), buyer: "b".into(), code: code.into(),
+            quantity: 1, price, sold_at: "t".into() }).collect()
+    }
+    fn count(mock: &MockGameClient, call: &str) -> usize {
+        mock.data_calls().iter().filter(|c| c.as_str() == call).count()
+    }
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+    fn wanted(codes: &[&str]) -> Vec<String> { codes.iter().map(|c| c.to_string()).collect() }
+    // Book com 2 barras de outras contas (oferta válida sem histórico) + uma ordem PRÓPRIA barata.
+    fn mock_with_book() -> MockGameClient {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.set_ge_book(vec![order("o1", "other", "copper_bar", 10, 3), order("o2", "other2", "copper_bar", 10, 4)]);
+        mock.set_my_ge_orders(vec![order("mine", ACC, "copper_bar", 5, 1)]);
+        mock
+    }
+
+    #[test]
+    fn daily_cap_resets_at_utc_rollover() {
+        let mut l = SpendLedger::default();
+        l.add(utc(2026, 11, 18, 23, 50), 990);
+        assert_eq!(l.spent(utc(2026, 11, 18, 23, 59)), 990);
+        // Mesmo dia: 20 a mais estouraria o teto.
+        assert!(!may_spend(5_000, 20, 1, l.spent(utc(2026, 11, 18, 23, 59))));
+        // Virou o dia (UTC): zera e volta a poder gastar; o teto vale de novo para o dia novo.
+        assert_eq!(l.spent(utc(2026, 11, 19, 0, 1)), 0);
+        assert!(may_spend(5_000, 20, 1, l.spent(utc(2026, 11, 19, 0, 1))));
+        l.add(utc(2026, 11, 19, 0, 2), DAILY_SPEND_CAP);
+        assert!(!may_spend(5_000, 1, 1, l.spent(utc(2026, 11, 19, 12, 0))));
+    }
+
+    #[test]
+    fn ledger_never_resets_when_clock_goes_backwards() {
+        // Relógio que volta um dia (ajuste/skew) não pode "liberar" um teto novo.
+        let mut l = SpendLedger::default();
+        l.add(utc(2026, 11, 19, 0, 5), 700);
+        assert_eq!(l.spent(utc(2026, 11, 18, 23, 59)), 700);
+        l.add(utc(2026, 11, 19, 1, 0), -50); // custo negativo não desconta
+        assert_eq!(l.spent(utc(2026, 11, 19, 1, 0)), 700);
+    }
+
+    #[test]
+    fn disabled_without_account_or_market_tiles() {
+        assert!(Economy::new(&world(), ACC).enabled());
+        assert!(!Economy::new(&world(), "  ").enabled(), "sem conta não dá para excluir as próprias ordens");
+        let no_tiles = Knowledge::build(vec![], vec![], vec![], vec![]);
+        assert!(!Economy::new(&no_tiles, ACC).enabled());
+    }
+
+    #[tokio::test]
+    async fn refresh_reads_orders_every_n_ticks_and_npc_items_once() {
+        let mock = mock_with_book();
+        let mut e = Economy::new(&world(), ACC);
+        for tick in 0..45 {
+            e.refresh(&mock, tick, &[]).await;
+        }
+        // Ticks 0, 20, 40: um GET paginado do book por refresh; NPC uma vez só (estático).
+        assert_eq!(count(&mock, "get_ge_orders"), 3);
+        assert_eq!(count(&mock, "get_npc_items"), 1);
+        assert_eq!(mock.calls().iter().filter(|c| *c == "get_my_ge_orders()").count(), 3);
+        // A ordem própria nunca vira oferta de compra; a mais barata de outra conta sim.
+        let m = e.market().unwrap();
+        let offer = m.buy_offer("copper_bar", 2).unwrap();
+        assert_eq!(offer.source, crate::world::market::OfferSource::Ge { order_id: "o1".into(), available: 10 });
+        assert_eq!(e.own_orders().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn disabled_economy_never_reads_the_market() {
+        let mock = mock_with_book();
+        let mut e = Economy::new(&world(), "");
+        for tick in 0..5 { e.refresh(&mock, tick, &[]).await; }
+        assert!(mock.data_calls().is_empty());
+        assert!(e.market().is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_keeps_previous_snapshot() {
+        let mock = mock_with_book();
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        assert!(e.market().unwrap().buy_offer("copper_bar", 1).is_some());
+        mock.fail_market_reads(true);
+        e.refresh(&mock, 20, &[]).await;
+        e.refresh(&mock, 21, &[]).await; // falhou no 20: não martela a API no tick seguinte
+        assert_eq!(count(&mock, "get_ge_orders"), 2);
+        assert!(e.market().unwrap().buy_offer("copper_bar", 1).is_some(), "snapshot anterior mantido");
+        assert_eq!(e.own_orders().len(), 1);
+        // Falha desde o início: sem snapshot (economia parada, slice 3).
+        let mut cold = Economy::new(&world(), ACC);
+        cold.refresh(&mock, 0, &[]).await;
+        assert!(cold.market().is_none());
+    }
+
+    #[tokio::test]
+    async fn history_only_for_wanted_listed_codes_capped() {
+        let mock = mock_with_book();
+        mock.set_ge_history("copper_bar", hist("copper_bar", 2));
+        let mut e = Economy::new(&world(), ACC);
+        // "feather" e "ash_wood" não têm listagem: sem GET de histórico para eles.
+        e.refresh(&mock, 0, &wanted(&["ash_wood", "copper_bar", "feather"])).await;
+        let hist_calls: Vec<String> = mock.data_calls().into_iter().filter(|c| c.starts_with("get_ge_history")).collect();
+        assert_eq!(hist_calls, vec!["get_ge_history(copper_bar)".to_string()]);
+        // Mediana 2 → teto 3 (1,5×): a ordem a 3 ainda passa, a 4 não seria escolhida.
+        assert_eq!(e.market().unwrap().median("copper_bar"), Some(2.0));
+        // Teto de chamadas por refresh.
+        let book: Vec<GeOrder> = (0..30).map(|i| order(&format!("x{i}"), "other", &format!("item{i:02}"), 1, 5)).collect();
+        mock.set_ge_book(book);
+        let many: Vec<String> = (0..30).map(|i| format!("item{i:02}")).collect();
+        let mut e = Economy::new(&world(), ACC);
+        let before = mock.data_calls().len();
+        e.refresh(&mock, 0, &many).await;
+        let n = mock.data_calls()[before..].iter().filter(|c| c.starts_with("get_ge_history")).count();
+        assert_eq!(n, MAX_HISTORY_CALLS);
+    }
+
+    #[tokio::test]
+    async fn new_goal_tops_up_history_once_without_rereading_the_book() {
+        let mock = mock_with_book();
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        e.note_goal(Some("copper_sword"));
+        e.refresh(&mock, 1, &wanted(&["copper_bar"])).await;
+        e.note_goal(Some("copper_sword")); // mesma meta: nada novo
+        e.refresh(&mock, 2, &wanted(&["copper_bar"])).await;
+        assert_eq!(count(&mock, "get_ge_history(copper_bar)"), 1);
+        assert_eq!(count(&mock, "get_ge_orders"), 1);
+    }
+
+    #[test]
+    fn market_key_maps_each_market_step() {
+        assert_eq!(market_key(&Step::GeBuy { id: "o".into(), quantity: 1 }), Some(MarketKey::Order("o".into())));
+        assert_eq!(market_key(&Step::NpcBuy { code: "a".into(), quantity: 1 }), Some(MarketKey::NpcBuy("a".into())));
+        assert_eq!(market_key(&Step::NpcSell { code: "a".into(), quantity: 1 }), Some(MarketKey::Sell("a".into())));
+        assert_eq!(market_key(&Step::GeCreateSell { code: "a".into(), quantity: 1, price: 1 }), Some(MarketKey::Sell("a".into())));
+        assert_eq!(market_key(&Step::GeCancel { id: "o".into() }), Some(MarketKey::Cancel("o".into())));
+        assert_eq!(market_key(&Step::Gather), None);
+    }
+
+    #[tokio::test]
+    async fn refusal_skips_for_session_and_excludes_from_snapshot() {
+        let mock = mock_with_book();
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        let step = Step::GeBuy { id: "o1".into(), quantity: 2 };
+        let refused = GameError::NotOnTile { message: "x".into() };
+        assert_eq!(e.on_failure(&step, &refused, 3), Some(true));
+        // o1 sai já deste snapshot E de todos os seguintes (sessão).
+        let pick = |e: &Economy| e.market().unwrap().buy_offer("copper_bar", 2).map(|o| o.source);
+        assert_ne!(pick(&e), Some(crate::world::market::OfferSource::Ge { order_id: "o1".into(), available: 10 }));
+        e.refresh(&mock, 500, &[]).await;
+        assert_ne!(pick(&e), Some(crate::world::market::OfferSource::Ge { order_id: "o1".into(), available: 10 }));
+        // Passo que não é de mercado: não é com a economia.
+        assert_eq!(e.on_failure(&Step::Gather, &refused, 3), None);
+    }
+
+    #[tokio::test]
+    async fn vanished_order_invalidates_snapshot() {
+        let mock = mock_with_book();
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        let gone = GameError::Api { code: 404, message: "Order not found.".into() };
+        assert_eq!(e.on_failure(&Step::GeBuy { id: "o1".into(), quantity: 2 }, &gone, 1), Some(true));
+        // Fora da cadência (tick 2 < 20): o book é relido mesmo assim.
+        e.refresh(&mock, 2, &[]).await;
+        assert_eq!(count(&mock, "get_ge_orders"), 2);
+        e.refresh(&mock, 3, &[]).await;
+        assert_eq!(count(&mock, "get_ge_orders"), 2, "invalidação é de uma leitura só");
+    }
+
+    #[tokio::test]
+    async fn non_refusal_failure_skips_only_for_a_window() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.set_npc_items(vec![NpcItem { code: "apple".into(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(5), sell_price: None }]);
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        let step = Step::NpcBuy { code: "apple".into(), quantity: 1 };
+        let flaky = GameError::Api { code: 503, message: "x".into() };
+        assert_eq!(e.on_failure(&step, &flaky, 0), Some(false));
+        assert!(e.market().unwrap().buy_offer("apple", 1).is_none());
+        e.refresh(&mock, 20, &[]).await; // janela de 20 ticks ainda vale no tick 19? começou no 0 → acaba no 20
+        assert!(e.market().unwrap().buy_offer("apple", 1).is_some(), "janela expirou: a oferta volta");
+    }
+
+    #[test]
+    fn buy_success_books_spend_and_marks_recent() {
+        let mut e = Economy::new(&world(), ACC);
+        let now = utc(2026, 11, 18, 12, 0);
+        let step = Step::GeBuy { id: "o1".into(), quantity: 2 };
+        let trade = Trade { code: "copper_bar".into(), quantity: 2, total_price: 6, order_id: Some("o1".into()) };
+        // Custo contabilizado = o MAIOR entre resposta, plano e queda de ouro (na dúvida, conta mais).
+        assert_eq!(e.on_success(&step, Some(&trade), 6, 1_000, 994, 5, now), Some(6));
+        let weird = Trade { total_price: 0, ..trade.clone() };
+        assert_eq!(e.on_success(&step, Some(&weird), 8, 994, 990, 6, now), Some(8));
+        assert_eq!(e.spent_today(now), 14);
+        assert_eq!(e.recently_bought(6), vec!["copper_bar".to_string()]);
+        assert!(e.recently_bought(6 + RECENT_BUY_TICKS).is_empty(), "esquece depois de N ticks");
+        // Venda não é gasto.
+        let sell = Step::NpcSell { code: "feather".into(), quantity: 3 };
+        let t = Trade { code: "feather".into(), quantity: 3, total_price: 6, order_id: None };
+        assert_eq!(e.on_success(&sell, Some(&t), 0, 990, 996, 7, now), None);
+        assert_eq!(e.spent_today(now), 14);
+    }
+
+    #[tokio::test]
+    async fn own_orders_tracked_locally_and_stale_after_n_ticks() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        let now = utc(2026, 11, 18, 12, 0);
+        let step = Step::GeCreateSell { code: "feather".into(), quantity: 5, price: 9 };
+        let t = Trade { code: "feather".into(), quantity: 5, total_price: 45, order_id: Some("new1".into()) };
+        e.on_success(&step, Some(&t), 0, 0, 0, 10, now);
+        assert_eq!(e.own_orders().iter().map(|o| (o.id.as_str(), o.price)).collect::<Vec<_>>(), vec![("new1", 9)]);
+        assert_eq!(e.stale_order(10 + STALE_ORDER_TICKS - 1), None);
+        assert_eq!(e.stale_order(10 + STALE_ORDER_TICKS), Some("new1".to_string()));
+        // Cancelamento recusado → essa ordem nunca mais é candidata (sem loop de cancel).
+        let cancel = Step::GeCancel { id: "new1".into() };
+        e.on_failure(&cancel, &GameError::GeNotOrderOwner { message: "x".into() }, 80);
+        assert_eq!(e.stale_order(200), None);
+        // Cancelamento bem-sucedido tira a ordem da lista local.
+        let mut e2 = Economy::new(&world(), ACC);
+        e2.refresh(&mock, 0, &[]).await;
+        e2.on_success(&step, Some(&t), 0, 0, 0, 10, now);
+        e2.on_success(&cancel, Some(&t), 0, 0, 0, 80, now);
+        assert!(e2.own_orders().is_empty());
+    }
+
+    #[test]
+    fn history_wanted_puts_goal_chain_first_then_inventory() {
+        use crate::world::models::{CraftInfo, Item, RecipeItem};
+        let it = |code: &str, craft: Option<CraftInfo>| Item { conditions: vec![], effects: vec![], code: code.into(), name: code.into(),
+            level: 1, type_: "weapon".into(), subtype: String::new(), craft };
+        let sword = it("copper_sword", Some(CraftInfo { skill: "weaponcrafting".into(), level: 1, quantity: 1,
+            items: vec![RecipeItem { code: "copper_bar".into(), quantity: 2 }] }));
+        let k = Knowledge::build(vec![], vec![], vec![], vec![sword]);
+        let inv = vec![InventorySlot { slot: 0, code: "feather".into(), quantity: 3 },
+                       InventorySlot { slot: 1, code: crate::models::TASKS_COIN.into(), quantity: 2 },
+                       InventorySlot { slot: 2, code: "copper_bar".into(), quantity: 1 }];
+        assert_eq!(history_wanted(&k, Some("copper_sword"), &inv), wanted(&["copper_bar", "copper_sword", "feather"]));
+        assert_eq!(history_wanted(&k, None, &inv), wanted(&["copper_bar", "feather"]));
+    }
+}

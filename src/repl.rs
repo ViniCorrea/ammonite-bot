@@ -344,14 +344,35 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
 // consecutivas com backoff crescente até um circuit-breaker, e resumo
 // estruturado logado em qualquer um dos três motivos de parada — pra rodar
 // sem supervisão humana (ver Task 4, que chama isso de main.rs).
-pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile, max_ticks: Option<usize>) {
+//
+// Economia (slice 4): o mesmo cliente lê o mercado (DataClient) — ver brain::economy. O relógio
+// (UTC) só serve à contabilidade do gasto diário; é injetável para os testes da virada do dia.
+pub async fn live_loop<C: ActionClient + DataClient>(client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile, max_ticks: Option<usize>) {
+    live_loop_with_clock(client, name, knowledge, profile, max_ticks, &chrono::Utc::now).await;
+}
+
+// Corpo do live_loop com o relógio injetado. Devolve o gasto do dia ao sair (observabilidade dos
+// testes; o live_loop de produção o descarta — o resumo final já está no log).
+pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
+    client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
+    max_ticks: Option<usize>, clock: &dyn Fn() -> chrono::DateTime<chrono::Utc>,
+) -> i32 {
     let mut character = match crate::game::status(client, name).await {
         Ok(c) => c,
         Err(e) => {
             crate::live_log::log_line(&format!("live: erro lendo estado inicial: {}", e));
-            return;
+            return 0;
         }
     };
+    // Economia (slice 4): snapshot do mercado, ordens próprias, gasto do dia, skip-list de
+    // mercado. Desligada sem conta conhecida (não daria para excluir as ordens próprias) ou sem
+    // tile de GE/NPC no mapa — aí a L1 é exatamente a da slice 3 (market None).
+    let mut economy = crate::brain::economy::Economy::new(knowledge, &character.account);
+    if !economy.enabled() && (knowledge.ge_tile().is_some() || !knowledge.npc_tiles().is_empty()) {
+        crate::live_log::log_line("economia: desligada — conta do personagem desconhecida (campo `account` vazio)");
+    }
+    // Meta de gear do tick anterior: escolhe de quais itens ler histórico no próximo refresh.
+    let mut prev_goal: Option<String> = None;
     let mut tick: usize = 0;
     let mut counts = StepCounts::default();
     let mut idle_attempts: u32 = 0;
@@ -441,6 +462,13 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
         let skip_gear: Vec<String> = skip_gear_session.iter().cloned()
             .chain(skip_gear_window.iter().map(|(c, _)| c.clone())).collect();
 
+        // Mercado: lê o que estiver vencido (cadência em brain::economy; falha mantém o snapshot).
+        let wanted = crate::brain::economy::history_wanted(knowledge, prev_goal.as_deref(), &character.inventory);
+        economy.refresh(client, tick, &wanted).await;
+        let spent_today = economy.spent_today(clock());
+        let stale = economy.stale_order(tick);
+        let recent = economy.recently_bought(tick);
+
         // Snapshot puro que a L1 lê.
         let state = crate::brain::utility::WorldState {
             hp: character.hp,
@@ -464,14 +492,13 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             skill_xp: character.skill_xp(),
             skip_gear: &skip_gear,
             lost_fights: &lost,
-            // Mercado ainda desligado no live_loop: a Task 5 do slice 4 monta o snapshot (a cada
-            // MARKET_REFRESH_TICKS) e liga Need::Buy a um candidato. Com None a L1 é a da slice 3.
-            market: None,
+            // Economia: None (desligada / nunca leu) → L1 da slice 3 exata.
+            market: economy.market(),
             gold: character.gold,
-            spent_today: 0,
-            own_orders: &[],
-            stale_order: None,
-            recently_bought: &[],
+            spent_today,
+            own_orders: economy.own_orders(),
+            stale_order: stale.as_deref(),
+            recently_bought: &recent,
         };
         // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
         let goal = crate::brain::utility::current_gear_goal(&state);
@@ -482,6 +509,7 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
         if let Some(g) = &goal {
             budget.observe(&g.item, g.effort, tick);
         }
+        let goal_item = goal.as_ref().map(|g| g.item.clone());
         let goal_line = crate::brain::utility::describe_gear_goal(goal.as_ref());
         if goal_line != last_goal {
             crate::live_log::log_line(&format!("[{}] {}", tick + 1, goal_line));
@@ -503,9 +531,19 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
         idle_attempts = 0; // reseta: só conta tentativas de idle CONSECUTIVAS
 
         let step = crate::brain::utility::next_step(&candidate, &state);
+        // `state` empresta o snapshot da economia: daqui em diante só a economia muda (on_*).
+        economy.note_goal(goal_item.as_deref());
+        prev_goal = goal_item;
+        let gold_before = character.gold;
+        // Custo planejado da compra (piso da contabilidade se a resposta vier sem total).
+        let planned_cost = match &candidate {
+            crate::brain::utility::Candidate::BuyItem { qty, offer, .. } => offer.unit_price.saturating_mul(*qty),
+            _ => 0,
+        };
         match crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await {
             Ok(outcome) => {
                 let c = outcome.character;
+                log_market_success(&mut economy, &step, outcome.trade.as_ref(), planned_cost, gold_before, &c, tick, clock());
                 crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step));
                 counts.record(&step);
                 if matches!(candidate, crate::brain::utility::Candidate::Train { .. })
@@ -545,6 +583,16 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
                 tick += 1;
             }
             Err(e) => {
+                // Passo de MERCADO falhou: a chave (ordem / item) entra no skip-list da economia e
+                // sai do snapshot já. Recusa de regra (is_market_refusal: tile, ouro, ordem sumida,
+                // item ausente...) → sessão, sem strike nem backoff (o mesmo pedido não volta).
+                // Outro erro → janela de ticks + o caminho normal de falha/breaker abaixo.
+                if economy.on_failure(&step, &e, tick) == Some(true) {
+                    crate::live_log::log_line(&format!(
+                        "[{}] {:?} → {:?} ✗ recusado, no skip-list do mercado — {}", tick + 1, candidate, step, e
+                    ));
+                    continue;
+                }
                 // Equip/unequip recusado pela API: vai para o skip-list e NÃO conta para o
                 // circuit-breaker (o skip-list já garante progresso: o mesmo passo não volta).
                 // Erros transitórios já foram retentados em execute_step_resilient.
@@ -630,6 +678,37 @@ pub async fn live_loop<C: ActionClient>(client: &C, name: &str, knowledge: &Know
             }
         }
     }
+    economy.spent_today(clock())
+}
+
+// Passo de mercado deu certo: atualiza a economia (gasto do dia, ordens próprias, compras
+// recentes) e loga em português o preço e o ouro depois. Passos de outro tipo: nada.
+#[allow(clippy::too_many_arguments)]
+fn log_market_success(
+    economy: &mut crate::brain::economy::Economy, step: &crate::brain::step::Step,
+    trade: Option<&crate::brain::executor::Trade>, planned_cost: i32, gold_before: i32,
+    c: &crate::models::Character, tick: usize, now: chrono::DateTime<chrono::Utc>,
+) {
+    use crate::brain::step::Step;
+    if crate::brain::economy::market_key(step).is_none() {
+        return;
+    }
+    let booked = economy.on_success(step, trade, planned_cost, gold_before, c.gold, tick, now);
+    let (code, qty, total) = trade.map_or((String::new(), 0, 0), |t| (t.code.clone(), t.quantity, t.total_price));
+    let line = match (step, booked) {
+        (Step::GeBuy { id, .. }, Some(cost)) | (Step::NpcBuy { code: id, .. }, Some(cost)) => format!(
+            "compra: {}× {} por {} ouro ({}) — ouro agora {}, gasto hoje {}/{}",
+            qty, code, cost, id, c.gold, economy.spent_today(now), crate::world::market::DAILY_SPEND_CAP
+        ),
+        (Step::NpcSell { .. }, _) => format!("venda ao NPC: {}× {} por {} ouro — ouro agora {}", qty, code, total, c.gold),
+        (Step::GeCreateSell { price, .. }, _) => format!(
+            "ordem de venda criada: {}× {} a {}/un ({}) — ouro agora {}",
+            qty, code, price, trade.and_then(|t| t.order_id.as_deref()).unwrap_or("?"), c.gold
+        ),
+        (Step::GeCancel { id }, _) => format!("ordem {} cancelada: {}× {} voltaram ao inventário — ouro agora {}", id, qty, code, c.gold),
+        _ => return,
+    };
+    crate::live_log::log_line(&format!("[{}] {}", tick + 1, line));
 }
 
 // Planeja (A*, encadeamento de 1 nível) E executa `n` unidades de `code`.
@@ -1395,7 +1474,9 @@ mod tests {
 
     // Mundo da slice 3 para o live_loop: a espada pede 2 barras (mining) e weaponcrafting 3;
     // wc_kit (weaponcrafting 1, 1 ore, sem slot) treina weaponcrafting. Sem banco.
-    fn deep_world_for_repl() -> Knowledge {
+    fn deep_world_for_repl() -> Knowledge { deep_world_for_repl_with(vec![]) }
+    // deep_world_for_repl + tiles extras (GE / NPC da economia).
+    fn deep_world_for_repl_with(extra: Vec<MapTile>) -> Knowledge {
         use crate::world::models::{CraftInfo, DropRate, Effect, Item, Monster, RecipeItem, Resource};
         let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
         let mon = |code: &str, level: i32, hp: i32| Monster { critical_strike: 0, initiative: 0, effects: vec![],
@@ -1412,8 +1493,8 @@ mod tests {
         Knowledge::build(
             vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
                 drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
-            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(2, 0, "resource", "copper_rocks"),
-                 tile(1, 0, "workshop", "mining"), tile(1, 1, "workshop", "weaponcrafting")],
+            [vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(2, 0, "resource", "copper_rocks"),
+                 tile(1, 0, "workshop", "mining"), tile(1, 1, "workshop", "weaponcrafting")], extra].concat(),
             vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
             vec![item("wooden_stick", "weapon", 4, None), item("copper_ore", "resource", 0, None),
                  item("copper_bar", "resource", 0, Some(("mining", 1, "copper_ore", 3))),
@@ -1992,5 +2073,179 @@ mod tests {
         let calls = mock.calls();
         assert_eq!(calls.iter().filter(|c| c.starts_with("fight(")).count(), 1, "{calls:?}");
         assert_eq!(calls.iter().filter(|c| c.starts_with("get_character")).count(), 1, "sem releitura de falha: {calls:?}");
+    }
+
+    // --- Slice 4 (Task 5): economia no live_loop ---
+    // Mundo profundo (espada = 2 barras, weaponcrafting 3) + GE (5,1) + NPC "merchant" (2,3). O
+    // herói (conta "mock-account", 1000 de ouro, mining 1 / weaponcrafting 3) persegue a espada.
+    fn mtile(x: i32, y: i32, t: &str, c: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } }
+    }
+    fn econ_world_for_repl() -> Knowledge {
+        deep_world_for_repl_with(vec![mtile(5, 1, "grand_exchange", "grand_exchange"), mtile(2, 3, "npc", "merchant")])
+    }
+    fn trader(gold: i32, x: i32, y: i32) -> Character {
+        let mut c = stick_character(&[]);
+        (c.x, c.y, c.gold) = (x, y, gold);
+        (c.mining_level, c.weaponcrafting_level) = (1, 3);
+        c.account = "mock-account".into();
+        c
+    }
+    fn book_order(id: &str, account: &str, code: &str, qty: i32, price: i32) -> crate::world::models::GeOrder {
+        crate::world::models::GeOrder { id: id.into(), type_: "sell".into(), account: Some(account.into()), code: code.into(),
+            quantity: qty, price, created_at: "t".into() }
+    }
+    // Barras a 2 (o1) e 3 (o2) de outras contas: comprar 2 = 1 + 4 = 5 ações < fabricar 8.
+    fn bar_book(mock: &MockGameClient) {
+        mock.set_ge_book(vec![book_order("o1", "other", "copper_bar", 10, 2), book_order("o2", "other2", "copper_bar", 10, 3)]);
+    }
+    fn moved(c: &Character, x: i32, y: i32) -> crate::models::MoveData {
+        let mut d = move_ok(x, y);
+        d.character = Character { x, y, ..c.clone() };
+        d
+    }
+    fn fixed_clock() -> chrono::DateTime<chrono::Utc> {
+        use chrono::TimeZone;
+        chrono::Utc.with_ymd_and_hms(2026, 11, 18, 12, 0, 0).unwrap()
+    }
+    fn n_calls(calls: &[String], prefix: &str) -> usize { calls.iter().filter(|c| c.starts_with(prefix)).count() }
+    fn prof() -> crate::brain::profile::CharacterProfile { crate::brain::profile::CharacterProfile::default() }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_buys_then_crafts_books_spend_and_never_sells_back() {
+        let k = econ_world_for_repl();
+        let hero = trader(1_000, 0, 0);
+        let mock = MockGameClient::new(hero.clone());
+        bar_book(&mock);
+        // Depois da compra: 996 de ouro e 2 barras (o dublê aplica o ge_buy); a craft gera a espada.
+        let mut with_bars = Character { gold: 996, ..hero.clone() };
+        with_bars.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 2 }];
+        let mut with_sword = Character { x: 1, y: 1, ..with_bars.clone() };
+        with_sword.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_sword".into(), quantity: 1 }];
+        mock.push_move(Ok(moved(&hero, 5, 1)));
+        mock.push_move(Ok(moved(&with_bars, 1, 1)));
+        mock.push_craft(Ok(crate::models::CraftData { cooldown: expired("crafting"), character: with_sword,
+            extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 0, items: vec![] } } }));
+
+        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(4), &fixed_clock).await;
+
+        let calls = mock.calls();
+        assert_eq!(n_calls(&calls, "ge_buy(hero,o1,2)"), 1, "{calls:?}");
+        assert_eq!(n_calls(&calls, "craft(hero)"), 1, "{calls:?}");
+        assert_eq!(n_calls(&calls, "npc_sell") + n_calls(&calls, "ge_create_sell_order"), 0, "não revende: {calls:?}");
+        assert_eq!(spent, 4, "gasto do dia = 2 × 2");
+        // Book: tick 0 + releitura depois da compra (o book mudou) — nunca por tick.
+        assert_eq!(n_calls(&mock.data_calls(), "get_ge_orders"), 2, "{:?}", mock.data_calls());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_ge_buy_is_skipped_and_loop_survives() {
+        let k = econ_world_for_repl();
+        let mock = MockGameClient::new(trader(1_000, 5, 1));
+        bar_book(&mock);
+        mock.push_ge_buy(Err(GameError::NotOnTile { message: "Grand Exchange not found on this map.".into() }));
+        mock.push_move(Ok(move_ok(2, 0)));
+
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+
+        // Recusa: skip-list da sessão, sem strike/backoff/releitura; o1 sai, o2 sozinha não é
+        // oferta segura → fabrica (vai coletar).
+        assert_eq!(mock.calls(), vec![
+            "get_character(hero)".to_string(),
+            "get_my_ge_orders()".to_string(),
+            "ge_buy(hero,o1,2)".to_string(),
+            "move_character(2,0)".to_string(),
+        ]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vanished_order_invalidates_snapshot() {
+        let k = econ_world_for_repl();
+        let mock = MockGameClient::new(trader(1_000, 5, 1));
+        bar_book(&mock);
+        mock.push_ge_buy(Err(GameError::Api { code: 404, message: "Order not found.".into() }));
+        mock.push_move(Ok(move_ok(2, 0)));
+
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+
+        // A ordem sumiu: o book é relido no tick seguinte, fora da cadência de 20.
+        assert_eq!(n_calls(&mock.data_calls(), "get_ge_orders"), 2, "{:?}", mock.data_calls());
+        assert_eq!(n_calls(&mock.calls(), "ge_buy("), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loop_never_spends_below_gold_reserve() {
+        let k = econ_world_for_repl();
+        // 303 de ouro: 2 barras a 2 deixariam 299 < 300 → fabrica.
+        let mock = MockGameClient::new(trader(crate::world::market::GOLD_RESERVE + 3, 0, 0));
+        bar_book(&mock);
+        mock.push_move(Ok(move_ok(2, 0)));
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+        assert_eq!(n_calls(&mock.calls(), "ge_buy("), 0);
+        assert_eq!(n_calls(&mock.calls(), "move_character(2,0)"), 1);
+    }
+
+    // Mundo de luta perpétua (chicken em (3,0), herói já nele) + GE e NPC: a economia está ligada
+    // mas não tem nada a fazer — mede só a cadência das leituras de mercado.
+    fn fight_market_world() -> Knowledge {
+        let chicken = crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let stick = crate::world::models::Item { conditions: vec![],
+            effects: vec![crate::world::models::Effect { code: "attack_earth".into(), value: 4 }],
+            code: "wooden_stick".into(), name: "s".into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None };
+        Knowledge::build(vec![], vec![mtile(3, 0, "monster", "chicken"), mtile(5, 1, "grand_exchange", "grand_exchange"),
+            mtile(2, 3, "npc", "merchant")], vec![chicken], vec![stick])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn market_refresh_every_n_ticks_not_every_tick() {
+        let k = fight_market_world();
+        let mock = MockGameClient::new(trader(1_000, 3, 0));
+        bar_book(&mock);
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(45), &fixed_clock).await;
+        let data = mock.data_calls();
+        assert_eq!(n_calls(&mock.calls(), "fight("), 45);
+        // Ticks 0, 20, 40 (MARKET_REFRESH_TICKS = 20); NPC é estático: uma vez.
+        assert_eq!(n_calls(&data, "get_ge_orders"), 3, "{data:?}");
+        assert_eq!(n_calls(&data, "get_npc_items"), 1, "{data:?}");
+        assert_eq!(n_calls(&mock.calls(), "get_my_ge_orders"), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_survives_empty_market_and_refresh_failure() {
+        let k = fight_market_world();
+        // Mercado fora do ar o tempo todo: o loop luta normalmente, sem strike nem parada.
+        let mock = MockGameClient::new(trader(1_000, 3, 0));
+        mock.fail_market_reads(true);
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(25), &fixed_clock).await;
+        assert_eq!(n_calls(&mock.calls(), "fight("), 25);
+        assert_eq!(n_calls(&mock.data_calls(), "get_ge_orders"), 2, "falha não martela a API");
+        // Mercado vazio (sem ordens nem NPC): idem.
+        let mock = MockGameClient::new(trader(1_000, 3, 0));
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(5), &fixed_clock).await;
+        assert_eq!(n_calls(&mock.calls(), "fight("), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn economy_off_without_account_matches_economy_with_empty_market() {
+        // Sem conta (economia desligada, slice 3) × conta + mercado vazio: mesmas ações.
+        let k = econ_world_for_repl();
+        let run = |account: &str| {
+            let mut hero = trader(1_000, 0, 0);
+            hero.account = account.into();
+            let mock = MockGameClient::new(hero);
+            mock.push_move(Ok(move_ok(2, 0)));
+            mock
+        };
+        let off = run("");
+        live_loop_with_clock(&off, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+        let on = run("mock-account");
+        live_loop_with_clock(&on, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+        let actions = |m: &MockGameClient| m.calls().into_iter().filter(|c| c != "get_my_ge_orders()").collect::<Vec<_>>();
+        assert_eq!(actions(&on), actions(&off));
+        assert!(off.data_calls().is_empty(), "economia desligada não lê mercado");
     }
 }
