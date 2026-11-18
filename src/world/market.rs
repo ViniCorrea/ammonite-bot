@@ -29,6 +29,10 @@ pub const MAX_ACTIVE_ORDERS: usize = 100;
 const MIN_HISTORY_FOR_MEDIAN: usize = 3;
 /// Sem histórico: uma oferta do GE só é aceita até 3× a alternativa de referência.
 const NO_HISTORY_OUTLIER_FACTOR: i64 = 3;
+/// Piso de sanidade da VENDA no GE: nunca anunciar abaixo de `SELL_FLOOR_FACTOR` × mediana
+/// (do histórico, ou das listagens atuais sem histórico). Protege contra listagem-isca a 1 ouro
+/// que, com "mais barata − 1", faria o bot anunciar 100 unidades a 1.
+pub const SELL_FLOOR_FACTOR: f64 = 0.5;
 
 /// Taxa de câmbio ouro → ações (v1; re-medida na Task 6 do slice 4).
 ///
@@ -44,10 +48,12 @@ const NO_HISTORY_OUTLIER_FACTOR: i64 = 3;
 pub const GOLD_PER_ACTION: f64 = 1.0;
 
 /// Guarda ÚNICO de gasto: `true` só se gastar `unit_price × qty` mantém `gold ≥ GOLD_RESERVE`
-/// e `spent_today + custo ≤ DAILY_SPEND_CAP`. Preço/quantidade ≤ 0 ou qualquer overflow → `false`
+/// e `spent_today + custo ≤ DAILY_SPEND_CAP`. Preço/quantidade ≤ 0, `spent_today` < 0 ou
+/// qualquer overflow → `false`
 /// (na dúvida, não gasta).
 pub fn may_spend(gold: i32, unit_price: i32, qty: i32, spent_today: i32) -> bool {
-    if unit_price <= 0 || qty <= 0 {
+    // Acumulado negativo = estado corrompido; não pode "liberar" teto extra.
+    if unit_price <= 0 || qty <= 0 || spent_today < 0 {
         return false;
     }
     let Some(cost) = unit_price.checked_mul(qty) else { return false };
@@ -114,6 +120,9 @@ struct ItemMarket {
     npc_sell: Option<NpcQuote>,
     // Mediana do histórico; só existe com ≥ MIN_HISTORY_FOR_MEDIAN preços > 0.
     median: Option<f64>,
+    // Mediana dos preços das listagens de outras contas (uma por ordem, sem peso de quantidade);
+    // referência do piso de venda quando não há histórico.
+    listing_median: Option<f64>,
 }
 
 /// Snapshot imutável do mercado. Construído a cada `MARKET_REFRESH_TICKS`, consultado por tick.
@@ -128,7 +137,8 @@ pub struct Market {
 impl Market {
     /// Monta o snapshot. Regras de filtragem (aplicadas UMA vez aqui, não em cada consulta):
     /// - ordens: só `type == "sell"`, de OUTRA conta (`account != Some(own_account)`, comparação
-    ///   exata; `None` = outra conta), com preço e quantidade > 0;
+    ///   ignorando espaços nas pontas e maiúsculas/minúsculas ASCII; `None` = outra conta), com
+    ///   preço e quantidade > 0;
     /// - NPC: só moeda "gold" (tasks_coin etc. não é preço em ouro), preço > 0 e tile do NPC
     ///   conhecido; `buy_price` null/0 → sem oferta de compra, `sell_price` null/0 → sem piso;
     /// - histórico: só preços > 0; mediana apenas com ≥ 3 entradas.
@@ -141,9 +151,13 @@ impl Market {
         npc_tiles: &HashMap<String, (i32, i32)>,
     ) -> Market {
         let mut items: HashMap<String, ItemMarket> = HashMap::new();
+        let own = own_account.trim();
+        // Comparação tolerante: um espaço ou capitalização diferente vinda da API/.env não pode
+        // fazer o bot "comprar" a própria ordem.
+        let is_own = |acc: &str| acc.trim().eq_ignore_ascii_case(own);
 
         for o in orders {
-            if !o.is_sell() || o.account.as_deref() == Some(own_account) {
+            if !o.is_sell() || o.account.as_deref().is_some_and(is_own) {
                 continue;
             }
             if o.price <= 0 || o.quantity <= 0 {
@@ -159,6 +173,10 @@ impl Market {
         }
         for m in items.values_mut() {
             m.listings.sort_by(|a, b| a.price.cmp(&b.price).then_with(|| a.id.cmp(&b.id)));
+            // PERF: aloca um Vec de preços por item a cada refresh; poderia ler os preços direto
+            // da lista já ordenada, mas a clareza vale mais aqui (refresh a cada 20 ticks).
+            let prices: Vec<i32> = m.listings.iter().map(|l| l.price).collect();
+            m.listing_median = median_of_sorted(&prices);
         }
 
         for n in npc_items {
@@ -272,8 +290,12 @@ impl Market {
     /// - GE: só se existe ordem de venda de OUTRA conta (não inventamos preço a partir do
     ///   histórico) e o tile do GE é conhecido: preço = mais barata − 1 (mínimo 1), limitado a
     ///   `PRICE_CAP_FACTOR × mediana` (arredondado para baixo) quando há mediana.
-    /// - O GE só é escolhido se pagar ESTRITAMENTE mais que o NPC; empate ou abaixo do piso → NPC
-    ///   (venda imediata, sem ordem parada nem risco de não vender).
+    /// - Piso de sanidade: o preço do GE precisa ser ≥ `SELL_FLOOR_FACTOR × referência`, onde a
+    ///   referência é a mediana do histórico (≥ 3 vendas) ou, sem ela, a mediana das listagens
+    ///   atuais de outras contas. Abaixo disso o GE é descartado: vende ao NPC se houver, senão
+    ///   `None` (não vende). Evita seguir uma listagem-isca a 1 ouro.
+    /// - O GE só é escolhido se pagar ESTRITAMENTE mais que o NPC; empate ou abaixo do piso NPC →
+    ///   NPC (venda imediata, sem ordem parada nem risco de não vender).
     ///
     /// v1: não considera preencher ordens de COMPRA (`ge_fill`) nem limita `qty` a 100 — o
     /// chamador (seleção de excedente) aplica os limites de quantidade do jogo.
@@ -291,6 +313,8 @@ impl Market {
             }
             p
         });
+        let reference = m.median.or(m.listing_median);
+        let ge_price = ge_price.filter(|p| reference.is_none_or(|r| *p as f64 >= SELL_FLOOR_FACTOR * r));
 
         match (ge_price, m.npc_sell.as_ref()) {
             (Some(p), Some(n)) if p <= n.price => Some(npc_route(n)),
@@ -315,7 +339,15 @@ fn median_price(entries: &[GeHistoryEntry]) -> Option<f64> {
         return None;
     }
     prices.sort_unstable();
+    median_of_sorted(&prices)
+}
+
+/// Mediana de uma fatia JÁ ORDENADA (média dos dois do meio em quantidade par); vazia → `None`.
+fn median_of_sorted(prices: &[i32]) -> Option<f64> {
     let n = prices.len();
+    if n == 0 {
+        return None;
+    }
     Some(if n % 2 == 1 {
         prices[n / 2] as f64
     } else {
@@ -667,5 +699,104 @@ mod tests {
         assert!(!may_spend(i32::MAX, i32::MAX, 2, 0)); // overflow
         assert!(!may_spend(i32::MIN, 1, 1, 0)); // underflow do saldo
         assert!(!may_spend(5000, 1, 1, i32::MAX)); // overflow do acumulado
+    }
+
+    #[test]
+    fn may_spend_rejects_negative_spent_today() {
+        // Acumulado negativo = estado corrompido; não pode "liberar" teto extra.
+        assert!(!may_spend(5000, 10, 1, -1));
+        assert!(!may_spend(5000, 10, 1, -1000));
+    }
+
+    // --- review fix: piso de venda, conta própria, desempates ------------------------------
+
+    #[test]
+    fn sell_quote_rejects_price_far_below_median() {
+        // mediana 80 → piso 40. Concorrente 41 → 40 (no piso) ok; concorrente 40 → 39 < piso → None.
+        let h = hist("raw_chicken", &[80, 80, 80]);
+        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 41)], &[], &h);
+        assert_eq!(m.sell_quote("raw_chicken", 100).unwrap().route, SellRoute::Ge { price: 40 });
+        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 40)], &[], &h);
+        assert_eq!(m.sell_quote("raw_chicken", 100), None);
+    }
+
+    #[test]
+    fn sell_quote_falls_back_to_npc_when_ge_price_below_floor() {
+        // GE 19 pagaria mais que o NPC (5), mas está abaixo do piso 40 → NPC.
+        let h = hist("raw_chicken", &[80, 80, 80]);
+        let npcs = [npc("raw_chicken", "merchant", "gold", None, Some(5))];
+        let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 20)], &npcs, &h);
+        assert_eq!(
+            m.sell_quote("raw_chicken", 1).unwrap().route,
+            SellRoute::Npc { npc: "merchant".into(), tile: (2, 3), price: 5 }
+        );
+    }
+
+    #[test]
+    fn sell_quote_none_when_below_floor_and_no_npc() {
+        // Listagem isca a 1 ouro, mediana 80, sem NPC → não vende (nada de 100 unidades a 1).
+        let h = hist("raw_chicken", &[80, 80, 80]);
+        let m = market(&[sell("bait", Some("x"), "raw_chicken", 1, 1)], &[], &h);
+        assert_eq!(m.sell_quote("raw_chicken", 100), None);
+    }
+
+    #[test]
+    fn sell_quote_floor_uses_listing_median_without_history() {
+        // Sem histórico: mediana das listagens de outras contas (1, 80, 90) = 80 → piso 40;
+        // a isca a 1 levaria a preço 1 → None.
+        let orders = [
+            sell("bait", Some("x"), "raw_chicken", 1, 1),
+            sell("b", Some("y"), "raw_chicken", 5, 80),
+            sell("c", Some("z"), "raw_chicken", 5, 90),
+        ];
+        let m = market(&orders, &[], &HashMap::new());
+        assert_eq!(m.sell_quote("raw_chicken", 1), None);
+        // Listagens 50, 80, 90 → preço 49 ≥ 40 → GE.
+        let orders = [
+            sell("a", Some("x"), "raw_chicken", 1, 50),
+            sell("b", Some("y"), "raw_chicken", 5, 80),
+            sell("c", Some("z"), "raw_chicken", 5, 90),
+        ];
+        let m = market(&orders, &[], &HashMap::new());
+        assert_eq!(m.sell_quote("raw_chicken", 1).unwrap().route, SellRoute::Ge { price: 49 });
+    }
+
+    #[test]
+    fn own_account_match_ignores_case_and_whitespace() {
+        let orders = [sell("mine", Some(" vangorime "), "feather", 5, 1), sell("a", Some("x"), "feather", 5, 2)];
+        let h = hist("feather", &[2, 2, 2]);
+        let m = Market::build(&orders, &[], &h, " VANGORIME", Some(GE), &tiles());
+        let o = m.buy_offer("feather", 1).unwrap();
+        assert_eq!(o.source, OfferSource::Ge { order_id: "a".into(), available: 5 });
+        // Nossa ordem também não conta como concorrente na venda: 2 − 1 = 1, não 1 − 1.
+        assert_eq!(m.sell_quote("feather", 1).unwrap().route, SellRoute::Ge { price: 1 });
+        let m = Market::build(&orders[..1], &[], &h, "Vangorime", Some(GE), &tiles());
+        assert_eq!(m.buy_offer("feather", 1), None);
+    }
+
+    #[test]
+    fn buy_offer_ties_are_deterministic() {
+        let h = hist("feather", &[5, 5, 5]);
+        let ab = [sell("a", Some("x"), "feather", 5, 5), sell("b", Some("y"), "feather", 5, 5)];
+        let ba = [sell("b", Some("y"), "feather", 5, 5), sell("a", Some("x"), "feather", 5, 5)];
+        for orders in [&ab, &ba] {
+            let o = market(orders, &[], &h).buy_offer("feather", 1).unwrap();
+            assert_eq!(o.source, OfferSource::Ge { order_id: "a".into(), available: 5 });
+        }
+        let t = HashMap::from([("alpha".to_string(), (1, 1)), ("zeta".to_string(), (9, 9))]);
+        let az = [
+            npc("copper_bar", "alpha", "gold", Some(7), Some(3)),
+            npc("copper_bar", "zeta", "gold", Some(7), Some(3)),
+        ];
+        let za = [az[1].clone(), az[0].clone()];
+        for npcs in [&az, &za] {
+            let m = Market::build(&[], npcs, &HashMap::new(), ME, Some(GE), &t);
+            let o = m.buy_offer("copper_bar", 1).unwrap();
+            assert_eq!(o.source, OfferSource::Npc { npc: "alpha".into(), tile: (1, 1) });
+            assert_eq!(
+                m.sell_quote("copper_bar", 1).unwrap().route,
+                SellRoute::Npc { npc: "alpha".into(), tile: (1, 1), price: 3 }
+            );
+        }
     }
 }
