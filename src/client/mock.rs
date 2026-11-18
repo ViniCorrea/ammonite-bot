@@ -44,6 +44,7 @@ pub(crate) struct MockGameClient {
     ge_buys: Mutex<VecDeque<Result<GeTransactionData, GameError>>>,
     // Compra que o SERVIDOR executa mas cuja resposta se perde: aplica o efeito e devolve o erro.
     ge_buys_lost: Mutex<VecDeque<GameError>>,
+    withdraw_golds: Mutex<VecDeque<Result<BankGoldData, GameError>>>,
     ge_sell_orders: Mutex<VecDeque<Result<GeOrderCreatedData, GameError>>>,
     ge_cancels: Mutex<VecDeque<Result<GeTransactionData, GameError>>>,
     npc_buys: Mutex<VecDeque<Result<NpcTransactionData, GameError>>>,
@@ -78,6 +79,7 @@ impl MockGameClient {
             next_order_id: Mutex::new(0),
             ge_buys: Mutex::new(VecDeque::new()),
             ge_buys_lost: Mutex::new(VecDeque::new()),
+            withdraw_golds: Mutex::new(VecDeque::new()),
             ge_sell_orders: Mutex::new(VecDeque::new()),
             ge_cancels: Mutex::new(VecDeque::new()),
             npc_buys: Mutex::new(VecDeque::new()),
@@ -108,6 +110,7 @@ impl MockGameClient {
     pub(crate) fn set_bank_gold(&self, gold: i32) { *self.bank_gold.lock().unwrap() = gold; }
     pub(crate) fn push_ge_buy(&self, r: Result<GeTransactionData, GameError>) { self.ge_buys.lock().unwrap().push_back(r); }
     pub(crate) fn push_ge_buy_lost(&self, e: GameError) { self.ge_buys_lost.lock().unwrap().push_back(e); }
+    pub(crate) fn push_withdraw_gold(&self, r: Result<BankGoldData, GameError>) { self.withdraw_golds.lock().unwrap().push_back(r); }
     pub(crate) fn push_ge_sell_order(&self, r: Result<GeOrderCreatedData, GameError>) { self.ge_sell_orders.lock().unwrap().push_back(r); }
     pub(crate) fn push_ge_cancel(&self, r: Result<GeTransactionData, GameError>) { self.ge_cancels.lock().unwrap().push_back(r); }
     pub(crate) fn push_npc_buy(&self, r: Result<NpcTransactionData, GameError>) { self.npc_buys.lock().unwrap().push_back(r); }
@@ -539,6 +542,7 @@ impl ActionClient for MockGameClient {
 
     async fn withdraw_gold(&self, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
         self.calls.lock().unwrap().push(format!("withdraw_gold({name},{quantity})"));
+        if let Some(r) = self.withdraw_golds.lock().unwrap().pop_front() { return r; }
         let mut bank = self.bank_gold.lock().unwrap();
         if *bank < quantity {
             return Err(GameError::InsufficientBankGold { message: "Insufficient gold in your bank.".into() });
@@ -556,6 +560,12 @@ impl ActionClient for MockGameClient {
             return Err(GameError::Api { code: 503, message: "mercado indisponível (mock)".into() });
         }
         Ok(self.my_ge_orders.lock().unwrap().clone())
+    }
+
+    // Ouro do banco = o mesmo `bank_gold` que deposit/withdraw_gold movem. Vai para data_calls.
+    async fn get_bank_details(&self) -> Result<crate::models::BankDetails, GameError> {
+        self.market_read("get_bank_details".into())?;
+        Ok(crate::models::BankDetails { slots: 50, gold: *self.bank_gold.lock().unwrap(), ..Default::default() })
     }
 }
 

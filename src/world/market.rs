@@ -47,11 +47,15 @@ const MIN_ACCOUNTS_FOR_SELL: usize = 2;
 /// bem-sucedidas (status 200) do Vangorime: 498 fights, 209 rests, 187 gatherings, 64 moves,
 /// 25 depósitos, 19 crafts, 2 task/complete e outras 21.
 ///   - ouro de fights: soma de `fight.characters[].gold` = 791 (média 1,59/fight, mediana 1);
-///   - ouro de tasks: 2 × `rewards.gold` 200 = 400;
-///   - venda: ainda não medida (o bot não vendia).
+///   - ouro de tasks: 2 × `rewards.gold` 200 = 400.
+///
 /// Total 1191 ouro — bate exatamente com `character.gold` indo de 139 para 1330 no mesmo log.
 /// 1191 / 1025 ≈ 1,16 ouro por ação. Arredondamos PARA BAIXO, para 1,0: um valor menor torna o
 /// ouro "mais caro" em ações e o bot compra menos (viés conservador contra gastar à toa).
+///
+/// Re-medido ao vivo (Task 6 do slice 4, run de 80 ticks): 1,17 ouro/ação só de lutas no run
+/// (1,16 no log inteiro com tasks). As VENDAS não entram na conta (caem no ouro do BANCO; o
+/// live_loop agora as soma em `vendas_creditadas_sessão` para a próxima re-medição).
 pub const GOLD_PER_ACTION: f64 = 1.0;
 
 /// Guarda ÚNICO de gasto: `true` só se gastar `unit_price × qty` mantém `gold ≥ GOLD_RESERVE`

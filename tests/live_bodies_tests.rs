@@ -209,7 +209,9 @@ async fn real_market_refusals_map_to_typed_errors_and_are_refusals() {
     // Códigos REAIS observados (nenhum consome cooldown): todos são recusa de mercado (skip-list,
     // sem strike no breaker).
     use artifactsmmo_bot::client::GameError;
-    let cases: Vec<(&str, u16, &str, fn(&GameError) -> bool)> = vec![
+    // (rota, status HTTP, fixture, predicado do erro esperado)
+    type Case = (&'static str, u16, &'static str, fn(&GameError) -> bool);
+    let cases: Vec<Case> = vec![
         ("grandexchange/buy", 598, "ge_buy_wrong_tile_598.json", |e| matches!(e, GameError::NotOnTile { .. })),
         ("grandexchange/buy", 404, "ge_buy_order_not_found_404.json", |e| matches!(e, GameError::Api { code: 404, .. })),
         ("grandexchange/buy", 434, "ge_buy_not_enough_in_order_434.json", |e| matches!(e, GameError::GeNotEnoughInOrder { .. })),

@@ -496,6 +496,16 @@ pub struct GoldAmount { pub quantity: i32 }
 pub struct BankGoldPayload { pub bank: GoldAmount }
 pub type BankGoldData = ActionData<BankGoldPayload>;
 
+// GET /my/bank (BankSchema): o OURO do banco (onde a venda de uma ordem no GE é creditada — visto
+// ao vivo na Task 6) + capacidade. serde(default): campo ausente não derruba a leitura.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BankDetails {
+    #[serde(default)] pub slots: i32,
+    #[serde(default)] pub expansions: i32,
+    #[serde(default)] pub next_expansion_cost: i32,
+    #[serde(default)] pub gold: i32,
+}
+
 // --- fight: EXCEÇÃO ao genérico (multi-personagem, sem character singular) ---
 #[derive(Debug, Clone, Deserialize)]
 pub struct FightData {

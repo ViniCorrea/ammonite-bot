@@ -398,6 +398,13 @@ impl ActionClient for HttpGameClient {
         // Autenticada (bearer anexado por get_all_pages como em todo GET).
         self.get_all_pages("my/grandexchange/orders").await
     }
+
+    async fn get_bank_details(&self) -> Result<crate::models::BankDetails, GameError> {
+        let url = format!("{}/my/bank", self.base_url);
+        let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
+        let envelope: Envelope<crate::models::BankDetails> = self.handle(resp).await?;
+        Ok(envelope.data)
+    }
 }
 
 impl DataClient for HttpGameClient {
@@ -1007,6 +1014,19 @@ mod tests {
     // BankGoldTransactionSchema: cooldown + bank(GoldSchema{quantity}) + character.
     fn gold_body(bank: i32, gold: i32) -> serde_json::Value {
         serde_json::json!({ "data": { "cooldown": cd_json("deposit_gold"), "bank": { "quantity": bank }, "character": hero_json(gold) } })
+    }
+
+    #[tokio::test]
+    async fn get_bank_details_parses_real_shape() {
+        // Shape real (GET /my/bank, visto ao vivo na Task 6): o ouro do BANCO, onde caem as vendas no GE.
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/my/bank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"data":{"slots":50,"expansions":0,"next_expansion_cost":3500,"gold":1296}})))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let b = client.get_bank_details().await.unwrap();
+        assert_eq!((b.gold, b.slots, b.expansions, b.next_expansion_cost), (1296, 50, 0, 3500));
     }
 
     #[tokio::test]

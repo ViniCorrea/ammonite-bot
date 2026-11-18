@@ -30,4 +30,5 @@ pub enum Step {
     GeCancel { id: String },                                // cancela ordem própria (itens voltam)
     NpcBuy { code: String, quantity: i32 },                 // compra do NPC do tile
     NpcSell { code: String, quantity: i32 },                // vende ao NPC do tile
+    WithdrawGold { quantity: i32 },                         // saca ouro do banco (no tile do banco), p/ uma compra
 }

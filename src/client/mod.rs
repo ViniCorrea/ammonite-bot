@@ -6,7 +6,7 @@ pub use error::GameError;
 pub use http::HttpGameClient;
 
 use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
-    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData};
+    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, BankDetails};
 
 // Decisão consciente: usamos `async fn` puro na trait. O lint alerta que o
 // Future gerado não é garantidamente `Send` — o que só importaria se fôssemos
@@ -74,6 +74,9 @@ pub trait ActionClient {
     // por conta, não por personagem. Fica aqui (não em DataClient) pelo mesmo motivo do banco:
     // estado volátil da conta, autenticado (ADR-0011).
     async fn get_my_ge_orders(&self) -> Result<Vec<GeOrder>, GameError>;
+    // Detalhes do banco da CONTA (GET /my/bank): o ouro do banco. Estado volátil autenticado,
+    // como get_bank_items (ADR-0011).
+    async fn get_bank_details(&self) -> Result<BankDetails, GameError>;
 }
 
 use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem};

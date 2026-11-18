@@ -27,6 +27,8 @@ pub(crate) struct StepOutcome {
     // Só passos de mercado: o que a API disse que aconteceu (contabilidade de gasto, ordens
     // próprias, log). None nos demais passos.
     pub trade: Option<Trade>,
+    // Só Step::WithdrawGold: o saldo de ouro do BANCO depois da ação (resposta `bank.quantity`).
+    pub bank_gold: Option<i32>,
 }
 
 // Resumo de uma transação de mercado, tirado da RESPOSTA da API (não do plano): é o valor real
@@ -40,7 +42,7 @@ pub(crate) struct Trade {
 }
 
 impl From<Character> for StepOutcome {
-    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, trade: None } }
+    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, trade: None, bank_gold: None } }
 }
 
 pub(crate) async fn execute_step_outcome<C: ActionClient>(
@@ -63,7 +65,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
             let won = data.fight.result == "win";
             let character = data.characters.into_iter().find(|c| c.name == name)
                 .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })?;
-            return Ok(StepOutcome { character, fight_won: Some(won), trade: None });
+            return Ok(StepOutcome { character, fight_won: Some(won), trade: None, bank_gold: None });
         }
         // Mercado: devolve o personagem E a transação (PERF: move os campos da resposta, sem clone).
         Step::GeBuy { id, quantity } => {
@@ -86,6 +88,10 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
             let t = d.extra.transaction;
             return Ok(market_outcome(d.character, t.code, t.quantity, t.total_price, None));
         }
+        Step::WithdrawGold { quantity } => {
+            let d = game::withdraw_gold(client, name, *quantity).await?;
+            return Ok(StepOutcome { character: d.character, fight_won: None, trade: None, bank_gold: Some(d.extra.bank.quantity) });
+        }
         Step::NpcSell { code, quantity } => {
             let d = game::npc_sell(client, name, code, *quantity).await?;
             let t = d.extra.transaction;
@@ -104,7 +110,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
 }
 
 fn market_outcome(character: Character, code: String, quantity: i32, total_price: i32, order_id: Option<String>) -> StepOutcome {
-    StepOutcome { character, fight_won: None, trade: Some(Trade { code, quantity, total_price, order_id }) }
+    StepOutcome { character, fight_won: None, trade: Some(Trade { code, quantity, total_price, order_id }), bank_gold: None }
 }
 
 // Quantas vezes retentamos um erro transitório antes de desistir, e quanto
@@ -141,7 +147,7 @@ fn is_transient(err: &GameError) -> bool {
 // retentado na camada HTTP) e cooldown (499). Os demais passos seguem is_transient.
 pub(crate) fn retryable(step: &Step, err: &GameError) -> bool {
     let market = matches!(step, Step::GeBuy { .. } | Step::NpcBuy { .. } | Step::GeCreateSell { .. }
-        | Step::NpcSell { .. } | Step::GeCancel { .. });
+        | Step::NpcSell { .. } | Step::GeCancel { .. } | Step::WithdrawGold { .. });
     if market {
         matches!(err, GameError::RateLimited { .. } | GameError::OnCooldown { .. })
     } else {
@@ -692,6 +698,26 @@ mod tests {
         }
         // Passos idempotentes continuam retentando rede.
         assert!(retryable(&Step::Gather, &network_error()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdraw_gold_step_not_retried_on_network_error() {
+        use crate::client::network_error;
+        let mock = MockGameClient::new(market_hero(10, &[]));
+        mock.set_bank_gold(500);
+        mock.push_withdraw_gold(Err(network_error()));
+        let res = execute_step_resilient_outcome(&mock, "hero", &Step::WithdrawGold { quantity: 40 }).await;
+        assert!(matches!(res, Err(GameError::Network(_))));
+        assert_eq!(mock.calls(), vec!["withdraw_gold(hero,40)".to_string()]);
+        assert!(!retryable(&Step::WithdrawGold { quantity: 1 }, &network_error()));
+    }
+
+    #[tokio::test]
+    async fn withdraw_gold_step_reports_bank_balance() {
+        let mock = MockGameClient::new(market_hero(10, &[]));
+        mock.set_bank_gold(500);
+        let out = execute_step_outcome(&mock, "hero", &Step::WithdrawGold { quantity: 40 }).await.unwrap();
+        assert_eq!((out.character.gold, out.bank_gold), (50, Some(460)));
     }
 
     #[tokio::test]

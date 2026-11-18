@@ -139,6 +139,16 @@ pub(crate) struct Economy {
     deliveries: Vec<(String, i32, usize)>,
     // Tick da última leitura bem-sucedida do book (idade do snapshot).
     last_ok_read: Option<usize>,
+    // Ouro do BANCO (as vendas no GE caem aqui — Task 6). Lido a cada refresh e sobrescrito pela
+    // resposta de cada saque. Velho só SUBESTIMA (preenchimentos só aumentam): seguro para gastar.
+    bank_gold: i32,
+    // A base é confiável para medir renda? false no início e depois de um saque que falhou.
+    bank_known: bool,
+    bank_due: bool,
+    // Ouro que apareceu no banco sem ação do bot (vendas no GE) nesta sessão.
+    sales_income: i32,
+    // Maior preço unitário pago por código nesta sessão (nunca vender abaixo dele).
+    bought_cost: Vec<(String, i32)>,
     ledger: SpendLedger,
     failing: bool,
     has_data: bool,
@@ -159,7 +169,8 @@ impl Economy {
             own_orders: Vec::new(), first_seen: HashMap::new(), recent: Vec::new(), skips: Vec::new(),
             ledger: SpendLedger::default(), failing: false, has_data: false,
             refusals: (0, 0), paused_until: None, created: HashSet::new(), cancel_cooldown: Vec::new(),
-            deliveries: Vec::new(), last_ok_read: None,
+            deliveries: Vec::new(), last_ok_read: None, bank_gold: 0, bank_known: false, bank_due: false,
+            sales_income: 0, bought_cost: Vec::new(),
         }
     }
 
@@ -167,6 +178,58 @@ impl Economy {
     pub(crate) fn market(&self) -> Option<&Market> { self.market.as_ref() }
     pub(crate) fn own_orders(&self) -> &[GeOrder] { &self.own_orders }
     pub(crate) fn spent_today(&mut self, now: DateTime<Utc>) -> i32 { self.ledger.spent(now) }
+    pub(crate) fn bank_gold(&self) -> i32 { self.bank_gold }
+    pub(crate) fn sales_income(&self) -> i32 { self.sales_income }
+    pub(crate) fn bought_cost(&self) -> &[(String, i32)] { &self.bought_cost }
+
+    /// Trecho de economia do resumo final do live_loop ("" com a economia desligada). A renda de
+    /// vendas serve à re-medição de GOLD_PER_ACTION.
+    pub(crate) fn summary(&mut self, now: DateTime<Utc>) -> String {
+        if !self.enabled {
+            return String::new();
+        }
+        format!(" economia: banco={} vendas_creditadas_sessão={} gasto_hoje={}/{}",
+            self.bank_gold, self.sales_income(), self.ledger.spent(now), crate::world::market::DAILY_SPEND_CAP)
+    }
+
+    /// Saque de ouro (para uma compra) recusado/falhou: a COMPRA (`buy`) sai por uma janela de
+    /// MARKET_SKIP_WINDOW ticks e o saldo do banco é relido no próximo refresh. Devolve se foi
+    /// recusa (sem strike no breaker).
+    pub(crate) fn on_withdraw_failure(&mut self, buy: Option<MarketKey>, err: &GameError, tick: usize) -> bool {
+        self.bank_uncertain();
+        if let Some(key) = buy {
+            if let Some(m) = self.market.as_mut() {
+                exclude(m, &key);
+            }
+            self.skips.retain(|(k, _)| *k != key);
+            self.skips.push((key, Some(tick + MARKET_SKIP_WINDOW)));
+        }
+        err.is_market_refusal()
+    }
+
+    /// Saldo do banco informado pela resposta de um saque/depósito de ouro do PRÓPRIO bot: vira a
+    /// nova base (não é renda).
+    pub(crate) fn set_bank_gold_from_response(&mut self, quantity: i32) {
+        self.bank_gold = quantity.max(0);
+        self.bank_known = true;
+    }
+
+    /// Saque de ouro falhou: o saldo é incerto. Relê o banco no próximo refresh, como base nova.
+    pub(crate) fn bank_uncertain(&mut self) {
+        self.bank_known = false;
+        self.bank_due = true;
+    }
+
+    // Leitura de GET /my/bank. Subiu sem ação do bot → venda creditada (renda da sessão).
+    fn observe_bank(&mut self, gold: i32) {
+        if self.bank_known && gold > self.bank_gold {
+            let x = gold - self.bank_gold;
+            self.sales_income += x;
+            crate::live_log::log_line(&format!("economia: vendas creditaram {x} ouro no banco (sessão: {})", self.sales_income));
+        }
+        self.bank_gold = gold.max(0);
+        self.bank_known = true;
+    }
 
     /// Meta de gear do tick. Meta NOVA (nunca vista nesta sessão) pede um complemento de histórico
     /// no próximo refresh — uma vez por meta, sem reler o book.
@@ -188,8 +251,16 @@ impl Economy {
         let scheduled = self.orders_read_at.is_none_or(|t| tick >= t + MARKET_REFRESH_TICKS);
         let pause_over = self.paused_until.is_some_and(|u| tick >= u);
         let too_old = self.market.is_some() && self.last_ok_read.is_some_and(|t| tick >= t + MARKET_MAX_AGE_TICKS);
-        if !(scheduled || self.orders_due || self.history_due || pause_over || too_old) {
+        if !(scheduled || self.orders_due || self.history_due || pause_over || too_old || self.bank_due) {
             return;
+        }
+        // Ouro do banco: +1 leitura por refresh (ou quando um saque deixou o saldo incerto).
+        if scheduled || self.bank_due {
+            self.bank_due = false;
+            match client.get_bank_details().await {
+                Ok(b) => self.observe_bank(b.gold),
+                Err(e) => self.log_failure("ouro do banco", &e),
+            }
         }
         let mut changed = false;
         // Para a linha de log do refresh (verificação ao vivo: cadência e custo em leituras).
@@ -336,6 +407,15 @@ impl Economy {
                     _ => None,
                 };
                 if let Some(code) = code {
+                    let qty = trade.map_or(0, |t| t.quantity);
+                    if qty > 0 {
+                        // Preço unitário arredondado para CIMA (nunca subestima o custo).
+                        let unit = (cost + qty - 1) / qty;
+                        match self.bought_cost.iter_mut().find(|(c, _)| *c == code) {
+                            Some(e) => e.1 = e.1.max(unit),
+                            None => self.bought_cost.push((code.clone(), unit)),
+                        }
+                    }
                     self.recent.push((code, tick));
                 }
                 if matches!(step, Step::GeBuy { .. }) {
@@ -735,6 +815,8 @@ mod tests {
         let weird = Trade { total_price: 0, ..trade.clone() };
         assert_eq!(e.on_success(&step, Some(&weird), 8, 994, 990, 6, now), Some(8));
         assert_eq!(e.spent_today(now), 14);
+        // Custo unitário por código (o maior pago, arredondado para cima): 6/2 = 3, depois 8/2 = 4.
+        assert_eq!(e.bought_cost(), &[("copper_bar".to_string(), 4)]);
         assert_eq!(e.recently_bought(6), vec!["copper_bar".to_string()]);
         assert!(e.recently_bought(6 + RECENT_BUY_TICKS).is_empty(), "esquece depois de N ticks");
         // Venda não é gasto.
@@ -855,6 +937,43 @@ mod tests {
         assert_eq!(e.market().unwrap().sell_quote("feather", 1), None);
         e.refresh(&mock, MARKET_SKIP_WINDOW, &[]).await;
         assert!(e.market().unwrap().sell_quote("feather", 1).is_some(), "limite é passageiro: só janela");
+    }
+
+    // --- F1: ouro do banco ---
+
+    #[tokio::test]
+    async fn bank_gold_read_once_per_refresh() {
+        let mock = mock_with_book();
+        mock.set_bank_gold(1296);
+        let mut e = Economy::new(&world(), ACC);
+        assert_eq!(e.bank_gold(), 0, "desconhecido = 0 (subestima: seguro)");
+        for tick in 0..45 { e.refresh(&mock, tick, &[]).await; }
+        assert_eq!(count(&mock, "get_bank_details"), 3, "{:?}", mock.data_calls());
+        assert_eq!(e.bank_gold(), 1296);
+    }
+
+    #[tokio::test]
+    async fn fill_increases_income_not_spent_today() {
+        let mock = mock_with_book();
+        mock.set_bank_gold(1056);
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        assert_eq!(e.sales_income(), 0, "1ª leitura é a base, não renda");
+        mock.set_bank_gold(1296); // alguém preencheu nossa ordem: +240 no banco
+        e.refresh(&mock, 20, &[]).await;
+        assert_eq!(e.sales_income(), 240);
+        assert_eq!(e.spent_today(utc(2026, 11, 18, 12, 0)), 0);
+        // Saque do próprio bot (saldo vem da resposta) não é renda nem gasto.
+        e.set_bank_gold_from_response(1196);
+        mock.set_bank_gold(1196);
+        e.refresh(&mock, 40, &[]).await;
+        assert_eq!(e.sales_income(), 240);
+        // Saque que falhou (saldo incerto): a próxima leitura é base nova, sem "renda" inventada.
+        e.bank_uncertain();
+        mock.set_bank_gold(1500);
+        e.refresh(&mock, 41, &[]).await;
+        assert_eq!(e.bank_gold(), 1500);
+        assert_eq!(e.sales_income(), 240);
     }
 
     #[tokio::test]

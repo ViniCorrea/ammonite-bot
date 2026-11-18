@@ -254,6 +254,7 @@ struct StepCounts {
     ge_sell: u32,
     npc_sell: u32,
     ge_cancel: u32,
+    gold_withdraw: u32,
 }
 
 impl StepCounts {
@@ -282,6 +283,7 @@ impl StepCounts {
             Step::GeCreateSell { .. } => self.ge_sell += 1,
             Step::NpcSell { .. } => self.npc_sell += 1,
             Step::GeCancel { .. } => self.ge_cancel += 1,
+            Step::WithdrawGold { .. } => self.gold_withdraw += 1,
         }
     }
 
@@ -289,10 +291,10 @@ impl StepCounts {
 
     fn summary(&self) -> String {
         format!(
-            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={} train={} ge_buy={} npc_buy={} ge_sell={} npc_sell={} ge_cancel={}",
+            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={} train={} ge_buy={} npc_buy={} ge_sell={} npc_sell={} ge_cancel={} gold_withdraw={}",
             self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw,
             self.equip, self.trade_task, self.cancel_task, self.accept_task, self.complete_task, self.train,
-            self.ge_buy, self.npc_buy, self.ge_sell, self.npc_sell, self.ge_cancel
+            self.ge_buy, self.npc_buy, self.ge_sell, self.npc_sell, self.ge_cancel, self.gold_withdraw
         )
     }
 }
@@ -325,15 +327,16 @@ impl StopReason {
 // antes desta fatia cada `break` logava sua própria mensagem solta; agora todo
 // motivo de parada conta a mesma história: por quê, quanto rodou, e em que
 // estado o personagem ficou (o que o usuário precisa saber ao voltar depois).
-fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character: &crate::models::Character) {
+fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character: &crate::models::Character, econ: &str) {
     crate::live_log::log_line(&format!(
-        "live: parando — {}. ticks={} ações=[{}] estado: hp={}/{} nivel={} pos=({},{}) inventario={}",
+        "live: parando — {}. ticks={} ações=[{}] estado: hp={}/{} nivel={} pos=({},{}) inventario={}{}",
         reason.describe(),
         tick,
         counts.summary(),
         character.hp, character.max_hp, character.level,
         character.x, character.y,
         character.inv_count(),
+        econ,
     ));
 }
 
@@ -415,7 +418,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
     loop {
         if let Some(max) = max_ticks {
             if tick >= max {
-                log_summary(&StopReason::MaxTicks(max), tick, &counts, &character);
+                log_summary(&StopReason::MaxTicks(max), tick, &counts, &character, &economy.summary(clock()));
                 break;
             }
         }
@@ -495,7 +498,10 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
             lost_fights: &lost,
             // Economia: None (desligada / nunca leu) → L1 da slice 3 exata.
             market: economy.market(),
-            gold: character.gold,
+            // Riqueza total (mão + banco): a reserva vale sobre ela. Economia desligada → banco 0.
+            gold: character.gold.saturating_add(economy.bank_gold()),
+            hand_gold: character.gold,
+            bought_cost: economy.bought_cost(),
             spent_today,
             own_orders: economy.own_orders(),
             stale_order: stale.as_deref(),
@@ -520,7 +526,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
             if idle_attempts >= IDLE_MAX_RETRIES {
-                log_summary(&StopReason::IdleExhausted, tick, &counts, &character);
+                log_summary(&StopReason::IdleExhausted, tick, &counts, &character, &economy.summary(clock()));
                 break;
             }
             crate::live_log::log_line(&format!(
@@ -554,6 +560,12 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
             Ok(outcome) => {
                 let c = outcome.character;
                 log_market_success(&mut economy, &step, outcome.trade.as_ref(), planned_cost, gold_before, &c, tick, clock());
+                if let (crate::brain::step::Step::WithdrawGold { quantity }, Some(bank)) = (&step, outcome.bank_gold) {
+                    economy.set_bank_gold_from_response(bank);
+                    crate::live_log::log_line(&format!(
+                        "[{}] saque de ouro: {} — na mão {}, banco {}", tick + 1, quantity, c.gold, bank
+                    ));
+                }
                 if let (crate::brain::step::Step::GeBuy { .. } | crate::brain::step::Step::NpcBuy { .. }, Some(code)) = (&step, &market_code) {
                     economy.track_delivery(code, qty_before, c.quantity_of(code), tick);
                 }
@@ -607,6 +619,28 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
                 {
                     economy.book_failed_market_step(&step, market_code.as_deref(), gold_before, c.gold, tick, clock());
                     character = c;
+                }
+                // Saque de ouro (para uma compra) falhou: relê o personagem, saldo do banco incerto
+                // (relido no próximo refresh) e a compra sai por uma janela. 460 (banco sem ouro)
+                // e outras recusas: sem strike nem backoff.
+                if matches!(step, crate::brain::step::Step::WithdrawGold { .. }) {
+                    if let Ok(c) = crate::game::status(client, name).await {
+                        character = c;
+                    }
+                    let buy_key = match &candidate {
+                        crate::brain::utility::Candidate::BuyItem { item, offer, .. } => Some(match &offer.source {
+                            crate::world::market::OfferSource::Ge { order_id, .. } => crate::brain::economy::MarketKey::Order(order_id.clone()),
+                            crate::world::market::OfferSource::Npc { .. } => crate::brain::economy::MarketKey::NpcBuy(item.clone()),
+                        }),
+                        _ => None,
+                    };
+                    if economy.on_withdraw_failure(buy_key, &e, tick) {
+                        crate::live_log::log_line(&format!(
+                            "[{}] {:?} → {:?} ✗ saque recusado; compra fora por {} ticks — {}",
+                            tick + 1, candidate, step, crate::brain::economy::MARKET_SKIP_WINDOW, e
+                        ));
+                        continue;
+                    }
                 }
                 if economy.on_failure(&step, &e, tick) == Some(true) {
                     crate::live_log::log_line(&format!(
@@ -677,7 +711,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     log_summary(
                         &StopReason::CircuitBreaker { last_error: e.to_string() },
-                        tick, &counts, &character,
+                        tick, &counts, &character, &economy.summary(clock()),
                     );
                     break;
                 }
@@ -1692,7 +1726,7 @@ mod tests {
         counts.record(&Step::NpcSell { code: "a".into(), quantity: 1 });
         counts.record(&Step::NpcSell { code: "a".into(), quantity: 1 });
         counts.record(&Step::GeCancel { id: "o".into() });
-        assert!(counts.summary().ends_with("ge_buy=1 npc_buy=1 ge_sell=1 npc_sell=2 ge_cancel=1"), "{}", counts.summary());
+        assert!(counts.summary().ends_with("ge_buy=1 npc_buy=1 ge_sell=1 npc_sell=2 ge_cancel=1 gold_withdraw=0"), "{}", counts.summary());
     }
 
     #[tokio::test]
@@ -2329,5 +2363,75 @@ mod tests {
         mock.push_move(Ok(moved(&poorer_now, 3, 0)));
         live_loop_with_clock(&mock, "hero", &k, &prof(), Some(3), &fixed_clock).await;
         assert_eq!(n_calls(&mock.calls(), "ge_buy("), 1, "{:?}", mock.calls());
+    }
+
+    // --- Fix final (F1): ouro do banco no live_loop ---
+    fn econ_bank_world_for_repl() -> Knowledge {
+        deep_world_for_repl_with(vec![mtile(5, 1, "grand_exchange", "grand_exchange"), mtile(2, 3, "npc", "merchant"),
+            mtile(4, 4, "bank", "bank")])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buy_with_short_hand_gold_moves_to_bank_withdraws_exact_amount_then_goes_to_ge_and_buys() {
+        let k = econ_bank_world_for_repl();
+        let hero = trader(2, 0, 0); // 2 na mão
+        let mock = MockGameClient::new(hero.clone());
+        mock.set_bank_gold(1_000); // vendas creditadas no banco
+        bar_book(&mock); // 2 barras a 2 = 4
+        mock.push_move(Ok(moved(&hero, 4, 4)));
+        let after_withdraw = Character { gold: 4, x: 4, y: 4, ..hero.clone() };
+        mock.push_move(Ok(moved(&after_withdraw, 5, 1)));
+
+        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(4), &fixed_clock).await;
+
+        let acts: Vec<String> = mock.calls().into_iter()
+            .filter(|c| c.starts_with("move_") || c.starts_with("withdraw_gold") || c.starts_with("ge_buy")).collect();
+        assert_eq!(acts, vec!["move_character(4,4)", "withdraw_gold(hero,2)", "move_character(5,1)", "ge_buy(hero,o1,2)"]);
+        assert_eq!(spent, 4, "saque não é gasto; a compra é");
+        let c = crate::client::ActionClient::get_character(&mock, "hero").await.unwrap();
+        assert_eq!((c.gold, c.quantity_of("copper_bar")), (0, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdraw_gold_460_refusal_skips_buy_window_no_loop() {
+        let k = econ_bank_world_for_repl();
+        let mock = MockGameClient::new(trader(2, 4, 4)); // já no banco
+        mock.set_bank_gold(1_000);
+        bar_book(&mock);
+        mock.push_withdraw_gold(Err(GameError::InsufficientBankGold { message: "Insufficient gold in your bank.".into() }));
+        mock.push_move(Ok(move_ok(2, 0)));
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+        let calls = mock.calls();
+        assert_eq!(n_calls(&calls, "withdraw_gold("), 1, "{calls:?}");
+        assert_eq!(n_calls(&calls, "ge_buy("), 0);
+        // Banco relido logo após a recusa (saldo incerto); sem strike (nenhuma releitura de backoff extra).
+        assert_eq!(n_calls(&mock.data_calls(), "get_bank_details"), 2, "{:?}", mock.data_calls());
+        assert_eq!(n_calls(&calls, "move_character(2,0)"), 1, "a compra sai da janela: fabrica");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn total_wealth_never_below_reserve_after_buy_sequence() {
+        // Mão 2 + banco 302 = 304: a compra de 4 deixa exatamente 300 de riqueza, e para por aí.
+        let k = econ_bank_world_for_repl();
+        let hero = trader(2, 0, 0);
+        let mock = MockGameClient::new(hero.clone());
+        mock.set_bank_gold(302);
+        bar_book(&mock);
+        mock.push_move(Ok(moved(&hero, 4, 4)));
+        let after_withdraw = Character { gold: 4, x: 4, y: 4, ..hero.clone() };
+        mock.push_move(Ok(moved(&after_withdraw, 5, 1)));
+        for _ in 0..4 { mock.push_move(Ok(moved(&Character { gold: 0, ..hero.clone() }, 1, 1))); }
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(6), &fixed_clock).await;
+        let c = crate::client::ActionClient::get_character(&mock, "hero").await.unwrap();
+        let bank = crate::client::ActionClient::get_bank_details(&mock).await.unwrap().gold;
+        assert!(c.gold + bank >= crate::world::market::GOLD_RESERVE, "mão {} + banco {}", c.gold, bank);
+        assert!(n_calls(&mock.calls(), "ge_buy(") <= 1);
+        // Riqueza 303: nenhuma compra (nem saque).
+        let mock = MockGameClient::new(trader(2, 0, 0));
+        mock.set_bank_gold(301);
+        bar_book(&mock);
+        mock.push_move(Ok(move_ok(2, 0)));
+        live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+        assert_eq!(n_calls(&mock.calls(), "withdraw_gold(") + n_calls(&mock.calls(), "ge_buy("), 0);
     }
 }
