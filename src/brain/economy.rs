@@ -32,6 +32,11 @@ pub(crate) const RECENT_BUY_TICKS: usize = 100;
 pub(crate) const MAX_HISTORY_CALLS: usize = 10;
 /// Falha de mercado que NÃO é recusa de regra: a chave sai por esta janela de ticks.
 pub(crate) const MARKET_SKIP_WINDOW: usize = 20;
+/// Recusas no MESMO tick que pausam a economia por MARKET_SKIP_WINDOW ticks. Recusa não avança o
+/// tick nem paga cooldown (o live_loop dá `continue`); sem este freio, uma série de chaves
+/// diferentes recusadas (tile do GE errado, ouro lido errado...) giraria sem pausa contra o rate
+/// limit de ações.
+pub(crate) const MAX_REFUSALS_PER_TICK: u32 = 3;
 
 /// Gasto do dia (UTC). Zera quando o dia vira PARA FRENTE; relógio voltando não zera (um ajuste
 /// de relógio não pode liberar um teto novo). Custos negativos não descontam.
@@ -122,6 +127,10 @@ pub(crate) struct Economy {
     skips: Vec<(MarketKey, Option<usize>)>,
     ledger: SpendLedger,
     failing: bool,
+    has_data: bool,
+    // (tick, recusas nesse tick) e a pausa vigente (market None até o tick dado).
+    refusals: (usize, u32),
+    paused_until: Option<usize>,
 }
 
 impl Economy {
@@ -134,7 +143,8 @@ impl Economy {
             orders: Vec::new(), npc_items: None, history: HashMap::new(), market: None,
             orders_read_at: None, orders_due: false, history_due: false, history_goals: HashSet::new(),
             own_orders: Vec::new(), first_seen: HashMap::new(), recent: Vec::new(), skips: Vec::new(),
-            ledger: SpendLedger::default(), failing: false,
+            ledger: SpendLedger::default(), failing: false, has_data: false,
+            refusals: (0, 0), paused_until: None,
         }
     }
 
@@ -161,7 +171,8 @@ impl Economy {
             return;
         }
         let scheduled = self.orders_read_at.is_none_or(|t| tick >= t + MARKET_REFRESH_TICKS);
-        if !(scheduled || self.orders_due || self.history_due) {
+        let pause_over = self.paused_until.is_some_and(|u| tick >= u);
+        if !(scheduled || self.orders_due || self.history_due || pause_over) {
             return;
         }
         let mut changed = false;
@@ -170,7 +181,7 @@ impl Economy {
             self.orders_read_at = Some(tick);
             self.orders_due = false;
             match client.get_ge_orders().await {
-                Ok(o) => { self.orders = o; changed = true; self.failing = false; }
+                Ok(o) => { self.orders = o; changed = true; self.failing = false; self.has_data = true; }
                 Err(e) => self.log_failure("book do GE", &e),
             }
             if self.ge_tile.is_some() {
@@ -187,7 +198,7 @@ impl Economy {
             }
             if self.npc_items.is_none() && !self.npc_tiles.is_empty() {
                 match client.get_npc_items().await {
-                    Ok(items) => { self.npc_items = Some(items); changed = true; }
+                    Ok(items) => { self.npc_items = Some(items); changed = true; self.has_data = true; }
                     Err(e) => self.log_failure("itens de NPC", &e),
                 }
             }
@@ -208,7 +219,12 @@ impl Economy {
             }
         }
         self.skips.retain(|(_, t)| t.is_none_or(|t| tick < t + MARKET_SKIP_WINDOW));
-        if changed || self.market.is_some() {
+        if self.paused_until.is_some_and(|u| tick < u) {
+            self.market = None; // pausa vigente: os dados lidos ficam guardados para depois
+            return;
+        }
+        self.paused_until = None;
+        if changed || self.has_data {
             self.rebuild();
         }
     }
@@ -313,6 +329,16 @@ impl Economy {
         }
         if !self.skips.iter().any(|(k, _)| *k == key) {
             self.skips.push((key, if refusal { None } else { Some(tick) }));
+        }
+        if refusal {
+            self.refusals = if self.refusals.0 == tick { (tick, self.refusals.1 + 1) } else { (tick, 1) };
+            if self.refusals.1 >= MAX_REFUSALS_PER_TICK {
+                self.paused_until = Some(tick + MARKET_SKIP_WINDOW);
+                self.market = None;
+                crate::live_log::log_line(&format!(
+                    "economia: {} recusas seguidas no tick {} — mercado pausado por {} ticks", self.refusals.1, tick + 1, MARKET_SKIP_WINDOW
+                ));
+            }
         }
         Some(refusal)
     }
@@ -530,6 +556,33 @@ mod tests {
         assert!(e.market().unwrap().buy_offer("apple", 1).is_none());
         e.refresh(&mock, 20, &[]).await; // janela de 20 ticks ainda vale no tick 19? começou no 0 → acaba no 20
         assert!(e.market().unwrap().buy_offer("apple", 1).is_some(), "janela expirou: a oferta volta");
+    }
+
+    #[tokio::test]
+    async fn refusal_storm_pauses_the_market_for_a_window() {
+        // Recusa não avança o tick nem paga cooldown: uma série de chaves diferentes recusadas no
+        // MESMO tick (ex.: tile do GE errado) giraria sem freio. Com MAX_REFUSALS_PER_TICK recusas
+        // no mesmo tick, a economia pausa (market None = slice 3) por MARKET_SKIP_WINDOW ticks.
+        let mock = mock_with_book();
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        let refused = GameError::NotOnTile { message: "x".into() };
+        for i in 0..MAX_REFUSALS_PER_TICK {
+            assert!(e.market().is_some(), "ainda não pausou na recusa {i}");
+            e.on_failure(&Step::GeBuy { id: format!("x{i}"), quantity: 1 }, &refused, 7);
+        }
+        assert!(e.market().is_none());
+        e.refresh(&mock, 20, &[]).await;
+        assert!(e.market().is_none(), "pausa ainda vale (até o tick 27)");
+        e.refresh(&mock, 27, &[]).await;
+        assert!(e.market().is_some(), "pausa acabou: snapshot volta");
+        // Recusas espalhadas em ticks diferentes não pausam.
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        for t in 0..(MAX_REFUSALS_PER_TICK as usize * 2) {
+            e.on_failure(&Step::GeBuy { id: format!("y{t}"), quantity: 1 }, &refused, t);
+        }
+        assert!(e.market().is_some());
     }
 
     #[test]

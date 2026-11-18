@@ -159,7 +159,7 @@ O bot usa ouro para **economizar ações** na meta de gear e vende o que sobra. 
 | `STALE_ORDER_TICKS` | 60 | idade em que uma ordem própria é cancelada e repostada |
 | `MAX_ACTIVE_ORDERS` | 100 | com 100 ordens ativas na conta, só vende ao NPC |
 
-**Falhas:** uma ação de mercado recusada pela API (tile errado, ouro insuficiente, ordem sumida/esgotada, item ausente...) põe a ordem/o item no skip-list **da sessão**, sem contar falha no circuit-breaker; uma compra cuja ordem sumiu força reler o book no tick seguinte. Outros erros tiram a chave por 20 ticks e seguem o caminho normal de falha. Leitura do mercado que falha mantém o snapshot anterior (loga uma vez). Sem conta conhecida no personagem, ou sem GE/NPC no mapa, a economia fica desligada e a L1 é exatamente a da slice 3.
+**Falhas:** uma ação de mercado recusada pela API (tile errado, ouro insuficiente, ordem sumida/esgotada, item ausente...) põe a ordem/o item no skip-list **da sessão**, sem contar falha no circuit-breaker; uma compra cuja ordem sumiu força reler o book no tick seguinte. Recusa não paga cooldown: 3 recusas no mesmo tick pausam a economia por 20 ticks (freio contra girar sem pausa). Outros erros tiram a chave por 20 ticks e seguem o caminho normal de falha. Leitura do mercado que falha mantém o snapshot anterior (loga uma vez). Sem conta conhecida no personagem, ou sem GE/NPC no mapa, a economia fica desligada e a L1 é exatamente a da slice 3.
 
 **Ainda não:** itens pendentes de ordens de compra (o bot só compra direto de ordens de venda, que entregam no inventário), ordens de compra próprias, e verificação ao vivo.
 
