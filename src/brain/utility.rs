@@ -555,7 +555,7 @@ fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> 
 // Quanto 1 craft consome de cada código da cadeia de `item` (o maior entre as receitas que o
 // usam), mais o próprio `item` (1). São os códigos que o Deposit poupa enquanto a meta vive.
 // PERF: DFS O(nós da árvore), cada código expandido 1x (também é a guarda de ciclo).
-fn chain_per_craft(k: &Knowledge, item: &str) -> std::collections::BTreeMap<String, i32> {
+pub(crate) fn chain_per_craft(k: &Knowledge, item: &str) -> std::collections::BTreeMap<String, i32> {
     fn walk(k: &Knowledge, item: &str, depth: usize, out: &mut std::collections::BTreeMap<String, i32>) {
         let Some(r) = k.recipe(item) else { return };
         if depth > MAX_DEPTH { return; }
@@ -577,16 +577,41 @@ fn chain_per_craft(k: &Knowledge, item: &str) -> std::collections::BTreeMap<Stri
 // mesmo critério de chain_per_craft). Sem task de item → vazio.
 // PERF: 1 lookup de receita + BTreeMap de ≤ ~5 entradas; só no tick do depósito.
 fn item_task_per_craft(s: &WorldState) -> std::collections::BTreeMap<String, i32> {
+    task_per_craft(s.knowledge, active_item_task(s))
+}
+
+// Núcleo de item_task_per_craft sem o WorldState (o filtro "task de ITEM incompleta" fica com
+// quem chama): o mesmo corte serve ao depósito e à política de venda (needed_codes).
+fn task_per_craft(k: &Knowledge, task: Option<ActiveTask>) -> std::collections::BTreeMap<String, i32> {
     let mut per = std::collections::BTreeMap::new();
-    let Some(t) = active_item_task(s) else { return per };
+    let Some(t) = task else { return per };
     per.insert(t.code.to_string(), (t.total - t.progress).max(1));
-    if let Some(r) = s.knowledge.recipe(t.code) {
+    if let Some(r) = k.recipe(t.code) {
         for ing in &r.items {
             let e = per.entry(ing.code.clone()).or_insert(0);
             *e = (*e).max(ing.quantity);
         }
     }
     per
+}
+
+// Códigos que o bot NÃO pode vender (política de venda, brain::selling): toda a cadeia da meta de
+// gear ativa (`goal_item`, via chain_per_craft — a mesma que o DepositExcept poupa) mais o produto
+// e os insumos da task de ITEM ativa e incompleta (task_per_craft). Só os CÓDIGOS importam: para
+// venda, qualquer unidade de um código da cadeia é protegida (o depósito é que corta por craft).
+// Recebe as entradas explícitas (não o WorldState) para o selling ficar desacoplado do tick.
+// PERF: DFS da cadeia + 1 receita; HashSet de dezenas de Strings; 1x por decisão de venda.
+// dead_code: o live_loop só passa a chamar isto quando a venda for ligada à L1 (Task 5 do slice 4).
+#[allow(dead_code)]
+pub(crate) fn needed_codes(k: &Knowledge, goal_item: Option<&str>, item_task: Option<ActiveTask>)
+    -> std::collections::HashSet<String>
+{
+    let task = item_task.filter(|t| t.kind == Some(TaskKind::Items) && !t.is_done());
+    let mut out: std::collections::HashSet<String> = task_per_craft(k, task).into_keys().collect();
+    if let Some(item) = goal_item {
+        out.extend(chain_per_craft(k, item).into_keys());
+    }
+    out
 }
 
 // Deposit com meta de gear ativa (staging, spec slice 3 Goal 5). Camadas:

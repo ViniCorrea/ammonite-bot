@@ -350,6 +350,19 @@ impl Market {
             (None, None) => None,
         }
     }
+
+    /// Só a rota NPC de venda (o piso NPC de `sell_quote`), mesmo quando o GE pagaria mais. Usada
+    /// quando postar no GE não é permitido (limite de ordens ativas atingido).
+    pub fn npc_sell_quote(&self, item: &str) -> Option<SellQuote> {
+        self.items.get(item)?.npc_sell.as_ref().map(npc_route)
+    }
+
+    /// Preço da listagem de venda mais barata de OUTRA conta (as nossas são filtradas no build).
+    /// Referência para detectar ordem própria "furada" (undercut) por um concorrente.
+    pub fn cheapest_listing(&self, item: &str) -> Option<i32> {
+        // `listings` já está ordenada por (preço, id) no build.
+        self.items.get(item)?.listings.first().map(|l| l.price)
+    }
 }
 
 fn npc_route(n: &NpcQuote) -> SellQuote {

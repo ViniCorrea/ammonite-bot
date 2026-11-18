@@ -3,6 +3,7 @@ pub mod budget;
 pub mod executor;
 pub mod loadout;
 pub mod plan_state;
+pub mod selling;
 pub mod planner;
 pub mod step;
 pub mod training;
