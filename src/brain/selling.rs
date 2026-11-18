@@ -29,6 +29,11 @@ pub const MAX_SELL_UNITS_PER_CYCLE: i32 = 20;
 pub const MAX_SELL_VALUE_PER_CYCLE: i32 = 400;
 /// A última unidade de um ingrediente de gear só é vendida se valer pelo menos isto.
 pub const LAST_UNIT_MIN_PRICE: i32 = 50;
+/// Guarda anti-despejo: nunca vender ao NPC se o GE mostra um preço (qualquer listagem de outra
+/// conta, ou a mediana do histórico) ≥ este fator × o preço do NPC. Um raro de ~5000 com book
+/// fino (GE descartado pelo piso de sanidade) não pode sair a 200 no NPC. Viés conservador: uma
+/// listagem cara absurda segura a venda NPC daquele item — perde-se só a venda, nunca valor.
+pub const NPC_DUMP_GUARD_FACTOR: f64 = 3.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SellPlan {
@@ -107,6 +112,14 @@ pub fn surplus_to_sell(
             quote = npc;
         }
         let price = route_price(&quote.route);
+        // Guarda anti-despejo (review I1): rota NPC com o GE dizendo que o item vale ≥ 3× mais
+        // (listagem de outra conta ou mediana) → não vende neste ciclo. Cobre o fallback de book
+        // fino (GE descartado pelo piso) e o fallback por limite de ordens.
+        if matches!(quote.route, SellRoute::Npc { .. })
+            && market.ge_price_signal(code).is_some_and(|s| s >= NPC_DUMP_GUARD_FACTOR * price as f64)
+        {
+            continue;
+        }
         if price <= 0 {
             continue;
         }
@@ -151,11 +164,17 @@ pub fn ingredient_codes(k: &Knowledge, level: i32) -> HashSet<String> {
 /// Ordem de VENDA própria a cancelar (para repostar a preço atual), no máximo uma por chamada:
 /// a de menor id entre as que estão
 ///   - furadas: um concorrente (outra conta — o `Market` já exclui as nossas) lista o mesmo item
-///     pelo menos 1 ouro mais barato; ou
+///     pelo menos 1 ouro mais barato E o mercado é cotável (`Market::ge_sell_price` existe, i.e.
+///     a listagem mais barata passa o piso de sanidade). Review I2: uma isca a 1 ouro abaixo do
+///     piso não conta — senão cancel → repost (no piso, acima da isca) → "furada" de novo, em
+///     loop (cada repost tem id novo, `first_seen` não ajuda). Com a isca no book, só a idade
+///     cancela a ordem; ou
 ///   - velhas: `tick - first_seen[id] >= STALE_ORDER_TICKS`. Sem `first_seen` → tratada como
 ///     recém-vista (o chamador registra a primeira vez que a vê; nunca cancela "às cegas").
 ///
-/// Ordens de compra próprias são ignoradas.
+/// Ordens de compra próprias são ignoradas. Desempate: menor id em ordem LEXICOGRÁFICA de string
+/// (não numérica nem cronológica) — só precisa ser determinístico; as outras saem nas chamadas
+/// seguintes.
 // PERF: O(ordens próprias); ≤ 100 pelo limite do jogo.
 pub fn stale_order(
     own_orders: &[GeOrder],
@@ -167,7 +186,8 @@ pub fn stale_order(
         .iter()
         .filter(|o| o.is_sell())
         .filter(|o| {
-            let undercut = market.cheapest_listing(&o.code).is_some_and(|p| p < o.price);
+            let undercut = market.cheapest_listing(&o.code).is_some_and(|p| p < o.price)
+                && market.ge_sell_price(&o.code).is_some();
             let old = first_seen.get(&o.id).is_some_and(|t| tick.saturating_sub(*t) >= STALE_ORDER_TICKS);
             undercut || old
         })
@@ -409,10 +429,10 @@ mod tests {
     #[test]
     fn stale_order_when_undercut() {
         let mine = [order("m1", ME, "bar", 5, 20)];
-        let m = market(&[order("o1", "x", "bar", 5, 19)], &[], &HashMap::new());
+        let m = market(&[order("o1", "x", "bar", 5, 19)], &[], &hist(&[("bar", 20)]));
         assert_eq!(stale_order(&mine, &m, 0, &HashMap::new()), Some("m1".into()));
         // Concorrente no MESMO preço não é undercut.
-        let m = market(&[order("o1", "x", "bar", 5, 20)], &[], &HashMap::new());
+        let m = market(&[order("o1", "x", "bar", 5, 20)], &[], &hist(&[("bar", 20)]));
         assert_eq!(stale_order(&mine, &m, 0, &HashMap::new()), None);
     }
 
@@ -435,10 +455,79 @@ mod tests {
     #[test]
     fn stale_order_picks_lowest_id_only_one() {
         let mine = [order("m3", ME, "bar", 5, 20), order("m1", ME, "gem", 5, 50), order("m2", ME, "bar", 5, 20)];
-        let m = market(&[order("o1", "x", "bar", 5, 10)], &[], &HashMap::new());
+        let m = market(&[order("o1", "x", "bar", 5, 10)], &[], &hist(&[("bar", 12)]));
         let seen = HashMap::from([("m1".to_string(), 0)]);
         // m2 e m3 furados, m1 velho → o menor id.
         assert_eq!(stale_order(&mine, &m, STALE_ORDER_TICKS, &seen), Some("m1".into()));
         assert_eq!(stale_order(&mine, &m, 0, &seen), Some("m2".into()));
+    }
+
+    // --- review da Task 4: I1 (despejo no NPC), I2 (isca), I3 (cadeia profunda da task) ------
+
+    #[test]
+    fn npc_fallback_skipped_when_ge_listing_far_above_npc_price() {
+        // Book fino (1 listagem, sem histórico): o GE é descartado e sell_quote cai no NPC (200),
+        // mas há sinal de 5000 no GE → não despeja.
+        let m = market(&[order("o1", "x", "rare", 1, 5000)], &[npc_pays("rare", 200)], &HashMap::new());
+        assert_eq!(sell(&inv(&[("rare", 2)]), &m), None);
+        // Mediana de histórico alta também é sinal (sem listagens).
+        let m = market(&[], &[npc_pays("rare", 200)], &hist(&[("rare", 600)]));
+        assert_eq!(sell(&inv(&[("rare", 2)]), &m), None);
+        // Fallback por limite de ordens: GE são (40) ≥ 3 × NPC (12) → não despeja no NPC.
+        let orders = [order("o1", "x", "gem", 5, 41), order("o2", "y", "gem", 5, 41)];
+        let m = market(&orders, &[npc_pays("gem", 12)], &hist(&[("gem", 40)]));
+        let full = surplus_to_sell(&inv(&[("gem", 5)]), &set(&[]), &Loadout::default(), &GearPool::default(), &m, &[],
+            MAX_ACTIVE_ORDERS, 1, &set(&[]), &set(&[]));
+        assert_eq!(full, None);
+    }
+
+    #[test]
+    fn npc_fallback_used_when_no_ge_signal() {
+        let m = market(&[], &[npc_pays("rare", 200)], &HashMap::new());
+        assert_eq!(sell(&inv(&[("rare", 2)]), &m).unwrap(), SellPlan { item: "rare".into(), qty: 2, quote: npc_route(200) });
+    }
+
+    #[test]
+    fn npc_fallback_used_when_ge_only_slightly_above_npc() {
+        // 500 < 3 × 200: o GE não é sinal forte o bastante para segurar a venda.
+        let m = market(&[order("o1", "x", "rare", 1, 500)], &[npc_pays("rare", 200)], &HashMap::new());
+        assert_eq!(sell(&inv(&[("rare", 2)]), &m).unwrap().quote, npc_route(200));
+    }
+
+    #[test]
+    fn bait_listing_does_not_make_own_order_stale_forever() {
+        // Mediana 20 → piso 10. A isca a 1 é a mais barata, mas o preço que postaríamos (0→1) fica
+        // abaixo do piso: a cotação do GE não existe → a ordem própria NÃO está furada.
+        let mine = [order("m1", ME, "bar", 5, 19)];
+        let orders = [order("bait", "z", "bar", 1, 1), order("o1", "x", "bar", 5, 20), order("o2", "y", "bar", 5, 20)];
+        let m = market(&orders, &[], &hist(&[("bar", 20)]));
+        assert_eq!(stale_order(&mine, &m, 0, &HashMap::new()), None);
+    }
+
+    #[test]
+    fn real_undercut_still_makes_order_stale() {
+        let mine = [order("m1", ME, "bar", 5, 20)];
+        let orders = [order("o1", "x", "bar", 5, 18), order("o2", "y", "bar", 5, 20)];
+        let m = market(&orders, &[], &hist(&[("bar", 20)]));
+        assert_eq!(stale_order(&mine, &m, 0, &HashMap::new()), Some("m1".into()));
+    }
+
+    #[test]
+    fn needed_codes_covers_deep_item_task_chain() {
+        let item = |code: &str, recipe: &[(&str, i32)]| Item {
+            code: code.into(), name: code.into(), level: 1, type_: "ring".into(), subtype: String::new(),
+            craft: (!recipe.is_empty()).then(|| CraftInfo {
+                skill: "jewelrycrafting".into(), level: 1, quantity: 1,
+                items: recipe.iter().map(|(c, q)| RecipeItem { code: (*c).into(), quantity: *q }).collect(),
+            }),
+            effects: vec![], conditions: vec![],
+        };
+        let k = Knowledge::build(vec![], vec![], vec![], vec![
+            item("copper_ring", &[("copper_bar", 6)]),
+            item("copper_bar", &[("copper_ore", 10)]),
+        ]);
+        let task = Some(ActiveTask { code: "copper_ring", kind: Some(TaskKind::Items), progress: 1, total: 3 });
+        let got = crate::brain::utility::needed_codes(&k, None, task);
+        assert_eq!(got, set(&["copper_ring", "copper_bar", "copper_ore"]));
     }
 }

@@ -322,7 +322,37 @@ impl Market {
             return None;
         }
         let m = self.items.get(item)?;
+        match (self.ge_price_of(m), m.npc_sell.as_ref()) {
+            (Some(p), Some(n)) if p <= n.price => Some(npc_route(n)),
+            (Some(p), _) => Some(SellQuote { route: SellRoute::Ge { price: p } }),
+            (None, Some(n)) => Some(npc_route(n)),
+            (None, None) => None,
+        }
+    }
 
+    /// Preço que postaríamos AGORA no GE para `item` (mais barata − 1, teto da mediana, piso de
+    /// sanidade — as mesmas regras de `sell_quote`), ou `None` se o GE não é cotável (sem tile,
+    /// sem listagem, book fino, ou abaixo do piso). É a régua do undercut em `selling::stale_order`.
+    pub fn ge_sell_price(&self, item: &str) -> Option<i32> {
+        self.ge_price_of(self.items.get(item)?)
+    }
+
+    /// Maior sinal de preço do item no GE: o máximo entre a mediana do histórico e a listagem mais
+    /// CARA de outra conta. Sem nenhum dos dois → `None`. Serve de guarda contra despejar no NPC
+    /// um item que o GE diz valer muito mais (ver `selling::NPC_DUMP_GUARD_FACTOR`).
+    // PERF: O(listagens do item) para achar a mais cara (a lista é ordenada por preço crescente,
+    // então `last()` bastaria — o max explícito não depende dessa invariante; poucas ordens/item).
+    pub fn ge_price_signal(&self, item: &str) -> Option<f64> {
+        let m = self.items.get(item)?;
+        let top = m.listings.iter().map(|l| l.price).max().map(f64::from);
+        match (m.median, top) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    // Núcleo do preço de venda no GE (ver sell_quote / ge_sell_price).
+    fn ge_price_of(&self, m: &ItemMarket) -> Option<i32> {
         let ge_price = self.ge_tile.and(m.listings.first()).map(|l| {
             let mut p = (l.price - 1).max(1);
             if let Some(med) = m.median {
@@ -341,14 +371,7 @@ impl Market {
             }
             None => None,
         };
-        let ge_price = ge_price.filter(|p| reference.is_some_and(|r| *p as f64 >= SELL_FLOOR_FACTOR * r));
-
-        match (ge_price, m.npc_sell.as_ref()) {
-            (Some(p), Some(n)) if p <= n.price => Some(npc_route(n)),
-            (Some(p), _) => Some(SellQuote { route: SellRoute::Ge { price: p } }),
-            (None, Some(n)) => Some(npc_route(n)),
-            (None, None) => None,
-        }
+        ge_price.filter(|p| reference.is_some_and(|r| *p as f64 >= SELL_FLOOR_FACTOR * r))
     }
 
     /// Só a rota NPC de venda (o piso NPC de `sell_quote`), mesmo quando o GE pagaria mais. Usada

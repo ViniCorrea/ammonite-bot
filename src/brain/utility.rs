@@ -607,7 +607,13 @@ pub(crate) fn needed_codes(k: &Knowledge, goal_item: Option<&str>, item_task: Op
     -> std::collections::HashSet<String>
 {
     let task = item_task.filter(|t| t.kind == Some(TaskKind::Items) && !t.is_done());
-    let mut out: std::collections::HashSet<String> = task_per_craft(k, task).into_keys().collect();
+    let mut out = std::collections::HashSet::new();
+    // Review I3: a árvore INTEIRA da receita da task (chain_per_craft inclui o produto), não só
+    // o 1º nível de task_per_craft — o insumo cru de um intermediário também não pode ser
+    // vendido. O depósito continua com task_per_craft (comportamento do slice 3 intocado).
+    if let Some(t) = task {
+        out.extend(chain_per_craft(k, t.code).into_keys());
+    }
     if let Some(item) = goal_item {
         out.extend(chain_per_craft(k, item).into_keys());
     }
