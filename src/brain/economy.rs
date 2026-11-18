@@ -192,12 +192,17 @@ impl Economy {
             return;
         }
         let mut changed = false;
+        // Para a linha de log do refresh (verificação ao vivo: cadência e custo em leituras).
+        let mut book_read: Option<usize> = None;
+        let mut npc_read = false;
+        let mut history_calls = 0usize;
         if scheduled || self.orders_due {
             // Falha também conta como leitura: não martela a API a cada tick.
             self.orders_read_at = Some(tick);
             self.orders_due = false;
             match client.get_ge_orders().await {
                 Ok(o) => {
+                    book_read = Some(o.len());
                     self.orders = o;
                     changed = true;
                     self.failing = false;
@@ -220,7 +225,7 @@ impl Economy {
             }
             if self.npc_items.is_none() && !self.npc_tiles.is_empty() {
                 match client.get_npc_items().await {
-                    Ok(items) => { self.npc_items = Some(items); changed = true; self.has_data = true; }
+                    Ok(items) => { self.npc_items = Some(items); changed = true; self.has_data = true; npc_read = true; }
                     Err(e) => self.log_failure("itens de NPC", &e),
                 }
             }
@@ -234,11 +239,15 @@ impl Economy {
                 && o.account.as_deref().is_none_or(|a| a.trim().to_ascii_lowercase() != own));
             let codes: Vec<String> = wanted.iter().filter(|c| listed(c)).take(MAX_HISTORY_CALLS).cloned().collect();
             for code in codes {
+                history_calls += 1;
                 match client.get_ge_history(&code).await {
                     Ok(h) => { self.history.insert(code, h); changed = true; }
                     Err(e) => { self.log_failure("histórico", &e); break; }
                 }
             }
+        }
+        if book_read.is_some() || history_calls > 0 {
+            self.log_refresh(tick, book_read, history_calls, npc_read);
         }
         self.skips.retain(|(_, until)| until.is_none_or(|u| tick < u));
         self.cancel_cooldown.retain(|(_, until)| tick < *until);
@@ -258,6 +267,13 @@ impl Economy {
         if changed || self.has_data {
             self.rebuild();
         }
+    }
+
+    // Linha de log de um refresh (cadência e custo em leituras de dados, limite 200/min por IP).
+    // `book` = nº de ordens lidas (None = book não lido neste refresh); páginas de 100.
+    fn log_refresh(&self, tick: usize, book: Option<usize>, history_calls: usize, npc_read: bool) {
+        // tick + 1: mesma numeração das linhas "[n]" do live_loop.
+        crate::live_log::log_line(&refresh_line(tick + 1, book, self.own_orders.len(), history_calls, npc_read));
     }
 
     fn log_failure(&mut self, what: &str, e: &GameError) {
@@ -449,8 +465,35 @@ fn exclude(m: &mut Market, key: &MarketKey) {
     }
 }
 
+/// Texto da linha de refresh. `book` None = book não lido; leituras = páginas do book (100 por
+/// página) + ordens próprias (1, junto com o book) + itens de NPC + históricos.
+// PERF: format! aloca; uma linha a cada ~20 ticks, irrelevante.
+pub(crate) fn refresh_line(tick: usize, book: Option<usize>, own: usize, history_calls: usize, npc_read: bool) -> String {
+    let (book_txt, book_calls) = match book {
+        Some(n) => {
+            let pages = n.div_ceil(100).max(1);
+            (format!("book {n} ordens ({pages} pág.)"), pages + 1)
+        }
+        None => ("book não lido".to_string(), 0),
+    };
+    let npc_txt = if npc_read { ", itens de NPC 1" } else { "" };
+    let calls = book_calls + history_calls + usize::from(npc_read);
+    format!("economia: mercado lido no tick {tick} — {book_txt}, {own} próprias, {history_calls} históricos{npc_txt} — ~{calls} leituras")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refresh_line_reports_orders_own_history_and_data_calls() {
+        // Verificação ao vivo: sem linha de refresh no live.log não dá para conferir a cadência
+        // nem o custo em chamadas de dados (limite 200/min por IP). Book de 645 ordens = 7 páginas.
+        let l = super::refresh_line(40, Some(645), 1, 3, true);
+        assert_eq!(l, "economia: mercado lido no tick 40 — book 645 ordens (7 pág.), 1 próprias, 3 históricos, itens de NPC 1 — ~12 leituras");
+        // Sem leitura do book (só complemento de histórico): sem páginas.
+        let l = super::refresh_line(41, None, 0, 2, false);
+        assert_eq!(l, "economia: mercado lido no tick 41 — book não lido, 0 próprias, 2 históricos — ~2 leituras");
+    }
+
     use super::*;
     use crate::client::{character_at, MockGameClient};
     use crate::models::InventorySlot;
