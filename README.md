@@ -51,7 +51,7 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
 | **Equipamento** | `game::equip`, `game::unequip` (com quantidade de utility) | **16 slots** + `Item.effects`/`conditions`; `build_pool` (vestido + inventário + banco), `best_loadout` guiado pelo **simulador de combate** (semente gulosa + hill-climb, histerese de 5% que também aceita a troca que cruza o limiar de vitória segura), `potential_target` (alvo pelo melhor gear possuído, com gate de Monte Carlo P(vitória) ≥ 0,95; monstros com `effects` não simulados ficam de fora), `best_gear_goal` (aquisição de gear por cadeias de craft de **qualquer profundidade** + treino de skill, custo em ações esperadas com teto de 150) | `Candidate::EquipLoadout` (aplica o loadout completo, sacando do banco se preciso; equip recusado → skip-list; troca exige espaço no inventário — 497 ao vivo) + `Candidate::GearGather`/`GearCraft`/`GearWithdraw`/`Train` (próximo passo do resolvedor, ver abaixo) + **feedback de luta perdida** (par monstro × assinatura do gear sai da escolha; quantidade de poção não conta) | ✅ (verificado ao vivo: troca de equip em slot ocupado, unequip, 497 com inventário cheio; **não** verificado: saque de gear do banco, utilities/poções, derrota real) |
 | **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (monstros e **itens**: viabilidade por skill, entrega em lotes, cancela inviável; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (itens: sem verificação ao vivo) |
-| **Grand Exchange (economia)** | — | preços/ordens | — | ⬜ |
+| **Grand Exchange (economia)** | `game::ge_buy`/`ge_create_sell_order`/`ge_cancel`, `npc_buy`/`npc_sell`, ouro no banco | `world::market::Market` (book do GE sem as ordens da própria conta, histórico, tabela dos NPCs, tiles do GE/NPCs); `brain::economy` (refresh a cada 20 ticks, gasto do dia, skip-list) | `Candidate::BuyItem` (passo da meta de gear quando comprar sai mais barato que fabricar) + `SellSurplus` + `CancelStaleOrder` (ver "Economia" abaixo) | 🟨 (só testes com dublê; **não** verificado ao vivo) |
 
 `🟡` = camada de client/`game` pronta (sabe falar com a API), mas ainda não modelada no `Knowledge` nem candidata na Utility.
 
@@ -130,13 +130,38 @@ Ordem de prioridade da L1 (maior → menor):
 | CompleteTask | 0.7 |
 | EquipLoadout | 0.65 |
 | AcceptTask (−0.001 por posição no perfil) / Craft / Withdraw | 0.6 |
-| **Gear em preempção:** GearWithdraw/GearStage > GearCraft > GearGather > Train | 0.5902 > 0.5900 > 0.5898 > 0.5895 |
+| **Gear em preempção:** GearWithdraw/GearStage > BuyItem > GearCraft > GearGather > Train | 0.5902 > 0.5901 > 0.5900 > 0.5898 > 0.5895 |
 | TaskFight / TaskGather | 0.58 |
 | Rest para poder lutar | 0.55 |
-| **Gear escalado:** GearWithdraw/GearStage > GearCraft > GearGather > Train | (0.545 > 0.54 > 0.53 > 0.52) × min(1, ganho) |
+| **Gear escalado:** GearWithdraw/GearStage > BuyItem > GearCraft > GearGather > Train | (0.545 > 0.542 > 0.54 > 0.53 > 0.52) × min(1, ganho) |
 | Fight / Gather comuns | 0.5 |
+| SellSurplus (vender excedente) | 0.45 |
+| CancelStaleOrder (cancelar ordem própria velha) | 0.44 |
 
 **Staging de capacidade (sem livelock):** o resolvedor trabalha **em lote por craft** — assim que os ingredientes de 1 craft estão na mão, fabrica, em vez de coletar a cadeia inteira (60+ minérios não cabem na mochila). Com uma meta ativa (ou uma task de item em andamento), o `Deposit` vira `Step::DepositExcept`: poupa os itens da cadeia e os materiais da task de item — o produto e os insumos da receita (não desfaz o progresso); se só os itens da cadeia já passam de 80% da mochila, poupa apenas o que 1 craft de cada receita consome e manda o excedente ao banco (o resolvedor o saca de volta depois); em último caso deposita tudo. O resolvedor em lote também saca do banco só o **próximo craft**, e um saque que não cabe na mochila vira `GearStage`: ir ao banco e depositar tudo menos o próximo craft de cada receita da cadeia — assim o saque cabe no tick seguinte, em vez de a meta ceder ao farm (que sujava a mochila e reabria o mesmo estado para sempre). Um passo de gear/treino que falha tira a **meta** da escolha (recusa de regra → sessão inteira; erro de estado → janela de ticks), sem travar o loop. Um erro **transitório** do servidor (5xx, rede, rate limit) não tira a meta: o mesmo passo é repetido no tick seguinte (o circuit-breaker continua limitando uma pane longa).
+
+### Economia: comprar e vender no mercado (slice 4)
+
+O bot usa ouro para **economizar ações** na meta de gear e vende o que sobra. Tudo sem supervisão, então os limites são duros e ficam num lugar só (`world::market::may_spend`, usado pelo resolvedor e de novo na emissão do candidato).
+
+**O que compra:** só itens da cadeia da meta de gear ativa (matéria-prima, intermediário ou o próprio gear), e só quando o resolvedor calcula que comprar custa menos ações que fabricar (esforço da compra = 1 ação + preço ÷ `GOLD_PER_ACTION`). Fonte: a ordem de venda mais barata do Grand Exchange **de outra conta** (as da própria conta nunca entram no book) ou um NPC que vende por ouro. O candidato `BuyItem` vai até o tile (GE ou NPC) e compra (`GeBuy`/`NpcBuy`). A quantidade é o menor entre o que a cadeia pede, o disponível na ordem, o espaço até 75% da mochila (a compra nunca faz o `Deposit` vencer no tick seguinte) e o que o ouro permite. Nunca compra o que já está no inventário/banco, nem a gear já possuída.
+
+**O que vende:** o excedente do inventário — nunca a cadeia da meta de gear, os materiais da task de item, a cadeia do craft legado, gear vestida ou no pool, `tasks_coin`, nem algo comprado nos últimos 100 ticks (sem ciclo compra → revenda). Rota: NPC quando paga pelo menos o que o GE pagaria, senão uma ordem de venda no GE 1 ouro abaixo da concorrente mais barata (com piso de sanidade contra listagem-isca). No máximo 20 unidades / 400 ouro cotados por venda, e só vendas de ≥ 20 ouro. Ordens próprias velhas (60 ticks) ou furadas são canceladas (`CancelStaleOrder`) e o item volta a ser vendido no preço do momento. Venda e cancelamento são **faxina**: ficam abaixo de lutar/coletar, e nunca rodam com HP urgente ou mochila ≥ 80%.
+
+**Limites (constantes em `world::market`):**
+
+| Constante | Valor | Para quê |
+|---|---|---|
+| `GOLD_RESERVE` | 300 | ouro que nunca é gasto |
+| `DAILY_SPEND_CAP` | 1000 | teto de gasto por dia UTC (zera na virada do dia; relógio voltando não zera) |
+| `PRICE_CAP_FACTOR` | 1,5 | nunca pagar mais que 1,5 × a mediana recente (com ≥ 3 vendas no histórico) |
+| `MARKET_REFRESH_TICKS` | 20 | o book do GE e as ordens próprias são lidos a cada 20 ticks (nunca por tick); itens de NPC uma vez; histórico só da cadeia/inventário listados, até 10 por leitura |
+| `STALE_ORDER_TICKS` | 60 | idade em que uma ordem própria é cancelada e repostada |
+| `MAX_ACTIVE_ORDERS` | 100 | com 100 ordens ativas na conta, só vende ao NPC |
+
+**Falhas:** uma ação de mercado recusada pela API (tile errado, ouro insuficiente, ordem sumida/esgotada, item ausente...) põe a ordem/o item no skip-list **da sessão**, sem contar falha no circuit-breaker; uma compra cuja ordem sumiu força reler o book no tick seguinte. Outros erros tiram a chave por 20 ticks e seguem o caminho normal de falha. Leitura do mercado que falha mantém o snapshot anterior (loga uma vez). Sem conta conhecida no personagem, ou sem GE/NPC no mapa, a economia fica desligada e a L1 é exatamente a da slice 3.
+
+**Ainda não:** itens pendentes de ordens de compra (o bot só compra direto de ordens de venda, que entregam no inventário), ordens de compra próprias, e verificação ao vivo.
 
 ---
 
