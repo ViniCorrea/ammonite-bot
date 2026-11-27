@@ -32,7 +32,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn take_captured() -> Vec<String> { CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut())) }
+pub(crate) fn take_captured() -> Vec<String> { CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut())) }
 
 // Linha explícita de um personagem (ex.: o supervisor, que roda fora do escopo da task).
 pub fn log_line_for(name: &str, msg: &str) { emit(&tag(name, msg)) }

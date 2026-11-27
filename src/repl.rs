@@ -2582,4 +2582,117 @@ mod tests {
         assert_eq!(n_calls(&calls, "ge_buy("), 0, "{calls:?}");
         assert!(n_calls(&mock.data_calls(), "get_bank_details") >= 3, "relê o banco a cada tick: {:?}", mock.data_calls());
     }
+
+    // --- Slice 5 (Task 2): oráculo de 1 personagem ---
+    // Roteiro fixo de cenários de economia (compra+craft, saque do banco, 460, resposta perdida,
+    // cadência do mercado com luta). Grava ações, leituras de dados, gasto do dia e as linhas de
+    // log (sem o timestamp). O arquivo dourado foi gravado com o código da slice 4 ANTES da conta
+    // compartilhada: com 1 personagem, a conta compartilhada tem que dar exatamente o mesmo.
+    // Regravar (só de propósito): ORACLE_RECORD=1 cargo test single_character_identical_to_slice4
+    async fn slice4_trace() -> String {
+        fn strip_ts(l: &str) -> String { l.split_once("] ").map_or(l.to_string(), |(_, r)| r.to_string()) }
+        let mut out = String::new();
+        let mut record = |label: &str, mock: &MockGameClient, spent: i32| {
+            out.push_str(&format!("== {label}\nspent {spent}\n"));
+            for c in mock.calls() { out.push_str(&format!("call {c}\n")); }
+            for c in mock.data_calls() { out.push_str(&format!("data {c}\n")); }
+            for l in crate::live_log::take_captured() { out.push_str(&format!("log {}\n", strip_ts(&l))); }
+        };
+        crate::live_log::take_captured();
+        // 1) compra 2 barras no GE e fabrica a espada.
+        {
+            let k = econ_world_for_repl();
+            let hero = trader(1_000, 0, 0);
+            let mock = MockGameClient::new(hero.clone());
+            bar_book(&mock);
+            let mut with_bars = Character { gold: 996, ..hero.clone() };
+            with_bars.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 2 }];
+            let mut with_sword = Character { x: 1, y: 1, ..with_bars.clone() };
+            with_sword.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_sword".into(), quantity: 1 }];
+            mock.push_move(Ok(moved(&hero, 5, 1)));
+            mock.push_move(Ok(moved(&with_bars, 1, 1)));
+            mock.push_craft(Ok(crate::models::CraftData { cooldown: expired("crafting"), character: with_sword,
+                extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 0, items: vec![] } } }));
+            let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(4), &fixed_clock).await.spent;
+            record("buy_then_craft", &mock, spent);
+        }
+        // 2) mão curta: banco → saque exato → GE → compra.
+        {
+            let k = econ_bank_world_for_repl();
+            let hero = trader(2, 0, 0);
+            let mock = MockGameClient::new(hero.clone());
+            mock.set_bank_gold(1_000);
+            bar_book(&mock);
+            mock.push_move(Ok(moved(&hero, 4, 4)));
+            let after_withdraw = Character { gold: 4, x: 4, y: 4, ..hero.clone() };
+            mock.push_move(Ok(moved(&after_withdraw, 5, 1)));
+            let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(4), &fixed_clock).await.spent;
+            record("bank_withdraw_buy", &mock, spent);
+        }
+        // 3) saque recusado (460).
+        {
+            let k = econ_bank_world_for_repl();
+            let mock = MockGameClient::new(trader(2, 4, 4));
+            mock.set_bank_gold(1_000);
+            bar_book(&mock);
+            mock.push_withdraw_gold(Err(GameError::InsufficientBankGold { message: "Insufficient gold in your bank.".into() }));
+            mock.push_move(Ok(move_ok(2, 0)));
+            let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await.spent;
+            record("withdraw_460", &mock, spent);
+        }
+        // 4) compra com a resposta perdida (queda de ouro contabilizada).
+        {
+            let k = econ_world_for_repl();
+            let mock = MockGameClient::new(trader(1_000, 5, 1));
+            bar_book(&mock);
+            mock.push_ge_buy_lost(crate::client::network_error());
+            let mut with_bars = Character { gold: 996, ..trader(1_000, 5, 1) };
+            with_bars.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 2 }];
+            mock.push_move(Ok(moved(&with_bars, 1, 1)));
+            let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await.spent;
+            record("lost_buy_response", &mock, spent);
+        }
+        // 5) compra recusada (tile errado): skip-list, sem strike.
+        {
+            let k = econ_world_for_repl();
+            let mock = MockGameClient::new(trader(1_000, 5, 1));
+            bar_book(&mock);
+            mock.push_ge_buy(Err(GameError::NotOnTile { message: "Grand Exchange not found on this map.".into() }));
+            mock.push_move(Ok(move_ok(2, 0)));
+            let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await.spent;
+            record("refused_buy", &mock, spent);
+        }
+        // 6) cadência do mercado em 45 lutas (banco + book + NPC).
+        {
+            let k = fight_market_world();
+            let mock = MockGameClient::new(trader(1_000, 3, 0));
+            mock.set_bank_gold(500);
+            bar_book(&mock);
+            let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(45), &fixed_clock).await.spent;
+            record("fight_cadence", &mock, spent);
+        }
+        // 7) mercado fora do ar.
+        {
+            let k = fight_market_world();
+            let mock = MockGameClient::new(trader(1_000, 3, 0));
+            mock.fail_market_reads(true);
+            let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(65), &fixed_clock).await.spent;
+            record("market_down", &mock, spent);
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_character_identical_to_slice4() {
+        let got = slice4_trace().await;
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/slice4_oracle.txt");
+        if std::env::var("ORACLE_RECORD").as_deref() == Ok("1") {
+            std::fs::write(path, &got).unwrap();
+        }
+        let want = include_str!("testdata/slice4_oracle.txt");
+        if got != want {
+            let first = got.lines().zip(want.lines()).position(|(a, b)| a != b);
+            panic!("diverge da slice 4 na linha {first:?}:\n--- got\n{got}");
+        }
+    }
 }

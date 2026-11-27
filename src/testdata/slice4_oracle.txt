@@ -1,0 +1,370 @@
+== buy_then_craft
+spent 4
+call get_character(hero)
+call get_my_ge_orders()
+call move_character(5,1)
+call ge_buy(hero,o1,2)
+call get_my_ge_orders()
+call move_character(1,1)
+call craft(hero)
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_ge_history(copper_bar)
+data get_ge_orders
+log [hero] economia: mercado lido no tick 1 — book 2 ordens (1 pág.), 0 próprias, 0 históricos, itens de NPC 1 — ~3 leituras
+log [hero] [1] meta de gear: copper_sword (ganho 1.360, esforço 6.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] [1] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → Move { x: 5, y: 1 } ✓
+log [hero] economia: mercado lido no tick 2 — book não lido, 0 próprias, 1 históricos — ~1 leituras
+log [hero] [2] compra: 2× copper_bar por 4 ouro (o1) — ouro agora 996, gasto hoje 4/200
+log [hero] [2] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → GeBuy { id: "o1", quantity: 2 } ✓
+log [hero] economia: mercado lido no tick 3 — book 2 ordens (1 pág.), 0 próprias, 0 históricos — ~2 leituras
+log [hero] [3] meta de gear: copper_sword (ganho 1.360, esforço 1.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] [3] GearCraft { code: "copper_sword", tile: (1, 1) } → Move { x: 1, y: 1 } ✓
+log [hero] [4] GearCraft { code: "copper_sword", tile: (1, 1) } → Craft { code: "copper_sword" } ✓
+log [hero] live: parando — atingiu o limite de 4 ticks. ticks=4 ações=[move=2 gather=0 rest=0 deposit=0 fight=0 craft=1 withdraw=0 equip=0 trade_task=0 cancel_task=0 accept_task=0 complete_task=0 train=0 ge_buy=1 npc_buy=0 ge_sell=0 npc_sell=0 ge_cancel=0 gold_withdraw=0] estado: hp=100/100 nivel=1 pos=(1,1) inventario=1 economia: banco=0 vendas_creditadas_sessão=0 gasto_hoje=4/200
+== bank_withdraw_buy
+spent 4
+call get_character(hero)
+call get_bank_items()
+call get_my_ge_orders()
+call move_character(4,4)
+call withdraw_gold(hero,2)
+call move_character(5,1)
+call ge_buy(hero,o1,2)
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_ge_history(copper_bar)
+log [hero] economia: mercado lido no tick 1 — book 2 ordens (1 pág.), 0 próprias, 0 históricos, itens de NPC 1 — ~3 leituras
+log [hero] [1] meta de gear: copper_sword (ganho 1.360, esforço 6.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] [1] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → Move { x: 4, y: 4 } ✓
+log [hero] economia: mercado lido no tick 2 — book não lido, 0 próprias, 1 históricos — ~1 leituras
+log [hero] [2] saque de ouro: 2 — na mão 4, banco 998
+log [hero] [2] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → WithdrawGold { quantity: 2 } ✓
+log [hero] [3] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → Move { x: 5, y: 1 } ✓
+log [hero] [4] compra: 2× copper_bar por 4 ouro (o1) — ouro agora 0, gasto hoje 4/200
+log [hero] [4] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → GeBuy { id: "o1", quantity: 2 } ✓
+log [hero] live: parando — atingiu o limite de 4 ticks. ticks=4 ações=[move=2 gather=0 rest=0 deposit=0 fight=0 craft=0 withdraw=0 equip=0 trade_task=0 cancel_task=0 accept_task=0 complete_task=0 train=0 ge_buy=1 npc_buy=0 ge_sell=0 npc_sell=0 ge_cancel=0 gold_withdraw=1] estado: hp=100/100 nivel=1 pos=(5,1) inventario=2 economia: banco=998 vendas_creditadas_sessão=0 gasto_hoje=4/200
+== withdraw_460
+spent 0
+call get_character(hero)
+call get_bank_items()
+call get_my_ge_orders()
+call withdraw_gold(hero,2)
+call get_character(hero)
+call move_character(2,0)
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_bank_details
+data get_ge_history(copper_bar)
+log [hero] economia: mercado lido no tick 1 — book 2 ordens (1 pág.), 0 próprias, 0 históricos, itens de NPC 1 — ~3 leituras
+log [hero] [1] meta de gear: copper_sword (ganho 1.360, esforço 6.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] [1] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → WithdrawGold { quantity: 2 } ✗ saque recusado; compra fora por 20 ticks — Insufficient gold in bank: Insufficient gold in your bank.
+log [hero] economia: mercado lido no tick 1 — book não lido, 0 próprias, 1 históricos — ~1 leituras
+log [hero] [1] meta de gear: copper_sword (ganho 1.360, esforço 9.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] [1] GearGather { code: "copper_rocks", tile: (2, 0) } → Move { x: 2, y: 0 } ✓
+log [hero] live: parando — atingiu o limite de 1 ticks. ticks=1 ações=[move=1 gather=0 rest=0 deposit=0 fight=0 craft=0 withdraw=0 equip=0 trade_task=0 cancel_task=0 accept_task=0 complete_task=0 train=0 ge_buy=0 npc_buy=0 ge_sell=0 npc_sell=0 ge_cancel=0 gold_withdraw=0] estado: hp=100/100 nivel=1 pos=(2,0) inventario=0 economia: banco=1000 vendas_creditadas_sessão=0 gasto_hoje=0/200
+== lost_buy_response
+spent 4
+call get_character(hero)
+call get_my_ge_orders()
+call ge_buy(hero,o1,2)
+call get_character(hero)
+call get_character(hero)
+call get_my_ge_orders()
+call move_character(1,1)
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_ge_orders
+data get_ge_history(copper_bar)
+log [hero] economia: mercado lido no tick 1 — book 2 ordens (1 pág.), 0 próprias, 0 históricos, itens de NPC 1 — ~3 leituras
+log [hero] [1] meta de gear: copper_sword (ganho 1.360, esforço 6.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] economia: passo de mercado falhou mas o ouro caiu 4 — contabilizado no gasto do dia
+log [hero] [1] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → GeBuy { id: "o1", quantity: 2 } ✗ (1/5) — Network error: builder error
+log [hero] economia: mercado lido no tick 1 — book 2 ordens (1 pág.), 0 próprias, 1 históricos — ~3 leituras
+log [hero] [1] meta de gear: copper_sword (ganho 1.360, esforço 1.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] [1] GearCraft { code: "copper_sword", tile: (1, 1) } → Move { x: 1, y: 1 } ✓
+log [hero] live: parando — atingiu o limite de 1 ticks. ticks=1 ações=[move=1 gather=0 rest=0 deposit=0 fight=0 craft=0 withdraw=0 equip=0 trade_task=0 cancel_task=0 accept_task=0 complete_task=0 train=0 ge_buy=0 npc_buy=0 ge_sell=0 npc_sell=0 ge_cancel=0 gold_withdraw=0] estado: hp=100/100 nivel=1 pos=(1,1) inventario=2 economia: banco=0 vendas_creditadas_sessão=0 gasto_hoje=4/200
+== refused_buy
+spent 0
+call get_character(hero)
+call get_my_ge_orders()
+call ge_buy(hero,o1,2)
+call get_character(hero)
+call get_my_ge_orders()
+call move_character(2,0)
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_ge_orders
+data get_ge_history(copper_bar)
+log [hero] economia: mercado lido no tick 1 — book 2 ordens (1 pág.), 0 próprias, 0 históricos, itens de NPC 1 — ~3 leituras
+log [hero] [1] meta de gear: copper_sword (ganho 1.360, esforço 6.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] [1] BuyItem { item: "copper_bar", qty: 2, offer: BuyOffer { source: Ge { order_id: "o1", available: 10 }, unit_price: 2, tile: (5, 1) } } → GeBuy { id: "o1", quantity: 2 } ✗ recusado, no skip-list do mercado — Not on the right tile for this action: Grand Exchange not found on this map.
+log [hero] economia: mercado lido no tick 1 — book 2 ordens (1 pág.), 0 próprias, 1 históricos — ~3 leituras
+log [hero] [1] meta de gear: copper_sword (ganho 1.360, esforço 9.0 ações, bloqueio nenhum, score até 0.590)
+log [hero] [1] GearGather { code: "copper_rocks", tile: (2, 0) } → Move { x: 2, y: 0 } ✓
+log [hero] live: parando — atingiu o limite de 1 ticks. ticks=1 ações=[move=1 gather=0 rest=0 deposit=0 fight=0 craft=0 withdraw=0 equip=0 trade_task=0 cancel_task=0 accept_task=0 complete_task=0 train=0 ge_buy=0 npc_buy=0 ge_sell=0 npc_sell=0 ge_cancel=0 gold_withdraw=0] estado: hp=100/100 nivel=1 pos=(2,0) inventario=0 economia: banco=0 vendas_creditadas_sessão=0 gasto_hoje=0/200
+== fight_cadence
+spent 0
+call get_character(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_bank_details
+data get_ge_orders
+data get_bank_details
+data get_ge_orders
+log [hero] economia: mercado lido no tick 1 — book 2 ordens (1 pág.), 0 próprias, 0 históricos, itens de NPC 1 — ~3 leituras
+log [hero] [1] meta de gear: nenhuma
+log [hero] [1] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [2] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [3] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [4] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [5] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [6] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [7] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [8] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [9] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [10] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [11] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [12] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [13] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [14] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [15] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [16] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [17] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [18] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [19] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [20] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] economia: mercado lido no tick 21 — book 2 ordens (1 pág.), 0 próprias, 0 históricos — ~2 leituras
+log [hero] [21] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [22] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [23] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [24] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [25] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [26] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [27] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [28] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [29] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [30] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [31] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [32] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [33] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [34] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [35] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [36] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [37] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [38] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [39] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [40] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] economia: mercado lido no tick 41 — book 2 ordens (1 pág.), 0 próprias, 0 históricos — ~2 leituras
+log [hero] [41] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [42] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [43] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [44] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [45] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] live: parando — atingiu o limite de 45 ticks. ticks=45 ações=[move=0 gather=0 rest=0 deposit=0 fight=45 craft=0 withdraw=0 equip=0 trade_task=0 cancel_task=0 accept_task=0 complete_task=0 train=0 ge_buy=0 npc_buy=0 ge_sell=0 npc_sell=0 ge_cancel=0 gold_withdraw=0] estado: hp=100/100 nivel=1 pos=(3,0) inventario=0 economia: banco=500 vendas_creditadas_sessão=0 gasto_hoje=0/200
+== market_down
+spent 0
+call get_character(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+log [hero] economia: falha lendo ouro do banco (mantém o snapshot anterior): API Error 503: mercado indisponível (mock)
+log [hero] [1] meta de gear: nenhuma
+log [hero] [1] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [2] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [3] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [4] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [5] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [6] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [7] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [8] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [9] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [10] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [11] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [12] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [13] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [14] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [15] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [16] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [17] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [18] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [19] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [20] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [21] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [22] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [23] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [24] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [25] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [26] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [27] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [28] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [29] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [30] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [31] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [32] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [33] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [34] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [35] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [36] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [37] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [38] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [39] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [40] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [41] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [42] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [43] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [44] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [45] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [46] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [47] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [48] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [49] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [50] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [51] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [52] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [53] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [54] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [55] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [56] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [57] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [58] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [59] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [60] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [61] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [62] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [63] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [64] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [65] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] live: parando — atingiu o limite de 65 ticks. ticks=65 ações=[move=0 gather=0 rest=0 deposit=0 fight=65 craft=0 withdraw=0 equip=0 trade_task=0 cancel_task=0 accept_task=0 complete_task=0 train=0 ge_buy=0 npc_buy=0 ge_sell=0 npc_sell=0 ge_cancel=0 gold_withdraw=0] estado: hp=100/100 nivel=1 pos=(3,0) inventario=0 economia: banco=0 vendas_creditadas_sessão=0 gasto_hoje=0/200
