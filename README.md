@@ -166,6 +166,33 @@ O bot usa ouro para **economizar ações** na meta de gear e vende o que sobra. 
 
 **Ainda não verificado ao vivo:** compra decidida pelo próprio bot (reserva e teto diário sob uma compra real), saque de ouro feito pelo bot, cancelamento de ordem velha, venda ao NPC pelo bot, 497 numa compra com inventário cheio, códigos 433/436/437/438, ordens de compra (`fill`/`create_buy_order`) e itens pendentes (o bot só compra direto de ordens de venda, que entregam no inventário).
 
+### Papéis de personagem (slice 5)
+
+Com `ARTIFACTSMMO_CHARACTERS` o bot roda vários personagens da mesma conta, cada um com um **papel**. O papel só **enviesa** a L1 (não proíbe nada): todo personagem ainda descansa, deposita, equipa, aceita tasks e persegue gear. O viés mora numa faixa de score própria, **acima** de lutar/coletar (0.5) e **abaixo** de tudo que precisa de prioridade — venda ativa (0.51), `Train`/gear (≥ 0.52), `RestToFight` (0.55), tasks, `Craft`/`Withdraw`, `EquipLoadout` (0.65) e as rampas urgentes de `Rest`/`Deposit`.
+
+| Papel | Skills principais | Tasks aceitas (ordem) | Viés na L1 |
+|---|---|---|---|
+| `fighter` | — | `monsters` | nenhum (idêntico à slice 4) |
+| `miner` | mining | `items`, `monsters` | coleta do papel 0.505 + treino do papel 0.508 |
+| `woodcutter` | woodcutting | `items`, `monsters` | coleta do papel 0.505 + treino do papel 0.508 |
+| `crafter` | weaponcrafting, gearcrafting, jewelrycrafting | `items`, `monsters` | treino do papel 0.508 (sem viés de coleta crua) |
+| `generalist` | — | `monsters` | nenhum (padrão; é o papel do modo de um personagem) |
+
+- **Coleta do papel** (`ROLE_GATHER_SCORE` 0.505): um `Gather` de recurso de uma skill principal. O recurso escolhido é o de **maior nível que a skill alcança** (empate → menor código), independente da posição; a posição só escolhe o tile mais perto.
+- **Treino do papel** (`ROLE_TRAIN_SCORE` 0.508, `Candidate::RoleTrain`): "subir a minha skill principal". A skill é a principal de **menor nível** (empate → nome) e o alvo é o nível atual + `ROLE_TRAIN_STEP` (5), reavaliado a cada tick. A atividade vem do mesmo `best_training` da slice 3. Se não há plano, ou se o custo até o alvo passa de `GEAR_MAX_EFFORT_ACTIONS` (150 ações), não há treino e o papel só coleta, fabrica ou luta normalmente. O passo segue o fluxo do `Train`: ir ao recurso ou workshop, coletar ou fabricar, sacar os insumos do banco (capado a 75% da mochila) ou fazer staging. Ele usa o mesmo `GoalBudget` com a chave `role-train:<skill>`. Ao chegar no alvo do início, a entrada é esquecida e a próxima rodada ganha orçamento novo. Uma falha põe a chave no skip-list (recusa de regra → sessão; erro de estado → janela) e a próxima skill principal assume. Esta é uma fonte **extra** de treino: o `Train` da slice 3 (só a serviço da meta de gear) continua igual.
+- **Produtos do treino são lixo:** o `DepositExcept` poupa os **insumos** do treino, não o produto. A política de venda trata o produto como excedente, mesmo que ele esteja no pool de gear ou na cadeia do craft legado. Só a meta de gear, a task de item ou o slot vestido ainda o protegem.
+- `ARTIFACTSMMO_TASK_TYPES` vale **só** no modo de um personagem. No modo multi-personagem ela é ignorada, com um aviso de uma linha no log, e cada personagem usa as tasks do seu papel.
+
+Formato (até 5 personagens; papel sem distinção de maiúsculas; sem papel = `generalist`):
+
+```
+ARTIFACTSMMO_CHARACTERS=Vangorime:fighter,Vang_Miner:miner,Vang_Wood:woodcutter,Vang_Smith:crafter,Vang_Blade:fighter
+```
+
+No `live`, cada personagem roda com `CharacterProfile::for_role(papel)` sob o supervisor. REPL e `verify` usam só o primeiro. **Provisório:** até a Task 6 o `live` com mais de um personagem recusa o boot, a menos que `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1`.
+
+**Ainda não verificado ao vivo:** nada dos papéis rodou contra a API real.
+
 ---
 
 ## Como rodar
@@ -182,8 +209,9 @@ cargo test                # roda a suíte (usa MockGameClient + wiremock, sem to
 Variáveis de ambiente (em `.env`, nunca commitado):
 
 - `ARTIFACTSMMO_TOKEN` — token Bearer da API.
-- `ARTIFACTSMMO_CHARACTER` — nome do personagem a controlar.
-- `ARTIFACTSMMO_TASK_TYPES` — (opcional) tipos de task que o personagem aceita, em ordem de preferência: `monsters` (padrão) ou `items,monsters`. Tasks de item só são aceitas com ≥ 1 `tasks_coin` de reserva — use `items,monsters` para ganhar o 1º coin.
+- `ARTIFACTSMMO_CHARACTER` — nome do personagem a controlar (modo de um personagem, papel `generalist`).
+- `ARTIFACTSMMO_CHARACTERS` — (opcional, tem precedência) lista `Nome:papel,...` do modo multi-personagem; ver [Papéis de personagem](#papéis-de-personagem-slice-5).
+- `ARTIFACTSMMO_TASK_TYPES` — (opcional, só no modo de um personagem) tipos de task que o personagem aceita, em ordem de preferência: `monsters` (padrão) ou `items,monsters`. Tasks de item só são aceitas com ≥ 1 `tasks_coin` de reserva — use `items,monsters` para ganhar o 1º coin. No modo multi-personagem é ignorada (vale o papel).
 
 ### Comandos do REPL
 
