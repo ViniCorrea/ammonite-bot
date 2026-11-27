@@ -41,7 +41,7 @@ async fn main() {
     let boot_mode = parse_boot_mode(&args);
     let is_verify = args.get(1).map(String::as_str) == Some("verify");
     if matches!(boot_mode, BootMode::Live { .. }) {
-        // Trava provisória (até a Task 2): checada ANTES de qualquer rede.
+        // Trava provisória (até a revisão da Task 6): checada ANTES de qualquer rede.
         let allow_unsafe = std::env::var("ARTIFACTSMMO_ALLOW_UNSAFE_MULTI").as_deref() == Ok("1");
         if let Err(e) = check_multi_allowed(&specs, allow_unsafe) {
             live_log::log_line(&format!("live: erro de boot — {}", e));
@@ -70,11 +70,10 @@ async fn main() {
     // personagens via Arc: as tasks do supervisor precisam de dados 'static, e `&*client`
     // dá o `&HttpGameClient` que o live_loop genérico já aceita — sem mexer nas traits.
     // PERF: Arc = 1 contador atômico por clone (1 por (re)início de personagem); irrelevante.
-    // Gasto do dia / custo pago / renda: criado 1x por processo, FORA da closure reiniciável —
-    // um reinício do supervisor continua o mesmo teto diário. A Task 2 troca pelo AccountHandle
-    // compartilhado e mantém este ponto de criação. Hoje é UM para todos os personagens (o teto
-    // é da conta); multi-personagem só roda com ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1 até lá.
-    let carried = artifactsmmo_bot::brain::economy::new_shared_economy();
+    // Estado de CONTA (banco, ordens do GE, snapshot do mercado, teto diário, reserva): criado
+    // 1x por processo, FORA da closure reiniciável do supervisor — um reinício continua o mesmo
+    // teto, e todos os personagens dividem o mesmo estado (ver brain::account).
+    let account = artifactsmmo_bot::brain::account::AccountHandle::new();
     let client = Arc::new(HttpGameClient::new(API_BASE_URL, token).with_capture("logs/api-capture.jsonl"));
 
     // `verify`: checagem de contrato somente-leitura (Slice 1). Roda ANTES de carregar o
@@ -103,9 +102,9 @@ async fn main() {
             // as traits usam `async fn` sem bound de Send, mas o auto-trait é checado no tipo
             // concreto — então `tokio::spawn` no runtime multi-thread compila sem LocalSet.
             let run_one = move |spec: CharacterSpec| {
-                let (client, knowledge, carried) = (client.clone(), knowledge.clone(), carried.clone());
+                let (client, knowledge, account) = (client.clone(), knowledge.clone(), account.clone());
                 let profile = profile_for(spec.role);
-                async move { repl::live_loop_carrying(&*client, &spec.name, &knowledge, &profile, max_ticks, &carried).await }
+                async move { repl::live_loop_shared(&*client, &spec.name, &knowledge, &profile, max_ticks, &account).await }
             };
             supervisor::supervise(specs, run_one, RestartPolicy::default()).await;
         }
@@ -127,10 +126,11 @@ fn character_specs(multi: Option<&str>, single: Option<&str>) -> Result<Vec<Char
     }
 }
 
-// Trava PROVISÓRIA do modo live com mais de 1 personagem (a Task 2 a remove): cada live_loop
-// ainda tem cache próprio do banco/ordens, então dois personagens podem gastar sobre o mesmo
-// saldo velho e furar juntos a reserva de ouro. `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1` libera —
-// SÓ para teste manual consciente (os testes do supervisor não passam por aqui).
+// Trava PROVISÓRIA do modo live com mais de 1 personagem. Desde a Task 2 o estado de conta é
+// compartilhado (teto e reserva atômicos, banco único), mas a trava só sai na Task 6, depois da
+// revisão e da subida ao vivo controlada. `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1` libera — SÓ para
+// teste manual consciente (os testes do supervisor não passam por aqui). A mensagem cita a
+// Task 2 (o teste de boot a confere); o motivo hoje é a revisão pendente.
 fn check_multi_allowed(specs: &[CharacterSpec], allow_unsafe: bool) -> Result<(), String> {
     if specs.len() > 1 && !allow_unsafe {
         return Err("multi-personagem desligado até o estado de conta compartilhado (Task 2): configure apenas 1 personagem".to_string());

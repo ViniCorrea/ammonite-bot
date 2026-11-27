@@ -354,17 +354,19 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
 // Multi-personagem (slice 5): devolve COMO terminou (RunEnd) para o supervisor decidir se
 // reinicia, e todo log do loop (inclusive economia/executor) sai prefixado com `[nome]` via o
 // escopo de `live_log::with_character`.
+// REPL (e testes): conta nova, só deste personagem, nesta execução.
 pub async fn live_loop<C: ActionClient + DataClient>(client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile, max_ticks: Option<usize>) -> crate::supervisor::RunEnd {
-    live_loop_carrying(client, name, knowledge, profile, max_ticks, &crate::brain::economy::new_shared_economy()).await
+    live_loop_shared(client, name, knowledge, profile, max_ticks, &crate::brain::account::AccountHandle::new()).await
 }
 
-// Versão do supervisor: `carried` vem de `main` (criado 1x por processo) e sobrevive aos
-// reinícios — o gasto do dia continua de onde a execução anterior parou.
-pub async fn live_loop_carrying<C: ActionClient + DataClient>(
+// Versão do supervisor: `account` vem de `main` (criado 1x por processo, fora da closure
+// reiniciável) e é o MESMO para todos os personagens — banco, ordens, snapshot do mercado,
+// teto diário e reserva são da conta, e sobrevivem aos reinícios.
+pub async fn live_loop_shared<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
-    max_ticks: Option<usize>, carried: &crate::brain::economy::SharedEconomy,
+    max_ticks: Option<usize>, account: &crate::brain::account::AccountHandle,
 ) -> crate::supervisor::RunEnd {
-    live_loop_with_clock_carrying(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, carried).await.end
+    live_loop_with_clock_shared(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account).await.end
 }
 
 // Resultado do loop: como terminou + o gasto do dia ao sair (observabilidade dos testes; o
@@ -378,27 +380,27 @@ pub(crate) struct LoopOutcome {
 
 // Corpo do live_loop com o relógio injetado. O relógio é `+ Sync` para o future ser `Send`
 // (o `&dyn Fn` fica vivo através dos `.await`; sem Sync o supervisor não poderia dar spawn).
-// Só testes (relógio fixo, `carried` novo por chamada).
+// Só testes (relógio fixo, conta nova por chamada).
 #[cfg(test)]
 pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
 ) -> LoopOutcome {
-    live_loop_with_clock_carrying(client, name, knowledge, profile, max_ticks, clock, &crate::brain::economy::new_shared_economy()).await
+    live_loop_with_clock_shared(client, name, knowledge, profile, max_ticks, clock, &crate::brain::account::AccountHandle::new()).await
 }
 
-pub(crate) async fn live_loop_with_clock_carrying<C: ActionClient + DataClient>(
+pub(crate) async fn live_loop_with_clock_shared<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
-    carried: &crate::brain::economy::SharedEconomy,
+    account: &crate::brain::account::AccountHandle,
 ) -> LoopOutcome {
-    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, carried)).await
+    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account)).await
 }
 
 async fn live_loop_body<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
-    carried: &crate::brain::economy::SharedEconomy,
+    account: &crate::brain::account::AccountHandle,
 ) -> LoopOutcome {
     let mut character = match crate::game::status(client, name).await {
         Ok(c) => c,
@@ -410,8 +412,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     };
     // Economia (slice 4): snapshot do mercado, ordens próprias, gasto do dia, skip-list de
     // mercado. Desligada sem conta conhecida (não daria para excluir as ordens próprias) ou sem
-    // tile de GE/NPC no mapa — aí a L1 é exatamente a da slice 3 (market None).
-    let mut economy = crate::brain::economy::Economy::with_carried(knowledge, &character.account, carried.clone());
+    // tile de GE/NPC no mapa — aí a L1 é exatamente a da slice 3 (market None). A parte de CONTA
+    // (slice 5) vem de `account`, compartilhada com os outros personagens.
+    let mut economy = crate::brain::economy::Economy::attach(knowledge, &character.account, account, name).await;
     if !economy.enabled() && (knowledge.ge_tile().is_some() || !knowledge.npc_tiles().is_empty()) {
         crate::live_log::log_line("economia: desligada — conta do personagem desconhecida (campo `account` vazio)");
     }
@@ -461,7 +464,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     loop {
         if let Some(max) = max_ticks {
             if tick >= max {
-                log_summary(&StopReason::MaxTicks(max), tick, &counts, &character, &economy.summary(clock()));
+                log_summary(&StopReason::MaxTicks(max), tick, &counts, &character, &economy.summary(clock()).await);
                 end = crate::supervisor::RunEnd::Finished;
                 break;
             }
@@ -512,7 +515,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // Mercado: lê o que estiver vencido (cadência em brain::economy; falha mantém o snapshot).
         let wanted = crate::brain::economy::history_wanted(knowledge, prev_goal.as_deref(), &character.inventory);
         economy.refresh(client, tick, &wanted).await;
-        let spent_today = economy.spent_today(clock());
+        let spent_today = economy.spent_today(clock()).await;
         let stale = economy.stale_order(tick);
         let recent = economy.recently_bought(tick);
         let blocked = economy.buy_blocked(&character.inventory, tick);
@@ -570,7 +573,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let Some(candidate) = crate::brain::utility::decide(&state) else {
             idle_attempts += 1;
             if idle_attempts >= IDLE_MAX_RETRIES {
-                log_summary(&StopReason::IdleExhausted, tick, &counts, &character, &economy.summary(clock()));
+                log_summary(&StopReason::IdleExhausted, tick, &counts, &character, &economy.summary(clock()).await);
                 end = crate::supervisor::RunEnd::Finished;
                 break;
             }
@@ -601,12 +604,26 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             _ => None,
         };
         let qty_before = market_code.as_deref().map_or(0, |c| character.quantity_of(c));
+        // Compra: reserva ATÔMICA no teto e na riqueza da CONTA logo antes de executar (outro
+        // personagem pode ter gastado desde o início deste tick). Negada → a compra não vai, sai
+        // por uma janela e conta como recusa (sem strike); o próximo tick re-decide.
+        if let (crate::brain::utility::Candidate::BuyItem { qty, offer, .. },
+                crate::brain::step::Step::GeBuy { .. } | crate::brain::step::Step::NpcBuy { .. }) = (&candidate, &step)
+            && !economy.reserve_spend(clock(), character.gold, offer.unit_price, *qty).await
+        {
+            crate::live_log::log_line(&format!(
+                "[{}] {:?} → {:?} ✗ teto/reserva da conta já comprometidos por outro personagem; compra fora por {} ticks",
+                tick + 1, candidate, step, crate::brain::economy::MARKET_SKIP_WINDOW
+            ));
+            economy.on_reserve_refused(&step, tick);
+            continue;
+        }
         match crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await {
             Ok(outcome) => {
                 let c = outcome.character;
-                log_market_success(&mut economy, &step, outcome.trade.as_ref(), planned_cost, gold_before, &c, tick, clock());
+                log_market_success(&mut economy, &step, outcome.trade.as_ref(), planned_cost, gold_before, &c, tick, clock()).await;
                 if let (crate::brain::step::Step::WithdrawGold { quantity }, Some(bank)) = (&step, outcome.bank_gold) {
-                    economy.set_bank_gold_from_response(bank);
+                    economy.set_bank_gold_from_response(bank).await;
                     crate::live_log::log_line(&format!(
                         "[{}] saque de ouro: {} — na mão {}, banco {}", tick + 1, quantity, c.gold, bank
                     ));
@@ -659,11 +676,16 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 // Outro erro → janela de ticks + o caminho normal de falha/breaker abaixo.
                 // Passo de mercado falhou (qualquer erro): relê o personagem JÁ e contabiliza uma
                 // queda de ouro (a ação pode ter acontecido com a resposta perdida) + relê o book.
-                if crate::brain::economy::market_key(&step).is_some()
-                    && let Ok(c) = crate::game::status(client, name).await
-                {
-                    economy.book_failed_market_step(&step, market_code.as_deref(), gold_before, c.gold, tick, clock());
-                    character = c;
+                // Releitura falhou: não dá para saber se cobrou — a reserva da compra (se houver)
+                // fica no gasto do dia pelo planejado.
+                if crate::brain::economy::market_key(&step).is_some() {
+                    match crate::game::status(client, name).await {
+                        Ok(c) => {
+                            economy.book_failed_market_step(&step, market_code.as_deref(), gold_before, c.gold, tick, clock()).await;
+                            character = c;
+                        }
+                        Err(_) => economy.keep_unverified_spend(clock()).await,
+                    }
                 }
                 // Saque de ouro (para uma compra) falhou: relê o personagem, saldo do banco incerto
                 // (relido no próximo refresh) e a compra sai por uma janela. 460 (banco sem ouro)
@@ -679,7 +701,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         }),
                         _ => None,
                     };
-                    if economy.on_withdraw_failure(buy_key, &e, tick) {
+                    if economy.on_withdraw_failure(buy_key, &e, tick).await {
                         crate::live_log::log_line(&format!(
                             "[{}] {:?} → {:?} ✗ saque recusado; compra fora por {} ticks — {}",
                             tick + 1, candidate, step, crate::brain::economy::MARKET_SKIP_WINDOW, e
@@ -687,7 +709,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         continue;
                     }
                 }
-                if economy.on_failure(&step, &e, tick) == Some(true) {
+                if economy.on_failure(&step, &e, tick).await == Some(true) {
                     crate::live_log::log_line(&format!(
                         "[{}] {:?} → {:?} ✗ recusado, no skip-list do mercado — {}", tick + 1, candidate, step, e
                     ));
@@ -756,7 +778,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     log_summary(
                         &StopReason::CircuitBreaker { last_error: e.to_string() },
-                        tick, &counts, &character, &economy.summary(clock()),
+                        tick, &counts, &character, &economy.summary(clock()).await,
                     );
                     end = crate::supervisor::RunEnd::Stopped;
                     break;
@@ -779,13 +801,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             }
         }
     }
-    LoopOutcome { end, spent: economy.spent_today(clock()) }
+    LoopOutcome { end, spent: economy.spent_today(clock()).await }
 }
 
 // Passo de mercado deu certo: atualiza a economia (gasto do dia, ordens próprias, compras
 // recentes) e loga em português o preço e o ouro depois. Passos de outro tipo: nada.
 #[allow(clippy::too_many_arguments)]
-fn log_market_success(
+async fn log_market_success(
     economy: &mut crate::brain::economy::Economy, step: &crate::brain::step::Step,
     trade: Option<&crate::brain::executor::Trade>, planned_cost: i32, gold_before: i32,
     c: &crate::models::Character, tick: usize, now: chrono::DateTime<chrono::Utc>,
@@ -794,12 +816,13 @@ fn log_market_success(
     if crate::brain::economy::market_key(step).is_none() {
         return;
     }
-    let booked = economy.on_success(step, trade, planned_cost, gold_before, c.gold, tick, now);
+    let booked = economy.on_success(step, trade, planned_cost, gold_before, c.gold, tick, now).await;
+    let spent = economy.spent_today(now).await;
     let (code, qty, total) = trade.map_or((String::new(), 0, 0), |t| (t.code.clone(), t.quantity, t.total_price));
     let line = match (step, booked) {
         (Step::GeBuy { id, .. }, Some(cost)) | (Step::NpcBuy { code: id, .. }, Some(cost)) => format!(
             "compra: {}× {} por {} ouro ({}) — ouro agora {}, gasto hoje {}/{}",
-            qty, code, cost, id, c.gold, economy.spent_today(now), crate::world::market::DAILY_SPEND_CAP
+            qty, code, cost, id, c.gold, spent, crate::world::market::DAILY_SPEND_CAP
         ),
         (Step::NpcSell { .. }, _) => format!("venda ao NPC: {}× {} por {} ouro — ouro agora {}", qty, code, total, c.gold),
         (Step::GeCreateSell { price, .. }, _) => format!(
@@ -2302,7 +2325,7 @@ mod tests {
             extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 0, items: vec![] } } }));
 
         // Criado 1x, fora da closure reiniciável — como em main.
-        let carried = crate::brain::economy::new_shared_economy();
+        let carried = crate::brain::account::AccountHandle::new();
         let spent_per_run: std::sync::Arc<std::sync::Mutex<Vec<i32>>> = Default::default();
         let (m, kk, c, out) = (mock.clone(), k.clone(), carried.clone(), spent_per_run.clone());
         let run_one = move |spec: crate::brain::profile::CharacterSpec| {
@@ -2310,7 +2333,7 @@ mod tests {
             async move {
                 let first = out.lock().unwrap().is_empty();
                 let ticks = if first { Some(4) } else { Some(0) };
-                let o = live_loop_with_clock_carrying(&*m, &spec.name, &kk, &prof(), ticks, &fixed_clock, &c).await;
+                let o = live_loop_with_clock_shared(&*m, &spec.name, &kk, &prof(), ticks, &fixed_clock, &c).await;
                 out.lock().unwrap().push(o.spent);
                 if first { crate::supervisor::RunEnd::Stopped } else { crate::supervisor::RunEnd::Finished }
             }
@@ -2694,5 +2717,96 @@ mod tests {
             let first = got.lines().zip(want.lines()).position(|(a, b)| a != b);
             panic!("diverge da slice 4 na linha {first:?}:\n--- got\n{got}");
         }
+    }
+
+    // --- Slice 5 (Task 2): vários personagens na MESMA conta ---
+
+    #[tokio::test(start_paused = true)]
+    async fn market_refresh_runs_once_per_period_across_characters() {
+        // 3 personagens lutando em passo (1 s por luta) sobre a mesma conta: o book é lido nos
+        // ticks 0, 20, 40 DA CONTA — 3 leituras somando os 3, não 9 (uma por personagem).
+        let k = fight_market_world();
+        let mocks: Vec<MockGameClient> = ["a", "b", "c"].iter().map(|n| {
+            let mut c = trader(1_000, 3, 0);
+            c.name = n.to_string();
+            let m = MockGameClient::new(c);
+            m.set_action_delay(std::time::Duration::from_secs(1));
+            bar_book(&m);
+            m
+        }).collect();
+        let account = crate::brain::account::AccountHandle::new();
+        let p = prof();
+        tokio::join!(
+            live_loop_with_clock_shared(&mocks[0], "a", &k, &p, Some(45), &fixed_clock, &account),
+            live_loop_with_clock_shared(&mocks[1], "b", &k, &p, Some(45), &fixed_clock, &account),
+            live_loop_with_clock_shared(&mocks[2], "c", &k, &p, Some(45), &fixed_clock, &account),
+        );
+        let data: Vec<String> = mocks.iter().flat_map(|m| m.data_calls()).collect();
+        let fights: usize = mocks.iter().map(|m| n_calls(&m.calls(), "fight(")).sum();
+        assert_eq!(fights, 135);
+        assert_eq!(n_calls(&data, "get_ge_orders"), 3, "{data:?}");
+        assert_eq!(n_calls(&data, "get_bank_details"), 3, "{data:?}");
+        assert_eq!(n_calls(&data, "get_npc_items"), 1, "{data:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_characters_never_jointly_pass_the_daily_cap() {
+        // Gasto do dia da conta já em 196: só UMA compra de 4 cabe. A compra de A fica "em voo"
+        // (1 s); B decide no meio dela e já vê os 4 reservados → não compra (fabrica).
+        let k = econ_world_for_repl();
+        let account = crate::brain::account::AccountHandle::new();
+        let p = prof();
+        account.with(|a| a.book_spend(fixed_clock(), crate::world::market::DAILY_SPEND_CAP - 4)).await;
+        let ma = MockGameClient::new(trader(1_000, 5, 1));
+        let mb = MockGameClient::new(trader(1_000, 5, 1));
+        for m in [&ma, &mb] {
+            bar_book(m);
+            m.set_action_delay(std::time::Duration::from_secs(1));
+            m.push_move(Ok(move_ok(2, 0)));
+        }
+        let (ra, rb) = tokio::join!(
+            live_loop_with_clock_shared(&ma, "a", &k, &p, Some(1), &fixed_clock, &account),
+            live_loop_with_clock_shared(&mb, "b", &k, &p, Some(1), &fixed_clock, &account),
+        );
+        let buys = n_calls(&ma.calls(), "ge_buy(") + n_calls(&mb.calls(), "ge_buy(");
+        assert_eq!(buys, 1, "a: {:?}\nb: {:?}", ma.calls(), mb.calls());
+        assert_eq!((ra.spent, rb.spent), (crate::world::market::DAILY_SPEND_CAP, crate::world::market::DAILY_SPEND_CAP));
+        assert_eq!(account.with(|a| a.in_flight_total()).await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_characters_never_jointly_breach_the_reserve_on_shared_bank() {
+        // Mão 0 nos dois, banco da CONTA 306 (lido 1x). Cada um quer 2 barras a 2 (4): sozinho,
+        // 306 − 4 = 302 ≥ 300. A saca 4 (resposta: banco 302, a base de TODOS) e compra; B decide
+        // com 302 e não compra (deixaria 298). Com o cache de banco por personagem (Task 1), B
+        // via 306 e os dois juntos furavam a reserva.
+        let start = crate::world::market::GOLD_RESERVE + 6;
+        let k = econ_bank_world_for_repl();
+        let account = crate::brain::account::AccountHandle::new();
+        let p = prof();
+        let ma = MockGameClient::new(trader(0, 4, 4));
+        let mb = MockGameClient::new(trader(0, 4, 4));
+        for m in [&ma, &mb] {
+            bar_book(m);
+            m.set_bank_gold(start);
+            m.set_action_delay(std::time::Duration::from_secs(1));
+        }
+        // A: saque (tick 0) → GE com os 4 na mão (tick 1) → compra (tick 2). B: vai coletar.
+        ma.push_move(Ok(moved(&trader(4, 4, 4), 5, 1)));
+        for _ in 0..3 { mb.push_move(Ok(move_ok(2, 0))); }
+        for _ in 0..3 { mb.push_gather(Ok(crate::client::gather_ok())); }
+        tokio::join!(
+            live_loop_with_clock_shared(&ma, "a", &k, &p, Some(3), &fixed_clock, &account),
+            live_loop_with_clock_shared(&mb, "b", &k, &p, Some(3), &fixed_clock, &account),
+        );
+        // Cada dublê tem o próprio "banco"; o banco real da conta é um só: soma os saques.
+        let hand_a = crate::client::ActionClient::get_character(&ma, "a").await.unwrap().gold;
+        let hand_b = crate::client::ActionClient::get_character(&mb, "b").await.unwrap().gold;
+        let bank_a = crate::client::ActionClient::get_bank_details(&ma).await.unwrap().gold;
+        let bank_b = crate::client::ActionClient::get_bank_details(&mb).await.unwrap().gold;
+        let real_bank = start - (start - bank_a) - (start - bank_b);
+        assert!(hand_a + hand_b + real_bank >= crate::world::market::GOLD_RESERVE,
+            "mãos {hand_a}+{hand_b}, banco real {real_bank}\na: {:?}\nb: {:?}", ma.calls(), mb.calls());
+        assert_eq!(n_calls(&ma.calls(), "ge_buy(") + n_calls(&mb.calls(), "ge_buy("), 1);
     }
 }
