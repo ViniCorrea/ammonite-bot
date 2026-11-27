@@ -59,6 +59,11 @@ pub(crate) struct MockGameClient {
     ge_history: Mutex<std::collections::HashMap<String, Vec<GeHistoryEntry>>>,
     data_calls: Mutex<Vec<String>>,
     fail_market_reads: Mutex<bool>,
+    // Latência simulada (slice 5): leituras de mercado e lutas esperam isto (tempo do tokio —
+    // pausado nos testes) para personagens concorrentes se intercalarem. O valor lido é o do
+    // INÍCIO da chamada (como um GET que sai antes de uma mudança e volta depois).
+    read_delay: Mutex<Option<std::time::Duration>>,
+    action_delay: Mutex<Option<std::time::Duration>>,
 }
 
 impl MockGameClient {
@@ -92,6 +97,8 @@ impl MockGameClient {
             ge_history: Mutex::new(std::collections::HashMap::new()),
             data_calls: Mutex::new(Vec::new()),
             fail_market_reads: Mutex::new(false),
+            read_delay: Mutex::new(None),
+            action_delay: Mutex::new(None),
         }
     }
 
@@ -99,6 +106,17 @@ impl MockGameClient {
     pub(crate) fn set_ge_history(&self, code: &str, h: Vec<GeHistoryEntry>) { self.ge_history.lock().unwrap().insert(code.to_string(), h); }
     pub(crate) fn data_calls(&self) -> Vec<String> { self.data_calls.lock().unwrap().clone() }
     pub(crate) fn fail_market_reads(&self, fail: bool) { *self.fail_market_reads.lock().unwrap() = fail; }
+    pub(crate) fn set_read_delay(&self, d: std::time::Duration) { *self.read_delay.lock().unwrap() = Some(d); }
+    pub(crate) fn set_action_delay(&self, d: std::time::Duration) { *self.action_delay.lock().unwrap() = Some(d); }
+    async fn read_pause(&self) {
+        let d = *self.read_delay.lock().unwrap();
+        if let Some(d) = d { tokio::time::sleep(d).await; }
+    }
+    async fn action_pause(&self) {
+        let d = *self.action_delay.lock().unwrap();
+        if let Some(d) = d { tokio::time::sleep(d).await; }
+    }
+
     fn market_read(&self, call: String) -> Result<(), GameError> {
         self.data_calls.lock().unwrap().push(call);
         if *self.fail_market_reads.lock().unwrap() {
@@ -252,6 +270,7 @@ impl ActionClient for MockGameClient {
     // (o executor precisa controlar o FightData — resultado/personagens — por teste).
     async fn fight(&self, name: &str) -> Result<FightData, GameError> {
         self.calls.lock().unwrap().push(format!("fight({name})"));
+        self.action_pause().await;
         // Fila opcional: se um teste enfileirou uma resposta, usa-a; senão, o fallback
         // fixo determinístico (win contra "dummy") que os testes de largura de API usam.
         if let Some(r) = self.fights.lock().unwrap().pop_front() {
@@ -398,6 +417,7 @@ impl ActionClient for MockGameClient {
 
     async fn ge_buy(&self, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
         self.calls.lock().unwrap().push(format!("ge_buy({name},{id},{quantity})"));
+        self.action_pause().await;
         if let Some(r) = self.ge_buys.lock().unwrap().pop_front() { return r; }
         let mut book = self.ge_book.lock().unwrap();
         let Some(order) = book.iter_mut().find(|o| o.id == id && o.is_sell()) else {
@@ -485,6 +505,7 @@ impl ActionClient for MockGameClient {
 
     async fn npc_buy(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
         self.calls.lock().unwrap().push(format!("npc_buy({name},{code},{quantity})"));
+        self.action_pause().await;
         if let Some(r) = self.npc_buys.lock().unwrap().pop_front() { return r; }
         // buy_price = o que o NPC cobra; null/ausente → o NPC não vende (441).
         let Some((price, currency)) = self.npc_items.lock().unwrap().iter()
@@ -568,13 +589,17 @@ impl ActionClient for MockGameClient {
         if *self.fail_market_reads.lock().unwrap() {
             return Err(GameError::Api { code: 503, message: "mercado indisponível (mock)".into() });
         }
-        Ok(self.my_ge_orders.lock().unwrap().clone())
+        let mine = self.my_ge_orders.lock().unwrap().clone();
+        self.read_pause().await;
+        Ok(mine)
     }
 
     // Ouro do banco = o mesmo `bank_gold` que deposit/withdraw_gold movem. Vai para data_calls.
     async fn get_bank_details(&self) -> Result<crate::models::BankDetails, GameError> {
         self.market_read("get_bank_details".into())?;
-        Ok(crate::models::BankDetails { slots: 50, gold: *self.bank_gold.lock().unwrap(), ..Default::default() })
+        let gold = *self.bank_gold.lock().unwrap();
+        self.read_pause().await;
+        Ok(crate::models::BankDetails { slots: 50, gold, ..Default::default() })
     }
 }
 
@@ -594,15 +619,20 @@ impl crate::client::DataClient for MockGameClient {
         self.market_read("get_ge_orders".into())?;
         let mut all = self.ge_book.lock().unwrap().clone();
         all.extend(self.my_ge_orders.lock().unwrap().iter().cloned());
+        self.read_pause().await;
         Ok(all)
     }
     async fn get_ge_history(&self, code: &str) -> Result<Vec<GeHistoryEntry>, GameError> {
         self.market_read(format!("get_ge_history({code})"))?;
-        Ok(self.ge_history.lock().unwrap().get(code).cloned().unwrap_or_default())
+        let h = self.ge_history.lock().unwrap().get(code).cloned().unwrap_or_default();
+        self.read_pause().await;
+        Ok(h)
     }
     async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> {
         self.market_read("get_npc_items".into())?;
-        Ok(self.npc_items.lock().unwrap().clone())
+        let items = self.npc_items.lock().unwrap().clone();
+        self.read_pause().await;
+        Ok(items)
     }
 }
 
