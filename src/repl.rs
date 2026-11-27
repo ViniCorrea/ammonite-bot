@@ -355,7 +355,16 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
 // reinicia, e todo log do loop (inclusive economia/executor) sai prefixado com `[nome]` via o
 // escopo de `live_log::with_character`.
 pub async fn live_loop<C: ActionClient + DataClient>(client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile, max_ticks: Option<usize>) -> crate::supervisor::RunEnd {
-    live_loop_with_clock(client, name, knowledge, profile, max_ticks, &chrono::Utc::now).await.end
+    live_loop_carrying(client, name, knowledge, profile, max_ticks, &crate::brain::economy::new_shared_economy()).await
+}
+
+// Versão do supervisor: `carried` vem de `main` (criado 1x por processo) e sobrevive aos
+// reinícios — o gasto do dia continua de onde a execução anterior parou.
+pub async fn live_loop_carrying<C: ActionClient + DataClient>(
+    client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
+    max_ticks: Option<usize>, carried: &crate::brain::economy::SharedEconomy,
+) -> crate::supervisor::RunEnd {
+    live_loop_with_clock_carrying(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, carried).await.end
 }
 
 // Resultado do loop: como terminou + o gasto do dia ao sair (observabilidade dos testes; o
@@ -369,16 +378,27 @@ pub(crate) struct LoopOutcome {
 
 // Corpo do live_loop com o relógio injetado. O relógio é `+ Sync` para o future ser `Send`
 // (o `&dyn Fn` fica vivo através dos `.await`; sem Sync o supervisor não poderia dar spawn).
+// Só testes (relógio fixo, `carried` novo por chamada).
+#[cfg(test)]
 pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
 ) -> LoopOutcome {
-    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock)).await
+    live_loop_with_clock_carrying(client, name, knowledge, profile, max_ticks, clock, &crate::brain::economy::new_shared_economy()).await
+}
+
+pub(crate) async fn live_loop_with_clock_carrying<C: ActionClient + DataClient>(
+    client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
+    max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
+    carried: &crate::brain::economy::SharedEconomy,
+) -> LoopOutcome {
+    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, carried)).await
 }
 
 async fn live_loop_body<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
+    carried: &crate::brain::economy::SharedEconomy,
 ) -> LoopOutcome {
     let mut character = match crate::game::status(client, name).await {
         Ok(c) => c,
@@ -391,7 +411,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // Economia (slice 4): snapshot do mercado, ordens próprias, gasto do dia, skip-list de
     // mercado. Desligada sem conta conhecida (não daria para excluir as ordens próprias) ou sem
     // tile de GE/NPC no mapa — aí a L1 é exatamente a da slice 3 (market None).
-    let mut economy = crate::brain::economy::Economy::new(knowledge, &character.account);
+    let mut economy = crate::brain::economy::Economy::with_carried(knowledge, &character.account, carried.clone());
     if !economy.enabled() && (knowledge.ge_tile().is_some() || !knowledge.npc_tiles().is_empty()) {
         crate::live_log::log_line("economia: desligada — conta do personagem desconhecida (campo `account` vazio)");
     }
@@ -2261,6 +2281,45 @@ mod tests {
         assert_eq!(spent, 4, "gasto do dia = 2 × 2");
         // Book: tick 0 + releitura depois da compra (o book mudou) — nunca por tick.
         assert_eq!(n_calls(&mock.data_calls(), "get_ge_orders"), 2, "{:?}", mock.data_calls());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_keeps_daily_spend_ledger() {
+        // 1ª execução: compra 2 barras (gasto 4) e termina como parada de circuit-breaker
+        // (forçada aqui: o fim é o que o supervisor vê). O supervisor reinicia; a 2ª execução
+        // (0 ticks) tem que ver o gasto do dia da 1ª — o teto não zera num reinício.
+        let k = std::sync::Arc::new(econ_world_for_repl());
+        let hero = trader(1_000, 0, 0);
+        let mock = std::sync::Arc::new(MockGameClient::new(hero.clone()));
+        bar_book(&mock);
+        let mut with_bars = Character { gold: 996, ..hero.clone() };
+        with_bars.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 2 }];
+        let mut with_sword = Character { x: 1, y: 1, ..with_bars.clone() };
+        with_sword.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_sword".into(), quantity: 1 }];
+        mock.push_move(Ok(moved(&hero, 5, 1)));
+        mock.push_move(Ok(moved(&with_bars, 1, 1)));
+        mock.push_craft(Ok(crate::models::CraftData { cooldown: expired("crafting"), character: with_sword,
+            extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 0, items: vec![] } } }));
+
+        // Criado 1x, fora da closure reiniciável — como em main.
+        let carried = crate::brain::economy::new_shared_economy();
+        let spent_per_run: std::sync::Arc<std::sync::Mutex<Vec<i32>>> = Default::default();
+        let (m, kk, c, out) = (mock.clone(), k.clone(), carried.clone(), spent_per_run.clone());
+        let run_one = move |spec: crate::brain::profile::CharacterSpec| {
+            let (m, kk, c, out) = (m.clone(), kk.clone(), c.clone(), out.clone());
+            async move {
+                let first = out.lock().unwrap().is_empty();
+                let ticks = if first { Some(4) } else { Some(0) };
+                let o = live_loop_with_clock_carrying(&*m, &spec.name, &kk, &prof(), ticks, &fixed_clock, &c).await;
+                out.lock().unwrap().push(o.spent);
+                if first { crate::supervisor::RunEnd::Stopped } else { crate::supervisor::RunEnd::Finished }
+            }
+        };
+        let specs = crate::brain::profile::parse_characters("hero").unwrap();
+        crate::supervisor::supervise(specs, run_one, crate::supervisor::RestartPolicy::default()).await;
+
+        assert_eq!(n_calls(&mock.calls(), "ge_buy(hero,o1,2)"), 1);
+        assert_eq!(*spent_per_run.lock().unwrap(), vec![4, 4], "o reinício continua o MESMO gasto do dia");
     }
 
     #[tokio::test(start_paused = true)]

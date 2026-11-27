@@ -71,6 +71,28 @@ impl SpendLedger {
     }
 }
 
+/// Estado de economia que SOBREVIVE a um reinício do live_loop pelo supervisor (slice 5): gasto
+/// do dia, maior custo pago por código e renda de vendas. Criado UMA vez por processo em `main`
+/// e passado a cada execução — senão um circuit-breaker → reinício zeraria o teto diário.
+/// A Task 2 troca isto pelo AccountHandle compartilhado completo, MANTENDO este ponto de criação
+/// (main, fora da closure reiniciável). O lock nunca atravessa um `.await` (só métodos síncronos).
+#[derive(Debug, Default)]
+pub struct CarriedEconomy {
+    ledger: SpendLedger,
+    bought_cost: Vec<(String, i32)>,
+    sales_income: i32,
+}
+
+pub type SharedEconomy = std::sync::Arc<std::sync::Mutex<CarriedEconomy>>;
+
+pub fn new_shared_economy() -> SharedEconomy { SharedEconomy::default() }
+
+// Lock tolerante a envenenamento: um pânico de outra task no meio de uma escrita não pode travar
+// a contabilidade (os campos são somas/máximos — o pior caso é um valor já atualizado).
+fn lock(c: &SharedEconomy) -> std::sync::MutexGuard<'_, CarriedEconomy> {
+    c.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Chave do skip-list de mercado: o que exatamente falhou.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MarketKey {
@@ -146,10 +168,14 @@ pub(crate) struct Economy {
     bank_known: bool,
     bank_due: bool,
     // Ouro que apareceu no banco sem ação do bot (vendas no GE) nesta sessão.
+    // Cópia local de `carried.sales_income` (escrita nos dois a cada mudança).
     sales_income: i32,
     // Maior preço unitário pago por código nesta sessão (nunca vender abaixo dele).
+    // Cópia local de `carried.bought_cost`: a L1 a empresta como `&[..]` (não dá através do lock).
+    // PERF: a escrita duplica (local + compartilhado) — só em compras, cold path.
     bought_cost: Vec<(String, i32)>,
-    ledger: SpendLedger,
+    // Gasto do dia (+ as cópias acima): sobrevive a reinícios do live_loop (ver CarriedEconomy).
+    carried: SharedEconomy,
     failing: bool,
     has_data: bool,
     // (tick, recusas nesse tick) e a pausa vigente (market None até o tick dado).
@@ -159,7 +185,18 @@ pub(crate) struct Economy {
 
 impl Economy {
     /// Ligada só com a conta conhecida (exclusão das ordens próprias) e algum tile de mercado.
+    // Só testes: em produção o live_loop sempre passa o `carried` que sobrevive a reinícios.
+    #[cfg(test)]
     pub(crate) fn new(k: &Knowledge, account: &str) -> Economy {
+        Economy::with_carried(k, account, new_shared_economy())
+    }
+
+    /// Como `new`, continuando o estado que sobrevive a reinícios (`carried`).
+    pub(crate) fn with_carried(k: &Knowledge, account: &str, carried: SharedEconomy) -> Economy {
+        let (sales_income, bought_cost) = {
+            let g = lock(&carried);
+            (g.sales_income, g.bought_cost.clone())
+        };
         let account = account.trim().to_string();
         let enabled = !account.is_empty() && (k.ge_tile().is_some() || !k.npc_tiles().is_empty());
         Economy {
@@ -167,17 +204,17 @@ impl Economy {
             orders: Vec::new(), npc_items: None, history: HashMap::new(), market: None,
             orders_read_at: None, orders_due: false, history_due: false, history_goals: HashSet::new(),
             own_orders: Vec::new(), first_seen: HashMap::new(), recent: Vec::new(), skips: Vec::new(),
-            ledger: SpendLedger::default(), failing: false, has_data: false,
+            carried, failing: false, has_data: false,
             refusals: (0, 0), paused_until: None, created: HashSet::new(), cancel_cooldown: Vec::new(),
             deliveries: Vec::new(), last_ok_read: None, bank_gold: 0, bank_known: false, bank_due: false,
-            sales_income: 0, bought_cost: Vec::new(),
+            sales_income, bought_cost,
         }
     }
 
     pub(crate) fn enabled(&self) -> bool { self.enabled }
     pub(crate) fn market(&self) -> Option<&Market> { self.market.as_ref() }
     pub(crate) fn own_orders(&self) -> &[GeOrder] { &self.own_orders }
-    pub(crate) fn spent_today(&mut self, now: DateTime<Utc>) -> i32 { self.ledger.spent(now) }
+    pub(crate) fn spent_today(&mut self, now: DateTime<Utc>) -> i32 { lock(&self.carried).ledger.spent(now) }
     pub(crate) fn bank_gold(&self) -> i32 { self.bank_gold }
     /// Ouro do banco que conta na riqueza (reserva/may_spend): o saldo lido SÓ se confiável.
     /// Nunca lido, ou incerto (saque falhou e ainda não houve releitura OK) → 0: um saque que
@@ -194,7 +231,7 @@ impl Economy {
             return String::new();
         }
         format!(" economia: banco={} vendas_creditadas_sessão={} gasto_hoje={}/{}",
-            self.bank_gold(), self.sales_income(), self.ledger.spent(now), crate::world::market::DAILY_SPEND_CAP)
+            self.bank_gold(), self.sales_income(), self.spent_today(now), crate::world::market::DAILY_SPEND_CAP)
     }
 
     /// Saque de ouro (para uma compra) recusado/falhou: a COMPRA (`buy`) sai por uma janela de
@@ -230,6 +267,7 @@ impl Economy {
         if self.bank_known && gold > self.bank_gold {
             let x = gold - self.bank_gold;
             self.sales_income += x;
+            lock(&self.carried).sales_income = self.sales_income;
             crate::live_log::log_line(&format!("economia: vendas creditaram {x} ouro no banco (sessão: {})", self.sales_income));
         }
         self.bank_gold = gold.max(0);
@@ -405,7 +443,7 @@ impl Economy {
             Step::GeBuy { .. } | Step::NpcBuy { .. } => {
                 let reported = trade.map_or(0, |t| t.total_price);
                 let cost = reported.max(planned_cost).max(gold_before.saturating_sub(gold_after)).max(0);
-                self.ledger.add(now, cost);
+                lock(&self.carried).ledger.add(now, cost);
                 let code = match (step, trade) {
                     (_, Some(t)) => Some(t.code.clone()),
                     (Step::NpcBuy { code, .. }, None) => Some(code.clone()),
@@ -420,6 +458,7 @@ impl Economy {
                             Some(e) => e.1 = e.1.max(unit),
                             None => self.bought_cost.push((code.clone(), unit)),
                         }
+                        lock(&self.carried).bought_cost = self.bought_cost.clone();
                     }
                     self.recent.push((code, tick));
                 }
@@ -511,7 +550,7 @@ impl Economy {
         self.orders_due = true;
         let drop = gold_before.saturating_sub(gold_now);
         if drop > 0 {
-            self.ledger.add(now, drop);
+            lock(&self.carried).ledger.add(now, drop);
             crate::live_log::log_line(&format!(
                 "economia: passo de mercado falhou mas o ouro caiu {drop} — contabilizado no gasto do dia"
             ));
@@ -955,6 +994,40 @@ mod tests {
         for tick in 0..45 { e.refresh(&mock, tick, &[]).await; }
         assert_eq!(count(&mock, "get_bank_details"), 3, "{:?}", mock.data_calls());
         assert_eq!(e.bank_gold(), 1296);
+    }
+
+    #[tokio::test]
+    async fn carried_state_survives_a_new_economy() {
+        // Reinício do live_loop = Economy nova com o MESMO `carried`: gasto do dia, custo pago
+        // por código e renda de vendas continuam; uma Economy com `carried` novo começa do zero.
+        let carried = new_shared_economy();
+        let now = utc(2026, 11, 18, 12, 0);
+        let mock = mock_with_book();
+        mock.set_bank_gold(1000);
+        let mut first = Economy::with_carried(&world(), ACC, carried.clone());
+        let step = Step::GeBuy { id: "o1".into(), quantity: 2 };
+        let trade = Trade { code: "copper_bar".into(), quantity: 2, total_price: 6, order_id: Some("o1".into()) };
+        first.on_success(&step, Some(&trade), 6, 1_000, 994, 5, now);
+        first.book_failed_market_step(&step, Some("copper_bar"), 994, 990, 6, now); // +4
+        first.refresh(&mock, 0, &[]).await;
+        mock.set_bank_gold(1100); // venda creditada: +100
+        first.refresh(&mock, 20, &[]).await;
+        assert_eq!(first.sales_income(), 100);
+
+        let mut second = Economy::with_carried(&world(), ACC, carried.clone());
+        assert_eq!(second.spent_today(now), 10);
+        assert_eq!(second.bought_cost(), &[("copper_bar".to_string(), 3)]);
+        assert_eq!(second.sales_income(), 100);
+        // A renda segue acumulando a partir do valor carregado (base do banco é relida).
+        second.refresh(&mock, 0, &[]).await;
+        mock.set_bank_gold(1150);
+        second.refresh(&mock, 20, &[]).await;
+        assert_eq!(second.sales_income(), 150);
+        assert_eq!(carried.lock().unwrap().sales_income, 150);
+
+        let mut fresh = Economy::new(&world(), ACC);
+        assert_eq!(fresh.spent_today(now), 0);
+        assert!(fresh.bought_cost().is_empty());
     }
 
     #[tokio::test]

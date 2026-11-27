@@ -37,6 +37,19 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let args: Vec<String> = std::env::args().collect();
+    let boot_mode = parse_boot_mode(&args);
+    let is_verify = args.get(1).map(String::as_str) == Some("verify");
+    if matches!(boot_mode, BootMode::Live { .. }) {
+        // Trava provisória (até a Task 2): checada ANTES de qualquer rede.
+        let allow_unsafe = std::env::var("ARTIFACTSMMO_ALLOW_UNSAFE_MULTI").as_deref() == Ok("1");
+        if let Err(e) = check_multi_allowed(&specs, allow_unsafe) {
+            live_log::log_line(&format!("live: erro de boot — {}", e));
+            std::process::exit(1);
+        }
+    } else if let Some(n) = ignored_extra_notice(&specs, if is_verify { "verify" } else { "REPL" }) {
+        live_log::log_line(&n);
+    }
     // REPL e verify usam o PRIMEIRO (ou único) personagem.
     let character_name = specs[0].name.clone();
     // Especialidade do personagem: tipos de task aceitos (CSV, ordem = preferência).
@@ -57,11 +70,16 @@ async fn main() {
     // personagens via Arc: as tasks do supervisor precisam de dados 'static, e `&*client`
     // dá o `&HttpGameClient` que o live_loop genérico já aceita — sem mexer nas traits.
     // PERF: Arc = 1 contador atômico por clone (1 por (re)início de personagem); irrelevante.
+    // Gasto do dia / custo pago / renda: criado 1x por processo, FORA da closure reiniciável —
+    // um reinício do supervisor continua o mesmo teto diário. A Task 2 troca pelo AccountHandle
+    // compartilhado e mantém este ponto de criação. Hoje é UM para todos os personagens (o teto
+    // é da conta); multi-personagem só roda com ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1 até lá.
+    let carried = artifactsmmo_bot::brain::economy::new_shared_economy();
     let client = Arc::new(HttpGameClient::new(API_BASE_URL, token).with_capture("logs/api-capture.jsonl"));
 
     // `verify`: checagem de contrato somente-leitura (Slice 1). Roda ANTES de carregar o
     // Knowledge — não depende do cache e não envia nenhuma ação.
-    if std::env::args().nth(1).as_deref() == Some("verify") {
+    if is_verify {
         let report = artifactsmmo_bot::verify::run(&client, &character_name).await;
         println!("{report}");
         let _ = std::fs::create_dir_all("logs");
@@ -78,17 +96,16 @@ async fn main() {
         }
     };
 
-    let args: Vec<String> = std::env::args().collect();
-    match parse_boot_mode(&args) {
+    match boot_mode {
         BootMode::Live { max_ticks } => {
             // Uma task por personagem sob o supervisor (reinício com backoff, desiste após o
             // teto/hora). O future do live_loop é Send com o cliente concreto (HttpGameClient):
             // as traits usam `async fn` sem bound de Send, mas o auto-trait é checado no tipo
             // concreto — então `tokio::spawn` no runtime multi-thread compila sem LocalSet.
             let run_one = move |spec: CharacterSpec| {
-                let (client, knowledge) = (client.clone(), knowledge.clone());
+                let (client, knowledge, carried) = (client.clone(), knowledge.clone(), carried.clone());
                 let profile = profile_for(spec.role);
-                async move { repl::live_loop(&*client, &spec.name, &knowledge, &profile, max_ticks).await }
+                async move { repl::live_loop_carrying(&*client, &spec.name, &knowledge, &profile, max_ticks, &carried).await }
             };
             supervisor::supervise(specs, run_one, RestartPolicy::default()).await;
         }
@@ -103,10 +120,31 @@ async fn main() {
 // ARTIFACTSMMO_CHARACTER único (generalist). Nenhuma das duas → erro pronto para o log.
 fn character_specs(multi: Option<&str>, single: Option<&str>) -> Result<Vec<CharacterSpec>, String> {
     match (multi, single) {
-        (Some(csv), _) => parse_characters(csv).map_err(|e| format!("ARTIFACTSMMO_CHARACTERS inválido: {}", e)),
-        (None, Some(name)) => Ok(vec![CharacterSpec { name: name.to_string(), role: Role::Generalist }]),
-        (None, None) => Err("variável de ambiente ARTIFACTSMMO_CHARACTERS ou ARTIFACTSMMO_CHARACTER não definida".to_string()),
+        // Vazia/só espaços = não definida (cai no ARTIFACTSMMO_CHARACTER).
+        (Some(csv), _) if !csv.trim().is_empty() => parse_characters(csv).map_err(|e| format!("ARTIFACTSMMO_CHARACTERS inválido: {}", e)),
+        (_, Some(name)) => Ok(vec![CharacterSpec { name: name.to_string(), role: Role::Generalist }]),
+        (_, None) => Err("variável de ambiente ARTIFACTSMMO_CHARACTERS ou ARTIFACTSMMO_CHARACTER não definida".to_string()),
     }
+}
+
+// Trava PROVISÓRIA do modo live com mais de 1 personagem (a Task 2 a remove): cada live_loop
+// ainda tem cache próprio do banco/ordens, então dois personagens podem gastar sobre o mesmo
+// saldo velho e furar juntos a reserva de ouro. `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1` libera —
+// SÓ para teste manual consciente (os testes do supervisor não passam por aqui).
+fn check_multi_allowed(specs: &[CharacterSpec], allow_unsafe: bool) -> Result<(), String> {
+    if specs.len() > 1 && !allow_unsafe {
+        return Err("multi-personagem desligado até o estado de conta compartilhado (Task 2): configure apenas 1 personagem".to_string());
+    }
+    Ok(())
+}
+
+// REPL e verify só usam o 1º personagem: avisa (uma linha) quais foram ignorados.
+fn ignored_extra_notice(specs: &[CharacterSpec], mode: &str) -> Option<String> {
+    if specs.len() <= 1 {
+        return None;
+    }
+    let rest: Vec<&str> = specs[1..].iter().map(|s| s.name.as_str()).collect();
+    Some(format!("{}: usando só o personagem {}; ignorados: {}", mode, specs[0].name, rest.join(", ")))
 }
 
 #[derive(Debug, PartialEq)]
@@ -141,6 +179,31 @@ mod tests {
         // Nome cru, sem validação de formato: mantém exatamente o comportamento de antes.
         let v = character_specs(None, Some("Solo")).unwrap();
         assert_eq!(v, vec![CharacterSpec { name: "Solo".to_string(), role: Role::Generalist }]);
+    }
+
+    fn specs(csv: &str) -> Vec<CharacterSpec> { parse_characters(csv).unwrap() }
+
+    #[test]
+    fn multi_character_live_is_refused_without_the_unsafe_flag() {
+        assert!(check_multi_allowed(&specs("Solo"), false).is_ok());
+        let err = check_multi_allowed(&specs("Aaa,Bbb"), false).unwrap_err();
+        assert!(err.contains("multi-personagem desligado"), "{err}");
+        assert!(err.contains("Task 2"), "{err}");
+        assert!(check_multi_allowed(&specs("Aaa,Bbb"), true).is_ok(), "ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1 libera");
+    }
+
+    #[test]
+    fn blank_characters_env_falls_back_to_single_character() {
+        let v = character_specs(Some("  "), Some("Solo")).unwrap();
+        assert_eq!(v, vec![CharacterSpec { name: "Solo".to_string(), role: Role::Generalist }]);
+        assert!(character_specs(Some(""), None).is_err(), "vazia sem fallback = nenhuma definida");
+    }
+
+    #[test]
+    fn repl_and_verify_announce_ignored_extra_characters() {
+        assert_eq!(ignored_extra_notice(&specs("Solo"), "REPL"), None);
+        let n = ignored_extra_notice(&specs("Aaa,Bbb,Ccc"), "verify").unwrap();
+        assert!(n.contains("verify") && n.contains("Aaa") && n.contains("Bbb, Ccc"), "{n}");
     }
 
     #[test]

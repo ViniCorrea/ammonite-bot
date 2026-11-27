@@ -34,6 +34,19 @@ fn backoff_secs(base: u64, n: u32) -> u64 {
     base.saturating_mul(1u64.checked_shl(n).unwrap_or(u64::MAX)).min(MAX_BACKOFF_SECS)
 }
 
+// Texto do log para uma execução que não terminou com valor: pânico (com a mensagem, se for
+// texto — `panic!` com formato vira String, com literal vira &str) ou cancelamento.
+fn join_error_text(e: tokio::task::JoinError) -> String {
+    if !e.is_panic() {
+        return format!("task abortada ({e})");
+    }
+    let payload = e.into_panic();
+    let msg = payload.downcast_ref::<String>().map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("(mensagem não textual)");
+    format!("entrou em pânico: {msg}")
+}
+
 // Roda todos os personagens em paralelo e só retorna quando cada um terminou normal ou
 // esgotou os reinícios. Um personagem nunca derruba outro: cada execução é uma task própria
 // e um pânico vira um `JoinError` tratado aqui.
@@ -43,11 +56,14 @@ where
     Fut: Future<Output = RunEnd> + Send + 'static,
 {
     let handles: Vec<_> = specs.into_iter()
-        .map(|spec| tokio::spawn(supervise_one(spec, run_one.clone(), policy)))
+        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy))))
         .collect();
-    for h in handles {
-        // O laço por personagem não entra em pânico (o pânico da execução é pego dentro dele).
-        let _ = h.await;
+    for (name, h) in handles {
+        // O laço por personagem não deveria falhar (o pânico da execução é pego dentro dele);
+        // se falhar mesmo assim, fica no log em vez de sumir.
+        if let Err(e) = h.await {
+            crate::live_log::log_line_for(&name, &format!("supervisor: o laço de supervisão falhou — {}; personagem parado", join_error_text(e)));
+        }
     }
 }
 
@@ -69,8 +85,7 @@ where
                 return;
             }
             Ok(RunEnd::Stopped) => "parou (circuit-breaker / erro)".to_string(),
-            Err(e) if e.is_panic() => "entrou em pânico".to_string(),
-            Err(e) => format!("task abortada ({e})"),
+            Err(e) => join_error_text(e),
         };
         let now = tokio::time::Instant::now();
         restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
@@ -189,6 +204,16 @@ mod tests {
         };
         supervise(specs(&["Slow"]), run_one, RestartPolicy { max_restarts_per_hour: 2, base_backoff_secs: 1 }).await;
         assert_eq!(*runs.lock().unwrap(), 6);
+    }
+
+    #[tokio::test]
+    async fn join_error_text_carries_the_panic_message() {
+        let e = tokio::spawn(async { panic!("estourou: {}", 42) }).await.unwrap_err();
+        assert_eq!(join_error_text(e), "entrou em pânico: estourou: 42");
+        let e = tokio::spawn(async { std::panic::panic_any("literal") }).await.unwrap_err();
+        assert_eq!(join_error_text(e), "entrou em pânico: literal");
+        let e = tokio::spawn(async { std::panic::panic_any(7u8) }).await.unwrap_err();
+        assert_eq!(join_error_text(e), "entrou em pânico: (mensagem não textual)");
     }
 
     #[tokio::test(start_paused = true)]

@@ -25,6 +25,15 @@ pub async fn with_character<F: std::future::Future>(name: &str, fut: F) -> F::Ou
     CHARACTER.scope(name.to_string(), fut).await
 }
 
+// Testes: linhas emitidas por esta thread (o runtime de `#[tokio::test]` é current-thread).
+#[cfg(test)]
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn take_captured() -> Vec<String> { CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut())) }
+
 // Linha explícita de um personagem (ex.: o supervisor, que roda fora do escopo da task).
 pub fn log_line_for(name: &str, msg: &str) { emit(&tag(name, msg)) }
 
@@ -35,11 +44,15 @@ pub fn log_line_for(name: &str, msg: &str) { emit(&tag(name, msg)) }
 pub fn log_line(msg: &str) { emit(&scoped(msg)) }
 
 fn emit(msg: &str) {
-    // Em `cargo test` (lib) só imprime: testes de live_loop não podem poluir o log real.
-    if cfg!(test) {
-        println!("{msg}");
-        return;
+    // Em `cargo test` (lib) só imprime (e guarda para os testes): testes de live_loop não podem
+    // poluir o log real.
+    #[cfg(test)]
+    {
+        let line = format!("[{}] {}", chrono::Utc::now().to_rfc3339(), msg);
+        println!("{line}");
+        CAPTURED.with(|c| c.borrow_mut().push(line));
     }
+    #[cfg(not(test))]
     log_line_to(msg, Path::new(LOG_PATH));
 }
 
@@ -67,20 +80,22 @@ mod tests {
 
     #[tokio::test]
     async fn log_lines_carry_character_prefix() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("live.log");
+        take_captured();
         // log_line_for: `[ts] [Name] msg`.
-        log_line_to(&tag("Vang_Miner", "minerando"), &path);
-        let contents = std::fs::read_to_string(&path).unwrap();
-        let line = contents.lines().next().unwrap();
-        assert!(line.starts_with('['));
-        assert!(line.ends_with("] [Vang_Miner] minerando"), "linha: {line}");
+        log_line_for("Vang_Miner", "minerando");
+        let lines = take_captured();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with('['), "{}", lines[0]);
+        assert!(lines[0].ends_with("] [Vang_Miner] minerando"), "linha: {}", lines[0]);
         // Dentro do escopo de um personagem, log_line comum ganha o prefixo sozinho
         // (cobre economia/executor sem passar o nome por toda chamada)...
-        let inside = with_character("Vang", async { scoped("tick") }).await;
-        assert_eq!(inside, "[Vang] tick");
+        with_character("Vang", async { log_line("tick") }).await;
         // ... e fora dele (REPL, boot) a linha fica como antes.
-        assert_eq!(scoped("boot"), "boot");
+        log_line("boot");
+        let lines = take_captured();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with("] [Vang] tick"), "{}", lines[0]);
+        assert!(lines[1].ends_with("] boot") && !lines[1].contains("[Vang]"), "{}", lines[1]);
         // Tasks paralelas não misturam prefixos.
         let (a, b) = tokio::join!(
             with_character("Aaa", async { tokio::task::yield_now().await; scoped("x") }),
