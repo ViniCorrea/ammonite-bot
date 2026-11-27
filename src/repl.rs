@@ -458,6 +458,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // Orçamento de ações por meta de gear (G1, ver brain::budget): um passo de gear que dá certo
     // sem progredir nunca cai no skip-list; o orçamento tira a meta pela sessão ao estourar.
     let mut budget = crate::brain::budget::GoalBudget::new();
+    // Treino de papel (slice 5): o MESMO GoalBudget, chave role-train:<skill>. O alvo é reavaliado
+    // a cada tick (nível atual + ROLE_TRAIN_STEP), então a entrada do orçamento fica presa ao alvo
+    // do INÍCIO (aqui): alcançado, ela é esquecida e a próxima rodada ganha orçamento novo. Sem
+    // isso um papel saudável esgotaria o orçamento da sessão inteira depois de ~2 rodadas.
+    let mut role_train_start: Vec<(String, String, i32)> = Vec::new(); // (chave, skill, alvo inicial)
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -564,6 +569,21 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         if let Some(g) = &goal {
             budget.observe(&g.item, g.effort, tick);
         }
+        // Meta de treino de papel do tick (None para Fighter/Generalist): orçamento + skip-list.
+        let role_goal = crate::brain::utility::current_role_train(&state);
+        let skills_now = character.skills();
+        role_train_start.retain(|(key, skill, target)| {
+            let reached = skills_now.level(skill) >= *target;
+            if reached { budget.forget_owned(|k| k == key); }
+            !reached
+        });
+        if let Some(rg) = &role_goal {
+            let key = rg.key();
+            if !role_train_start.iter().any(|(k, _, _)| *k == key) {
+                role_train_start.push((key.clone(), rg.skill.clone(), rg.target_level));
+            }
+            budget.observe(&key, rg.effort(), tick);
+        }
         let goal_item = goal.as_ref().map(|g| g.item.clone());
         let goal_line = crate::brain::utility::describe_gear_goal(goal.as_ref());
         if goal_line != last_goal {
@@ -633,7 +653,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 }
                 crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step));
                 counts.record(&step);
-                if matches!(candidate, crate::brain::utility::Candidate::Train { .. })
+                if matches!(candidate, crate::brain::utility::Candidate::Train { .. } | crate::brain::utility::Candidate::RoleTrain { .. })
                     && !matches!(step, crate::brain::step::Step::Move { .. })
                 {
                     counts.record_train();
@@ -651,6 +671,18 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         "[{}] orçamento da meta {} esgotado: {} ações desde o tick {} (esforço inicial {:.1}, orçamento {}); meta fora pela sessão",
                         tick + 1, item, spent, start_tick + 1, effort_at_start, limit
                     ));
+                    if !skip_gear_session.contains(&item) { skip_gear_session.push(item); }
+                }
+                // Treino de papel: mesmo orçamento, só os passos do RoleTrain contam (Move incluso).
+                if let Some(rg) = &role_goal
+                    && let crate::brain::budget::BudgetVerdict::Exhausted { item, spent, budget: limit, start_tick, effort_at_start } =
+                        budget.record(&rg.key(), matches!(candidate, crate::brain::utility::Candidate::RoleTrain { .. }))
+                {
+                    crate::live_log::log_line(&format!(
+                        "[{}] orçamento da meta {} esgotado: {} ações desde o tick {} (esforço inicial {:.1}, orçamento {}); meta fora pela sessão",
+                        tick + 1, item, spent, start_tick + 1, effort_at_start, limit
+                    ));
+                    role_train_start.retain(|(k, _, _)| *k != item);
                     if !skip_gear_session.contains(&item) { skip_gear_session.push(item); }
                 }
                 // Derrota: o passo foi SUCESSO (não conta para o circuit-breaker), mas o par
@@ -761,6 +793,24 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     // Só o resto (estado/regra não mapeada) tira a meta por uma janela.
                     if !e.is_transient_server() {
                         skip_gear_window.push((item, tick));
+                    }
+                }
+                // Passo do treino de papel falhou: a MESMA política, com a chave role-train:<skill>
+                // no lugar do item (o skip tira só aquela skill; a próxima de menor nível assume).
+                if let crate::brain::utility::Candidate::RoleTrain { skill, step: rstep } = &candidate {
+                    if matches!(rstep, crate::brain::utility::RoleTrainStep::Withdraw(_) | crate::brain::utility::RoleTrainStep::Stage(_)) {
+                        bank_gear_read_at = None;
+                    }
+                    let key = crate::brain::utility::role_train_key(skill);
+                    if e.is_gear_refusal() {
+                        crate::live_log::log_line(&format!(
+                            "[{}] {:?} → {:?} ✗ recusado, meta {} fora pela sessão — {}", tick + 1, candidate, step, key, e
+                        ));
+                        skip_gear_session.push(key);
+                        continue;
+                    }
+                    if !e.is_transient_server() {
+                        skip_gear_window.push((key, tick));
                     }
                 }
                 // Saque de gear falhou (cache do banco velho, inventário...): relê o banco no
@@ -1691,6 +1741,73 @@ mod tests {
             "gather()".to_string(),
             "move_character(3,0)".to_string(),
         ]);
+    }
+
+    // Mundo do treino de papel (slice 5): wc_kit (weaponcrafting 1, 1 minério) sem meta de gear
+    // (nenhum gear craftável); chicken (3,0) vencível com o graveto; copper_rocks (2,0).
+    fn role_world_for_repl() -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, Effect, Item, Monster, RecipeItem, Resource};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let item = |code: &str, type_: &str, attack: i32, craft: Option<CraftInfo>| Item { conditions: vec![],
+            effects: if attack > 0 { vec![Effect { code: "attack_earth".into(), value: attack }] } else { vec![] },
+            code: code.into(), name: code.into(), level: 1, type_: type_.into(), subtype: String::new(), craft };
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(2, 0, "resource", "copper_rocks"), tile(1, 1, "workshop", "weaponcrafting")],
+            vec![Monster { critical_strike: 0, initiative: 0, effects: vec![], code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
+                attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+                res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![] }],
+            vec![item("wooden_stick", "weapon", 4, None), item("copper_ore", "resource", 0, None),
+                 item("wc_kit", "resource", 0, Some(CraftInfo { skill: "weaponcrafting".into(), level: 1, quantity: 1,
+                     items: vec![RecipeItem { code: "copper_ore".into(), quantity: 1 }] }))],
+        )
+    }
+    // Artesão no workshop com 1 minério: weaponcrafting 1 é a skill principal mais baixa (as
+    // outras em 5, sem receitas) → treino de papel = craft do wc_kit.
+    fn role_crafter() -> Character {
+        let mut c = stick_character(&[("copper_ore", 1)]);
+        (c.x, c.y) = (1, 1);
+        (c.mining_level, c.weaponcrafting_level, c.gearcrafting_level, c.jewelrycrafting_level) = (1, 1, 5, 5);
+        c
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn role_training_counts_toward_goal_budget_and_skips_on_failure() {
+        use crate::brain::profile::{CharacterProfile, Role};
+        let k = role_world_for_repl();
+        let crafter = CharacterProfile::for_role(Role::Crafter);
+        // (1) Recusa de regra no craft do treino: a meta role-train:weaponcrafting sai pela sessão
+        // (sem strike) e o loop segue com a luta comum.
+        let mock = MockGameClient::new(role_crafter());
+        mock.push_craft(Err(GameError::SkillLevelTooLow { message: "skill".into() }));
+        mock.push_move(Ok(move_ok(3, 0)));
+        live_loop(&mock, "hero", &k, &crafter, Some(1)).await;
+        assert_eq!(mock.calls(), vec!["get_character(hero)".to_string(), "craft(hero)".to_string(), "move_character(3,0)".to_string()]);
+
+        // (2) Orçamento: o craft SEMPRE dá certo mas nada muda (o insumo nunca é consumido): sem
+        // falha não há skip-list; o orçamento (2× o esforço inicial) corta a meta e a luta volta.
+        let c = role_crafter();
+        let plan = crate::brain::training::best_training(&k, &c.skills(), &c.skill_xp(), "weaponcrafting",
+            1 + crate::brain::utility::ROLE_TRAIN_STEP, &c.inventory, (1, 1)).expect("plano de treino");
+        let budget = crate::brain::budget::budget_for(plan.actions_to_target) as usize;
+        let mock = MockGameClient::new(c.clone());
+        for _ in 0..=budget {
+            mock.push_craft(Ok(crate::models::CraftData { cooldown: expired("crafting"), character: c.clone(),
+                extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 0, items: vec![] } } }));
+        }
+        mock.push_move(Ok(move_ok(3, 0)));
+        live_loop(&mock, "hero", &k, &crafter, Some(budget + 2)).await;
+        let mut expected = vec!["get_character(hero)".to_string()];
+        expected.extend(std::iter::repeat_n("craft(hero)".to_string(), budget + 1));
+        expected.push("move_character(3,0)".to_string());
+        assert_eq!(mock.calls(), expected);
+
+        // (3) Controle: o generalista (sem papel) com o mesmo estado só luta — nada de treino.
+        let mock = MockGameClient::new(role_crafter());
+        mock.push_move(Ok(move_ok(3, 0)));
+        live_loop(&mock, "hero", &k, &CharacterProfile::default(), Some(1)).await;
+        assert_eq!(mock.calls(), vec!["get_character(hero)".to_string(), "move_character(3,0)".to_string()]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,5 +1,5 @@
 use crate::brain::step::Step;
-use crate::brain::training::{best_training, TrainAction};
+use crate::brain::training::{best_training, TrainAction, TrainPlan};
 use crate::brain::profile::CharacterProfile;
 use crate::brain::loadout::{best_gear_goal, plan_swap, potential_target_excluding, GearCtx, GearGoal, GearPool, LoadoutPlan, PotentialTarget};
 use crate::gear::{GearStats, Loadout, Slot};
@@ -106,7 +106,44 @@ pub enum Candidate {
     SellSurplus { plan: SellPlan, tile: (i32, i32) },
     // Cancelar uma ordem de venda própria velha/furada (selling::stale_order) no tile do GE.
     CancelStaleOrder { id: String, tile: (i32, i32) },
+    // ---- Papéis (slice 5) ----
+    // Treino de papel: "subir a minha skill principal" (ver role_train_goal). Meta PRÓPRIA, fora
+    // da meta de gear: o passo é a atividade de best_training (coleta/craft, tile do pos REAL), o
+    // saque dos insumos do banco ou o staging para caber o saque.
+    RoleTrain { skill: String, step: RoleTrainStep },
 }
+
+// Passo do treino de papel. Act = a mesma atividade do Train da slice 3 (Move e Gather/Craft);
+// Withdraw/Stage = o saque capado dos insumos e o staging, como GearWithdraw/GearStage.
+#[derive(Debug, PartialEq, Clone)]
+pub enum RoleTrainStep {
+    Act(TrainAction),
+    Withdraw(Vec<(String, i32)>),
+    Stage(Vec<(String, i32)>),
+}
+
+// Meta de treino de papel do tick: a skill principal de MENOR nível (empate → nome), alvo =
+// nível atual + ROLE_TRAIN_STEP (reavaliado a cada tick), e o plano de best_training.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleTrainGoal {
+    pub skill: String,
+    pub target_level: i32,
+    pub plan: TrainPlan,
+}
+
+impl RoleTrainGoal {
+    // Chave no GoalBudget e nos skip-lists de meta (mesmo espaço de nomes dos itens de gear: o
+    // prefixo nunca colide com um código de item).
+    pub fn key(&self) -> String { role_train_key(&self.skill) }
+    // Ações esperadas até o alvo (o "esforço" da meta, base do orçamento).
+    pub fn effort(&self) -> f64 { self.plan.actions_to_target }
+    // Item fabricado pelo treino (None no treino por coleta): produto LIXO — vendável.
+    pub fn product(&self) -> Option<&str> {
+        match &self.plan.action { TrainAction::Craft { item, .. } => Some(item.as_str()), TrainAction::Gather { .. } => None }
+    }
+}
+
+pub fn role_train_key(skill: &str) -> String { format!("role-train:{skill}") }
 
 impl Candidate {
     // Rest (5) > Deposit (4) > Craft/Withdraw (3) > Fight (2) > Gather (1).
@@ -133,6 +170,7 @@ impl Candidate {
             Candidate::BuyItem { .. } => 3,
             Candidate::SellSurplus { .. } => 2,
             Candidate::CancelStaleOrder { .. } => 2,
+            Candidate::RoleTrain { .. } => 1,
         }
     }
 }
@@ -188,6 +226,13 @@ pub const TASK_FIGHT_SCORE: f64 = 0.58;
 //   > SellSurplus 0.45 > CancelStaleOrder 0.44.
 // SellSurplus sobe para 0.51 (entre Train 0.52 e Fight/Gather 0.5) com mochila ≥ 60% ou venda de
 // valor cotado ≥ 100 ouro; abaixo disso fica na faxina (0.45).
+// Papéis (slice 5): faixa PRÓPRIA entre Fight/Gather 0.5 e SellSurplus ativo 0.51:
+//   SellSurplus ativo 0.51 > RoleTrain 0.508 > RoleGather 0.505 > Fight/Gather 0.5.
+// RoleGather = Candidate::Gather de um recurso cuja skill é principal do papel (Miner → mining,
+// Woodcutter → woodcutting); RoleTrain = "subir a minha skill principal" (role_train_goal). Ficam
+// abaixo de tudo que precisa de prioridade: venda ativa (senão a mochila entope), Train/gear (as
+// duas faixas), RestToFight, tasks, Craft/Withdraw, EquipLoadout e as rampas urgentes de
+// Rest/Deposit. Fighter e Generalist não têm skills principais: zero viés (= slice 4).
 // Economia (slice 4): BuyItem é um passo da meta de gear (serve Need::Buy) e herda o regime dela:
 // 0.5901 na preempção (entre GearWithdraw 0.5902 e GearCraft 0.5900 — comprar fecha o passo sem
 // coletar) e GEAR_BUY_SCORE 0.542 no escalado (entre 0.545 e 0.54). Como só existe UM candidato de
@@ -228,6 +273,11 @@ pub const SELL_VALUE_URGENT: i32 = 100;
 pub const CANCEL_ORDER_SCORE: f64 = 0.44;
 // Venda que rende menos que isto (ouro cotado total) não vale a viagem até o NPC/GE.
 pub const SELL_MIN_VALUE: i32 = 20;
+// Papéis (slice 5): ver a ordem de scores acima.
+pub const ROLE_GATHER_SCORE: f64 = 0.505;
+pub const ROLE_TRAIN_SCORE: f64 = 0.508;
+// Níveis acima do atual que o treino de papel persegue (alvo reavaliado a cada tick).
+pub const ROLE_TRAIN_STEP: i32 = 5;
 
 pub fn ramp_below(x: f64, t: f64) -> f64 {
     0.5 + 0.5 * ((t - x) / t).clamp(-1.0, 1.0)
@@ -501,6 +551,10 @@ pub fn describe_gear_goal(g: Option<&GearGoal>) -> String {
 // Meta de gear deste estado já descrita (ver describe_gear_goal).
 // PERF: recalcula potencial + meta (o TickCache do decide() não sai dele); o live_loop só chama
 // isto 1x por tick e o custo é CPU entre cooldowns (ADR-0004).
+// Meta de treino de papel deste estado (a mesma que decide() usa). O live_loop calcula 1x por
+// tick para o orçamento (GoalBudget, chave role-train:<skill>) e o skip-list na falha.
+pub fn current_role_train(s: &WorldState) -> Option<RoleTrainGoal> { role_train_goal(s) }
+
 pub fn gear_goal_summary(s: &WorldState) -> String {
     describe_gear_goal(current_gear_goal(s).as_ref())
 }
@@ -582,7 +636,7 @@ fn buy_candidate(s: &WorldState, goal: &GearGoal, item: String, qty: i32, offer:
 // inventário: só se couberem sob GEAR_WITHDRAW_MAX_FULL.
 // PERF: needed_codes (DFS) + ingredient_codes (catálogo inteiro × árvore) + surplus_to_sell por
 // tick com mercado — CPU entre cooldowns (ADR-0004); cachear por nível seria o próximo passo.
-fn economy_candidates(s: &WorldState, goal: Option<&GearGoal>) -> Vec<Candidate> {
+fn economy_candidates(s: &WorldState, goal: Option<&GearGoal>, role: Option<&RoleTrainGoal>) -> Vec<Candidate> {
     let Some(m) = s.market else { return Vec::new() };
     if hp_urgent(s) || fullness(s) >= DEPOSIT_FULL {
         return Vec::new();
@@ -596,8 +650,18 @@ fn economy_candidates(s: &WorldState, goal: Option<&GearGoal>) -> Vec<Candidate>
     {
         out.push(Candidate::CancelStaleOrder { id: o.id.clone(), tile });
     }
-    let mut keep = needed_codes(k, goal.map(|g| g.item.as_str()), s.task);
+    let needed = needed_codes(k, goal.map(|g| g.item.as_str()), s.task);
+    let mut keep = needed.clone();
     keep.extend(chain_per_craft(k, CRAFT_TARGET).into_keys());
+    // Treino de papel (slice 5): os INSUMOS ficam; o PRODUTO é lixo e vai para a venda (senão a
+    // mochila/banco entopem de kits) — mesmo se for da cadeia legada do CRAFT_TARGET ou estiver
+    // no pool de gear. Só a meta de gear / task de item (needed) e o vestido ainda o protegem.
+    keep.extend(role_train_inputs(k, role).into_keys());
+    let junk = role.and_then(|g| g.product()).filter(|p| !needed.contains(*p));
+    if let Some(p) = junk { keep.remove(p); }
+    // PERF: clona o pool (≤ dezenas de entradas) só com produto de treino a descartar.
+    let pool_for_sale = junk.map(|p| GearPool { items: s.gear_pool.items.iter().filter(|(c, _, _)| c != p).cloned().collect() });
+    let pool = pool_for_sale.as_ref().unwrap_or(s.gear_pool);
     // PERF: HashSet a partir do slice (dezenas de códigos) por tick com mercado.
     let recent: std::collections::HashSet<String> = s.recently_bought.iter().cloned().collect();
     let ingredients = ingredient_codes(k, s.level);
@@ -611,7 +675,7 @@ fn economy_candidates(s: &WorldState, goal: Option<&GearGoal>) -> Vec<Candidate>
     let sellable: Vec<InventorySlot> = s.inventory.iter()
         .filter(|x| !below_cost(&x.code, quote_price(&x.code).unwrap_or(0)))
         .cloned().collect();
-    if let Some(plan) = surplus_to_sell(&sellable, &keep, s.loadout, s.gear_pool, m, s.own_orders,
+    if let Some(plan) = surplus_to_sell(&sellable, &keep, s.loadout, pool, m, s.own_orders,
         s.own_orders.len(), SELL_MIN_VALUE, &recent, &ingredients)
         .filter(|p| !below_cost(&p.item, p.unit_price()))
     {
@@ -638,16 +702,21 @@ fn workshop_for(s: &WorldState, item: &str) -> Option<(i32, i32)> {
 // Sem espaço nenhum → GearStage (abre espaço no banco; ver stage_room). Sem banco → nada.
 fn gear_withdraw(s: &WorldState, goal: &GearGoal, items: Vec<(String, i32)>) -> Option<Candidate> {
     s.knowledge.nearest_bank(s.pos)?;
+    let items = cap_to_room(s, items);
+    if !items.is_empty() { return Some(Candidate::GearWithdraw { items }); }
+    stage_room(s, goal)
+}
+
+// Saque capado ao espaço até GEAR_WITHDRAW_MAX_FULL (na ordem dada); o que não cabe fica de fora.
+fn cap_to_room(s: &WorldState, items: Vec<(String, i32)>) -> Vec<(String, i32)> {
     let mut free = (GEAR_WITHDRAW_MAX_FULL * s.inv_max as f64).floor() as i64 - s.inv_count as i64;
-    let items: Vec<(String, i32)> = items.into_iter()
+    items.into_iter()
         .filter_map(|(code, q)| {
             let take = (q as i64).min(free.max(0));
             free -= take;
             (take > 0).then_some((code, take as i32))
         })
-        .collect();
-    if !items.is_empty() { return Some(Candidate::GearWithdraw { items }); }
-    stage_room(s, goal)
+        .collect()
 }
 
 // Staging (review da Task 5): um saque pendente que NÃO cabe sob GEAR_WITHDRAW_MAX_FULL não pode
@@ -660,10 +729,16 @@ fn gear_withdraw(s: &WorldState, goal: &GearGoal, items: Vec<(String, i32)>) -> 
 // nada (já está no mínimo), não é emitido: nunca repete em ciclo; a meta só fica sem passo
 // nesse caso degenerado (receitas que nem 1 craft cabem em 75% da mochila).
 fn stage_room(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
-    let keep = trimmed_keep(s.inventory, &chain_per_craft(s.knowledge, &goal.item));
+    stage_keep(s, &chain_per_craft(s.knowledge, &goal.item)).map(|keep| Candidate::GearStage { keep })
+}
+
+// Keep do staging (o próximo craft de cada receita de `per`), ou None se o staging não
+// depositaria nada (já está no mínimo: nunca repete em ciclo).
+fn stage_keep(s: &WorldState, per: &std::collections::BTreeMap<String, i32>) -> Option<Vec<(String, i32)>> {
+    let keep = trimmed_keep(s.inventory, per);
     let held: i32 = s.inventory.iter().filter(|x| x.code != TASKS_COIN).map(|x| x.quantity.max(0)).sum();
     let kept: i32 = keep.iter().filter(|(c, _)| c != TASKS_COIN).map(|(_, q)| *q).sum();
-    (held > kept).then_some(Candidate::GearStage { keep })
+    (held > kept).then_some(keep)
 }
 
 // Itens da cadeia no inventário, cada um limitado ao que 1 craft consome (`per`).
@@ -696,6 +771,83 @@ fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> 
             .and_then(|tile| train(TrainAction::Gather { resource, tile })),
         Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| train(TrainAction::Craft { item, tile })),
         Need::Withdraw { items } => gear_withdraw(s, goal, items),
+        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
+    }
+}
+
+// ---- Papéis (slice 5) ----
+
+// `code` (RECURSO) é de uma skill principal do papel? Fighter/Generalist: nunca (sem viés).
+// PERF: 1 lookup no HashMap de recursos + busca em ≤ 3 &str; por candidato Gather pontuado.
+fn is_role_resource(s: &WorldState, code: &str) -> bool {
+    let primary = s.profile.role().primary_skills();
+    !primary.is_empty() && s.knowledge.resource(code).is_some_and(|r| primary.contains(&r.skill.as_str()))
+}
+
+// Coleta do papel: entre os recursos das skills principais que a SKILL alcança (nível do
+// recurso ≤ nível da skill) e com tile conhecido, o de MAIOR nível; empate → menor código. A
+// escolha independe do pos (o pos só escolhe o tile mais perto do recurso já escolhido). O
+// artesão não tem recurso de craft → nenhum viés de coleta crua.
+// PERF: O(recursos) por tick; cold path (ADR-0004).
+fn role_gather(s: &WorldState) -> Option<Candidate> {
+    let primary = s.profile.role().primary_skills();
+    if primary.is_empty() { return None; }
+    let k = s.knowledge;
+    let best = k.resources()
+        .filter(|r| primary.contains(&r.skill.as_str()) && r.level <= s.skills.level(&r.skill)
+            && !k.resource_tiles(&r.code).is_empty())
+        .max_by(|a, b| a.level.cmp(&b.level).then_with(|| b.code.cmp(&a.code)))?;
+    nearest_tile(k.resource_tiles(&best.code), s.pos).map(|tile| Candidate::Gather { code: best.code.clone(), tile })
+}
+
+// Meta de treino de papel: a skill principal de MENOR nível (empate → nome), fora as que estão
+// no skip-list (chave role-train:<skill>: falha ao vivo ou orçamento estourado), rumo a nível
+// atual + ROLE_TRAIN_STEP. Sem atividade (best_training None) ou custo acima de
+// GEAR_MAX_EFFORT_ACTIONS → sem meta: o papel só coleta/fabrica/luta normalmente. A ESCOLHA
+// (skill e atividade) independe do pos — best_training só usa o pos para o tile.
+// Fonte EXTRA de treino: o treino da slice 3 (Train, só a serviço da meta de gear) continua.
+// PERF: best_training é O(receitas × resolve) — 1x por TickCache (decide, deposit_step, score de
+// gear) e 1x no live_loop; CPU entre cooldowns (ADR-0004).
+fn role_train_goal(s: &WorldState) -> Option<RoleTrainGoal> {
+    let skill = s.profile.role().primary_skills().iter().copied()
+        .filter(|sk| !s.skip_gear.iter().any(|x| *x == role_train_key(sk)))
+        .min_by_key(|sk| (s.skills.level(sk), *sk))?;
+    let target_level = s.skills.level(skill) + ROLE_TRAIN_STEP;
+    let plan = best_training(s.knowledge, &s.skills, &s.skill_xp, skill, target_level, s.inventory, s.pos)?;
+    (plan.actions_to_target.is_finite() && plan.actions_to_target <= crate::brain::loadout::GEAR_MAX_EFFORT_ACTIONS)
+        .then(|| RoleTrainGoal { skill: skill.to_string(), target_level, plan })
+}
+
+// Insumos que o treino de papel consome (a cadeia do item de treino SEM o próprio produto —
+// o produto é lixo e vai para a venda). Treino por coleta → vazio.
+fn role_train_inputs(k: &Knowledge, goal: Option<&RoleTrainGoal>) -> std::collections::BTreeMap<String, i32> {
+    let Some(item) = goal.and_then(|g| g.product()) else { return Default::default() };
+    let mut per = chain_per_craft(k, item);
+    per.remove(item);
+    per
+}
+
+// Passo do treino de papel: a mesma tradução do train_candidate (insumos pelo resolvedor em lote,
+// produto possuído fora do estoque), com saque/staging próprios — o keep do staging é a cadeia de
+// insumos do treino (role_train_inputs), não a de uma meta de gear.
+// PERF: clona inventário/banco sem o produto (dezenas de slots), só no treino por craft.
+fn role_train_candidate(s: &WorldState, goal: &RoleTrainGoal) -> Option<Candidate> {
+    let k = s.knowledge;
+    let rt = |step| Some(Candidate::RoleTrain { skill: goal.skill.clone(), step });
+    let TrainAction::Craft { item, .. } = &goal.plan.action else { return rt(RoleTrainStep::Act(goal.plan.action.clone())) };
+    let yield_ = k.recipe(item)?.quantity;
+    let inv: Vec<InventorySlot> = s.inventory.iter().filter(|x| x.code != *item).cloned().collect();
+    let bank: Vec<ItemStack> = s.bank_all.iter().filter(|x| x.code != *item).cloned().collect();
+    match resolve_batched(k, &s.skills, &Owned { inventory: &inv, bank: &bank }, item, yield_, None).next {
+        Need::Gather { resource, .. } => nearest_tile(k.resource_tiles(&resource), s.pos)
+            .and_then(|tile| rt(RoleTrainStep::Act(TrainAction::Gather { resource, tile }))),
+        Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| rt(RoleTrainStep::Act(TrainAction::Craft { item, tile }))),
+        Need::Withdraw { items } => {
+            k.nearest_bank(s.pos)?;
+            let items = cap_to_room(s, items);
+            if !items.is_empty() { return rt(RoleTrainStep::Withdraw(items)); }
+            stage_keep(s, &role_train_inputs(k, Some(goal))).and_then(|keep| rt(RoleTrainStep::Stage(keep)))
+        }
         Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
     }
 }
@@ -783,11 +935,17 @@ pub(crate) fn needed_codes(k: &Knowledge, goal_item: Option<&str>, item_task: Op
 // ao cooldown. Passar a meta no Candidate::Deposit evitaria o recálculo (muda a assinatura).
 fn deposit_step(s: &WorldState) -> Step {
     let mut per = item_task_per_craft(s);
-    if let Some(goal) = TickCache::new(s).goal {
+    let cache = TickCache::new(s);
+    if let Some(goal) = &cache.goal {
         for (code, q) in chain_per_craft(s.knowledge, &goal.item) {
             let e = per.entry(code).or_insert(0);
             *e = (*e).max(q);
         }
+    }
+    // Insumos do treino de papel (slice 5) entram no keep; o produto (lixo) não.
+    for (code, q) in role_train_inputs(s.knowledge, cache.role.as_ref()) {
+        let e = per.entry(code).or_insert(0);
+        *e = (*e).max(q);
     }
     if per.is_empty() { return Step::Deposit; }
     let limit = DEPOSIT_FULL * s.inv_max as f64;
@@ -832,13 +990,15 @@ fn gear_score(base: f64, preempt: f64, goal: Option<&GearGoal>) -> f64 {
 struct TickCache {
     pt: Option<PotentialTarget>,
     goal: Option<GearGoal>,
+    // Meta de treino de papel (slice 5); None para Fighter/Generalist.
+    role: Option<RoleTrainGoal>,
 }
 
 impl TickCache {
     fn new(s: &WorldState) -> TickCache {
         let pt = potential(s);
         let goal = gear_goal(s, pt.as_ref());
-        TickCache { pt, goal }
+        TickCache { pt, goal, role: role_train_goal(s) }
     }
 }
 
@@ -860,6 +1020,8 @@ fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<It
     let deposit = s.knowledge.nearest_bank(s.pos).map(|_| Candidate::Deposit);
     let gather = s.knowledge.best_gatherable(s.level, s.pos)
         .map(|(code, tile)| Candidate::Gather { code, tile });
+    // Coleta do papel (pontua ROLE_GATHER_SCORE); se for a mesma da genérica, não duplica.
+    let role_gather = role_gather(s).filter(|c| gather.as_ref() != Some(c));
     // Fight só se HP acima do gate E há monstro vencível conhecido.
     let fight = if hp_frac(s) >= FIGHT_HP_FLOOR {
         s.knowledge.fight_target_excluding(&s.stats, active_task_monster(s), s.pos, &lost_with_current_gear(s)).map(|(code, tile)| Candidate::Fight { code, tile })
@@ -899,11 +1061,12 @@ fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<It
     // Alvo potencial e meta de gear vêm do cache do tick (calculados 1x por decide()).
     let gear = cache.goal.as_ref().and_then(|g| gear_candidate(s, g));
     let equip = equip_loadout_candidate(s, cache.pt.as_ref());
-    let economy = economy_candidates(s, cache.goal.as_ref());
+    let economy = economy_candidates(s, cache.goal.as_ref(), cache.role.as_ref());
+    let role_train = cache.role.as_ref().and_then(|g| role_train_candidate(s, g));
 
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
         .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s)).chain(gear)
-        .chain(economy)
+        .chain(economy).chain(role_gather).chain(role_train)
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -997,6 +1160,24 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         Candidate::CancelStaleOrder { id, tile } => {
             if s.pos == *tile { Step::GeCancel { id: id.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
         }
+        // Mesmo fluxo do Train da slice 3 (Move, depois Gather/Craft) e do GearWithdraw/GearStage.
+        Candidate::RoleTrain { step: RoleTrainStep::Act(TrainAction::Gather { tile, .. }), .. } => {
+            if s.pos == *tile { Step::Gather } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::RoleTrain { step: RoleTrainStep::Act(TrainAction::Craft { item, tile }), .. } => {
+            if s.pos == *tile { Step::Craft { code: item.clone() } } else { Step::Move { x: tile.0, y: tile.1 } }
+        }
+        Candidate::RoleTrain { step: RoleTrainStep::Withdraw(items), .. } => {
+            let bank = s.knowledge.nearest_bank(s.pos)
+                .expect("next_step(RoleTrain/Withdraw) sem banco: role_train_candidate não deveria ter emitido");
+            if s.pos == bank { Step::Withdraw { items: items.clone() } } else { Step::Move { x: bank.0, y: bank.1 } }
+        }
+        Candidate::RoleTrain { step: RoleTrainStep::Stage(keep), .. } => {
+            let bank = s.knowledge.nearest_bank(s.pos)
+                .expect("next_step(RoleTrain/Stage) sem banco: role_train_candidate não deveria ter emitido");
+            if s.pos != bank { return Step::Move { x: bank.0, y: bank.1 }; }
+            if keep.is_empty() { Step::Deposit } else { Step::DepositExcept { keep: keep.clone() } }
+        }
     }
 }
 
@@ -1016,7 +1197,7 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
 // `gear` = meta de gear do tick (None = sem meta); só lida pelos candidatos de gear.
 fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
     match c {
-        Candidate::Gather { .. } => GATHER_SCORE,
+        Candidate::Gather { code, .. } => if is_role_resource(s, code) { ROLE_GATHER_SCORE } else { GATHER_SCORE },
         Candidate::Rest => {
             let urgency = ramp_below(hp_frac(s), REST_HP);
             if fight_blocked_by_hp(s) { urgency.max(REST_TO_FIGHT_SCORE) } else { urgency }
@@ -1048,6 +1229,8 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
             if fullness(s) >= SELL_ACTIVE_FULL || value >= SELL_VALUE_URGENT as i64 { SELL_SCORE_ACTIVE } else { SELL_SCORE }
         }
         Candidate::CancelStaleOrder { .. } => CANCEL_ORDER_SCORE,
+        // Constante: a meta de papel não depende de ganho (só nasce dentro do teto de esforço).
+        Candidate::RoleTrain { .. } => ROLE_TRAIN_SCORE,
     }
 }
 
@@ -3202,5 +3385,286 @@ mod tests {
         let paid = vec![("feather".to_string(), 2)];
         s.bought_cost = &paid;
         assert!(econ_of(&s).iter().any(|c| matches!(c, Candidate::SellSurplus { .. })), "a preço de custo pode");
+    }
+
+    // --- Slice 5 (Task 3): papéis e viés de pontuação por papel ---
+    // Mundo dos papéis: mining (copper 1 em (2,0), iron 4 em (9,0)), woodcutting (ash 1 em (0,2),
+    // spruce 5 em (0,9)); kits de treino de 1 minério para as 3 skills de craft (workshops em
+    // (1,1)/(1,2)/(1,3)); banco (5,5); GE e NPC da economia; chicken em (3,0).
+    fn role_world() -> Knowledge { role_world_with(&[("wc_kit", "weaponcrafting", 1), ("gc_kit", "gearcrafting", 1), ("jc_kit", "jewelrycrafting", 1)]) }
+    // Kits dados: (código, skill, minérios por craft).
+    fn role_world_with(kits: &[(&str, &str, i32)]) -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, RecipeItem};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let res = |code: &str, skill: &str, level: i32, drop: &str| Resource { code: code.into(), skill: skill.into(), level,
+            drops: vec![DropRate { code: drop.into(), rate: 1, min_quantity: 1, max_quantity: 1 }] };
+        let mon = crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![] };
+        let mut items = vec![gi("copper_ore", "resource", &[]), gi("iron_ore", "resource", &[]), gi("ash_wood", "resource", &[]),
+            gi("spruce_wood", "resource", &[]), gi("feather", "resource", &[])];
+        for (code, skill, q) in kits {
+            let mut it = gi(code, "resource", &[]);
+            it.craft = Some(CraftInfo { skill: skill.to_string(), level: 1, quantity: 1, items: vec![RecipeItem { code: "copper_ore".into(), quantity: *q }] });
+            items.push(it);
+        }
+        Knowledge::build(
+            vec![res("copper_rocks", "mining", 1, "copper_ore"), res("iron_rocks", "mining", 4, "iron_ore"),
+                 res("ash_tree", "woodcutting", 1, "ash_wood"), res("spruce_tree", "woodcutting", 5, "spruce_wood")],
+            [vec![tile(2, 0, "resource", "copper_rocks"), tile(9, 0, "resource", "iron_rocks"), tile(0, 2, "resource", "ash_tree"),
+                  tile(0, 9, "resource", "spruce_tree"), tile(1, 1, "workshop", "weaponcrafting"), tile(1, 2, "workshop", "gearcrafting"),
+                  tile(1, 3, "workshop", "jewelrycrafting"), tile(5, 5, "bank", "bank"), tile(3, 0, "monster", "chicken")], econ_tiles()].concat(),
+            vec![mon],
+            items,
+        )
+    }
+    fn role_prof(r: crate::brain::profile::Role) -> &'static CharacterProfile { Box::leak(Box::new(CharacterProfile::for_role(r))) }
+    fn skills_of(f: impl FnOnce(&mut Skills)) -> Skills {
+        let mut s = Skills { mining: 1, woodcutting: 1, fishing: 1, cooking: 1, alchemy: 1, weaponcrafting: 1, gearcrafting: 1, jewelrycrafting: 1 };
+        f(&mut s);
+        s
+    }
+    // Personagem nível 5 (a coleta genérica, que filtra pelo nível do PERSONAGEM, mira spruce_tree),
+    // sem stats de combate (nenhuma luta vencível), HP cheio.
+    fn role_state<'a>(k: &'a Knowledge, role: crate::brain::profile::Role, skills: Skills, inventory: &'a [InventorySlot], pos: (i32, i32)) -> WorldState<'a> {
+        let mut s = state_with_inv(k, pos, inventory, &[]);
+        s.level = 5;
+        s.inv_count = inventory.iter().map(|x| x.quantity.max(0) as u32).sum();
+        s.profile = role_prof(role);
+        s.skills = skills;
+        s
+    }
+    fn role_train_of(s: &WorldState) -> Option<Candidate> { candidates(s).find(|c| matches!(c, Candidate::RoleTrain { .. })) }
+
+    #[test]
+    fn miner_prefers_mining_resource_over_generic_gather() {
+        use crate::brain::profile::Role;
+        let k = role_world();
+        // Generalista: a coleta genérica (maior nível ≤ nível do personagem) é a spruce_tree.
+        let g = role_state(&k, Role::Generalist, skills_of(|_| {}), &[], (0, 0));
+        assert_eq!(decide(&g), Some(Candidate::Gather { code: "spruce_tree".into(), tile: (0, 9) }));
+        // Minerador: o recurso de mining de MAIOR nível que a skill alcança (copper com mining 1).
+        let m = role_state(&k, Role::Miner, skills_of(|_| {}), &[], (0, 0));
+        let want = Candidate::Gather { code: "copper_rocks".into(), tile: (2, 0) };
+        assert_eq!(decide(&m), Some(want.clone()));
+        assert!((score(&want, &m) - ROLE_GATHER_SCORE).abs() < 1e-9);
+        // A coleta genérica (não-mining) continua no baseline para o minerador.
+        assert!((score(&Candidate::Gather { code: "spruce_tree".into(), tile: (0, 9) }, &m) - GATHER_SCORE).abs() < 1e-9);
+        // mining 4 → iron_rocks.
+        let m = role_state(&k, Role::Miner, skills_of(|s| s.mining = 4), &[], (0, 0));
+        assert_eq!(decide(&m), Some(Candidate::Gather { code: "iron_rocks".into(), tile: (9, 0) }));
+        assert_eq!(next_step(&decide(&m).unwrap(), &m), Step::Move { x: 9, y: 0 });
+        // Nenhum treino de papel: mining 1→6 com copper passa do teto de esforço (150).
+        assert_eq!(current_role_train(&m), None);
+    }
+
+    #[test]
+    fn woodcutter_prefers_woodcutting_resource() {
+        use crate::brain::profile::Role;
+        let k = role_world();
+        let mut w = role_state(&k, Role::Woodcutter, skills_of(|_| {}), &[], (0, 0));
+        w.level = 4; // coleta genérica = iron_rocks (nível 4)
+        let mut g = role_state(&k, Role::Generalist, skills_of(|_| {}), &[], (0, 0));
+        g.level = 4;
+        assert_eq!(decide(&g), Some(Candidate::Gather { code: "iron_rocks".into(), tile: (9, 0) }));
+        let want = Candidate::Gather { code: "ash_tree".into(), tile: (0, 2) };
+        assert_eq!(decide(&w), Some(want.clone()));
+        assert!((score(&want, &w) - ROLE_GATHER_SCORE).abs() < 1e-9);
+        let w = role_state(&k, Role::Woodcutter, skills_of(|s| s.woodcutting = 5), &[], (0, 0));
+        assert_eq!(decide(&w), Some(Candidate::Gather { code: "spruce_tree".into(), tile: (0, 9) }));
+    }
+
+    #[test]
+    fn fighter_and_generalist_decisions_identical_to_slice4() {
+        use crate::brain::profile::Role;
+        let (kw, kd, ks, kr) = (world(), deep_world(3, 2, 3), shop_farm_world(), role_world());
+        let feathers = inv(&[("feather", 60)]);
+        let ore = inv(&[("copper_ore", 1)]);
+        // Estados roteirizados (decisão da slice 4 com o perfil padrão):
+        let states: Vec<(WorldState, &str)> = vec![
+            (armed_state(&kw, 100, (0, 0)), "Fight"),
+            (state(&kw, 100, 0, (0, 0)), "Gather"),
+            (state(&kw, 20, 0, (0, 0)), "Rest"),
+            (state(&kw, 100, 95, (0, 0)), "Deposit"),
+            (deep_state(&kd, &[], &[], (0, 0), 100, crafter(1)), "Train"),
+            (shop_state(&ks, &feathers, feather_market(1), (0, 0)), "SellSurplus"),
+            (role_state(&kr, Role::Generalist, skills_of(|_| {}), &[], (0, 0)), "Gather"),
+            (role_state(&kr, Role::Generalist, skills_of(|_| {}), &ore, (1, 1)), "Gather"),
+        ];
+        for (mut s, want) in states {
+            s.profile = prof();
+            let base = decide(&s).expect("decisão");
+            assert!(format!("{base:?}").starts_with(want), "slice 4 decidia {want}: {base:?}");
+            for r in [Role::Fighter, Role::Generalist] {
+                s.profile = role_prof(r);
+                assert_eq!(decide(&s), Some(base.clone()), "{r:?} mudou a decisão");
+                assert!(candidates(&s).all(|c| !matches!(c, Candidate::RoleTrain { .. })));
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // a ordem das constantes É o que se testa
+    fn role_scores_stay_below_gear_task_equip_sell_and_urgent_tiers() {
+        // Faixa do papel: acima de Fight/Gather (0.5), abaixo de tudo que precisa de prioridade.
+        assert!(ROLE_GATHER_SCORE > GATHER_SCORE && ROLE_GATHER_SCORE > FIGHT_SCORE);
+        assert!(ROLE_TRAIN_SCORE > ROLE_GATHER_SCORE);
+        for above in [SELL_SCORE_ACTIVE, TRAIN_SCORE, GEAR_GATHER_SCORE, GEAR_CRAFT_SCORE, GEAR_BUY_SCORE, GEAR_WITHDRAW_SCORE,
+                      REST_TO_FIGHT_SCORE, TASK_FIGHT_SCORE, TASK_GATHER_SCORE, ACCEPT_TASK_SCORE - 0.001 * 4.0, CRAFT_SCORE,
+                      WITHDRAW_SCORE, EQUIP_LOADOUT_SCORE, COMPLETE_TASK_SCORE, CANCEL_TASK_SCORE, TASK_CRAFT_SCORE, TRADE_TASK_SCORE,
+                      PREEMPT_TRAIN, PREEMPT_GATHER, PREEMPT_CRAFT, PREEMPT_BUY, PREEMPT_WITHDRAW] {
+            // ROLE_GATHER_SCORE < ROLE_TRAIN_SCORE (acima): basta o topo da faixa.
+            assert!(ROLE_TRAIN_SCORE < above, "faixa do papel deveria ficar abaixo de {above}");
+        }
+        // Urgências (rampas) vencem o papel: Rest com HP baixo, Deposit com a mochila cheia.
+        use crate::brain::profile::Role;
+        let k = role_world();
+        let ore = inv(&[("copper_ore", 1)]);
+        let mut hurt = role_state(&k, Role::Crafter, skills_of(|_| {}), &ore, (1, 2));
+        assert!(matches!(decide(&hurt), Some(Candidate::RoleTrain { .. })));
+        hurt.hp = 10;
+        assert_eq!(decide(&hurt), Some(Candidate::Rest));
+        let mut full = role_state(&k, Role::Miner, skills_of(|_| {}), &[], (0, 0));
+        full.inv_count = 90;
+        assert_eq!(decide(&full), Some(Candidate::Deposit));
+        // Treino de papel concreto pontua exatamente a constante.
+        let c = role_train_of(&role_state(&k, Role::Crafter, skills_of(|_| {}), &ore, (1, 2))).unwrap();
+        assert!((score(&c, &hurt) - ROLE_TRAIN_SCORE).abs() < 1e-9);
+    }
+
+    #[test]
+    fn role_training_picks_lowest_primary_skill_ties_by_name() {
+        use crate::brain::profile::Role;
+        use crate::brain::training::TrainAction;
+        let k = role_world();
+        let ore = inv(&[("copper_ore", 1)]);
+        let skill_of = |sk: Skills| current_role_train(&role_state(&k, Role::Crafter, sk, &ore, (0, 0))).map(|g| g.skill);
+        // Tudo em 1: empate → menor nome (gearcrafting).
+        assert_eq!(skill_of(skills_of(|_| {})).as_deref(), Some("gearcrafting"));
+        assert_eq!(skill_of(skills_of(|s| s.gearcrafting = 2)).as_deref(), Some("jewelrycrafting"));
+        assert_eq!(skill_of(skills_of(|s| { s.gearcrafting = 3; s.jewelrycrafting = 2 })).as_deref(), Some("weaponcrafting"));
+        // Alvo = atual + 5; o passo com o insumo na mão é o craft do kit no workshop da skill.
+        let s = role_state(&k, Role::Crafter, skills_of(|_| {}), &ore, (0, 0));
+        let g = current_role_train(&s).unwrap();
+        assert_eq!(g.target_level, 1 + ROLE_TRAIN_STEP);
+        assert_eq!(g.key(), "role-train:gearcrafting");
+        let want = Candidate::RoleTrain { skill: "gearcrafting".into(), step: RoleTrainStep::Act(TrainAction::Craft { item: "gc_kit".into(), tile: (1, 2) }) };
+        assert_eq!(decide(&s), Some(want.clone()));
+        assert_eq!(next_step(&want, &s), Step::Move { x: 1, y: 2 });
+        let at = role_state(&k, Role::Crafter, skills_of(|_| {}), &ore, (1, 2));
+        assert_eq!(next_step(&want, &at), Step::Craft { code: "gc_kit".into() });
+        // Sem o insumo: coleta o minério (mesmo fluxo do Train da slice 3).
+        let s = role_state(&k, Role::Crafter, skills_of(|_| {}), &[], (0, 0));
+        assert_eq!(role_train_of(&s), Some(Candidate::RoleTrain { skill: "gearcrafting".into(),
+            step: RoleTrainStep::Act(TrainAction::Gather { resource: "copper_rocks".into(), tile: (2, 0) }) }));
+        // Insumo no banco: saque (capado) dos insumos.
+        let bank = vec![ItemStack { code: "copper_ore".into(), quantity: 5 }];
+        let mut s = role_state(&k, Role::Crafter, skills_of(|_| {}), &[], (0, 0));
+        s.bank_all = &bank;
+        assert_eq!(role_train_of(&s), Some(Candidate::RoleTrain { skill: "gearcrafting".into(),
+            step: RoleTrainStep::Withdraw(vec![("copper_ore".into(), 1)]) }));
+        assert_eq!(next_step(&role_train_of(&s).unwrap(), &s), Step::Move { x: 5, y: 5 });
+    }
+
+    #[test]
+    fn role_training_stops_when_effort_exceeds_cap() {
+        use crate::brain::profile::Role;
+        // Kit de 30 minérios por craft: 1→6 custa centenas de ações → sem treino de papel.
+        let k = role_world_with(&[("wc_kit", "weaponcrafting", 30), ("gc_kit", "gearcrafting", 30), ("jc_kit", "jewelrycrafting", 30)]);
+        let s = role_state(&k, Role::Crafter, skills_of(|_| {}), &[], (0, 0));
+        let plan = best_training(&k, &s.skills, &s.skill_xp, "gearcrafting", 6, s.inventory, s.pos).expect("existe atividade");
+        assert!(plan.actions_to_target > crate::brain::loadout::GEAR_MAX_EFFORT_ACTIONS, "{}", plan.actions_to_target);
+        assert_eq!(current_role_train(&s), None);
+        assert_eq!(role_train_of(&s), None);
+        // Controle: o kit barato fica dentro do teto.
+        let k = role_world();
+        let s = role_state(&k, Role::Crafter, skills_of(|_| {}), &[], (0, 0));
+        let g = current_role_train(&s).expect("treino barato");
+        assert!(g.effort() <= crate::brain::loadout::GEAR_MAX_EFFORT_ACTIONS, "{}", g.effort());
+        // Sem nenhuma atividade (skill sem receitas) → sem treino; o papel coleta/luta normalmente.
+        let k = role_world_with(&[]);
+        let s = role_state(&k, Role::Crafter, skills_of(|_| {}), &[], (0, 0));
+        assert_eq!(current_role_train(&s), None);
+        assert_eq!(decide(&s), Some(Candidate::Gather { code: "spruce_tree".into(), tile: (0, 9) }));
+    }
+
+    #[test]
+    fn role_training_skips_skill_in_skip_list() {
+        use crate::brain::profile::Role;
+        let k = role_world();
+        let ore = inv(&[("copper_ore", 1)]);
+        // A chave da meta no skip-list (falha ao vivo / orçamento estourado) tira AQUELA skill: a
+        // próxima de menor nível assume.
+        let skip = vec![role_train_key("gearcrafting")];
+        let mut s = role_state(&k, Role::Crafter, skills_of(|_| {}), &ore, (0, 0));
+        s.skip_gear = &skip;
+        assert_eq!(current_role_train(&s).map(|g| g.skill).as_deref(), Some("jewelrycrafting"));
+        let skip = vec![role_train_key("gearcrafting"), role_train_key("jewelrycrafting"), role_train_key("weaponcrafting")];
+        s.skip_gear = &skip;
+        assert_eq!(current_role_train(&s), None);
+        assert_eq!(role_train_of(&s), None);
+        // A meta de papel não é candidato de GEAR (não gasta o orçamento da meta de gear).
+        assert!(!is_gear_candidate(&Candidate::RoleTrain { skill: "x".into(), step: RoleTrainStep::Withdraw(vec![]) }));
+    }
+
+    #[test]
+    fn role_choice_independent_of_position() {
+        use crate::brain::profile::Role;
+        let k = role_world();
+        // Minerador com mining 4: iron_rocks (longe de (2,0)) vence de qualquer posição.
+        for pos in [(0, 0), (2, 0), (9, 9), (-5, 3)] {
+            let s = role_state(&k, Role::Miner, skills_of(|s| s.mining = 4), &[], pos);
+            assert_eq!(decide(&s), Some(Candidate::Gather { code: "iron_rocks".into(), tile: (9, 0) }), "pos {pos:?}");
+            let c = role_state(&k, Role::Crafter, skills_of(|_| {}), &[], pos);
+            let g = current_role_train(&c).unwrap();
+            assert_eq!((g.skill.as_str(), g.product()), ("gearcrafting", Some("gc_kit")), "pos {pos:?}");
+        }
+    }
+
+    #[test]
+    fn crafter_trains_only_crafting_skills() {
+        use crate::brain::profile::Role;
+        let k = role_world();
+        // mining em 1 é a MENOR skill do personagem, mas não é do papel: o treino é de craft.
+        let sk = skills_of(|s| { s.weaponcrafting = 3; s.gearcrafting = 3; s.mining = 1; s.jewelrycrafting = 1 });
+        let s = role_state(&k, Role::Crafter, sk, &[], (0, 0));
+        let g = current_role_train(&s).unwrap();
+        assert_eq!(g.skill, "jewelrycrafting");
+        assert!(Role::Crafter.primary_skills().contains(&g.skill.as_str()));
+        // Sem viés de coleta: coletar copper vale o baseline para o artesão.
+        assert!((score(&Candidate::Gather { code: "copper_rocks".into(), tile: (2, 0) }, &s) - GATHER_SCORE).abs() < 1e-9);
+        // O minerador não treina craft (mining não tem receitas aqui e passa do teto).
+        let m = role_state(&k, Role::Miner, sk, &[], (0, 0));
+        assert_eq!(current_role_train(&m), None);
+    }
+
+    #[test]
+    fn training_products_are_sellable_surplus() {
+        use crate::brain::profile::Role;
+        let k = role_world();
+        let m = mk_market(&[], &[npc_item("gc_kit", None, Some(10)), npc_item("copper_ore", None, Some(10))]);
+        // 5 gc_kit (produto do treino; equipável → no pool, como build_pool faria) + 1 minério (insumo).
+        let stuff = inv(&[("gc_kit", 5), ("copper_ore", 1)]);
+        let mut s = role_state(&k, Role::Crafter, skills_of(|_| {}), &stuff, (0, 0));
+        s.market = Some(m);
+        s.gold = 500;
+        s.hand_gold = 500;
+        s.gear_pool = gpool(&[("gc_kit", 5, Source::Inventory)]);
+        assert_eq!(current_role_train(&s).and_then(|g| g.product().map(str::to_string)).as_deref(), Some("gc_kit"));
+        let sells: Vec<_> = econ_of(&s).into_iter().filter(|c| matches!(c, Candidate::SellSurplus { .. })).collect();
+        assert_eq!(sells.len(), 1, "{sells:?}");
+        assert!(matches!(&sells[0], Candidate::SellSurplus { plan, .. } if plan.item == "gc_kit" && plan.qty == 5), "{sells:?}");
+        // Depósito: poupa o INSUMO do treino, não o produto.
+        let mut at_bank = role_state(&k, Role::Crafter, skills_of(|_| {}), &stuff, (5, 5));
+        at_bank.inv_count = 90; // força o Deposit
+        assert_eq!(decide(&at_bank), Some(Candidate::Deposit));
+        assert_eq!(next_step(&Candidate::Deposit, &at_bank), Step::DepositExcept { keep: vec![("copper_ore".into(), 1)] });
+        // Vestido continua protegido.
+        let mut worn_s = role_state(&k, Role::Crafter, skills_of(|_| {}), &stuff, (0, 0));
+        worn_s.market = Some(m);
+        worn_s.gold = 500;
+        worn_s.loadout = worn(&[(Slot::Ring1, "gc_kit")]);
+        assert!(!econ_of(&worn_s).iter().any(|c| matches!(c, Candidate::SellSurplus { plan, .. } if plan.item == "gc_kit")));
     }
 }
