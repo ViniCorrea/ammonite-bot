@@ -1,0 +1,186 @@
+spent 0
+call get_character(hero)
+call get_my_ge_orders()
+call move_character(5,1)
+call ge_create_sell_order(hero,ash_wood,12,9)
+call move_character(3,0)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call get_my_ge_orders()
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call fight(hero)
+call move_character(2,3)
+call npc_sell(hero,feather,20)
+call npc_sell(hero,feather,10)
+call move_character(5,1)
+call ge_cancel(hero,mock-order-1)
+data get_bank_details
+data get_ge_orders
+data get_npc_items
+data get_ge_history(ash_wood)
+data get_bank_details
+data get_ge_orders
+data get_bank_details
+data get_ge_orders
+data get_bank_details
+data get_ge_orders
+log [hero] economia: mercado lido no tick 1 — book 3 ordens (1 pág.), 0 próprias, 1 históricos, itens de NPC 1 — ~4 leituras
+log [hero] [1] meta de gear: nenhuma
+log [hero] [1] SellSurplus { plan: SellPlan { item: "ash_wood", qty: 12, quote: SellQuote { route: Ge { price: 9 } } }, tile: (5, 1) } → Move { x: 5, y: 1 } ✓
+log [hero] [2] ordem de venda criada: 12× ash_wood a 9/un (mock-order-1) — ouro agora 1000
+log [hero] [2] SellSurplus { plan: SellPlan { item: "ash_wood", qty: 12, quote: SellQuote { route: Ge { price: 9 } } }, tile: (5, 1) } → GeCreateSell { code: "ash_wood", quantity: 12, price: 9 } ✓
+log [hero] [3] Fight { code: "chicken", tile: (3, 0) } → Move { x: 3, y: 0 } ✓
+log [hero] [4] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [5] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [6] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [7] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [8] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [9] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [10] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [11] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [12] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [13] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [14] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [15] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [16] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [17] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [18] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [19] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [20] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] economia: mercado lido no tick 21 — book 4 ordens (1 pág.), 1 próprias, 0 históricos — ~2 leituras
+log [hero] [21] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [22] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [23] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [24] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [25] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [26] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [27] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [28] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [29] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [30] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [31] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [32] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [33] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [34] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [35] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [36] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [37] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [38] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [39] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [40] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] economia: vendas creditaram 240 ouro no banco (sessão: 240)
+log [hero] economia: mercado lido no tick 41 — book 4 ordens (1 pág.), 1 próprias, 0 históricos — ~2 leituras
+log [hero] [41] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [42] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [43] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [44] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [45] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [46] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [47] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [48] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [49] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [50] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [51] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [52] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [53] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [54] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [55] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [56] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [57] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [58] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [59] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [60] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] economia: mercado lido no tick 61 — book 4 ordens (1 pág.), 1 próprias, 0 históricos — ~2 leituras
+log [hero] [61] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [62] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [63] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [64] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [65] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [66] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [67] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [68] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [69] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [70] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [71] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [72] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [73] Fight { code: "chicken", tile: (3, 0) } → Fight ✓
+log [hero] [73] luta PERDIDA contra chicken (HP 100/100); fora da escolha até o equipamento mudar (assinatura 0aaf9da0e294d3bc)
+log [hero] [74] SellSurplus { plan: SellPlan { item: "feather", qty: 20, quote: SellQuote { route: Npc { npc: "merchant", tile: (2, 3), price: 2 } } }, tile: (2, 3) } → Move { x: 2, y: 3 } ✓
+log [hero] [75] venda ao NPC: 20× feather por 40 ouro — ouro agora 1040
+log [hero] [75] SellSurplus { plan: SellPlan { item: "feather", qty: 20, quote: SellQuote { route: Npc { npc: "merchant", tile: (2, 3), price: 2 } } }, tile: (2, 3) } → NpcSell { code: "feather", quantity: 20 } ✓
+log [hero] [76] venda ao NPC: 10× feather por 20 ouro — ouro agora 1060
+log [hero] [76] SellSurplus { plan: SellPlan { item: "feather", qty: 10, quote: SellQuote { route: Npc { npc: "merchant", tile: (2, 3), price: 2 } } }, tile: (2, 3) } → NpcSell { code: "feather", quantity: 10 } ✓
+log [hero] [77] CancelStaleOrder { id: "mock-order-1", tile: (5, 1) } → Move { x: 5, y: 1 } ✓
+log [hero] [78] ordem mock-order-1 cancelada: 12× ash_wood voltaram ao inventário — ouro agora 1060
+log [hero] [78] CancelStaleOrder { id: "mock-order-1", tile: (5, 1) } → GeCancel { id: "mock-order-1" } ✓
+log [hero] live: idle (1/3) — reavaliando em 30s
+log [hero] live: idle (2/3) — reavaliando em 30s
+log [hero] live: parando — idle esgotado após 3 tentativas — nada a fazer, esperar não muda o cenário. ticks=78 ações=[move=4 gather=0 rest=0 deposit=0 fight=70 craft=0 withdraw=0 equip=0 trade_task=0 cancel_task=0 accept_task=0 complete_task=0 train=0 ge_buy=0 npc_buy=0 ge_sell=1 npc_sell=2 ge_cancel=1 gold_withdraw=0] estado: hp=100/100 nivel=1 pos=(5,1) inventario=12 economia: banco=1240 vendas_creditadas_sessão=240 gasto_hoje=0/200

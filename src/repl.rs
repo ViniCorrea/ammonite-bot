@@ -2809,4 +2809,73 @@ mod tests {
             "mãos {hand_a}+{hand_b}, banco real {real_bank}\na: {:?}\nb: {:?}", ma.calls(), mb.calls());
         assert_eq!(n_calls(&ma.calls(), "ge_buy(") + n_calls(&mb.calls(), "ge_buy("), 1);
     }
+
+    // --- Slice 5 (Task 2, fix): oráculo dos caminhos de VENDA (1 personagem) ---
+    // Venda ao NPC, ordem de venda no GE, cancelamento da ordem velha e renda de vendas creditada
+    // no banco. O arquivo dourado foi gravado com o código de 6fba1b3 (slice 4 + Task 1, antes da
+    // conta compartilhada) com o mesmo dublê; aqui tem que dar idêntico.
+    // Regravar (só de propósito): ORACLE_RECORD=1 cargo test single_character_sell_paths_identical_to_slice4
+    fn sell_world() -> Knowledge {
+        let chicken = crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let item = |code: &str, type_: &str, effects: Vec<crate::world::models::Effect>| crate::world::models::Item {
+            conditions: vec![], effects, code: code.into(), name: code.into(), level: 1, type_: type_.into(),
+            subtype: String::new(), craft: None };
+        let stick = item("wooden_stick", "weapon", vec![crate::world::models::Effect { code: "attack_earth".into(), value: 4 }]);
+        Knowledge::build(vec![], vec![mtile(3, 0, "monster", "chicken"), mtile(5, 1, "grand_exchange", "grand_exchange"),
+            mtile(2, 3, "npc", "merchant")], vec![chicken],
+            vec![stick, item("feather", "resource", vec![]), item("ash_wood", "resource", vec![])])
+    }
+
+    async fn sell_trace() -> String {
+        fn strip_ts(l: &str) -> String { l.split_once("] ").map_or(l.to_string(), |(_, r)| r.to_string()) }
+        crate::live_log::take_captured();
+        let k = sell_world();
+        let mut hero = trader(1_000, 3, 0);
+        // Mochila 42/60 (≥ 60%: venda ativa) e ash_wood 12 × 9 ≥ 100 (venda urgente): vende cedo.
+        hero.inventory_max_items = 60;
+        hero.inventory = vec![
+            crate::models::InventorySlot { slot: 0, code: "feather".into(), quantity: 30 },
+            crate::models::InventorySlot { slot: 1, code: "ash_wood".into(), quantity: 12 },
+        ];
+        let mock = MockGameClient::new(hero);
+        mock.set_auto_moves(true);
+        // Perde a 70ª luta: o chicken sai da escolha e sobra o mercado — a ordem do GE (velha,
+        // 60+ ticks) é cancelada.
+        mock.lose_fights_after(69);
+        mock.set_npc_items(vec![crate::world::models::NpcItem { code: "feather".into(), npc: "merchant".into(),
+            currency: "gold".into(), buy_price: None, sell_price: Some(2) }]);
+        mock.set_ge_book(vec![book_order("x1", "other", "ash_wood", 5, 10), book_order("x2", "other2", "ash_wood", 5, 11),
+            book_order("x3", "other3", "ash_wood", 5, 12)]);
+        mock.set_ge_history("ash_wood", (0..3).map(|i| crate::world::models::GeHistoryEntry { order_id: format!("h{i}"),
+            seller: "s".into(), buyer: "b".into(), code: "ash_wood".into(), quantity: 1, price: 10, sold_at: "t".into() }).collect());
+        // Banco: base 1000, depois uma venda creditada (+240) na 3ª leitura.
+        mock.push_bank_gold_reads(&[1_000, 1_000, 1_240]);
+        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(100), &fixed_clock).await.spent;
+        let mut out = format!("spent {spent}\n");
+        for c in mock.calls() { out.push_str(&format!("call {c}\n")); }
+        for c in mock.data_calls() { out.push_str(&format!("data {c}\n")); }
+        for l in crate::live_log::take_captured() { out.push_str(&format!("log {}\n", strip_ts(&l))); }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_character_sell_paths_identical_to_slice4() {
+        let got = sell_trace().await;
+        for needle in ["call npc_sell(", "call ge_create_sell_order(", "call ge_cancel(", "vendas creditaram 240"] {
+            assert!(got.contains(needle), "roteiro não exercita {needle}:\n{got}");
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/slice4_sell_oracle.txt");
+        if std::env::var("ORACLE_RECORD").as_deref() == Ok("1") {
+            std::fs::write(path, &got).unwrap();
+        }
+        let want = include_str!("testdata/slice4_sell_oracle.txt");
+        if got != want {
+            let first = got.lines().zip(want.lines()).position(|(a, b)| a != b);
+            panic!("diverge da slice 4 na linha {first:?}:\n--- got\n{got}");
+        }
+    }
 }

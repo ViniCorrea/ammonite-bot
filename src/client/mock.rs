@@ -59,6 +59,12 @@ pub(crate) struct MockGameClient {
     ge_history: Mutex<std::collections::HashMap<String, Vec<GeHistoryEntry>>>,
     data_calls: Mutex<Vec<String>>,
     fail_market_reads: Mutex<bool>,
+    // Oráculo de venda (slice 5): move sem resposta enfileirada só move o personagem atual, e
+    // leituras do banco seguem um roteiro (venda creditada no meio da execução).
+    auto_moves: Mutex<bool>,
+    bank_reads: Mutex<VecDeque<i32>>,
+    fights_won: Mutex<u32>,
+    lose_after: Mutex<Option<u32>>,
     // Latência simulada (slice 5): leituras de mercado e lutas esperam isto (tempo do tokio —
     // pausado nos testes) para personagens concorrentes se intercalarem. O valor lido é o do
     // INÍCIO da chamada (como um GET que sai antes de uma mudança e volta depois).
@@ -97,6 +103,10 @@ impl MockGameClient {
             ge_history: Mutex::new(std::collections::HashMap::new()),
             data_calls: Mutex::new(Vec::new()),
             fail_market_reads: Mutex::new(false),
+            auto_moves: Mutex::new(false),
+            bank_reads: Mutex::new(VecDeque::new()),
+            fights_won: Mutex::new(0),
+            lose_after: Mutex::new(None),
             read_delay: Mutex::new(None),
             action_delay: Mutex::new(None),
         }
@@ -150,6 +160,11 @@ impl MockGameClient {
         });
         GeOrderCreated { id, created_at: "t".into(), code: code.into(), quantity, price, total_price: price * quantity }
     }
+
+    pub(crate) fn set_auto_moves(&self, on: bool) { *self.auto_moves.lock().unwrap() = on; }
+    pub(crate) fn push_bank_gold_reads(&self, golds: &[i32]) { self.bank_reads.lock().unwrap().extend(golds.iter().copied()); }
+    // Luta do fallback: vence `n` vezes e depois perde sempre.
+    pub(crate) fn lose_fights_after(&self, n: u32) { *self.lose_after.lock().unwrap() = Some(n); }
 
     pub(crate) fn push_move(&self, r: Result<MoveData, GameError>) {
         self.moves.lock().unwrap().push_back(r);
@@ -215,12 +230,16 @@ impl ActionClient for MockGameClient {
     async fn move_character(&self, _name: &str, x: i32, y: i32) -> Result<MoveData, GameError> {
         // PERF: idem get_character — format! aloca uma String; irrelevante em teste.
         self.calls.lock().unwrap().push(format!("move_character({x},{y})"));
-        let r = self
-            .moves
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("MockGameClient: nenhuma resposta de move enfileirada");
+        let queued = self.moves.lock().unwrap().pop_front();
+        let r = match queued {
+            Some(r) => r,
+            None if *self.auto_moves.lock().unwrap() => {
+                let mut d = move_ok(x, y);
+                d.character = Character { x, y, ..self.character.lock().unwrap().clone() };
+                Ok(d)
+            }
+            None => panic!("MockGameClient: nenhuma resposta de move enfileirada"),
+        };
         // Mantém o "estado" do personagem coerente: um move bem-sucedido move o mock.
         if let Ok(ref data) = r {
             // PERF: clone do Character para gravar o novo estado do mock; cópia
@@ -276,9 +295,13 @@ impl ActionClient for MockGameClient {
         if let Some(r) = self.fights.lock().unwrap().pop_front() {
             return r;
         }
+        let result = {
+            let mut won = self.fights_won.lock().unwrap();
+            if self.lose_after.lock().unwrap().is_some_and(|n| *won >= n) { "loss" } else { *won += 1; "win" }
+        };
         Ok(FightData {
             cooldown: past_cooldown("fight"),
-            fight: FightResult { result: "win".into(), turns: 1, opponent: "dummy".into(), logs: vec![], characters: vec![] },
+            fight: FightResult { result: result.into(), turns: 1, opponent: "dummy".into(), logs: vec![], characters: vec![] },
             characters: vec![self.character.lock().unwrap().clone()],
         })
     }
@@ -597,6 +620,7 @@ impl ActionClient for MockGameClient {
     // Ouro do banco = o mesmo `bank_gold` que deposit/withdraw_gold movem. Vai para data_calls.
     async fn get_bank_details(&self) -> Result<crate::models::BankDetails, GameError> {
         self.market_read("get_bank_details".into())?;
+        if let Some(g) = self.bank_reads.lock().unwrap().pop_front() { *self.bank_gold.lock().unwrap() = g; }
         let gold = *self.bank_gold.lock().unwrap();
         self.read_pause().await;
         Ok(crate::models::BankDetails { slots: 50, gold, ..Default::default() })
