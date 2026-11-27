@@ -55,8 +55,21 @@ where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
     Fut: Future<Output = RunEnd> + Send + 'static,
 {
+    supervise_with_give_up(specs, run_one, policy, |_: String| std::future::ready(())).await
+}
+
+// Como `supervise`, chamando `on_give_up(nome)` quando o supervisor DESISTE de um personagem
+// (teto de reinícios): o estado de conta larga o que ele deixou em voo (ver
+// AccountState::forget_character). Fim normal não chama.
+pub async fn supervise_with_give_up<F, Fut, G, GFut>(specs: Vec<CharacterSpec>, run_one: F, policy: RestartPolicy, on_give_up: G)
+where
+    F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = RunEnd> + Send + 'static,
+    G: Fn(String) -> GFut + Send + Sync + Clone + 'static,
+    GFut: Future<Output = ()> + Send + 'static,
+{
     let handles: Vec<_> = specs.into_iter()
-        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy))))
+        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy, on_give_up.clone()))))
         .collect();
     for (name, h) in handles {
         // O laço por personagem não deveria falhar (o pânico da execução é pego dentro dele);
@@ -67,10 +80,12 @@ where
     }
 }
 
-async fn supervise_one<F, Fut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy)
+async fn supervise_one<F, Fut, G, GFut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy, on_give_up: G)
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = RunEnd> + Send + 'static,
+    G: Fn(String) -> GFut + Send + Sync + 'static,
+    GFut: Future<Output = ()> + Send + 'static,
 {
     let name = spec.name.clone();
     // Instantes dos reinícios recentes (janela deslizante de 1 h). Relógio do tokio: os
@@ -94,6 +109,7 @@ where
                 "supervisor: {why}; {} reinícios na última hora (teto {}) — desistindo deste personagem",
                 restarts.len(), policy.max_restarts_per_hour
             ));
+            on_give_up(name).await;
             return;
         }
         let wait = backoff_secs(policy.base_backoff_secs, restarts.len() as u32);
@@ -232,4 +248,21 @@ mod tests {
         assert_eq!(*runs.lock().unwrap(), 2);
         assert_eq!(t0.elapsed().as_secs(), 0, "fim normal não espera backoff");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn give_up_hook_called_once_with_the_name_only_on_give_up() {
+        let gave_up: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let g = gave_up.clone();
+        let hook = move |name: String| {
+            let g = g.clone();
+            async move { g.lock().unwrap().push(name); }
+        };
+        let run_one = |spec: CharacterSpec| async move {
+            if spec.name == "Flaky" { RunEnd::Stopped } else { RunEnd::Finished }
+        };
+        supervise_with_give_up(specs(&["Flaky", "Fine"]), run_one,
+            RestartPolicy { max_restarts_per_hour: 2, base_backoff_secs: 1 }, hook).await;
+        assert_eq!(*gave_up.lock().unwrap(), vec!["Flaky".to_string()]);
+    }
 }
+

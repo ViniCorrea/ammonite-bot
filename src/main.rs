@@ -101,12 +101,24 @@ async fn main() {
             // teto/hora). O future do live_loop é Send com o cliente concreto (HttpGameClient):
             // as traits usam `async fn` sem bound de Send, mas o auto-trait é checado no tipo
             // concreto — então `tokio::spawn` no runtime multi-thread compila sem LocalSet.
+            let account_for_give_up = account.clone();
             let run_one = move |spec: CharacterSpec| {
                 let (client, knowledge, account) = (client.clone(), knowledge.clone(), account.clone());
                 let profile = profile_for(spec.role);
                 async move { repl::live_loop_shared(&*client, &spec.name, &knowledge, &profile, max_ticks, &account).await }
             };
-            supervisor::supervise(specs, run_one, RestartPolicy::default()).await;
+            // Desistiu de um personagem: o que ele deixou reservado em voo sai da riqueza
+            // prometida da conta (o custo fica no teto) — sem ouro fantasma travando os outros.
+            let forget = move |name: String| {
+                let account = account_for_give_up.clone();
+                async move {
+                    let lost = account.with(|a| a.forget_character(&name)).await;
+                    if lost > 0 {
+                        live_log::log_line_for(&name, &format!("economia: reserva de {lost} ouro largada (personagem parado; fica no gasto do dia)"));
+                    }
+                }
+            };
+            supervisor::supervise_with_give_up(specs, run_one, RestartPolicy::default(), forget).await;
         }
         BootMode::Interactive => {
             let profile = profile_for(specs[0].role);

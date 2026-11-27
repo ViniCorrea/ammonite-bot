@@ -81,6 +81,7 @@ struct InFlight {
     id: u64,
     owner: String,
     cost: i32,
+    day: Option<NaiveDate>,
 }
 
 /// Quadro de pedidos entre personagens (Task 4). Só o lugar reservado por enquanto.
@@ -193,6 +194,17 @@ impl AccountState {
         stale
     }
 
+    /// O supervisor DESISTIU do personagem `who` (não volta nesta execução do processo): as
+    /// reservas em voo dele fecham pelo custo planejado (já no teto: pode ter cobrado) e saem da
+    /// riqueza prometida — senão ficariam como ouro "fantasma" travando os outros. Devolve o total.
+    pub fn forget_character(&mut self, who: &str) -> i32 {
+        self.char_ticks.remove(who);
+        let lost: i32 = self.in_flight.iter().filter(|f| f.owner == who).map(|f| f.cost).sum();
+        // O custo planejado já está no teto (lançado na reserva): fechar = só largar a promessa.
+        self.in_flight.retain(|f| f.owner != who);
+        lost
+    }
+
     pub fn refreshing(&self) -> bool { self.refreshing.load(Ordering::Acquire) }
 
     /// Pega o direito de ler o mercado, se ninguém estiver lendo.
@@ -256,6 +268,7 @@ impl AccountState {
         self.own_seq += 1;
         self.own_events.push((self.own_seq, OwnEvent::Removed(id.to_string())));
         self.own_orders.retain(|o| o.id != id);
+        self.created_orders.remove(id);
     }
 
     /// Ordens próprias lidas da API num refresh que começou em `seq`: substitui a lista e
@@ -270,6 +283,9 @@ impl AccountState {
             }
         }
         self.own_events.retain(|(s, _)| *s > seq);
+        // Ordem que sumiu da conta (vendida, expirada, cancelada) sai do registro de criadas.
+        let own = &self.own_orders;
+        self.created_orders.retain(|id, _| own.iter().any(|o| &o.id == id));
     }
 
     /// Ids das ordens criadas por `who` (as únicas que ele pode cancelar).
@@ -279,7 +295,18 @@ impl AccountState {
 
     // --- gasto ---
 
-    pub(crate) fn spent(&mut self, now: DateTime<Utc>) -> i32 { self.ledger.spent(now) }
+    pub(crate) fn spent(&mut self, now: DateTime<Utc>) -> i32 {
+        self.roll_day(now);
+        self.ledger.spent(now)
+    }
+
+    // Dia virou: reserva de um dia anterior ainda em voo é fantasma (nenhuma compra dura um dia)
+    // — sai da riqueza prometida. O custo dela ficou no teto daquele dia.
+    fn roll_day(&mut self, now: DateTime<Utc>) {
+        self.ledger.spent(now);
+        let today = self.ledger.day();
+        self.in_flight.retain(|f| f.day == today);
+    }
 
     /// Contabiliza um gasto sem reserva (queda de ouro observada, compra sem token).
     pub(crate) fn book_spend(&mut self, now: DateTime<Utc>, cost: i32) { self.ledger.add(now, cost) }
@@ -294,6 +321,7 @@ impl AccountState {
     /// JÁ lança o custo planejado no teto do dia. Dois personagens no mesmo instante nunca
     /// passam juntos do teto nem da reserva: o segundo vê o custo do primeiro.
     pub fn try_reserve_spend(&mut self, who: &str, now: DateTime<Utc>, hand_gold: i32, unit_price: i32, qty: i32) -> Option<SpendToken> {
+        self.roll_day(now);
         let wealth = hand_gold.saturating_add(self.bank_for_wealth()).saturating_sub(self.in_flight_except(who));
         if !may_spend(wealth, unit_price, qty, self.ledger.spent(now)) {
             return None;
@@ -303,8 +331,9 @@ impl AccountState {
         self.ledger.add(now, cost);
         self.next_token += 1;
         let id = self.next_token;
-        self.in_flight.push(InFlight { id, owner: who.to_string(), cost });
-        Some(SpendToken { id, cost, day: self.ledger.day() })
+        let day = self.ledger.day();
+        self.in_flight.push(InFlight { id, owner: who.to_string(), cost, day });
+        Some(SpendToken { id, cost, day })
     }
 
     /// Reserva terminou com o passo cobrado (ou possivelmente cobrado): o teto fica com o MAIOR
@@ -537,4 +566,44 @@ mod tests {
         let ids: Vec<&str> = a.own_orders.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, vec!["new"]);
     }
+
+    #[tokio::test]
+    async fn forget_character_settles_outstanding_tokens_at_planned_cost() {
+        let h = AccountHandle::new();
+        let _lost = h.with(|a| a.try_reserve_spend("a", now(), 1_000, 4, 10)).await.unwrap();
+        assert_eq!(h.with(|a| a.in_flight_except("b")).await, 40);
+        assert_eq!(h.with(|a| a.forget_character("a")).await, 40);
+        assert_eq!(h.with(|a| a.in_flight_except("b")).await, 0, "sem ouro fantasma para os outros");
+        assert_eq!(h.with(|a| a.spent(now())).await, 40, "custo planejado fica no teto");
+        assert_eq!(h.with(|a| a.forget_character("a")).await, 0);
+    }
+
+    #[test]
+    fn in_flight_from_a_previous_utc_day_is_dropped_at_rollover() {
+        let mut a = AccountState::default();
+        let _lost = a.try_reserve_spend("a", now(), 1_000, 4, 10).unwrap();
+        assert_eq!(a.in_flight_except("b"), 40);
+        let tomorrow = now() + chrono::Duration::days(1);
+        assert_eq!(a.spent(tomorrow), 0);
+        assert_eq!(a.in_flight_except("b"), 0, "nenhuma compra fica em voo por um dia: é fantasma");
+    }
+
+    #[test]
+    fn created_orders_pruned_when_order_leaves_the_account() {
+        let mut a = AccountState::default();
+        let o = |id: &str| GeOrder { id: id.into(), type_: "sell".into(), account: Some("acc".into()), code: "x".into(),
+            quantity: 1, price: 1, created_at: String::new() };
+        a.add_own_order(o("a1"), "a");
+        a.add_own_order(o("a2"), "a");
+        a.add_own_order(o("a3"), "a");
+        // Leitura OK sem a2 (vendida/expirada): sai do registro de criadas.
+        let seq = a.own_seq();
+        a.apply_own_read(vec![o("a1"), o("a3")], seq);
+        assert_eq!(a.created_orders.len(), 2);
+        assert!(!a.created_orders.contains_key("a2"));
+        // Cancelada: sai também.
+        a.remove_own_order("a1");
+        assert_eq!(a.created_orders.keys().collect::<Vec<_>>(), vec!["a3"]);
+    }
 }
+
