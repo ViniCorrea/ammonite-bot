@@ -350,21 +350,42 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
 //
 // Economia (slice 4): o mesmo cliente lê o mercado (DataClient) — ver brain::economy. O relógio
 // (UTC) só serve à contabilidade do gasto diário; é injetável para os testes da virada do dia.
-pub async fn live_loop<C: ActionClient + DataClient>(client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile, max_ticks: Option<usize>) {
-    live_loop_with_clock(client, name, knowledge, profile, max_ticks, &chrono::Utc::now).await;
+//
+// Multi-personagem (slice 5): devolve COMO terminou (RunEnd) para o supervisor decidir se
+// reinicia, e todo log do loop (inclusive economia/executor) sai prefixado com `[nome]` via o
+// escopo de `live_log::with_character`.
+pub async fn live_loop<C: ActionClient + DataClient>(client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile, max_ticks: Option<usize>) -> crate::supervisor::RunEnd {
+    live_loop_with_clock(client, name, knowledge, profile, max_ticks, &chrono::Utc::now).await.end
 }
 
-// Corpo do live_loop com o relógio injetado. Devolve o gasto do dia ao sair (observabilidade dos
-// testes; o live_loop de produção o descarta — o resumo final já está no log).
+// Resultado do loop: como terminou + o gasto do dia ao sair (observabilidade dos testes; o
+// live_loop de produção o descarta — o resumo final já está no log).
+pub(crate) struct LoopOutcome {
+    pub(crate) end: crate::supervisor::RunEnd,
+    // Só os testes leem o gasto (o binário usa só `end`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) spent: i32,
+}
+
+// Corpo do live_loop com o relógio injetado. O relógio é `+ Sync` para o future ser `Send`
+// (o `&dyn Fn` fica vivo através dos `.await`; sem Sync o supervisor não poderia dar spawn).
 pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
-    max_ticks: Option<usize>, clock: &dyn Fn() -> chrono::DateTime<chrono::Utc>,
-) -> i32 {
+    max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
+) -> LoopOutcome {
+    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock)).await
+}
+
+async fn live_loop_body<C: ActionClient + DataClient>(
+    client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
+    max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
+) -> LoopOutcome {
     let mut character = match crate::game::status(client, name).await {
         Ok(c) => c,
         Err(e) => {
             crate::live_log::log_line(&format!("live: erro lendo estado inicial: {}", e));
-            return 0;
+            // Erro (rede/API) antes do 1º tick: parada reiniciável — o supervisor tenta de novo.
+            return LoopOutcome { end: crate::supervisor::RunEnd::Stopped, spent: 0 };
         }
     };
     // Economia (slice 4): snapshot do mercado, ordens próprias, gasto do dia, skip-list de
@@ -414,11 +435,14 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
     // Orçamento de ações por meta de gear (G1, ver brain::budget): um passo de gear que dá certo
     // sem progredir nunca cai no skip-list; o orçamento tira a meta pela sessão ao estourar.
     let mut budget = crate::brain::budget::GoalBudget::new();
+    // Como o loop terminou (cada `break` abaixo define o seu).
+    let end;
 
     loop {
         if let Some(max) = max_ticks {
             if tick >= max {
                 log_summary(&StopReason::MaxTicks(max), tick, &counts, &character, &economy.summary(clock()));
+                end = crate::supervisor::RunEnd::Finished;
                 break;
             }
         }
@@ -527,6 +551,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
             idle_attempts += 1;
             if idle_attempts >= IDLE_MAX_RETRIES {
                 log_summary(&StopReason::IdleExhausted, tick, &counts, &character, &economy.summary(clock()));
+                end = crate::supervisor::RunEnd::Finished;
                 break;
             }
             crate::live_log::log_line(&format!(
@@ -713,6 +738,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
                         &StopReason::CircuitBreaker { last_error: e.to_string() },
                         tick, &counts, &character, &economy.summary(clock()),
                     );
+                    end = crate::supervisor::RunEnd::Stopped;
                     break;
                 }
                 let backoff = FAIL_BACKOFF_SECS * consecutive_failures as u64;
@@ -733,7 +759,7 @@ pub(crate) async fn live_loop_with_clock<C: ActionClient + DataClient>(
             }
         }
     }
-    economy.spent_today(clock())
+    LoopOutcome { end, spent: economy.spent_today(clock()) }
 }
 
 // Passo de mercado deu certo: atualiza a economia (gasto do dia, ordens próprias, compras
@@ -1308,6 +1334,50 @@ mod tests {
             expected.push("gather()".to_string());
         }
         assert_eq!(mock.calls(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_reports_how_it_ended() {
+        use crate::supervisor::RunEnd;
+        let k = world();
+        let p = crate::brain::profile::CharacterProfile::default();
+        // Limite de ticks → fim normal.
+        let mock = MockGameClient::new(character_full_hp(2, 0));
+        mock.push_gather(Ok(gather_ok()));
+        assert_eq!(live_loop(&mock, "hero", &k, &p, Some(1)).await, RunEnd::Finished);
+        // Idle esgotado → fim normal.
+        let idle = MockGameClient::new(Character { level: 0, ..character_full_hp(0, 0) });
+        assert_eq!(live_loop(&idle, "hero", &k, &p, None).await, RunEnd::Finished);
+        // Circuit-breaker → parada reiniciável.
+        let failing = MockGameClient::new(character_full_hp(2, 0));
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            failing.push_gather(Err(GameError::CharacterNotFound));
+        }
+        assert_eq!(live_loop(&failing, "hero", &k, &p, None).await, RunEnd::Stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_runs_under_supervisor_with_shared_client() {
+        // Prova de compilação + comportamento: o future do live_loop é Send + 'static quando
+        // o cliente e o Knowledge vêm por Arc — dá para entregá-lo ao supervisor (tokio::spawn).
+        let k = std::sync::Arc::new(world());
+        let mock = std::sync::Arc::new(MockGameClient::new(character_full_hp(2, 0)));
+        mock.push_gather(Ok(gather_ok()));
+        mock.push_gather(Ok(gather_ok()));
+        let (c, kk) = (mock.clone(), k.clone());
+        let run_one = move |spec: crate::brain::profile::CharacterSpec| {
+            let (c, kk) = (c.clone(), kk.clone());
+            async move {
+                let p = crate::brain::profile::CharacterProfile::for_role(spec.role);
+                live_loop(&*c, &spec.name, &kk, &p, Some(1)).await
+            }
+        };
+        let specs = crate::brain::profile::parse_characters("hero,hero2").unwrap();
+        crate::supervisor::supervise(specs, run_one, crate::supervisor::RestartPolicy::default()).await;
+        let calls = mock.calls();
+        assert!(calls.contains(&"get_character(hero)".to_string()));
+        assert!(calls.contains(&"get_character(hero2)".to_string()));
+        assert_eq!(calls.iter().filter(|c| *c == "gather()").count(), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2182,7 +2252,7 @@ mod tests {
         mock.push_craft(Ok(crate::models::CraftData { cooldown: expired("crafting"), character: with_sword,
             extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 0, items: vec![] } } }));
 
-        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(4), &fixed_clock).await;
+        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(4), &fixed_clock).await.spent;
 
         let calls = mock.calls();
         assert_eq!(n_calls(&calls, "ge_buy(hero,o1,2)"), 1, "{calls:?}");
@@ -2321,7 +2391,7 @@ mod tests {
         with_bars.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 2 }];
         mock.push_move(Ok(moved(&with_bars, 1, 1)));
 
-        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await;
+        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(1), &fixed_clock).await.spent;
 
         assert_eq!(n_calls(&mock.calls(), "ge_buy("), 1, "{:?}", mock.calls());
         assert_eq!(spent, 4);
@@ -2382,7 +2452,7 @@ mod tests {
         let after_withdraw = Character { gold: 4, x: 4, y: 4, ..hero.clone() };
         mock.push_move(Ok(moved(&after_withdraw, 5, 1)));
 
-        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(4), &fixed_clock).await;
+        let spent = live_loop_with_clock(&mock, "hero", &k, &prof(), Some(4), &fixed_clock).await.spent;
 
         let acts: Vec<String> = mock.calls().into_iter()
             .filter(|c| c.starts_with("move_") || c.starts_with("withdraw_gold") || c.starts_with("ge_buy")).collect();

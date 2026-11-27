@@ -3,11 +3,38 @@ use std::path::Path;
 
 pub(crate) const LOG_PATH: &str = "logs/live.log";
 
+// Multi-personagem (slice 5): cada linha de um personagem sai como `[ts] [Nome] msg`.
+// Em vez de passar o nome por dezenas de chamadas (live_loop, economia, executor...), o
+// nome vive num `task_local` do tokio: `with_character(nome, fut)` o define para o future
+// inteiro e `log_line` o consulta. Cada task do supervisor tem o seu — não há mistura entre
+// personagens rodando em paralelo. Fora de um escopo (REPL, boot), a linha fica como antes.
+tokio::task_local! {
+    static CHARACTER: String;
+}
+
+fn tag(name: &str, msg: &str) -> String { format!("[{name}] {msg}") }
+
+// PERF: `try_with` + `format!` alocam uma String por linha só quando há escopo; log é
+// cold path (no máx. algumas linhas por cooldown), irrelevante.
+fn scoped(msg: &str) -> String {
+    CHARACTER.try_with(|n| tag(n, msg)).unwrap_or_else(|_| msg.to_string())
+}
+
+// Roda `fut` com `name` como personagem corrente do log.
+pub async fn with_character<F: std::future::Future>(name: &str, fut: F) -> F::Output {
+    CHARACTER.scope(name.to_string(), fut).await
+}
+
+// Linha explícita de um personagem (ex.: o supervisor, que roda fora do escopo da task).
+pub fn log_line_for(name: &str, msg: &str) { emit(&tag(name, msg)) }
+
 // Escreve uma linha com timestamp em logs/live.log (append) E espelha em stdout.
 // Falha de I/O ao gravar o arquivo NÃO propaga — é observabilidade, não
 // funcionalidade crítica (mesmo espírito de `cache::save`, que também engole
 // falha de gravação em `loader::load`).
-pub fn log_line(msg: &str) {
+pub fn log_line(msg: &str) { emit(&scoped(msg)) }
+
+fn emit(msg: &str) {
     // Em `cargo test` (lib) só imprime: testes de live_loop não podem poluir o log real.
     if cfg!(test) {
         println!("{msg}");
@@ -37,6 +64,30 @@ fn log_line_to(msg: &str, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn log_lines_carry_character_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.log");
+        // log_line_for: `[ts] [Name] msg`.
+        log_line_to(&tag("Vang_Miner", "minerando"), &path);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let line = contents.lines().next().unwrap();
+        assert!(line.starts_with('['));
+        assert!(line.ends_with("] [Vang_Miner] minerando"), "linha: {line}");
+        // Dentro do escopo de um personagem, log_line comum ganha o prefixo sozinho
+        // (cobre economia/executor sem passar o nome por toda chamada)...
+        let inside = with_character("Vang", async { scoped("tick") }).await;
+        assert_eq!(inside, "[Vang] tick");
+        // ... e fora dele (REPL, boot) a linha fica como antes.
+        assert_eq!(scoped("boot"), "boot");
+        // Tasks paralelas não misturam prefixos.
+        let (a, b) = tokio::join!(
+            with_character("Aaa", async { tokio::task::yield_now().await; scoped("x") }),
+            with_character("Bbb", async { tokio::task::yield_now().await; scoped("y") }),
+        );
+        assert_eq!((a.as_str(), b.as_str()), ("[Aaa] x", "[Bbb] y"));
+    }
 
     #[test]
     fn log_line_to_appends_timestamped_lines_to_the_file() {

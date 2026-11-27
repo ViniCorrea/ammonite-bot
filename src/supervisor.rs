@@ -1,0 +1,210 @@
+// Supervisor multi-personagem (slice 5): uma task tokio por personagem, reinício com backoff
+// exponencial para fins anormais (pânico ou circuit-breaker) e desistência após um teto de
+// reinícios por hora. Genérico sobre `run_one` para ser testável com closures e tempo pausado.
+use crate::brain::profile::CharacterSpec;
+use std::future::Future;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartPolicy {
+    pub max_restarts_per_hour: u32,
+    pub base_backoff_secs: u64,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self { RestartPolicy { max_restarts_per_hour: 5, base_backoff_secs: 30 } }
+}
+
+// Como uma execução de um personagem terminou.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    // Fim normal (limite de ticks, idle esgotado): nunca reinicia.
+    Finished,
+    // Parada do circuit-breaker (ou erro de leitura inicial): reinicia após backoff.
+    Stopped,
+}
+
+// Teto do backoff entre reinícios.
+const MAX_BACKOFF_SECS: u64 = 10 * 60;
+const RESTART_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+// Espera antes do reinício nº `n` (0-based): base·2ⁿ, com teto de 10 min.
+fn backoff_secs(base: u64, n: u32) -> u64 {
+    // `checked_shl`/`saturating_mul` evitam overflow do 2ⁿ; qualquer estouro cai no teto.
+    base.saturating_mul(1u64.checked_shl(n).unwrap_or(u64::MAX)).min(MAX_BACKOFF_SECS)
+}
+
+// Roda todos os personagens em paralelo e só retorna quando cada um terminou normal ou
+// esgotou os reinícios. Um personagem nunca derruba outro: cada execução é uma task própria
+// e um pânico vira um `JoinError` tratado aqui.
+pub async fn supervise<F, Fut>(specs: Vec<CharacterSpec>, run_one: F, policy: RestartPolicy)
+where
+    F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = RunEnd> + Send + 'static,
+{
+    let handles: Vec<_> = specs.into_iter()
+        .map(|spec| tokio::spawn(supervise_one(spec, run_one.clone(), policy)))
+        .collect();
+    for h in handles {
+        // O laço por personagem não entra em pânico (o pânico da execução é pego dentro dele).
+        let _ = h.await;
+    }
+}
+
+async fn supervise_one<F, Fut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy)
+where
+    F: Fn(CharacterSpec) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = RunEnd> + Send + 'static,
+{
+    let name = spec.name.clone();
+    // Instantes dos reinícios recentes (janela deslizante de 1 h). Relógio do tokio: os
+    // testes avançam o tempo virtual com `start_paused`.
+    // PERF: Vec pequeno (≤ teto/h, 5) com `retain` por fim anormal — mais simples que um VecDeque.
+    let mut restarts: Vec<tokio::time::Instant> = Vec::new();
+    loop {
+        let end = tokio::spawn(run_one(spec.clone())).await;
+        let why = match end {
+            Ok(RunEnd::Finished) => {
+                crate::live_log::log_line_for(&name, "supervisor: terminou normalmente — sem reinício");
+                return;
+            }
+            Ok(RunEnd::Stopped) => "parou (circuit-breaker / erro)".to_string(),
+            Err(e) if e.is_panic() => "entrou em pânico".to_string(),
+            Err(e) => format!("task abortada ({e})"),
+        };
+        let now = tokio::time::Instant::now();
+        restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+        if restarts.len() as u32 >= policy.max_restarts_per_hour {
+            crate::live_log::log_line_for(&name, &format!(
+                "supervisor: {why}; {} reinícios na última hora (teto {}) — desistindo deste personagem",
+                restarts.len(), policy.max_restarts_per_hour
+            ));
+            return;
+        }
+        let wait = backoff_secs(policy.base_backoff_secs, restarts.len() as u32);
+        crate::live_log::log_line_for(&name, &format!(
+            "supervisor: {why}; reinício {}/{} da última hora em {wait}s",
+            restarts.len() + 1, policy.max_restarts_per_hour
+        ));
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        // Marca o reinício no instante em que ele acontece (depois do backoff).
+        restarts.push(tokio::time::Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::profile::Role;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn specs(names: &[&str]) -> Vec<CharacterSpec> {
+        names.iter().map(|n| CharacterSpec { name: n.to_string(), role: Role::Generalist }).collect()
+    }
+
+    fn count(log: &Mutex<Vec<String>>, name: &str) -> usize {
+        log.lock().unwrap().iter().filter(|n| *n == name).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_one_panic_does_not_stop_others() {
+        // "Boom" entra em pânico na 1ª execução e termina normal na 2ª; os outros dois
+        // terminam normal de primeira e NÃO são afetados pelo pânico do vizinho.
+        let runs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let r = runs.clone();
+        let run_one = move |spec: CharacterSpec| {
+            let r = r.clone();
+            async move {
+                let first = {
+                    let mut g = r.lock().unwrap();
+                    g.push(spec.name.clone());
+                    g.iter().filter(|n| **n == spec.name).count() == 1
+                };
+                // Os vizinhos levam "tempo" (virtual) para terminar: o pânico acontece com eles vivos.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if spec.name == "Boom" && first {
+                    panic!("pânico de teste");
+                }
+                RunEnd::Finished
+            }
+        };
+        supervise(specs(&["Aaa", "Boom", "Ccc"]), run_one, RestartPolicy::default()).await;
+        assert_eq!(count(&runs, "Aaa"), 1);
+        assert_eq!(count(&runs, "Ccc"), 1);
+        assert_eq!(count(&runs, "Boom"), 2, "pânico conta como fim anormal e reinicia");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_restarts_with_backoff_then_gives_up_after_cap() {
+        // Sempre Stopped: 1 execução + 5 reinícios (teto/hora), com espera 30,60,120,240,480 s
+        // entre elas; depois desiste e `supervise` retorna.
+        let starts: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let s = starts.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let s = s.clone();
+            async move {
+                s.lock().unwrap().push(tokio::time::Instant::now());
+                RunEnd::Stopped
+            }
+        };
+        supervise(specs(&["Flaky"]), run_one, RestartPolicy { max_restarts_per_hour: 5, base_backoff_secs: 30 }).await;
+        let starts = starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 6, "1 execução + 5 reinícios, depois desiste");
+        let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(gaps, vec![30, 60, 120, 240, 480]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_backoff_is_capped_at_ten_minutes() {
+        // Teto alto de reinícios: a espera dobra até 600 s e para aí.
+        let starts: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let s = starts.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let s = s.clone();
+            async move {
+                s.lock().unwrap().push(tokio::time::Instant::now());
+                RunEnd::Stopped
+            }
+        };
+        supervise(specs(&["Flaky"]), run_one, RestartPolicy { max_restarts_per_hour: 6, base_backoff_secs: 100 }).await;
+        let starts = starts.lock().unwrap().clone();
+        let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(gaps, vec![100, 200, 400, 600, 600, 600]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_restart_window_slides_after_an_hour() {
+        // Execuções longas (40 min): os reinícios antigos saem da janela de 1 h, então
+        // o teto (2/h) não é atingido tão cedo — roda mais de 1 + 2 vezes.
+        let runs = Arc::new(Mutex::new(0u32));
+        let r = runs.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let r = r.clone();
+            async move {
+                let n = { let mut g = r.lock().unwrap(); *g += 1; *g };
+                tokio::time::sleep(Duration::from_secs(40 * 60)).await;
+                if n >= 6 { RunEnd::Finished } else { RunEnd::Stopped }
+            }
+        };
+        supervise(specs(&["Slow"]), run_one, RestartPolicy { max_restarts_per_hour: 2, base_backoff_secs: 1 }).await;
+        assert_eq!(*runs.lock().unwrap(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_does_not_restart_normal_completion() {
+        let runs = Arc::new(Mutex::new(0u32));
+        let r = runs.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let r = r.clone();
+            async move {
+                *r.lock().unwrap() += 1;
+                RunEnd::Finished
+            }
+        };
+        let t0 = tokio::time::Instant::now();
+        supervise(specs(&["Aaa", "Bbb"]), run_one, RestartPolicy::default()).await;
+        assert_eq!(*runs.lock().unwrap(), 2);
+        assert_eq!(t0.elapsed().as_secs(), 0, "fim normal não espera backoff");
+    }
+}

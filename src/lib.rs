@@ -7,3 +7,4 @@ pub mod world;
 pub mod live_log;
 pub mod verify;
 pub mod gear;
+pub mod supervisor;
