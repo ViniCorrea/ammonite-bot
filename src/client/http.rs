@@ -13,16 +13,51 @@ pub struct HttpGameClient {
     // conexão TCP+TLS já aberta). Criar Client::new() por request refaria o
     // handshake TLS a cada chamada — caro num código I/O-bound como este.
     http: reqwest::Client,
+    // (conexão, request inteira) com que `http` foi construído; None = sem teto (só testes).
+    timeouts: Option<(Duration, Duration)>,
     base_url: String,
     token: String,
     // Slice 1: se definido, toda resposta de AÇÃO (/action/) é anexada a este JSONL.
     capture_path: Option<PathBuf>,
 }
 
+/// Teto para abrir a conexão (TCP+TLS).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Teto de uma request inteira (até o fim do corpo). Sem isto um socket parado penduraria a
+/// leitura para sempre (o refresh do mercado da conta inteira junto).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Estouro vira `reqwest::Error` de timeout → GameError::Network (transitório: o executor e o
+// refresh já tratam como falha de rede).
+fn build_http(connect: Duration, request: Duration) -> reqwest::Client {
+    // Mesma condição de falha do `Client::new()` (backend TLS indisponível): panic no boot.
+    reqwest::Client::builder().connect_timeout(connect).timeout(request).build()
+        .expect("falha ao montar o cliente HTTP (backend TLS)")
+}
+
 impl HttpGameClient {
+    /// Troca os tetos de tempo (os testes usam valores curtos).
+    pub fn with_timeouts(mut self, connect: Duration, request: Duration) -> Self {
+        self.http = build_http(connect, request);
+        self.timeouts = Some((connect, request));
+        self
+    }
+
+    /// SÓ para testes com o relógio do tokio pausado (`start_paused`): o tempo virtual avança
+    /// sozinho enquanto o runtime espera o socket real do wiremock, e qualquer teto de tempo do
+    /// reqwest estouraria na hora. Produção nunca chama isto.
+    pub fn without_timeouts(mut self) -> Self {
+        self.http = reqwest::Client::new();
+        self.timeouts = None;
+        self
+    }
+
+    pub fn timeouts(&self) -> Option<(Duration, Duration)> { self.timeouts }
+
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
         HttpGameClient {
-            http: reqwest::Client::new(),
+            http: build_http(DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
+            timeouts: Some((DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)),
             base_url: base_url.into(),
             token: token.into(),
             capture_path: None,

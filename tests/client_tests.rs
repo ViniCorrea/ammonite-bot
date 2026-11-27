@@ -115,3 +115,29 @@ async fn acao_e_erro_sao_capturados_em_arquivo() {
     assert_eq!(ls[0]["status"], 200);
     assert_eq!(ls[1]["status"], 499);
 }
+
+// Slice 5 (Task 2, fix): sem teto de tempo, uma resposta que nunca chega penduraria a leitura
+// (e o refresh do mercado da conta inteira) para sempre.
+#[tokio::test]
+async fn hung_response_times_out_as_network_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/characters/Hero"))
+        .respond_with(ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"data": {}}))
+            .set_delay(std::time::Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    let client = HttpGameClient::new(server.uri(), "t")
+        .with_timeouts(std::time::Duration::from_millis(200), std::time::Duration::from_millis(300));
+    let start = std::time::Instant::now();
+    let r = client.get_character("Hero").await;
+    assert!(matches!(r, Err(GameError::Network(_))), "{r:?}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+#[test]
+fn default_client_has_connect_and_request_timeouts() {
+    let c = HttpGameClient::new("http://localhost", "t");
+    assert_eq!(c.timeouts(), Some((std::time::Duration::from_secs(10), std::time::Duration::from_secs(30))));
+}

@@ -52,6 +52,10 @@ pub(crate) const MAX_REFUSALS_PER_TICK: u32 = 3;
 pub(crate) const CANCEL_COOLDOWN_TICKS: usize = 200;
 /// Snapshot mais velho que isto (leituras do book falhando) é descartado: economia parada.
 pub(crate) const MARKET_MAX_AGE_TICKS: usize = 3 * MARKET_REFRESH_TICKS;
+/// Teto de tempo da fase de leituras HTTP de um refresh. Uma leitura pendurada (socket parado)
+/// seguraria `refreshing` para sempre e pararia o mercado da CONTA inteira; estourou → as
+/// leituras são abandonadas (o claim cai), loga uma vez e o snapshot anterior fica.
+pub(crate) const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Chave do skip-list de mercado: o que exatamente falhou.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,36 +375,54 @@ impl Economy {
                 self.local.history_due = false;
             }
             let mut reads: Vec<Read> = Vec::new();
-            // Ouro do banco: +1 leitura por refresh (ou quando um saque deixou o saldo incerto).
-            if p.bank {
-                reads.push(Read::Bank(client.get_bank_details().await.map(|b| b.gold)));
-            }
-            if p.book {
-                let r = client.get_ge_orders().await;
-                if let Ok(o) = &r {
-                    p.codes = if p.hist { listed_codes(o, &own_lc, wanted) } else { Vec::new() };
+            let (do_bank, do_book, do_npc, do_hist) = (p.bank, p.book, p.npc, p.hist);
+            let codes = &mut p.codes;
+            let ge_tile = self.ge_tile;
+            let reading = async {
+                // Ouro do banco: +1 leitura por refresh (ou quando um saque deixou o saldo incerto).
+                if do_bank {
+                    reads.push(Read::Bank(client.get_bank_details().await.map(|b| b.gold)));
                 }
-                reads.push(Read::Book(r));
-                if self.ge_tile.is_some() {
-                    reads.push(Read::Own(client.get_my_ge_orders().await));
+                if do_book {
+                    let r = client.get_ge_orders().await;
+                    if let Ok(o) = &r {
+                        *codes = if do_hist { listed_codes(o, &own_lc, wanted) } else { Vec::new() };
+                    }
+                    reads.push(Read::Book(r));
+                    if ge_tile.is_some() {
+                        reads.push(Read::Own(client.get_my_ge_orders().await));
+                    }
+                    if do_npc {
+                        reads.push(Read::Npc(client.get_npc_items().await));
+                    }
                 }
-                if p.npc {
-                    reads.push(Read::Npc(client.get_npc_items().await));
+                if do_hist {
+                    for code in std::mem::take(codes) {
+                        let r = client.get_ge_history(&code).await;
+                        let failed = r.is_err();
+                        reads.push(Read::History(code, r));
+                        if failed { break; }
+                    }
                 }
-            }
-            if p.hist {
-                for code in std::mem::take(&mut p.codes) {
-                    let r = client.get_ge_history(&code).await;
-                    let failed = r.is_err();
-                    reads.push(Read::History(code, r));
-                    if failed { break; }
-                }
+            };
+            // Teto da fase inteira: leitura pendurada não segura `refreshing` para sempre. O que
+            // já foi lido é aplicado; o resto fica para o próximo refresh (snapshot anterior fica).
+            let timed_out = tokio::time::timeout(REFRESH_TIMEOUT, reading).await.is_err();
+            if timed_out && do_hist {
+                self.local.history_due = true;
             }
             // Fase 3 (lock): aplica as leituras e troca o snapshot da conta.
             let (account_name, ge_tile, npc_tiles) = (&self.account_name, self.ge_tile, &self.npc_tiles);
             let logs = self.account.with(|a| {
                 let mut logs = Vec::new();
                 let (mut changed, mut book_read, mut npc_read, mut history_calls) = (false, None, false, 0usize);
+                if timed_out {
+                    if !a.failing {
+                        logs.push(format!("economia: leitura do mercado com tempo esgotado ({}s) — mantém o snapshot anterior",
+                            REFRESH_TIMEOUT.as_secs()));
+                    }
+                    a.failing = true;
+                }
                 for r in reads {
                     match r {
                         Read::Bank(Ok(gold)) => {
@@ -1432,4 +1454,52 @@ mod tests {
         }
         assert!(e.market().is_none(), "freio de recusas vale para reserva negada");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_refresh_times_out_and_clears_refreshing_flag() {
+        let handle = AccountHandle::new();
+        let mock = mock_with_book();
+        let (mut a, _b) = pair(&handle).await;
+        a.refresh(&mock, 0, &[]).await;
+        assert!(a.market().unwrap().buy_offer("copper_bar", 1).is_some());
+        crate::live_log::take_captured();
+        // Socket parado: a leitura "nunca" volta.
+        mock.set_read_delay(std::time::Duration::from_secs(1_000_000));
+        handle.with(|s| s.orders_due = true).await;
+        let start = tokio::time::Instant::now();
+        a.refresh(&mock, 1, &[]).await;
+        let took = start.elapsed();
+        assert!(took >= REFRESH_TIMEOUT && took < REFRESH_TIMEOUT + std::time::Duration::from_secs(1), "{took:?}");
+        assert!(!handle.with(|s| s.refreshing()).await, "flag solta no timeout");
+        assert!(a.market().unwrap().buy_offer("copper_bar", 1).is_some(), "snapshot anterior mantido");
+        let logs: Vec<String> = crate::live_log::take_captured().into_iter().filter(|l| l.contains("tempo esgotado")).collect();
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        // Segundo timeout seguido: não loga de novo (mesma sequência de falhas).
+        handle.with(|s| s.orders_due = true).await;
+        a.refresh(&mock, 2, &[]).await;
+        assert_eq!(crate::live_log::take_captured().into_iter().filter(|l| l.contains("tempo esgotado")).count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_character_can_refresh_after_a_hung_read_times_out() {
+        let handle = AccountHandle::new();
+        let mock = mock_with_book();
+        let (mut a, mut b) = pair(&handle).await;
+        mock.set_read_delay(std::time::Duration::from_secs(1_000_000));
+        let fa = a.refresh(&mock, 0, &[]);
+        let fb = async {
+            tokio::time::sleep(REFRESH_TIMEOUT + std::time::Duration::from_secs(1)).await;
+            // A rede voltou; A desistiu da leitura pendurada: B lê no tick dele.
+            mock.set_read_delay(std::time::Duration::ZERO);
+            handle.with(|s| s.orders_due = true).await;
+            let before = count(&mock, "get_ge_orders");
+            b.refresh(&mock, 1, &[]).await;
+            count(&mock, "get_ge_orders") - before
+        };
+        let ((), b_reads) = tokio::join!(fa, fb);
+        assert_eq!(b_reads, 1, "B leu depois do timeout de A");
+        assert!(b.market().is_some());
+        assert!(!handle.with(|s| s.refreshing()).await);
+    }
 }
+

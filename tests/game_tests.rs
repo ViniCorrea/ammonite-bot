@@ -43,7 +43,7 @@ async fn move_to_waits_until_cooldown_expires_before_returning() {
         .mount(&mock_server)
         .await;
 
-    let client = HttpGameClient::new(mock_server.uri(), "test-token");
+    let client = HttpGameClient::new(mock_server.uri(), "test-token").without_timeouts(); // relógio pausado (ver without_timeouts)
 
     let start = tokio::time::Instant::now();
     let character = game::move_to(&client, "Aeloria", 1, 2).await.unwrap();
@@ -77,7 +77,7 @@ async fn gather_also_waits_for_its_cooldown() {
         .mount(&mock_server)
         .await;
 
-    let client = HttpGameClient::new(mock_server.uri(), "test-token");
+    let client = HttpGameClient::new(mock_server.uri(), "test-token").without_timeouts(); // relógio pausado (ver without_timeouts)
 
     let start = tokio::time::Instant::now();
     let character = game::gather(&client, "Aeloria").await.unwrap();
@@ -108,7 +108,7 @@ async fn ge_buy_waits_for_its_cooldown() {
         }})))
         .mount(&mock_server)
         .await;
-    let client = HttpGameClient::new(mock_server.uri(), "test-token");
+    let client = HttpGameClient::new(mock_server.uri(), "test-token").without_timeouts(); // relógio pausado (ver without_timeouts)
 
     let start = tokio::time::Instant::now();
     let data = game::ge_buy(&client, "Aeloria", "o1", 2).await.unwrap();
@@ -130,7 +130,7 @@ async fn npc_sell_waits_for_its_cooldown() {
         }})))
         .mount(&mock_server)
         .await;
-    let client = HttpGameClient::new(mock_server.uri(), "test-token");
+    let client = HttpGameClient::new(mock_server.uri(), "test-token").without_timeouts(); // relógio pausado (ver without_timeouts)
 
     let start = tokio::time::Instant::now();
     let data = game::npc_sell(&client, "Aeloria", "feather", 5).await.unwrap();
@@ -152,7 +152,7 @@ async fn deposit_gold_waits_for_its_cooldown() {
         }})))
         .mount(&mock_server)
         .await;
-    let client = HttpGameClient::new(mock_server.uri(), "test-token");
+    let client = HttpGameClient::new(mock_server.uri(), "test-token").without_timeouts(); // relógio pausado (ver without_timeouts)
 
     let start = tokio::time::Instant::now();
     let data = game::deposit_gold(&client, "Aeloria", 500).await.unwrap();
