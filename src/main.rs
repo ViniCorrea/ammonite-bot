@@ -52,18 +52,20 @@ async fn main() {
     }
     // REPL e verify usam o PRIMEIRO (ou único) personagem.
     let character_name = specs[0].name.clone();
-    // Especialidade do personagem: tipos de task aceitos (CSV, ordem = preferência).
-    // Definida → vale para TODOS os personagens (sobrepõe o perfil do papel; a Task 3 revisa).
-    // Ausente → perfil do papel (hoje: só monsters para todos). Inválido → erro de boot logado.
-    let task_types = match std::env::var("ARTIFACTSMMO_TASK_TYPES") {
-        Ok(csv) => match CharacterProfile::from_csv(&csv) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                live_log::log_line(&format!("live: erro de boot — ARTIFACTSMMO_TASK_TYPES inválido: {}", e));
-                std::process::exit(1);
-            }
-        },
-        Err(_) => None,
+    // Especialidade do personagem: tipos de task aceitos (CSV, ordem = preferência). Só no modo
+    // de UM personagem (ARTIFACTSMMO_CHARACTER): definida → sobrepõe o perfil (comportamento de
+    // sempre); inválida → erro de boot logado. No modo multi-personagem cada um usa o perfil do
+    // SEU papel e a variável é ignorada (aviso de uma linha). Ver task_types_override.
+    let multi_mode = is_multi_mode(std::env::var("ARTIFACTSMMO_CHARACTERS").ok().as_deref());
+    let task_types = match task_types_override(multi_mode, std::env::var("ARTIFACTSMMO_TASK_TYPES").ok().as_deref()) {
+        Ok((p, notice)) => {
+            if let Some(n) = notice { live_log::log_line(&n); }
+            p
+        }
+        Err(e) => {
+            live_log::log_line(&format!("live: erro de boot — {}", e));
+            std::process::exit(1);
+        }
     };
     let profile_for = move |role: Role| task_types.clone().unwrap_or_else(|| CharacterProfile::for_role(role));
     // Um único cliente HTTP (um pool de conexões, um token) compartilhado por todos os
@@ -150,6 +152,28 @@ fn check_multi_allowed(specs: &[CharacterSpec], allow_unsafe: bool) -> Result<()
     Ok(())
 }
 
+// Modo multi-personagem = ARTIFACTSMMO_CHARACTERS definida e não vazia (mesma regra de
+// character_specs: vazia/só espaços cai no ARTIFACTSMMO_CHARACTER único).
+fn is_multi_mode(multi: Option<&str>) -> bool {
+    multi.is_some_and(|csv| !csv.trim().is_empty())
+}
+
+// ARTIFACTSMMO_TASK_TYPES → (perfil que sobrepõe o do papel, aviso a logar). Multi-personagem:
+// ignorada (cada personagem usa o perfil do papel) com um aviso — nem é validada, para um valor
+// antigo no .env não derrubar o boot. Um personagem: o comportamento de sempre (sobrepõe;
+// inválida → Err pronto para o log de boot).
+fn task_types_override(multi_mode: bool, env: Option<&str>) -> Result<(Option<CharacterProfile>, Option<String>), String> {
+    match (multi_mode, env) {
+        (_, None) => Ok((None, None)),
+        (true, Some(_)) => Ok((None, Some(
+            "live: ARTIFACTSMMO_TASK_TYPES ignorada no modo multi-personagem — cada personagem usa os tipos de task do seu papel".to_string(),
+        ))),
+        (false, Some(csv)) => CharacterProfile::from_csv(csv)
+            .map(|p| (Some(p), None))
+            .map_err(|e| format!("ARTIFACTSMMO_TASK_TYPES inválido: {}", e)),
+    }
+}
+
 // REPL e verify só usam o 1º personagem: avisa (uma linha) quais foram ignorados.
 fn ignored_extra_notice(specs: &[CharacterSpec], mode: &str) -> Option<String> {
     if specs.len() <= 1 {
@@ -222,6 +246,26 @@ mod tests {
     fn missing_or_invalid_character_env_is_a_boot_error() {
         assert!(character_specs(None, None).is_err());
         assert!(character_specs(Some("Aaa,Aaa"), Some("Solo")).unwrap_err().contains("ARTIFACTSMMO_CHARACTERS"));
+    }
+
+    #[test]
+    fn env_task_types_ignored_in_multi_character_mode() {
+        use artifactsmmo_bot::models::TaskKind;
+        assert!(is_multi_mode(Some("Aaa:miner")) && !is_multi_mode(Some("  ")) && !is_multi_mode(None));
+        // Multi: ignorada (mesmo inválida) com aviso; cada personagem fica com o perfil do papel.
+        let (p, notice) = task_types_override(true, Some("items")).unwrap();
+        assert_eq!(p, None);
+        let n = notice.expect("aviso de uma linha");
+        assert!(n.contains("ARTIFACTSMMO_TASK_TYPES") && n.contains("ignorad"), "{n}");
+        assert!(!n.contains('\n'));
+        assert_eq!(task_types_override(true, Some("bogus")).unwrap().0, None);
+        assert_eq!(task_types_override(true, None).unwrap(), (None, None));
+        // Um personagem: comportamento de sempre (sobrepõe; inválida = erro de boot).
+        let (p, notice) = task_types_override(false, Some("items,monsters")).unwrap();
+        assert_eq!(p.unwrap().task_kinds(), &[TaskKind::Items, TaskKind::Monsters]);
+        assert_eq!(notice, None);
+        assert!(task_types_override(false, Some("bogus")).unwrap_err().contains("ARTIFACTSMMO_TASK_TYPES"));
+        assert_eq!(task_types_override(false, None).unwrap(), (None, None));
     }
 
     #[test]

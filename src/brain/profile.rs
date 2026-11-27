@@ -1,39 +1,67 @@
 use crate::models::TaskKind;
 
 // Perfil de personagem = a "especialidade" que o coordenador (L3b) atribuirá no futuro.
-// Hoje só diz quais tipos de task este personagem aceita, em ORDEM DE PREFERÊNCIA.
+// Diz quais tipos de task este personagem aceita, em ORDEM DE PREFERÊNCIA, e o PAPEL (slice 5),
+// que enviesa as metas da L1 (ver brain::utility: ROLE_GATHER_SCORE / ROLE_TRAIN_SCORE).
 // Seam da opção C (escolha por custo/benefício): a lista vira peso/desempate, não regra.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharacterProfile {
     task_kinds: Vec<TaskKind>,
+    role: Role,
 }
 
 impl Default for CharacterProfile {
-    // Padrão = comportamento atual do bot (lutador): só tasks de monstros.
-    fn default() -> Self { CharacterProfile { task_kinds: vec![TaskKind::Monsters] } }
+    // Padrão = comportamento atual do bot (generalista): só tasks de monstros, sem viés de papel.
+    fn default() -> Self { CharacterProfile::for_role(Role::Generalist) }
 }
 
 impl CharacterProfile {
-    pub fn new(task_kinds: Vec<TaskKind>) -> Self { CharacterProfile { task_kinds } }
+    // Lista explícita (ex.: ARTIFACTSMMO_TASK_TYPES): papel generalista (sem viés).
+    pub fn new(task_kinds: Vec<TaskKind>) -> Self { CharacterProfile { task_kinds, role: Role::Generalist } }
 
     // "monsters" | "items,monsters" ... Vazio ou item inválido → Err com mensagem pronta p/ log.
     pub fn from_csv(csv: &str) -> Result<Self, String> {
         let kinds = csv.split(',').map(|p| p.parse::<TaskKind>()).collect::<Result<Vec<_>, _>>()?;
-        Ok(CharacterProfile { task_kinds: kinds })
+        Ok(CharacterProfile::new(kinds))
     }
 
-    // Perfil por papel (slice 5). Por ora TODO papel devolve o padrão de hoje — o
-    // comportamento por papel chega na Task 3; aqui é só o seam.
-    pub fn for_role(_role: Role) -> Self { CharacterProfile::default() }
+    // Perfil por papel (slice 5): tipos de task padrão do papel + o próprio papel.
+    pub fn for_role(role: Role) -> Self {
+        CharacterProfile { task_kinds: role.default_task_kinds().to_vec(), role }
+    }
 
     pub fn task_kinds(&self) -> &[TaskKind] { &self.task_kinds }
     pub fn accepts(&self, kind: TaskKind) -> bool { self.task_kinds.contains(&kind) }
+    pub fn role(&self) -> Role { self.role }
 }
 
-// Papel do personagem (slice 5, multi-personagem). Aqui só existe o PARSE — o que cada
-// papel muda nas decisões é a Task 3.
+// Papel do personagem (slice 5, multi-personagem). O papel só ENVIESA (não proíbe): um minerador
+// ainda luta, aceita tasks e persegue gear; só ganha uma faixa de score própria para minerar e
+// treinar mining quando nada mais prioritário existe (ver brain::utility).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role { Fighter, Miner, Woodcutter, Crafter, Generalist }
+
+impl Role {
+    // Skills "da profissão": a coleta (Miner/Woodcutter) e o treino de papel (todos menos
+    // Fighter/Generalist, que ficam idênticos à slice 4) só olham estas.
+    pub fn primary_skills(self) -> &'static [&'static str] {
+        match self {
+            Role::Miner => &["mining"],
+            Role::Woodcutter => &["woodcutting"],
+            Role::Crafter => &["weaponcrafting", "gearcrafting", "jewelrycrafting"],
+            Role::Fighter | Role::Generalist => &[],
+        }
+    }
+
+    // Tipos de task aceitos por padrão, em ordem de preferência. Coletores/artesão preferem
+    // tasks de item (usam a profissão); o lutador e o generalista ficam no padrão de hoje.
+    pub fn default_task_kinds(self) -> &'static [TaskKind] {
+        match self {
+            Role::Fighter | Role::Generalist => &[TaskKind::Monsters],
+            Role::Miner | Role::Woodcutter | Role::Crafter => &[TaskKind::Items, TaskKind::Monsters],
+        }
+    }
+}
 
 impl std::str::FromStr for Role {
     type Err = String;
@@ -106,8 +134,8 @@ mod tests {
         ]);
         assert_eq!(parse_characters("Solo").unwrap(), vec![spec("Solo", Role::Generalist)]);
         assert_eq!(parse_characters("Solo:generalist").unwrap(), vec![spec("Solo", Role::Generalist)]);
-        // for_role: hoje é o padrão para todo papel.
-        assert_eq!(CharacterProfile::for_role(Role::Miner), CharacterProfile::default());
+        // Generalista = o padrão de hoje.
+        assert_eq!(CharacterProfile::for_role(Role::Generalist), CharacterProfile::default());
     }
 
     #[test]
@@ -124,6 +152,23 @@ mod tests {
         assert!(parse_characters("Vang,vang").is_ok()); // duplicata é exata (case-sensitive)
         assert!(parse_characters("Aaa,Bbb,Ccc,Ddd,Eee").is_ok());
         assert!(parse_characters("Aaa,Bbb,Ccc,Ddd,Eee,Fff").is_err());
+    }
+
+    #[test]
+    fn role_profiles_default_task_kinds() {
+        use TaskKind::{Items, Monsters};
+        assert_eq!(CharacterProfile::for_role(Role::Fighter).task_kinds(), &[Monsters]);
+        assert_eq!(CharacterProfile::for_role(Role::Generalist).task_kinds(), &[Monsters]);
+        for r in [Role::Miner, Role::Woodcutter, Role::Crafter] {
+            assert_eq!(CharacterProfile::for_role(r).task_kinds(), &[Items, Monsters], "{r:?}");
+            assert_eq!(CharacterProfile::for_role(r).role(), r);
+        }
+        assert_eq!(CharacterProfile::default().role(), Role::Generalist);
+        assert_eq!(CharacterProfile::from_csv("items").unwrap().role(), Role::Generalist);
+        assert_eq!(Role::Miner.primary_skills(), &["mining"]);
+        assert_eq!(Role::Woodcutter.primary_skills(), &["woodcutting"]);
+        assert_eq!(Role::Crafter.primary_skills(), &["weaponcrafting", "gearcrafting", "jewelrycrafting"]);
+        assert!(Role::Fighter.primary_skills().is_empty() && Role::Generalist.primary_skills().is_empty());
     }
 
     #[test]
