@@ -915,26 +915,32 @@ mod tests {
         ])
     }
 
+    // Preço de barra derivado do teto diário (cabem 2 compras com folga, e 1 + p < 301 de fabricar):
+    // os testes de orçamento não dependem do valor literal de DAILY_SPEND_CAP.
+    fn bar_price() -> i32 { (DAILY_SPEND_CAP / 3).clamp(2, 250) }
+
     #[test]
     fn second_buy_respects_cumulative_budget() {
         let k = kit_world();
-        // Barra a 250 ouro = 251 ações contra 301 fabricando: cada uma, sozinha, compensa comprar.
-        let m = npc_market(&[("bar_a", 250), ("bar_b", 250)]);
-        // Folga para as duas: 500 ouro → 251 + 251 + 1.
+        let p = bar_price();
+        let e = 1.0 + p as f64; // esforço de comprar 1 barra, contra 301 fabricando
+        let m = npc_market(&[("bar_a", p), ("bar_b", p)]);
+        // Folga para as duas.
         let r = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m, RICH, 0)));
-        assert_eq!(r.next, buy("bar_a", 1, 250));
-        assert_eq!(r.effort, 251.0 + 251.0 + 1.0);
-        // Teto diário: 600 já gastos → a 1ª compra (850) cabe, a 2ª (1100) não → bar_b é fabricada.
-        let r = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m, RICH, 600)));
-        assert_eq!(r.next, buy("bar_a", 1, 250));
-        assert_eq!(r.effort, 251.0 + 301.0 + 1.0);
-        // Ouro: 300 + 499 → a 1ª compra deixa 549, a 2ª furaria a reserva (299).
-        let r = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m, GOLD_RESERVE + 499, 0)));
-        assert_eq!(r.next, buy("bar_a", 1, 250));
-        assert_eq!(r.effort, 251.0 + 301.0 + 1.0);
+        assert_eq!(r.next, buy("bar_a", 1, p));
+        assert_eq!(r.effort, e + e + 1.0);
+        // Teto diário: gasto tal que a 1ª compra cabe e a 2ª passa 1 do teto → bar_b é fabricada.
+        let spent = DAILY_SPEND_CAP - 2 * p + 1;
+        let r = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m, RICH, spent)));
+        assert_eq!(r.next, buy("bar_a", 1, p));
+        assert_eq!(r.effort, e + 301.0 + 1.0);
+        // Ouro: a 1ª compra cabe, a 2ª furaria a reserva por 1.
+        let r = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m, GOLD_RESERVE + 2 * p - 1, 0)));
+        assert_eq!(r.next, buy("bar_a", 1, p));
+        assert_eq!(r.effort, e + 301.0 + 1.0);
         // Depois da 1ª compra (o chamador atualiza ouro e gasto): bar_b fabricada.
         let i = inv(&[("bar_a", 1)]);
-        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "kit", 1, Some(&ctx(&m, RICH, 850)));
+        let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "kit", 1, Some(&ctx(&m, RICH, spent + p)));
         assert_eq!(r.next, gather("copper_ore", 3));
     }
 
@@ -1082,14 +1088,15 @@ mod tests {
     fn buy_resolution_deterministic() {
         // Mesmo mercado montado de entradas em ordens opostas (dois NPCs empatados no preço,
         // ordens do GE embaralhadas): mesma Resolution, sempre o NPC de menor nome.
+        let p = bar_price();
         let build = |rev: bool| {
             let mut npcs = vec![
-                NpcItem { code: "bar_a".into(), npc: "zed".into(), currency: "gold".into(), buy_price: Some(250), sell_price: None },
-                NpcItem { code: "bar_a".into(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(250), sell_price: None },
-                NpcItem { code: "bar_b".into(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(250), sell_price: None },
+                NpcItem { code: "bar_a".into(), npc: "zed".into(), currency: "gold".into(), buy_price: Some(p), sell_price: None },
+                NpcItem { code: "bar_a".into(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(p), sell_price: None },
+                NpcItem { code: "bar_b".into(), npc: "merchant".into(), currency: "gold".into(), buy_price: Some(p), sell_price: None },
             ];
             let mut orders: Vec<GeOrder> = ["g2", "g1", "g3"].iter().map(|id| GeOrder { id: id.to_string(), type_: "sell".into(),
-                account: Some(format!("acc_{id}")), code: "bar_b".into(), quantity: 5, price: 240, created_at: String::new() }).collect();
+                account: Some(format!("acc_{id}")), code: "bar_b".into(), quantity: 5, price: p - 1, created_at: String::new() }).collect();
             if rev { npcs.reverse(); orders.reverse(); }
             let tiles = HashMap::from([("merchant".to_string(), NPC_TILE), ("zed".to_string(), (1, 1))]);
             Market::build(&orders, &npcs, &HashMap::new(), "me", Some(GE_TILE), &tiles)
@@ -1097,12 +1104,13 @@ mod tests {
         let k = kit_world();
         let (m1, m2) = (build(false), build(true));
         for _ in 0..3 {
-            // 600 gastos: bar_a (250) cabe, bar_b (GE 240) estouraria o teto → fabricada.
-            let r1 = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m1, RICH, 600)));
-            let r2 = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m2, RICH, 600)));
+            // Gasto tal que bar_a (p) cabe e bar_b (GE p − 1) passaria 1 do teto → fabricada.
+            let spent = DAILY_SPEND_CAP - (2 * p - 1) + 1;
+            let r1 = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m1, RICH, spent)));
+            let r2 = resolve(&k, &skills1(), &none_owned(), "kit", 1, Some(&ctx(&m2, RICH, spent)));
             assert_eq!(r1, r2);
-            assert_eq!(r1.next, buy("bar_a", 1, 250));
-            assert_eq!(r1.effort, 251.0 + 301.0 + 1.0);
+            assert_eq!(r1.next, buy("bar_a", 1, p));
+            assert_eq!(r1.effort, 1.0 + p as f64 + 301.0 + 1.0);
             let i = inv(&[("bar_a", 1)]);
             let o = Owned { inventory: &i, bank: &[] };
             let r1 = resolve(&k, &skills1(), &o, "kit", 1, Some(&ctx(&m1, RICH, 0)));

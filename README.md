@@ -154,7 +154,7 @@ O bot usa ouro para **economizar ações** na meta de gear e vende o que sobra. 
 | Constante | Valor | Para quê |
 |---|---|---|
 | `GOLD_RESERVE` | 300 | piso da riqueza TOTAL (ouro na mão + ouro do banco) que nunca é gasto |
-| `DAILY_SPEND_CAP` | 1000 (constante única, fácil de baixar nas primeiras rodadas sem supervisão) | teto de gasto por dia UTC (zera na virada do dia; relógio voltando não zera) |
+| `DAILY_SPEND_CAP` | 200 (subir depois de revisar as primeiras compras decididas pelo bot; constante única) | teto de gasto por dia UTC (zera na virada do dia; relógio voltando não zera) |
 | `PRICE_CAP_FACTOR` | 1,5 | nunca pagar mais que 1,5 × a mediana recente (com ≥ 3 vendas no histórico) |
 | `MARKET_REFRESH_TICKS` | 20 | o book do GE e as ordens próprias são lidos a cada 20 ticks (nunca por tick); itens de NPC uma vez; histórico só da cadeia/inventário listados, até 10 por leitura |
 | `STALE_ORDER_TICKS` | 60 | idade em que uma ordem própria é cancelada e repostada |

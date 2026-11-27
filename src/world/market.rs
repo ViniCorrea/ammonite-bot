@@ -16,7 +16,11 @@ pub const GOLD_RESERVE: i32 = 300;
 /// Teto de preço: nunca pagar (nem pedir) mais que `PRICE_CAP_FACTOR` × mediana recente.
 pub const PRICE_CAP_FACTOR: f64 = 1.5;
 /// Teto de gasto por dia (ouro). Limita o estrago de um bug de compra em loop.
-pub const DAILY_SPEND_CAP: i32 = 1000;
+/// 200 nas primeiras rodadas sem supervisão (usuário aprovou em 2026-11-27, a pedido dos
+/// revisores: nenhuma compra decidida pelo bot foi vista ao vivo ainda; o ouro do banco agora
+/// conta na riqueza, então só a reserva não limitaria o gasto). Subir depois de revisar as
+/// primeiras linhas `compra:` do log.
+pub const DAILY_SPEND_CAP: i32 = 200;
 /// O snapshot de mercado é refeito a cada N ticks — nunca por tick (overlay volátil, rate limit).
 pub const MARKET_REFRESH_TICKS: usize = 20;
 /// Ordem própria é "velha" depois de 60 ticks = 3 ciclos de refresh do mercado. Dá tempo de a
@@ -778,11 +782,13 @@ mod tests {
 
     #[test]
     fn may_spend_respects_reserve_and_daily_cap() {
-        assert!(may_spend(1300, 100, 10, 0)); // sobra 300 exatos, gasto 1000 exato
-        assert!(!may_spend(1299, 100, 10, 0)); // furaria a reserva
-        assert!(!may_spend(5000, 100, 10, 1)); // furaria o teto diário
-        assert!(may_spend(5000, 10, 1, 990));
-        assert!(!may_spend(5000, 10, 1, 991));
+        // Fronteiras expressas pelas constantes (o teto muda entre rodadas; a semântica não).
+        let (r, cap) = (GOLD_RESERVE, DAILY_SPEND_CAP);
+        assert!(may_spend(r + cap, 1, cap, 0)); // sobra a reserva exata, gasto = teto exato
+        assert!(!may_spend(r + cap - 1, 1, cap, 0)); // furaria a reserva
+        assert!(!may_spend(r + cap * 10, 1, cap, 1)); // furaria o teto diário
+        assert!(may_spend(r + cap * 10, 10, 1, cap - 10));
+        assert!(!may_spend(r + cap * 10, 10, 1, cap - 9));
     }
 
     #[test]
