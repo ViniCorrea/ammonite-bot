@@ -355,6 +355,33 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
 // reinicia, e todo log do loop (inclusive economia/executor) sai prefixado com `[nome]` via o
 // escopo de `live_log::with_character`.
 // REPL (e testes): conta nova, só deste personagem, nesta execução.
+// Orçamento do treino de papel (slice 5), 1x por tick: a entrada de cada chave role-train:<skill>
+// fica presa ao alvo do INÍCIO (`starts`: chave, skill, alvo); alcançado, a entrada é esquecida e
+// a meta reavaliada (alvo novo) ganha orçamento novo — sem isso um papel saudável esgotaria o
+// orçamento da sessão depois de poucas rodadas. Depois registra a meta do tick (se houver), com o
+// orçamento do papel (budget::role_budget_for, teto 300), e anota o produto do treino em `products`
+// (lixo para a venda nas rodadas seguintes; ver WorldState.role_junk).
+pub(crate) fn track_role_train(
+    budget: &mut crate::brain::budget::GoalBudget, starts: &mut Vec<(String, String, i32)>,
+    products: &mut Vec<String>, skills: &crate::models::Skills, goal: Option<&crate::brain::utility::RoleTrainGoal>, tick: usize,
+) {
+    starts.retain(|(key, skill, target)| {
+        let reached = skills.level(skill) >= *target;
+        if reached { budget.forget_owned(|k| k == key); }
+        !reached
+    });
+    if let Some(rg) = goal {
+        let key = rg.key();
+        if !starts.iter().any(|(k, _, _)| *k == key) {
+            starts.push((key.clone(), rg.skill.clone(), rg.target_level));
+        }
+        budget.observe_with_budget(&key, rg.effort(), tick, crate::brain::budget::role_budget_for(rg.effort()));
+        if let Some(p) = rg.product() && !products.iter().any(|x| x == p) {
+            products.push(p.to_string());
+        }
+    }
+}
+
 pub async fn live_loop<C: ActionClient + DataClient>(client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile, max_ticks: Option<usize>) -> crate::supervisor::RunEnd {
     live_loop_shared(client, name, knowledge, profile, max_ticks, &crate::brain::account::AccountHandle::new()).await
 }
@@ -463,6 +490,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // do INÍCIO (aqui): alcançado, ela é esquecida e a próxima rodada ganha orçamento novo. Sem
     // isso um papel saudável esgotaria o orçamento da sessão inteira depois de ~2 rodadas.
     let mut role_train_start: Vec<(String, String, i32)> = Vec::new(); // (chave, skill, alvo inicial)
+    // Produtos de treino de papel desta sessão (lixo para a venda; ver WorldState.role_junk).
+    // PERF: Vec com busca linear — um punhado de códigos por sessão.
+    let mut role_products: Vec<String> = Vec::new();
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -525,6 +555,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let recent = economy.recently_bought(tick);
         let blocked = economy.buy_blocked(&character.inventory, tick);
 
+        // Cópia do tick dos produtos de treino (o `state` empresta; track_role_train abaixo anota).
+        // PERF: clona um punhado de Strings por tick; cold path.
+        let role_junk = role_products.clone();
         // Snapshot puro que a L1 lê.
         let state = crate::brain::utility::WorldState {
             hp: character.hp,
@@ -554,6 +587,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             gold: character.gold.saturating_add(economy.bank_for_wealth()),
             hand_gold: character.gold,
             bought_cost: economy.bought_cost(),
+            role_junk: &role_junk,
             spent_today,
             own_orders: economy.own_orders(),
             stale_order: stale.as_deref(),
@@ -571,19 +605,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         }
         // Meta de treino de papel do tick (None para Fighter/Generalist): orçamento + skip-list.
         let role_goal = crate::brain::utility::current_role_train(&state);
-        let skills_now = character.skills();
-        role_train_start.retain(|(key, skill, target)| {
-            let reached = skills_now.level(skill) >= *target;
-            if reached { budget.forget_owned(|k| k == key); }
-            !reached
-        });
-        if let Some(rg) = &role_goal {
-            let key = rg.key();
-            if !role_train_start.iter().any(|(k, _, _)| *k == key) {
-                role_train_start.push((key.clone(), rg.skill.clone(), rg.target_level));
-            }
-            budget.observe(&key, rg.effort(), tick);
-        }
+        track_role_train(&mut budget, &mut role_train_start, &mut role_products, &character.skills(), role_goal.as_ref(), tick);
         let goal_item = goal.as_ref().map(|g| g.item.clone());
         let goal_line = crate::brain::utility::describe_gear_goal(goal.as_ref());
         if goal_line != last_goal {
@@ -1772,6 +1794,42 @@ mod tests {
         c
     }
 
+    #[test]
+    fn role_training_stops_at_target_level_and_resets_goal_budget() {
+        use crate::brain::budget::{BudgetVerdict, GoalBudget};
+        use crate::brain::training::{TrainAction, TrainPlan, XpModel};
+        use crate::brain::utility::RoleTrainGoal;
+        let goal = |target: i32, effort: f64, product: Option<&str>| RoleTrainGoal {
+            skill: "gearcrafting".into(), target_level: target,
+            plan: TrainPlan { skill: "gearcrafting".into(),
+                action: match product {
+                    Some(p) => TrainAction::Craft { item: p.into(), tile: (1, 2) },
+                    None => TrainAction::Gather { resource: "copper_rocks".into(), tile: (2, 0) },
+                },
+                xp_per_action: 10.0, actions_to_target: effort, xp_model: XpModel::Gather { resource_level: 1 } },
+        };
+        let key = "role-train:gearcrafting";
+        let lvl = |l: i32| crate::models::Skills { gearcrafting: l, ..Default::default() };
+        let (mut b, mut starts, mut products) = (GoalBudget::new(), Vec::new(), Vec::new());
+        track_role_train(&mut b, &mut starts, &mut products, &lvl(1), Some(&goal(2, 10.0, Some("gc_kit"))), 0);
+        for _ in 0..10 { b.record(key, true); }
+        assert_eq!(b.spent(key), 10);
+        assert_eq!(products, vec!["gc_kit".to_string()], "produto do treino registrado na sessão");
+        // Ainda no nível 1: a mesma entrada (o alvo do início é 2).
+        track_role_train(&mut b, &mut starts, &mut products, &lvl(1), Some(&goal(2, 10.0, Some("gc_kit"))), 1);
+        assert_eq!(b.spent(key), 10);
+        // Alvo do início alcançado (nível 2): entrada esquecida; a meta nova (alvo 3) começa do zero.
+        track_role_train(&mut b, &mut starts, &mut products, &lvl(2), Some(&goal(3, 400.0, Some("gc_ring"))), 2);
+        assert_eq!(b.spent(key), 0);
+        assert_eq!(products, vec!["gc_kit".to_string(), "gc_ring".to_string()]);
+        // Orçamento do papel capado em 300 (esforço 400 daria 800 com a regra de gear).
+        for _ in 0..300 { assert_eq!(b.record(key, true), BudgetVerdict::Ok); }
+        assert!(matches!(b.record(key, true), BudgetVerdict::Exhausted { budget: 300, .. }));
+        // Sem meta (ex.: Fighter): nada a registrar, nada muda.
+        track_role_train(&mut b, &mut starts, &mut products, &lvl(3), None, 3);
+        assert_eq!(products.len(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn role_training_counts_toward_goal_budget_and_skips_on_failure() {
         use crate::brain::profile::{CharacterProfile, Role};
@@ -1789,8 +1847,8 @@ mod tests {
         // falha não há skip-list; o orçamento (2× o esforço inicial) corta a meta e a luta volta.
         let c = role_crafter();
         let plan = crate::brain::training::best_training(&k, &c.skills(), &c.skill_xp(), "weaponcrafting",
-            1 + crate::brain::utility::ROLE_TRAIN_STEP, &c.inventory, (1, 1)).expect("plano de treino");
-        let budget = crate::brain::budget::budget_for(plan.actions_to_target) as usize;
+            1 + crate::brain::utility::ROLE_TRAIN_STEP, &c.inventory, &[], (1, 1)).expect("plano de treino");
+        let budget = crate::brain::budget::role_budget_for(plan.actions_to_target) as usize;
         let mock = MockGameClient::new(c.clone());
         for _ in 0..=budget {
             mock.push_craft(Ok(crate::models::CraftData { cooldown: expired("crafting"), character: c.clone(),

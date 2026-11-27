@@ -11,7 +11,7 @@
 //   porque o XP por coleta/craft cai conforme a skill sobe.
 // `pos` só escolhe o tile mais perto da atividade JÁ escolhida, nunca a atividade (classe de
 // bug flip-flop da slice 2: a escolha mudava conforme o personagem andava).
-use crate::models::{InventorySlot, Skills};
+use crate::models::{InventorySlot, ItemStack, Skills};
 use crate::world::knowledge::Knowledge;
 use crate::world::resolver::{resolve, Need, Owned};
 use crate::world::skills::{actions_to_level_with, craft_xp_for_skill, gather_xp, max_xp_at, SkillXp};
@@ -87,9 +87,10 @@ fn nearest(tiles: &[(i32, i32)], pos: (i32, i32)) -> Option<(i32, i32)> {
 // O(receitas × nós × recursos) — dezenas de microssegundos num catálogo real; roda no cold
 // path do tick (bot I/O-bound pelo cooldown). Se virar gargalo: cachear por tick (o
 // inventário muda a cada ação, então o cache é por estado, não global).
+#[allow(clippy::too_many_arguments)] // entradas puras do treino; um struct de contexto é o próximo passo
 pub fn best_training(
     k: &Knowledge, skills: &Skills, xp: &SkillXp, skill: &str, target_level: i32,
-    inventory: &[InventorySlot], pos: (i32, i32),
+    inventory: &[InventorySlot], bank: &[ItemStack], pos: (i32, i32),
 ) -> Option<TrainPlan> {
     let level = skills.level(skill);
     if level <= 0 { return None; } // skill desconhecida (ou nível 0): nada é elegível
@@ -112,8 +113,13 @@ pub fn best_training(
         let r = it.craft.as_ref()?;
         if r.skill != skill || r.level > level || r.quantity <= 0 { return None; }
         let inv: Vec<InventorySlot> = inventory.iter().filter(|s| s.code != it.code).cloned().collect();
+        // Banco (slice 5): o estoque do banco conta como o do inventário (saque não é ação de
+        // coleta) — barras no banco tornam um craft de barras treinável sem minerar. Banco vazio =
+        // comportamento da slice 3. O produto possuído no banco sai pelo mesmo motivo do inventário.
+        // PERF: mais um Vec filtrado por receita elegível (só quando o banco tem itens).
+        let bank_wo: Vec<ItemStack> = bank.iter().filter(|s| s.code != it.code).cloned().collect();
         // Um craft = `quantity` unidades → o resolvedor calcula exatamente 1 craft.
-        let res = resolve(k, skills, &Owned { inventory: &inv, bank: &[] }, &it.code, r.quantity, None);
+        let res = resolve(k, skills, &Owned { inventory: &inv, bank: &bank_wo }, &it.code, r.quantity, None);
         // Lacuna de skill em qualquer nó (inclusive coleta de insumo) ou cadeia inresolvível → fora.
         if matches!(res.next, Need::Blocked { .. } | Need::Unresolvable | Need::Done)
             || !res.needs_skills.is_empty() || !res.effort.is_finite() {
@@ -218,7 +224,7 @@ mod tests {
                  tile(4, 4, "resource", "gold_rocks"), tile(5, 5, "resource", "ash_tree")],
             vec![], vec![raw("copper_ore"), raw("iron_ore"), raw("gold_ore"), raw("ghost_ore"), raw("ash_wood")]);
         let s = skills(|s| s.mining = 5);
-        let p = best_training(&k, &s, &xp0(), "mining", 6, &[], (0, 0)).expect("mining treinável");
+        let p = best_training(&k, &s, &xp0(), "mining", 6, &[], &[], (0, 0)).expect("mining treinável");
         assert_eq!(p.skill, "mining");
         assert_eq!(p.action, TrainAction::Gather { resource: "iron_rocks".to_string(), tile: (3, 3) });
         assert_eq!(p.xp_per_action, gather_xp(5, 5));
@@ -244,18 +250,40 @@ mod tests {
     fn crafting_skill_picks_best_xp_per_effort_recipe() {
         let k = weapon_world();
         let s = skills(|s| s.weaponcrafting = 5);
-        let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &[], (0, 0)).expect("treinável");
+        let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &[], &[], (0, 0)).expect("treinável");
         assert_eq!(p.action, TrainAction::Craft { item: "mid_sword".to_string(), tile: (2, 0) });
         assert_eq!(p.xp_per_action, craft_xp_for_skill("weaponcrafting", 3, 5, 2) / 3.0);
         // Insumos no inventário zeram o esforço de coleta: fancy_sword passa a valer o XP cheio.
         let i = inv(&[("copper_ore", 20)]);
-        let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &i, (0, 0)).unwrap();
+        let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &i, &[], (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Craft { item: "fancy_sword".to_string(), tile: (2, 0) });
         assert_eq!(p.xp_per_action, craft_xp_for_skill("weaponcrafting", 5, 5, 20));
         // Possuir o PRODUTO não torna o craft "de graça" (o resolvedor diria Done).
         let i = inv(&[("fancy_sword", 1)]);
-        let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &i, (0, 0)).unwrap();
+        let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &i, &[], (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Craft { item: "mid_sword".to_string(), tile: (2, 0) });
+    }
+
+    #[test]
+    fn gear_training_unchanged_when_bank_empty() {
+        let k = weapon_world();
+        let s = skills(|s| s.weaponcrafting = 5);
+        let empty = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &[], &[], (0, 0)).unwrap();
+        // Plano congelado da slice 3 (mesmo do teste acima): banco vazio = comportamento antigo.
+        assert_eq!(empty.action, TrainAction::Craft { item: "mid_sword".to_string(), tile: (2, 0) });
+        assert_eq!(empty.xp_per_action, craft_xp_for_skill("weaponcrafting", 3, 5, 2) / 3.0);
+        // Banco sem nada da receita: idêntico.
+        let junk = [ItemStack { code: "feather".into(), quantity: 9 }];
+        assert_eq!(best_training(&k, &s, &xp0(), "weaponcrafting", 6, &[], &junk, (0, 0)).unwrap(), empty);
+        // Insumos no BANCO contam como no inventário (saque não é ação de coleta): fancy_sword
+        // passa a valer o XP cheio, como no caso do inventário.
+        let bank = [ItemStack { code: "copper_ore".into(), quantity: 20 }];
+        let p = best_training(&k, &s, &xp0(), "weaponcrafting", 6, &[], &bank, (0, 0)).unwrap();
+        assert_eq!(p.action, TrainAction::Craft { item: "fancy_sword".to_string(), tile: (2, 0) });
+        assert!(p.actions_to_target < empty.actions_to_target);
+        // Produto no banco também não torna o craft "de graça".
+        let bank = [ItemStack { code: "fancy_sword".into(), quantity: 1 }];
+        assert_eq!(best_training(&k, &s, &xp0(), "weaponcrafting", 6, &[], &bank, (0, 0)).unwrap(), empty);
     }
 
     #[test]
@@ -267,7 +295,7 @@ mod tests {
         let k = Knowledge::build(
             vec![], vec![tile(1, 0, "workshop", "woodcutting")], vec![],
             vec![raw("ash_wood"), plank]);
-        let p = best_training(&k, &skills(|_| {}), &xp0(), "woodcutting", 2, &inv(&[("ash_wood", 4)]), (0, 0)).unwrap();
+        let p = best_training(&k, &skills(|_| {}), &xp0(), "woodcutting", 2, &inv(&[("ash_wood", 4)]), &[], (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Craft { item: "big_plank".to_string(), tile: (1, 0) });
         assert_eq!(p.xp_per_action, craft_xp_for_skill("woodcutting", 1, 1, 4));
     }
@@ -281,7 +309,7 @@ mod tests {
                  tile(2, 0, "workshop", "mining"), tile(3, 0, "resource", "copper_rocks")],
             vec![],
             vec![raw("sunflower"), crafted("small_potion", "alchemy", 1, &[("sunflower", 1)])]);
-        let p = best_training(&k, &skills(|_| {}), &xp0(), "alchemy", 2, &[], (0, 0)).unwrap();
+        let p = best_training(&k, &skills(|_| {}), &xp0(), "alchemy", 2, &[], &[], (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Craft { item: "small_potion".to_string(), tile: (1, 0) });
         // mining: minério (13 XP) vs barra de 3 minérios (refino ×0.1 → 8 XP / 4 ações) → coleta.
         let k = Knowledge::build(
@@ -289,7 +317,7 @@ mod tests {
             vec![tile(3, 0, "resource", "copper_rocks"), tile(2, 0, "workshop", "mining")],
             vec![],
             vec![raw("copper_ore"), crafted("copper_bar", "mining", 1, &[("copper_ore", 3)])]);
-        let p = best_training(&k, &skills(|_| {}), &xp0(), "mining", 2, &[], (0, 0)).unwrap();
+        let p = best_training(&k, &skills(|_| {}), &xp0(), "mining", 2, &[], &[], (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Gather { resource: "copper_rocks".to_string(), tile: (3, 0) });
         assert_eq!(p.xp_per_action, gather_xp(1, 1));
     }
@@ -305,7 +333,7 @@ mod tests {
         assert_eq!(gather_xp(1, 30), 0.0);
         assert_eq!(craft_xp_for_skill("woodcutting", 1, 30, 1), 0.0);
         let s = skills(|s| s.woodcutting = 30);
-        assert_eq!(best_training(&k, &s, &xp0(), "woodcutting", 31, &[], (0, 0)), None);
+        assert_eq!(best_training(&k, &s, &xp0(), "woodcutting", 31, &[], &[], (0, 0)), None);
     }
 
     #[test]
@@ -313,13 +341,13 @@ mod tests {
         let k = weapon_world();
         let s = skills(|_| {});
         // Nenhuma receita/recurso de jewelrycrafting; skill desconhecida.
-        assert_eq!(best_training(&k, &s, &xp0(), "jewelrycrafting", 2, &[], (0, 0)), None);
-        assert_eq!(best_training(&k, &s, &xp0(), "bogus", 2, &[], (0, 0)), None);
+        assert_eq!(best_training(&k, &s, &xp0(), "jewelrycrafting", 2, &[], &[], (0, 0)), None);
+        assert_eq!(best_training(&k, &s, &xp0(), "bogus", 2, &[], &[], (0, 0)), None);
         // Receita existe mas sem workshop no mapa → inresolvível → None.
         let k = Knowledge::build(
             vec![res("copper_rocks", "mining", 1, "copper_ore")], vec![tile(0, 0, "resource", "copper_rocks")],
             vec![], vec![raw("copper_ore"), crafted("ring", "jewelrycrafting", 1, &[("copper_ore", 1)])]);
-        assert_eq!(best_training(&k, &s, &xp0(), "jewelrycrafting", 2, &[], (0, 0)), None);
+        assert_eq!(best_training(&k, &s, &xp0(), "jewelrycrafting", 2, &[], &[], (0, 0)), None);
     }
 
     #[test]
@@ -331,9 +359,9 @@ mod tests {
                  tile(-20, -20, "resource", "iron_rocks")],
             vec![], vec![raw("copper_ore"), raw("iron_ore")]);
         let s = skills(|s| s.mining = 5);
-        let a = best_training(&k, &s, &xp0(), "mining", 6, &[], (0, 0)).unwrap();
-        let b = best_training(&k, &s, &xp0(), "mining", 6, &[], (19, 19)).unwrap();
-        let c = best_training(&k, &s, &xp0(), "mining", 6, &[], (-19, -19)).unwrap();
+        let a = best_training(&k, &s, &xp0(), "mining", 6, &[], &[], (0, 0)).unwrap();
+        let b = best_training(&k, &s, &xp0(), "mining", 6, &[], &[], (19, 19)).unwrap();
+        let c = best_training(&k, &s, &xp0(), "mining", 6, &[], &[], (-19, -19)).unwrap();
         // Mesma atividade; só o tile (o mais perto do recurso escolhido) muda.
         assert_eq!(b.action, TrainAction::Gather { resource: "iron_rocks".to_string(), tile: (20, 20) });
         assert_eq!(c.action, TrainAction::Gather { resource: "iron_rocks".to_string(), tile: (-20, -20) });
@@ -349,17 +377,17 @@ mod tests {
         let s = skills(|_| {});
         let mut xp = xp0();
         xp.xp[0] = 50; // índice 0 = mining em Skills::KNOWN
-        let p = best_training(&k, &s, &xp, "mining", 3, &[], (0, 0)).unwrap();
+        let p = best_training(&k, &s, &xp, "mining", 3, &[], &[], (0, 0)).unwrap();
         // XP por coleta de CADA nível: 100 que faltam no 1 a 13 XP + 250 do 2 a 9 XP.
         let want = 100.0 / gather_xp(1, 1) + 250.0 / gather_xp(1, 2);
         assert!((p.actions_to_target - want).abs() < 1e-9, "{}", p.actions_to_target);
         // Personagem legado com max_xp 0: usa a curva do modelo, não subestima.
         xp.max_xp[0] = 0;
-        let q = best_training(&k, &s, &xp, "mining", 3, &[], (0, 0)).unwrap();
+        let q = best_training(&k, &s, &xp, "mining", 3, &[], &[], (0, 0)).unwrap();
         let want = (max_xp_at(1) - 50) as f64 / gather_xp(1, 1) + max_xp_at(2) as f64 / gather_xp(1, 2);
         assert!((q.actions_to_target - want).abs() < 1e-9);
         // Já no alvo → 0 ações (o plano continua válido; quem chama decide parar).
-        let r = best_training(&k, &s, &xp, "mining", 1, &[], (0, 0)).unwrap();
+        let r = best_training(&k, &s, &xp, "mining", 1, &[], &[], (0, 0)).unwrap();
         assert_eq!(r.actions_to_target, 0.0);
     }
 
@@ -370,7 +398,7 @@ mod tests {
             vec![res("sunflower_field", "alchemy", 1, "sunflower")],
             vec![tile(0, 0, "resource", "sunflower_field"), tile(1, 0, "workshop", "alchemy")],
             vec![], vec![raw("sunflower"), crafted("small_potion", "alchemy", 1, &[("sunflower", 1)])]);
-        let p = best_training(&k, &skills(|_| {}), &xp0(), "alchemy", 3, &[], (0, 0)).unwrap();
+        let p = best_training(&k, &skills(|_| {}), &xp0(), "alchemy", 3, &[], &[], (0, 0)).unwrap();
         assert_eq!(p.action, TrainAction::Craft { item: "small_potion".to_string(), tile: (1, 0) });
         let at = |l| craft_xp_for_skill("alchemy", 1, l, 1) / 2.0;
         assert!(at(2) < at(1), "o XP do craft cai com o nível");
@@ -383,8 +411,8 @@ mod tests {
         // O cache por skill de best_gear_goal depende disto: mesma atividade, só o alvo muda.
         let k = weapon_world();
         let s = skills(|s| s.weaponcrafting = 5);
-        let at8 = best_training(&k, &s, &xp0(), "weaponcrafting", 8, &[], (0, 0)).unwrap();
-        let at12 = best_training(&k, &s, &xp0(), "weaponcrafting", 12, &[], (0, 0)).unwrap();
+        let at8 = best_training(&k, &s, &xp0(), "weaponcrafting", 8, &[], &[], (0, 0)).unwrap();
+        let at12 = best_training(&k, &s, &xp0(), "weaponcrafting", 12, &[], &[], (0, 0)).unwrap();
         assert_eq!(retarget(&at8, &s, &xp0(), 12), at12);
     }
 }

@@ -50,8 +50,25 @@ pub fn budget_for(effort: f64) -> u32 {
     ((GEAR_BUDGET_FACTOR * e).ceil() as u32).max(GEAR_BUDGET_MIN_ACTIONS)
 }
 
+/// Teto do orçamento de uma meta de TREINO DE PAPEL (slice 5): o esforço dela pode ir até
+/// ROLE_MAX_EFFORT_ACTIONS (500, utility) — 2× isso deixaria um passo sem progresso girar 1000
+/// ações. 300 ainda cobre com folga um alvo saudável (o alvo é +1 nível, reavaliado por tick).
+pub const ROLE_BUDGET_MAX_ACTIONS: u32 = 300;
+
+/// Orçamento de uma meta de treino de papel: min(2× esforço, 300), piso 40.
+pub fn role_budget_for(effort: f64) -> u32 {
+    budget_for(effort).clamp(GEAR_BUDGET_MIN_ACTIONS, ROLE_BUDGET_MAX_ACTIONS)
+}
+
 impl GoalBudget {
     pub fn new() -> GoalBudget { GoalBudget::default() }
+
+    /// Como `observe`, com o orçamento dado (ex.: role_budget_for) em vez de budget_for(effort).
+    pub fn observe_with_budget(&mut self, item: &str, effort: f64, tick: usize, budget: u32) {
+        if self.entries.contains_key(item) { return; }
+        self.observe(item, effort, tick);
+        if let Some(e) = self.entries.get_mut(item) { e.budget = budget; }
+    }
 
     /// `item` é a meta ativa deste tick (esforço `effort`). Primeira vez na sessão → registra
     /// (start_tick, effort_at_start); já conhecida → nada (o orçamento é o do início).
@@ -98,6 +115,19 @@ impl GoalBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_train_budget_is_capped_at_300() {
+        assert_eq!(role_budget_for(10.0), 40);
+        assert_eq!(role_budget_for(100.0), 200);
+        assert_eq!(role_budget_for(150.0), 300);
+        assert_eq!(role_budget_for(400.0), 300);
+        assert_eq!(role_budget_for(f64::INFINITY), 40);
+        let mut b = GoalBudget::new();
+        b.observe_with_budget("role-train:mining", 400.0, 3, role_budget_for(400.0));
+        for _ in 0..300 { assert_eq!(b.record("role-train:mining", true), BudgetVerdict::Ok); }
+        assert!(matches!(b.record("role-train:mining", true), BudgetVerdict::Exhausted { budget: 300, spent: 301, .. }));
+    }
 
     #[test]
     fn budget_is_twice_effort_with_floor() {

@@ -527,7 +527,7 @@ fn chain_effort_cached(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Own
     let mut first: Option<((String, i32), TrainPlan)> = None;
     for (skill, level) in gaps {
         let cached = cache.entry(skill.clone())
-            .or_insert_with(|| best_training(k, skills, xp, &skill, level, owned.inventory, TRAIN_PROBE_POS));
+            .or_insert_with(|| best_training(k, skills, xp, &skill, level, owned.inventory, owned.bank, TRAIN_PROBE_POS));
         let plan = retarget(cached.as_ref()?, skills, xp, level);
         if !plan.actions_to_target.is_finite() { return None; }
         effort += plan.actions_to_target;
