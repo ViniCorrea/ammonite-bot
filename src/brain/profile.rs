@@ -53,12 +53,14 @@ impl Role {
         }
     }
 
-    // Tipos de task aceitos por padrão, em ordem de preferência. Coletores/artesão preferem
-    // tasks de item (usam a profissão); o lutador e o generalista ficam no padrão de hoje.
+    // Tipos de task aceitos por padrão, em ordem de preferência. Papéis de profissão só pegam
+    // tasks de ITEM (usam a profissão): com tasks de monstros, um minerador novo (0 tasks_coin →
+    // sem task de item) aceitaria uma de monstros e a luta da task (0.58) venceria a coleta do
+    // papel (0.505) por horas. O lutador e o generalista ficam no padrão de hoje.
     pub fn default_task_kinds(self) -> &'static [TaskKind] {
         match self {
             Role::Fighter | Role::Generalist => &[TaskKind::Monsters],
-            Role::Miner | Role::Woodcutter | Role::Crafter => &[TaskKind::Items, TaskKind::Monsters],
+            Role::Miner | Role::Woodcutter | Role::Crafter => &[TaskKind::Items],
         }
     }
 }
@@ -159,8 +161,11 @@ mod tests {
         use TaskKind::{Items, Monsters};
         assert_eq!(CharacterProfile::for_role(Role::Fighter).task_kinds(), &[Monsters]);
         assert_eq!(CharacterProfile::for_role(Role::Generalist).task_kinds(), &[Monsters]);
+        // Papéis de profissão NÃO pegam tasks de monstros (a luta da task, 0.58, roubaria o tempo
+        // da coleta do papel, 0.505, por horas); sem tasks_coin eles simplesmente não pegam task.
         for r in [Role::Miner, Role::Woodcutter, Role::Crafter] {
-            assert_eq!(CharacterProfile::for_role(r).task_kinds(), &[Items, Monsters], "{r:?}");
+            assert_eq!(CharacterProfile::for_role(r).task_kinds(), &[Items], "{r:?}");
+            assert!(!CharacterProfile::for_role(r).accepts(Monsters));
             assert_eq!(CharacterProfile::for_role(r).role(), r);
         }
         assert_eq!(CharacterProfile::default().role(), Role::Generalist);
