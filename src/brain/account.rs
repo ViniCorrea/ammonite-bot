@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
 
+use crate::models::Skills;
 use crate::world::market::{may_spend, Market};
 use crate::world::models::{GeHistoryEntry, GeOrder, NpcItem};
 
@@ -84,9 +85,324 @@ struct InFlight {
     day: Option<NaiveDate>,
 }
 
-/// Quadro de pedidos entre personagens (Task 4). Só o lugar reservado por enquanto.
+// ---------------------------------------------------------------------------------------------
+// Quadro de pedidos entre personagens (slice 5, Task 4).
+//
+// Por quê: skills de craft são POR personagem. Quem tem a meta de gear (lutador/generalista) muitas
+// vezes não tem a skill de craft de um nó da cadeia; um especialista (crafter/miner/woodcutter)
+// pode fabricar esse nó e deixá-lo no banco COMPARTILHADO, onde o resolvedor do solicitante já o
+// enxerga como estoque (Need::Withdraw). O quadro coordena isso sem nenhuma troca direta:
+//   solicitante posta (item, qty) → UM produtor reivindica (claim) → produz → deposita no banco →
+//   `mark_ready`/`deliver` reserva o item para o solicitante → o solicitante saca → `complete`.
+//
+// Unidade de tempo ("tick"): o TICK DA CONTA (`AccountState::observe_tick`, a marca d'água dos
+// ticks dos personagens). Com N personagens em passo ele anda como UM personagem (~1 ação), então
+// REQUEST_TTL = 200 ≈ 200 ações de um personagem, independente de quantos jogam. Com 1 personagem é
+// exatamente o tick dele. `u64` só para não misturar com o `usize` dos ticks de personagem.
+//
+// Anti-loop / limites (spec: anti-goals de ping-pong e crescimento sem limite):
+//   - dedupe por (item, solicitante): repostar devolve o MESMO id, não estende nada;
+//   - teto por solicitante (MAX_OPEN_REQUESTS_PER_REQUESTER) e global (MAX_REQUESTS_GLOBAL);
+//   - Open expira em REQUEST_TTL desde o post; Ready expira em REQUEST_TTL desde que ficou pronto
+//     (a reserva é largada e o item vira estoque comum); Claimed sem progresso por CLAIM_TTL volta a
+//     Open (claim velho); expirar sem ficar pronto põe o item em cooldown de repostagem
+//     (REPOST_COOLDOWN_TICKS) para AQUELE solicitante — a meta cai no comportamento antigo (treino);
+//   - um produtor segura no máximo UM claim (nunca trabalha dois pedidos ao mesmo tempo);
+//   - só o SAQUE do próprio solicitante consome a reserva (`on_withdrawn`).
+// ---------------------------------------------------------------------------------------------
+
+pub type RequestId = u64;
+
+/// Vida de um pedido Open (desde o post) e de um Ready (desde que ficou pronto), em ticks da conta.
+pub const REQUEST_TTL: u64 = 200;
+/// Claim sem progresso (nenhum passo do produtor) por isto → volta a Open para outro produtor.
+pub const CLAIM_TTL: u64 = 150;
+/// Pedido que expirou sem ficar pronto (ou recusado por teto): o mesmo solicitante só reposta o
+/// mesmo item depois disto.
+pub const REPOST_COOLDOWN_TICKS: u64 = 200;
+/// Pedidos ativos (Open/Claimed/Ready) por solicitante.
+pub const MAX_OPEN_REQUESTS_PER_REQUESTER: usize = 3;
+/// Pedidos ativos no quadro inteiro (5 personagens × 3 = 15; 30 dá folga e ainda é pequeno).
+pub const MAX_REQUESTS_GLOBAL: usize = 30;
+/// Quantidade máxima por pedido (um saque/craft razoável; protege contra qty absurda).
+pub const MAX_REQUEST_QTY: i32 = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestState {
+    Open,
+    Claimed { by: String },
+    // Produto no banco, reservado para o solicitante (a reserva = qty restante deste pedido).
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub id: RequestId,
+    pub item: String,
+    // Quantidade ainda pedida (no Ready: ainda reservada; o saque do solicitante desconta).
+    pub qty: i32,
+    pub requester: String,
+    pub posted_tick: u64,
+    pub state: RequestState,
+    // Última mudança de estado / progresso do produtor (base do CLAIM_TTL e do TTL do Ready).
+    pub touched_tick: u64,
+    // Unidades já depositadas pelo produtor (Claimed): chega a `qty` → Ready.
+    pub delivered: i32,
+}
+
+impl Request {
+    pub fn is_open(&self) -> bool { self.state == RequestState::Open }
+    pub fn is_ready(&self) -> bool { self.state == RequestState::Ready }
+    pub fn claimed_by(&self) -> Option<&str> {
+        match &self.state { RequestState::Claimed { by } => Some(by.as_str()), _ => None }
+    }
+}
+
+/// O que aconteceu num `expire` (para log).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoardEvent {
+    // Pedido Open/Ready saiu do quadro por TTL (Ready: a reserva foi largada).
+    Expired { id: RequestId, item: String, requester: String, was_ready: bool },
+    // Claim velho (sem progresso) largado: o pedido voltou a Open.
+    ClaimReleased { id: RequestId, item: String, by: String },
+}
+
+/// Vista do quadro para UM personagem num tick (cópia: a L1 lê sem o lock).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoardView {
+    // OUTROS personagens produtores registrados (papel que produz) com as skills atuais.
+    pub producers: Vec<(String, Skills)>,
+    // Meus pedidos ativos (qualquer estado).
+    pub mine: Vec<Request>,
+    // Itens que eu não posso repostar agora (cooldown).
+    pub cooldown: Vec<String>,
+    // Pedidos Open de OUTROS (candidatos para eu produzir).
+    pub open: Vec<Request>,
+    // O pedido que eu seguro como produtor (ou o que escolhi tentativamente neste tick).
+    pub claim: Option<Request>,
+    // Códigos com alguma reserva (qualquer solicitante): nunca vendidos.
+    pub reserved_codes: Vec<String>,
+}
+
+impl BoardView {
+    pub fn mine_for(&self, item: &str) -> Option<&Request> { self.mine.iter().find(|r| r.item == item) }
+    pub fn in_cooldown(&self, item: &str) -> bool { self.cooldown.iter().any(|c| c == item) }
+}
+
 #[derive(Debug, Default)]
-pub struct RequestBoard {}
+pub struct RequestBoard {
+    requests: Vec<Request>,
+    next_id: RequestId,
+    // (solicitante, item, até o tick): repostagem bloqueada.
+    cooldowns: Vec<(String, String, u64)>,
+    // Personagens produtores registrados (nome, skills do último tick).
+    producers: Vec<(String, Skills)>,
+}
+
+impl RequestBoard {
+    fn active_by(&self, requester: &str) -> usize { self.requests.iter().filter(|r| r.requester == requester).count() }
+
+    fn set_cooldown(&mut self, requester: &str, item: &str, now: u64) {
+        let until = now + REPOST_COOLDOWN_TICKS;
+        match self.cooldowns.iter_mut().find(|(r, i, _)| r == requester && i == item) {
+            Some(e) => e.2 = e.2.max(until),
+            None => self.cooldowns.push((requester.to_string(), item.to_string(), until)),
+        }
+    }
+
+    pub fn in_cooldown(&self, requester: &str, item: &str, now: u64) -> bool {
+        self.cooldowns.iter().any(|(r, i, until)| r == requester && i == item && now < *until)
+    }
+
+    /// Posta (item, qty) para `requester`. Já existe pedido ativo do mesmo (item, solicitante) →
+    /// devolve o MESMO id (não estende qty nem TTL). Em cooldown → None. Teto por solicitante ou
+    /// global → None e o item entra em cooldown (a meta volta ao comportamento antigo).
+    pub fn post(&mut self, item: &str, qty: i32, requester: &str, now: u64) -> Option<RequestId> {
+        if let Some(r) = self.requests.iter().find(|r| r.item == item && r.requester == requester) {
+            return Some(r.id);
+        }
+        if qty <= 0 || item.is_empty() || self.in_cooldown(requester, item, now) { return None; }
+        if self.active_by(requester) >= MAX_OPEN_REQUESTS_PER_REQUESTER || self.requests.len() >= MAX_REQUESTS_GLOBAL {
+            self.set_cooldown(requester, item, now);
+            return None;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.requests.push(Request {
+            id, item: item.to_string(), qty: qty.min(MAX_REQUEST_QTY), requester: requester.to_string(),
+            posted_tick: now, state: RequestState::Open, touched_tick: now, delivered: 0,
+        });
+        Some(id)
+    }
+
+    /// `producer` reivindica `id`: só se Open, de OUTRO solicitante, e o produtor não segura
+    /// nenhum outro claim. Um pedido tem no máximo um produtor.
+    pub fn claim(&mut self, id: RequestId, producer: &str, now: u64) -> bool {
+        if self.claim_of(producer).is_some() { return false; }
+        let Some(r) = self.requests.iter_mut().find(|r| r.id == id) else { return false };
+        if !r.is_open() || r.requester == producer { return false; }
+        r.state = RequestState::Claimed { by: producer.to_string() };
+        r.touched_tick = now;
+        r.delivered = 0;
+        true
+    }
+
+    /// Progresso do produtor (um passo dado): renova o CLAIM_TTL.
+    pub fn touch(&mut self, id: RequestId, producer: &str, now: u64) {
+        if let Some(r) = self.requests.iter_mut().find(|r| r.id == id && r.claimed_by() == Some(producer)) {
+            r.touched_tick = now;
+        }
+    }
+
+    /// O produtor depositou `qty` unidades do item no banco. Completou → Ready (reserva). Devolve
+    /// true se o pedido ficou pronto agora.
+    pub fn deliver(&mut self, id: RequestId, producer: &str, qty: i32, now: u64) -> bool {
+        let Some(r) = self.requests.iter_mut().find(|r| r.id == id && r.claimed_by() == Some(producer)) else { return false };
+        r.delivered += qty.max(0);
+        r.touched_tick = now;
+        if r.delivered >= r.qty {
+            r.state = RequestState::Ready;
+            return true;
+        }
+        false
+    }
+
+    /// Produto inteiro no banco: Ready e `qty` reservado para o solicitante.
+    pub fn mark_ready(&mut self, id: RequestId, now: u64) {
+        if let Some(r) = self.requests.iter_mut().find(|r| r.id == id && !r.is_ready()) {
+            r.state = RequestState::Ready;
+            r.delivered = r.qty;
+            r.touched_tick = now;
+        }
+    }
+
+    /// Larga o claim (orçamento estourado, falha, desistência): volta a Open.
+    pub fn release(&mut self, id: RequestId) {
+        if let Some(r) = self.requests.iter_mut().find(|r| r.id == id && r.claimed_by().is_some()) {
+            r.state = RequestState::Open;
+            r.delivered = 0;
+        }
+    }
+
+    /// Remove o pedido (o solicitante sacou tudo, ou não o quer mais).
+    pub fn complete(&mut self, id: RequestId) { self.requests.retain(|r| r.id != id); }
+
+    /// Cancela os pedidos OPEN de `requester` cujo item não é `keep` (a meta mudou). Claimed/Ready
+    /// ficam (não desperdiça o trabalho de um produtor; o Ready expira sozinho).
+    pub fn cancel_open_except(&mut self, requester: &str, keep: Option<&str>) -> Vec<Request> {
+        let (gone, stay): (Vec<Request>, Vec<Request>) = std::mem::take(&mut self.requests).into_iter()
+            .partition(|r| r.requester == requester && r.is_open() && Some(r.item.as_str()) != keep);
+        self.requests = stay;
+        gone
+    }
+
+    /// TTLs (ver cabeçalho). Devolve o que mudou para o log.
+    pub fn expire(&mut self, now: u64) -> Vec<BoardEvent> {
+        let mut events = Vec::new();
+        let mut cooldown: Vec<(String, String)> = Vec::new();
+        for r in self.requests.iter_mut() {
+            if let RequestState::Claimed { by } = &r.state
+                && now >= r.touched_tick + CLAIM_TTL
+            {
+                events.push(BoardEvent::ClaimReleased { id: r.id, item: r.item.clone(), by: by.clone() });
+                r.state = RequestState::Open;
+                r.delivered = 0;
+            }
+        }
+        self.requests.retain(|r| {
+            let dead = match r.state {
+                RequestState::Open => now >= r.posted_tick + REQUEST_TTL,
+                RequestState::Ready => now >= r.touched_tick + REQUEST_TTL,
+                RequestState::Claimed { .. } => false,
+            };
+            if dead {
+                events.push(BoardEvent::Expired { id: r.id, item: r.item.clone(), requester: r.requester.clone(), was_ready: r.is_ready() });
+                cooldown.push((r.requester.clone(), r.item.clone()));
+            }
+            !dead
+        });
+        for (req, item) in cooldown { self.set_cooldown(&req, &item, now); }
+        self.cooldowns.retain(|(_, _, until)| now < *until);
+        events
+    }
+
+    /// Saque bem-sucedido de `who` trouxe `qty` unidades de `item` ao inventário: desconta da
+    /// reserva dos pedidos Ready DELE (só o solicitante consome a própria reserva); zerou →
+    /// completo. Devolve os ids completados.
+    pub fn on_withdrawn(&mut self, who: &str, item: &str, qty: i32) -> Vec<RequestId> {
+        let mut left = qty.max(0);
+        let mut done = Vec::new();
+        for r in self.requests.iter_mut().filter(|r| r.requester == who && r.item == item && r.is_ready()) {
+            if left <= 0 { break; }
+            let take = left.min(r.qty);
+            r.qty -= take;
+            left -= take;
+            if r.qty <= 0 { done.push(r.id); }
+        }
+        self.requests.retain(|r| !done.contains(&r.id));
+        done
+    }
+
+    /// Pedidos Open de outros solicitantes que `producer` poderia pegar.
+    pub fn open_for(&self, producer: &str) -> Vec<Request> {
+        self.requests.iter().filter(|r| r.is_open() && r.requester != producer).cloned().collect()
+    }
+
+    pub fn claim_of(&self, producer: &str) -> Option<&Request> {
+        self.requests.iter().find(|r| r.claimed_by() == Some(producer))
+    }
+
+    pub fn get(&self, id: RequestId) -> Option<&Request> { self.requests.iter().find(|r| r.id == id) }
+
+    /// Quantidade de `item` reservada para OUTROS que não `who` (a reserva do próprio solicitante
+    /// não conta contra ele: ele vê o estoque).
+    pub fn reserved_for_others(&self, item: &str, who: &str) -> i32 {
+        self.requests.iter().filter(|r| r.is_ready() && r.item == item && r.requester != who).map(|r| r.qty.max(0)).sum()
+    }
+
+    /// Códigos com alguma reserva (qualquer solicitante).
+    pub fn reserved_codes(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.requests.iter().filter(|r| r.is_ready()).map(|r| r.item.clone()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Registra (ou atualiza as skills de) um personagem produtor. Não-produtor → sai do registro.
+    pub fn register(&mut self, who: &str, produces: bool, skills: Skills) {
+        self.producers.retain(|(n, _)| n != who);
+        if produces { self.producers.push((who.to_string(), skills)); }
+        self.producers.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    /// O supervisor desistiu de `who`: claims dele voltam a Open, pedidos dele saem (com a
+    /// reserva), e ele sai do registro de produtores.
+    pub fn forget_character(&mut self, who: &str) {
+        for r in self.requests.iter_mut().filter(|r| r.claimed_by() == Some(who)) {
+            r.state = RequestState::Open;
+            r.delivered = 0;
+        }
+        self.requests.retain(|r| r.requester != who);
+        self.cooldowns.retain(|(r, _, _)| r != who);
+        self.producers.retain(|(n, _)| n != who);
+    }
+
+    /// Vista do quadro para `who` no tick `now` (cópia, para a L1 ler sem o lock).
+    // PERF: clona ≤ MAX_REQUESTS_GLOBAL pedidos pequenos + ≤ 5 produtores por tick; irrelevante.
+    pub fn view(&self, who: &str, now: u64) -> BoardView {
+        BoardView {
+            producers: self.producers.iter().filter(|(n, _)| n != who).cloned().collect(),
+            mine: self.requests.iter().filter(|r| r.requester == who).cloned().collect(),
+            cooldown: self.cooldowns.iter().filter(|(r, _, until)| r == who && now < *until).map(|(_, i, _)| i.clone()).collect(),
+            open: self.open_for(who),
+            claim: self.claim_of(who).cloned(),
+            reserved_codes: self.reserved_codes(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize { self.requests.len() }
+}
 
 // Mudança local nas ordens próprias (criada / cancelada) feita DURANTE um refresh em voo de
 // outro personagem: reaplicada por cima da leitura (que pode ser anterior à mudança).
@@ -147,9 +463,8 @@ pub struct AccountState {
     // Maior preço unitário pago por código (nunca vender abaixo dele) e renda de vendas.
     pub(crate) bought_cost: Vec<(String, i32)>,
     pub(crate) sales_income: i32,
-    // --- Task 4 ---
-    #[allow(dead_code)] // preenchido na Task 4 (quadro de pedidos)
-    pub(crate) requests: RequestBoard,
+    // --- quadro de pedidos entre personagens (Task 4) ---
+    pub requests: RequestBoard,
 }
 
 /// Handle do estado de conta: um por PROCESSO (criado em `main`, fora da closure reiniciável do
@@ -199,11 +514,16 @@ impl AccountState {
     /// riqueza prometida — senão ficariam como ouro "fantasma" travando os outros. Devolve o total.
     pub fn forget_character(&mut self, who: &str) -> i32 {
         self.char_ticks.remove(who);
+        // Quadro: claims dele voltam a Open, pedidos dele (e reservas) saem, sai dos produtores.
+        self.requests.forget_character(who);
         let lost: i32 = self.in_flight.iter().filter(|f| f.owner == who).map(|f| f.cost).sum();
         // O custo planejado já está no teto (lançado na reserva): fechar = só largar a promessa.
         self.in_flight.retain(|f| f.owner != who);
         lost
     }
+
+    /// Tick da conta atual (unidade do quadro de pedidos).
+    pub fn account_tick(&self) -> u64 { self.tick as u64 }
 
     pub fn refreshing(&self) -> bool { self.refreshing.load(Ordering::Acquire) }
 
@@ -605,5 +925,212 @@ mod tests {
         a.remove_own_order("a1");
         assert_eq!(a.created_orders.keys().collect::<Vec<_>>(), vec!["a3"]);
     }
-}
 
+    // ---------------- quadro de pedidos (Task 4) ----------------
+
+    fn sk(wc: i32) -> Skills { Skills { weaponcrafting: wc, ..Default::default() } }
+
+    #[test]
+    fn only_one_producer_claims_a_request() {
+        let mut b = RequestBoard::default();
+        let id = b.post("copper_dagger", 1, "fighter", 0).unwrap();
+        assert!(b.claim(id, "smith", 1));
+        assert!(!b.claim(id, "smith2", 1), "um pedido tem um produtor só");
+        assert_eq!(b.get(id).unwrap().claimed_by(), Some("smith"));
+        // O solicitante nunca reivindica o próprio pedido.
+        let id2 = b.post("copper_ring", 1, "fighter", 0).unwrap();
+        assert!(!b.claim(id2, "fighter", 1));
+        // Pedido inexistente.
+        assert!(!b.claim(999, "smith2", 1));
+    }
+
+    #[test]
+    fn producer_holds_one_claim_at_a_time() {
+        let mut b = RequestBoard::default();
+        let a = b.post("a", 1, "f1", 0).unwrap();
+        let c = b.post("c", 1, "f2", 0).unwrap();
+        assert!(b.claim(a, "smith", 1));
+        assert!(!b.claim(c, "smith", 1), "já segura um claim");
+        assert!(b.open_for("smith").iter().any(|r| r.id == c));
+        b.release(a);
+        assert!(b.claim(c, "smith", 2), "largou: pode pegar outro");
+        assert_eq!(b.claim_of("smith").unwrap().id, c);
+    }
+
+    #[test]
+    fn post_dedupes_by_item_and_requester() {
+        let mut b = RequestBoard::default();
+        let id = b.post("x", 2, "f", 0).unwrap();
+        assert_eq!(b.post("x", 5, "f", 10), Some(id), "repostar devolve o mesmo id");
+        let r = b.get(id).unwrap();
+        assert_eq!((r.qty, r.posted_tick), (2, 0), "não estende qty nem TTL");
+        // Outro solicitante: pedido próprio.
+        assert_ne!(b.post("x", 1, "g", 0), Some(id));
+        assert_eq!(b.post("y", 0, "f", 0), None, "qty ≤ 0 não posta");
+    }
+
+    #[test]
+    fn board_growth_bounded_per_requester_and_global() {
+        let mut b = RequestBoard::default();
+        for i in 0..MAX_OPEN_REQUESTS_PER_REQUESTER { assert!(b.post(&format!("i{i}"), 1, "f", 0).is_some()); }
+        assert_eq!(b.post("extra", 1, "f", 0), None, "teto por solicitante");
+        assert!(b.in_cooldown("f", "extra", 1), "recusado por teto: cooldown (a meta cai no treino)");
+        // Mil tentativas não crescem o quadro.
+        for t in 0..1000u64 { b.post(&format!("z{}", t % 7), 1, "f", t); }
+        assert_eq!(b.len(), MAX_OPEN_REQUESTS_PER_REQUESTER);
+        // Teto global.
+        let mut b = RequestBoard::default();
+        for who in 0..20 { for i in 0..3 { b.post(&format!("i{i}"), 1, &format!("c{who}"), 0); } }
+        assert_eq!(b.len(), MAX_REQUESTS_GLOBAL);
+        assert_eq!(b.post("novo", 1, "outro", 0), None);
+        assert_eq!(b.len(), MAX_REQUESTS_GLOBAL);
+        assert_eq!(b.post("q", 1_000, "solo", 0).map(|id| id > 0), None);
+        let mut b = RequestBoard::default();
+        let id = b.post("q", 1_000, "solo", 0).unwrap();
+        assert_eq!(b.get(id).unwrap().qty, MAX_REQUEST_QTY);
+    }
+
+    #[test]
+    fn request_without_producer_expires_into_cooldown() {
+        let mut b = RequestBoard::default();
+        let id = b.post("x", 1, "f", 10).unwrap();
+        assert!(b.expire(10 + REQUEST_TTL - 1).is_empty());
+        let ev = b.expire(10 + REQUEST_TTL);
+        assert_eq!(ev, vec![BoardEvent::Expired { id, item: "x".into(), requester: "f".into(), was_ready: false }]);
+        assert_eq!(b.len(), 0);
+        let now = 10 + REQUEST_TTL;
+        assert!(b.in_cooldown("f", "x", now));
+        assert_eq!(b.post("x", 1, "f", now + 1), None, "não reposta no cooldown");
+        assert!(!b.in_cooldown("g", "x", now), "o cooldown é do solicitante");
+        assert!(b.post("x", 1, "f", now + REPOST_COOLDOWN_TICKS).is_some(), "depois do cooldown pode repostar");
+    }
+
+    #[test]
+    fn requester_does_not_repost_during_cooldown_on_board() {
+        let mut b = RequestBoard::default();
+        b.post("x", 1, "f", 0).unwrap();
+        b.expire(REQUEST_TTL);
+        for t in REQUEST_TTL..REQUEST_TTL + REPOST_COOLDOWN_TICKS {
+            assert_eq!(b.post("x", 1, "f", t), None, "tick {t}");
+        }
+        let v = b.view("f", REQUEST_TTL + 5);
+        assert_eq!(v.cooldown, vec!["x".to_string()]);
+        assert!(v.in_cooldown("x"));
+    }
+
+    #[test]
+    fn claim_released_when_producer_given_up_or_stale() {
+        let mut b = RequestBoard::default();
+        let id = b.post("x", 1, "f", 0).unwrap();
+        assert!(b.claim(id, "smith", 0));
+        // Progresso renova o TTL do claim.
+        b.touch(id, "smith", 100);
+        assert!(b.expire(100 + CLAIM_TTL - 1).is_empty());
+        let ev = b.expire(100 + CLAIM_TTL);
+        assert!(ev.contains(&BoardEvent::ClaimReleased { id, item: "x".into(), by: "smith".into() }), "{ev:?}");
+        // Voltou a Open mas o post é velho (TTL do post passou): expira em seguida.
+        assert!(b.get(id).is_none_or(|r| r.is_open()));
+        // Desistência pelo supervisor.
+        let mut b = RequestBoard::default();
+        let id = b.post("x", 1, "f", 0).unwrap();
+        let mine = b.post("y", 1, "smith", 0).unwrap();
+        b.register("smith", true, sk(5));
+        assert!(b.claim(id, "smith", 0));
+        b.forget_character("smith");
+        assert!(b.get(id).unwrap().is_open(), "claim do desistido volta a Open");
+        assert!(b.get(mine).is_none(), "pedidos do desistido saem");
+        assert!(b.view("f", 0).producers.is_empty(), "sai do registro de produtores");
+        // Pelo AccountState (caminho do supervisor).
+        let mut a = AccountState::default();
+        let id = a.requests.post("x", 1, "f", 0).unwrap();
+        assert!(a.requests.claim(id, "smith", 0));
+        a.forget_character("smith");
+        assert!(a.requests.get(id).unwrap().is_open());
+    }
+
+    #[test]
+    fn ready_request_reserves_bank_stock_from_other_characters() {
+        let mut b = RequestBoard::default();
+        let id = b.post("bar", 3, "fighter", 0).unwrap();
+        assert!(b.claim(id, "smith", 0));
+        assert_eq!(b.reserved_for_others("bar", "miner"), 0, "Claimed ainda não reserva");
+        assert!(!b.deliver(id, "smith", 2, 5));
+        assert!(b.deliver(id, "smith", 1, 6), "completou: Ready");
+        assert_eq!(b.reserved_for_others("bar", "miner"), 3);
+        assert_eq!(b.reserved_for_others("bar", "smith"), 3, "nem o produtor vê o item reservado");
+        assert_eq!(b.reserved_for_others("bar", "fighter"), 0, "a reserva do próprio solicitante não conta contra ele");
+        assert_eq!(b.reserved_codes(), vec!["bar".to_string()]);
+        assert!(b.claim_of("smith").is_none(), "Ready solta o produtor");
+        // mark_ready direto também reserva.
+        let id2 = b.post("ring", 1, "f2", 0).unwrap();
+        b.mark_ready(id2, 7);
+        assert_eq!(b.reserved_for_others("ring", "x"), 1);
+    }
+
+    #[test]
+    fn requester_withdraws_ready_item_and_request_clears_on_board() {
+        let mut b = RequestBoard::default();
+        let id = b.post("bar", 3, "fighter", 0).unwrap();
+        b.mark_ready(id, 1);
+        // Saque de outro personagem não consome a reserva.
+        assert!(b.on_withdrawn("miner", "bar", 3).is_empty());
+        assert_eq!(b.reserved_for_others("bar", "miner"), 3);
+        assert!(b.on_withdrawn("fighter", "bar", 2).is_empty());
+        assert_eq!(b.reserved_for_others("bar", "miner"), 1);
+        assert_eq!(b.on_withdrawn("fighter", "bar", 5), vec![id]);
+        assert_eq!(b.len(), 0);
+        assert_eq!(b.reserved_for_others("bar", "miner"), 0);
+        assert!(!b.in_cooldown("fighter", "bar", 2), "completado não entra em cooldown");
+    }
+
+    #[test]
+    fn expired_ready_request_releases_reservation() {
+        let mut b = RequestBoard::default();
+        let id = b.post("bar", 1, "fighter", 0).unwrap();
+        b.mark_ready(id, 50);
+        // TTL do Ready conta desde que ficou pronto, não do post.
+        assert!(b.expire(REQUEST_TTL).is_empty());
+        assert_eq!(b.reserved_for_others("bar", "x"), 1);
+        let ev = b.expire(50 + REQUEST_TTL);
+        assert_eq!(ev, vec![BoardEvent::Expired { id, item: "bar".into(), requester: "fighter".into(), was_ready: true }]);
+        assert_eq!(b.reserved_for_others("bar", "x"), 0);
+        assert!(b.reserved_codes().is_empty());
+    }
+
+    #[test]
+    fn cancel_open_keeps_claimed_and_ready() {
+        let mut b = RequestBoard::default();
+        let a = b.post("a", 1, "f", 0).unwrap();
+        let c = b.post("c", 1, "f", 0).unwrap();
+        let d = b.post("d", 1, "f", 0).unwrap();
+        b.claim(c, "smith", 0);
+        b.mark_ready(d, 0);
+        let gone = b.cancel_open_except("f", Some("zzz"));
+        assert_eq!(gone.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a]);
+        assert!(b.get(c).is_some() && b.get(d).is_some());
+        let e = b.post("e", 1, "f", 0).unwrap();
+        assert!(b.cancel_open_except("f", Some("e")).is_empty(), "o item ainda desejado fica");
+        assert!(b.get(e).is_some());
+    }
+
+    #[test]
+    fn view_shows_only_other_producers_and_my_state() {
+        let mut b = RequestBoard::default();
+        b.register("smith", true, sk(5));
+        b.register("fighter", false, sk(1));
+        b.register("miner", true, sk(1));
+        let id = b.post("x", 1, "fighter", 0).unwrap();
+        let v = b.view("fighter", 0);
+        assert_eq!(v.producers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["miner", "smith"]);
+        assert_eq!(v.mine.len(), 1);
+        assert!(v.open.is_empty(), "o próprio pedido não é candidato para mim");
+        let vs = b.view("smith", 0);
+        assert_eq!(vs.open.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id]);
+        assert!(vs.producers.iter().all(|(n, _)| n != "smith"));
+        // Re-registro troca as skills; papel que não produz sai.
+        b.register("smith", true, sk(9));
+        assert_eq!(b.view("fighter", 0).producers.iter().find(|(n, _)| n == "smith").unwrap().1.weaponcrafting, 9);
+        b.register("smith", false, sk(9));
+        assert!(b.view("fighter", 0).producers.iter().all(|(n, _)| n != "smith"));
+    }
+}
