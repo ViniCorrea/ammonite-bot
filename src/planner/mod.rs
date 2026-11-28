@@ -48,7 +48,8 @@ pub struct Plan {
 pub fn goal_key(g: &Goal) -> String { format!("ach:{}:{}", g.achievement, g.objective) }
 
 /// Meta de um personagem como o live_loop a lê: a meta, os restantes do objetivo e os segundos
-/// estimados no último ranking, e a geração do plano (contadores locais zeram quando ela muda).
+/// estimados no último ranking, e a geração do PROGRESSO sobre a qual o plano foi feito (contadores
+/// locais zeram quando ela muda; um replanejamento sobre o mesmo progresso os mantém).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssignedGoal {
     pub goal: Goal,

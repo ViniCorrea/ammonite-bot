@@ -568,6 +568,11 @@ pub struct AccountState {
     plan_dirty: bool,
     planning: Arc<AtomicBool>,
     plans_run: u64,
+    // Geração de progresso sobre a qual as metas em vigor foram calculadas (review final, I1): é a
+    // `generation` da AssignedGoal. Um replanejamento por pulo usa o MESMO progresso, então as
+    // unidades contadas localmente (usos, reciclagens, compras, vendas) continuam valendo; só
+    // progresso novo (que já as inclui) zera a contagem.
+    goals_gen: u64,
     // Calibração (planner::feedback): multiplicadores atuais, os usados no `ranked` em vigor e o
     // instante da última leitura de progresso aplicada.
     rates: crate::planner::cost::RateTable,
@@ -881,6 +886,8 @@ impl AccountState {
         self.goals = out.goals;
         self.ranked = Arc::new(out.ranked);
         self.plans_run += 1;
+        // O claim do plano fica preso até aqui: planned_gen ainda é a geração lida no begin_plan.
+        self.goals_gen = self.planned_gen.unwrap_or(0);
         lines
     }
 
@@ -893,7 +900,7 @@ impl AccountState {
             goal: g.clone(),
             remaining: crate::planner::objective_of(&self.ranked, g).map_or(0, |o| o.remaining),
             seconds: crate::planner::goal_seconds(&self.ranked, g).unwrap_or(0.0),
-            generation: self.plans_run,
+            generation: self.goals_gen,
         })
     }
 
@@ -1945,6 +1952,26 @@ mod tests {
         assert_ne!(other.achievement, g.achievement, "o replanejamento não devolve a meta pulada");
         // A janela acaba: o pulo expira (nada permanente).
         assert!(!h.with(|a| a.goal_skipped("a", &g, 52)).await);
+    }
+
+    #[tokio::test]
+    async fn replan_without_fresh_progress_keeps_the_goal_generation() {
+        // Review final, I1: o pulo de OUTRO personagem replaneja sobre o MESMO progresso; a geração
+        // da meta (que zera as unidades contadas localmente) só muda com progresso novo.
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        for t in 0..3 { for who in ["a", "b"] { plan_tick(&h, &mock, &k, who, t).await; } }
+        let before = h.with(|a| a.goal_for("a", 2)).await.unwrap();
+        let gb = h.with(|a| a.goal_for("b", 2)).await.unwrap().goal;
+        h.with(|a| a.skip_goal("b", gb, 2 + 50)).await;
+        let runs = h.with(|a| a.plans_run()).await;
+        for who in ["a", "b"] { plan_tick(&h, &mock, &k, who, 3).await; }
+        assert_eq!(h.with(|a| a.plans_run()).await, runs + 1, "o pulo replanejou");
+        let after = h.with(|a| a.goal_for("a", 3)).await.unwrap();
+        assert_eq!(after.generation, before.generation, "mesmo progresso → mesma geração (contagem local mantida)");
+        // Progresso novo → geração nova.
+        for t in PLAN_REFRESH_TICKS..PLAN_REFRESH_TICKS + 2 { for who in ["a", "b"] { plan_tick(&h, &mock, &k, who, t).await; } }
+        let now = h.with(|a| a.account_tick()).await;
+        assert_ne!(h.with(|a| a.goal_for("a", now)).await.unwrap().generation, before.generation);
     }
 }
 
