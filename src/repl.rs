@@ -1041,6 +1041,31 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     skip_equip.push((code, slot));
                     continue;
                 }
+                // Corrida de saque (review final, I2): 478 num SAQUE = outro personagem levou o estoque
+                // depois da nossa vista do banco. Não é recusa de regra: relê o banco (para todos), tira
+                // a meta/skill/pedido só por uma JANELA (BANK_GEAR_REFRESH_TICKS) e não conta strike.
+                if let crate::brain::step::Step::Withdraw { items } = &step
+                    && matches!(e, crate::client::GameError::MissingItems { .. })
+                {
+                    account.with(|a| a.invalidate_bank_items()).await;
+                    use crate::brain::utility::Candidate as C;
+                    match &candidate {
+                        C::GearWithdraw { .. } | C::GearStage { .. } => if let Some(g) = &goal { skip_gear_window.push((g.item.clone(), tick)); },
+                        C::RoleTrain { skill, .. } => skip_gear_window.push((crate::brain::utility::role_train_key(skill), tick)),
+                        C::FulfillRequest { request_id, item, .. } => {
+                            let id = *request_id;
+                            account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
+                            last_claim = None;
+                            skip_fulfill_window.push((item.clone(), tick));
+                        }
+                        _ => skip_withdraw.extend(items.iter().map(|(c, _)| (c.clone(), tick))),
+                    }
+                    crate::live_log::log_line(&format!(
+                        "[{}] {:?} → {:?} ✗ estoque do banco já levado (vista velha) — relê o banco, fora por {} ticks — {}",
+                        tick + 1, candidate, step, BANK_GEAR_REFRESH_TICKS, e
+                    ));
+                    continue;
+                }
                 // Passo de uma meta de gear falhou (GearCraft/GearGather/GearWithdraw/Train): recusa
                 // de regra → META fora pela sessão; erro transitório → nada (repete no próximo
                 // tick); outro erro → META fora por uma janela (ver política em skip_gear_*). Recusa de regra não conta no
@@ -1918,7 +1943,8 @@ mod tests {
             "get_character(hero)".to_string(),
             "get_bank_items()".to_string(),
             "withdraw(hero)".to_string(),
-            "get_character(hero)".to_string(),
+            // 478 no saque = vista velha do banco (review final I2): sem strike, então sem a releitura
+            // do personagem do caminho de falha; relê o banco e não repete o plano.
             "get_bank_items()".to_string(),
             "move_character(3,0)".to_string(),
         ]);
@@ -3643,5 +3669,25 @@ mod tests {
         let (sim, _) = run_bank_full(10, &["copper_ore"]).await;
         assert_eq!(sim.bank_qty("copper_bar"), 1);
         assert_eq!(sim.character("Solo").quantity_of("copper_ore"), 9);
+    }
+
+    // ---------------- review final da slice 5: corrida de saque (I2) ----------------
+
+    #[tokio::test(start_paused = true)]
+    async fn withdraw_race_478_is_window_skip_not_session() {
+        // Vang (weaponcrafting 3) vai sacar as 2 barras da espada; o 1º saque bate 478 (outro
+        // personagem levou antes — vista do banco velha). A meta sai só por uma JANELA, sem strike;
+        // depois volta, saca e fabrica a espada (antes: 478 = recusa de regra → meta fora pela sessão).
+        let k = board_world();
+        let bank = vec![crate::models::ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let sim = crate::client::SimClient::new(k, vec![board_char("Vang", "wooden_stick", 4, 1, 3)], bank);
+        sim.race_withdraws("Vang", 1);
+        let account = crate::brain::account::AccountHandle::new();
+        let p = crate::brain::profile::CharacterProfile::for_role(crate::brain::profile::Role::Fighter);
+        let out = live_loop_with_clock_shared(&sim, "Vang", k, &p, Some(60), &fixed_clock, &account).await;
+        let v = sim.calls_of("Vang");
+        assert!(matches!(out.end, crate::supervisor::RunEnd::Finished));
+        assert_eq!(count(&v, "withdraw(copper_bar"), 2, "1 recusa + 1 sucesso depois da janela: {v:?}");
+        assert_eq!(count(&v, "craft(copper_sword"), 1, "a meta voltou: {v:?}");
     }
 }

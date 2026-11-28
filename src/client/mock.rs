@@ -884,6 +884,8 @@ pub(crate) struct SimWorld {
     // (personagem, chamada) na ordem em que aconteceram.
     pub(crate) calls: Vec<(String, String)>,
     pub(crate) withdraw_errors: std::collections::HashMap<String, u32>,
+    // Próximos saques de cada personagem que respondem 478 (outro personagem levou o estoque antes).
+    pub(crate) withdraw_478: std::collections::HashMap<String, u32>,
     // Depósitos deste código respondem 462 (banco cheio).
     pub(crate) bank_full_for: Vec<String>,
 }
@@ -897,11 +899,12 @@ impl SimClient {
     pub(crate) fn new(k: &'static crate::world::knowledge::Knowledge, chars: Vec<Character>, bank: Vec<ItemStack>) -> SimClient {
         SimClient { k, world: Mutex::new(SimWorld {
             chars: chars.into_iter().map(|c| (c.name.clone(), c)).collect(), bank, bank_gold: 0, calls: vec![],
-            withdraw_errors: Default::default(), bank_full_for: Vec::new(),
+            withdraw_errors: Default::default(), withdraw_478: Default::default(), bank_full_for: Vec::new(),
         }) }
     }
     // Os próximos `n` saques de `name` são recusados (404).
     pub(crate) fn refuse_withdraws(&self, name: &str, n: u32) { self.world.lock().unwrap().withdraw_errors.insert(name.into(), n); }
+    pub(crate) fn race_withdraws(&self, name: &str, n: u32) { self.world.lock().unwrap().withdraw_478.insert(name.into(), n); }
     pub(crate) fn bank_full_for(&self, code: &str) { self.world.lock().unwrap().bank_full_for.push(code.into()); }
     pub(crate) fn set_inv_max(&self, name: &str, max: i32) { self.world.lock().unwrap().chars.get_mut(name).unwrap().inventory_max_items = max; }
     pub(crate) fn calls_of(&self, name: &str) -> Vec<String> {
@@ -1003,6 +1006,11 @@ impl ActionClient for SimClient {
                 *n -= 1;
                 w.calls.push((name.to_string(), format!("withdraw({code},{quantity}) RECUSADO")));
                 return Err(GameError::Api { code: 404, message: "item não está no banco (sim)".into() });
+            }
+            if let Some(n) = w.withdraw_478.get_mut(name) && *n > 0 {
+                *n -= 1;
+                w.calls.push((name.to_string(), format!("withdraw({code},{quantity}) 478")));
+                return Err(GameError::MissingItems { message: "Missing required item(s). (sim: outro personagem sacou antes)".into() });
             }
         }
         let (_, c) = self.with_char(name, format!("withdraw({code},{quantity})"), |c, bank| {
