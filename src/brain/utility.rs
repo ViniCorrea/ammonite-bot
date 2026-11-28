@@ -1088,10 +1088,32 @@ fn deposit_step(s: &WorldState) -> Step {
 /// O Deposit ainda move algo para o banco? Falso só quando TUDO que sobraria para depositar é de
 /// código que o banco recusou por estar cheio (janela de bank_full_codes) — aí ir ao banco seria um
 /// laço sem progresso. Sem códigos bloqueados: sempre verdade (slice 4 exata).
+// Re-review: decidido pelo passo REAL (deposit_step, com o keep-set da meta/task/treino/claim E os
+// códigos bloqueados): sobra ao menos 1 unidade para depositar? Olhar só os bloqueados deixava um
+// código POUPADO contar como depositável — DepositExcept vazio, Deposit em ~0.75 e venda desligada:
+// laço quente sem cooldown.
+// PERF: deposit_step refaz o TickCache (potencial + meta) — só roda com códigos bloqueados (raro).
 pub fn deposit_can_progress(s: &WorldState) -> bool {
-    s.bank_full_codes.is_empty() || s.inventory.iter().any(|x| x.quantity > 0 && !x.code.is_empty()
-        && !s.bank_full_codes.contains(&x.code)
-        && (x.code != TASKS_COIN || x.quantity > crate::models::TASKS_COIN_RESERVE))
+    if s.bank_full_codes.is_empty() { return true; }
+    let keep: Vec<(String, i32)> = match deposit_step(s) { Step::DepositExcept { keep } => keep, _ => Vec::new() };
+    let mut seen: Vec<&str> = Vec::new();
+    s.inventory.iter().filter(|x| x.quantity > 0 && !x.code.is_empty()).any(|x| {
+        if seen.contains(&x.code.as_str()) { return false; }
+        seen.push(x.code.as_str());
+        let have = qty_in(s.inventory, &x.code);
+        let kept = keep.iter().filter(|(c, _)| *c == x.code).map(|(_, q)| *q).sum::<i32>()
+            + if x.code == TASKS_COIN { crate::models::TASKS_COIN_RESERVE } else { 0 };
+        !s.bank_full_codes.contains(&x.code) && have > kept
+    })
+}
+
+/// O candidato precisa de vaga na mochila (coleta/luta: o drop entra nela)? Mochila sem vaga → a
+/// API responde 497 (estado, não falha); esses candidatos nem são emitidos.
+fn needs_room(c: &Candidate) -> bool {
+    matches!(c, Candidate::Gather { .. } | Candidate::Fight { .. } | Candidate::TaskGather { .. } | Candidate::GearGather { .. }
+        | Candidate::Train { action: TrainAction::Gather { .. }, .. }
+        | Candidate::RoleTrain { step: RoleTrainStep::Act(TrainAction::Gather { .. }), .. }
+        | Candidate::FulfillRequest { step: FulfillStep::Gather { .. }, .. })
 }
 
 fn deposit_step_inner(s: &WorldState) -> Step {
@@ -1236,9 +1258,13 @@ fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<It
     let role_train = cache.role.as_ref().and_then(|g| role_train_candidate(s, g));
     let fulfill = my_claim(s).and_then(|r| fulfill_candidate(s, r));
 
+    // Mochila sem vaga: nada de coletar/lutar (497). Com banco, o Deposit (rampa ~1.0) já venceria;
+    // isto só muda algo quando o Deposit não progride (banco cheio) ou não há banco.
+    let full = s.inv_max > 0 && s.inv_count >= s.inv_max;
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
         .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s)).chain(gear)
         .chain(economy).chain(role_gather).chain(role_train).chain(fulfill)
+        .filter(move |c| !(full && needs_room(c)))
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -4247,15 +4273,39 @@ mod tests {
         s.bank_full_codes = blocked;
         assert_eq!(score(&Candidate::Deposit, &s), 0.0, "só códigos que não cabem: o Deposit não pontua");
         assert_ne!(decide(&s), Some(Candidate::Deposit));
-        // Com outro código depositável: deposita, mas sem tentar o que não cabe.
+        // Re-review: bloqueado + código POUPADO (copper_ore é da cadeia da meta de gear): o passo real
+        // não depositaria nada — o Deposit não pontua e a venda volta a valer (antes: laço quente).
         let mixed = inv(&[("feather", 80), ("copper_ore", 10)]);
         let mut s = deep_state(&k, &mixed, &[], (5, 5), 100, crafter(1));
         s.bank_full_codes = blocked;
+        assert_eq!(score(&Candidate::Deposit, &s), 0.0, "{:?}", next_step(&Candidate::Deposit, &s));
+        assert!(!deposit_can_progress(&s));
+        // Com um código que nem é poupado nem bloqueado: deposita, sem tentar o que não cabe.
+        let other = inv(&[("feather", 80), ("iron_bar", 10)]);
+        let mut s = deep_state(&k, &other, &[], (5, 5), 100, crafter(1));
+        s.bank_full_codes = blocked;
         assert!(score(&Candidate::Deposit, &s) > 0.5);
         match next_step(&Candidate::Deposit, &s) {
-            Step::DepositExcept { keep } => assert!(keep.contains(&("feather".to_string(), 80)), "{keep:?}"),
+            Step::DepositExcept { keep } => assert!(keep.contains(&("feather".to_string(), 80)) && !keep.iter().any(|(c, _)| c == "iron_bar"), "{keep:?}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn no_gather_or_fight_emitted_when_inventory_has_no_room() {
+        // Mochila 100/100: coletar/lutar daria 497 (estado, não falha) — nada disso é emitido.
+        let k = deep_world(3, 2, 3);
+        let full = inv(&[("feather", 100)]);
+        let mut s = deep_state(&k, &full, &[], (0, 0), 100, crafter(1));
+        s.stats.attack = [50, 50, 50, 50];
+        let gathers_or_fights = |s: &WorldState| candidates(s).filter(|c| matches!(next_step(c, s), Step::Gather | Step::Fight)
+            || matches!(c, Candidate::Gather { .. } | Candidate::Fight { .. } | Candidate::GearGather { .. } | Candidate::TaskGather { .. }
+                | Candidate::Train { action: crate::brain::training::TrainAction::Gather { .. }, .. })).count();
+        assert_eq!(gathers_or_fights(&s), 0, "{:?}", candidates(&s).collect::<Vec<_>>());
+        // Com 1 vaga: volta o normal.
+        let room = inv(&[("feather", 99)]);
+        let s = deep_state(&k, &room, &[], (0, 0), 100, crafter(1));
+        assert!(gathers_or_fights(&s) > 0);
     }
 
     #[test]

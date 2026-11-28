@@ -98,7 +98,7 @@ pub async fn deposit<C: ActionClient>(client: &C, name: &str) -> Result<Characte
 // recoletaria/sacaria logo depois). A reserva de tasks_coin vale igual. `keep` vazio = `deposit`.
 // PERF: busca linear em `keep` por slot — O(slots × keep), ambos ~dezenas; cold path.
 pub async fn deposit_keeping<C: ActionClient>(client: &C, name: &str, keep: &[(String, i32)]) -> Result<Character, GameError> {
-    deposit_keeping_report(client, name, keep).await.map(|(c, _)| c)
+    deposit_keeping_report(client, name, keep).await.map(|(c, _, _)| c)
 }
 
 // Igual a `deposit_keeping`, devolvendo também os códigos que NÃO couberam (462, banco cheio).
@@ -106,7 +106,9 @@ pub async fn deposit_keeping<C: ActionClient>(client: &C, name: &str, keep: &[(S
 // 462 pula AQUELE código e a varredura segue com os outros — parar no 1º erro deixava o resto na
 // mochila e o Deposit (score de mochila cheia) repetia o mesmo erro até o circuit-breaker
 // (review final da slice 5, C1). Nada coube = Ok com tudo no relatório (não é erro do laço).
-pub async fn deposit_keeping_report<C: ActionClient>(client: &C, name: &str, keep: &[(String, i32)]) -> Result<(Character, Vec<String>), GameError> {
+// Terceiro valor: quantas unidades foram de fato depositadas (0 = varredura vazia: nenhuma ação com
+// cooldown — o live_loop não a conta como tick bem-sucedido).
+pub async fn deposit_keeping_report<C: ActionClient>(client: &C, name: &str, keep: &[(String, i32)]) -> Result<(Character, Vec<String>, i32), GameError> {
     let mut character = client.get_character(name).await?;
     // Orçamento por código, consumido slot a slot (o mesmo código pode, em tese, ocupar 2 slots).
     let mut budget: Vec<(&str, i32)> = keep.iter().map(|(c, q)| (c.as_str(), *q)).collect();
@@ -132,6 +134,7 @@ pub async fn deposit_keeping_report<C: ActionClient>(client: &C, name: &str, kee
         .filter(|(_, q)| *q > 0)
         .collect();
     let mut not_fit = Vec::new();
+    let mut deposited = 0;
     for (code, quantity) in to_deposit {
         let sent = Instant::now();
         let data = match client.deposit_item(name, &code, quantity).await {
@@ -143,8 +146,9 @@ pub async fn deposit_keeping_report<C: ActionClient>(client: &C, name: &str, kee
         let rtt = sent.elapsed();
         wait_for_cooldown(&data.cooldown, rtt).await;
         character = data.character;
+        deposited += quantity;
     }
-    Ok((character, not_fit))
+    Ok((character, not_fit, deposited))
 }
 
 // PERF: fight devolve FightData (contém Vec<Character> + logs) em vez de só
@@ -449,7 +453,8 @@ mod tests {
         let mock = MockGameClient::new(ch);
         mock.set_bank_full_codes(&["new_gem"]);
         for _ in 0..2 { mock.push_deposit(Ok(deposit_ok())); }
-        let (_, skipped) = deposit_keeping_report(&mock, "hero", &[]).await.unwrap();
+        let (_, skipped, n) = deposit_keeping_report(&mock, "hero", &[]).await.unwrap();
+        assert_eq!(n, 9);
         assert_eq!(skipped, vec!["new_gem".to_string()]);
         let deposits: Vec<String> = mock.calls().into_iter().filter(|c| c.starts_with("deposit_item")).collect();
         assert_eq!(deposits, vec!["deposit_item(copper_ore,5)".to_string(), "deposit_item(new_gem,2)".to_string(),
@@ -459,7 +464,8 @@ mod tests {
         ch.inventory = vec![InventorySlot { slot: 0, code: "new_gem".to_string(), quantity: 2 }];
         let mock = MockGameClient::new(ch);
         mock.set_bank_full_codes(&["new_gem"]);
-        let (c, skipped) = deposit_keeping_report(&mock, "hero", &[]).await.unwrap();
+        let (c, skipped, n) = deposit_keeping_report(&mock, "hero", &[]).await.unwrap();
+        assert_eq!(n, 0, "varredura vazia");
         assert_eq!(skipped, vec!["new_gem".to_string()]);
         assert_eq!(c.quantity_of("new_gem"), 2);
     }

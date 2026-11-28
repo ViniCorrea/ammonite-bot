@@ -886,6 +886,8 @@ pub(crate) struct SimWorld {
     pub(crate) withdraw_errors: std::collections::HashMap<String, u32>,
     // Próximos saques de cada personagem que respondem 478 (outro personagem levou o estoque antes).
     pub(crate) withdraw_478: std::collections::HashMap<String, u32>,
+    // GET /characters/{name} por personagem (laço quente = leituras sem ações).
+    pub(crate) reads: std::collections::HashMap<String, u32>,
     // Depósitos deste código respondem 462 (banco cheio).
     pub(crate) bank_full_for: Vec<String>,
 }
@@ -899,11 +901,12 @@ impl SimClient {
     pub(crate) fn new(k: &'static crate::world::knowledge::Knowledge, chars: Vec<Character>, bank: Vec<ItemStack>) -> SimClient {
         SimClient { k, world: Mutex::new(SimWorld {
             chars: chars.into_iter().map(|c| (c.name.clone(), c)).collect(), bank, bank_gold: 0, calls: vec![],
-            withdraw_errors: Default::default(), withdraw_478: Default::default(), bank_full_for: Vec::new(),
+            withdraw_errors: Default::default(), withdraw_478: Default::default(), reads: Default::default(), bank_full_for: Vec::new(),
         }) }
     }
     // Os próximos `n` saques de `name` são recusados (404).
     pub(crate) fn refuse_withdraws(&self, name: &str, n: u32) { self.world.lock().unwrap().withdraw_errors.insert(name.into(), n); }
+    pub(crate) fn reads_of(&self, name: &str) -> u32 { self.world.lock().unwrap().reads.get(name).copied().unwrap_or(0) }
     pub(crate) fn race_withdraws(&self, name: &str, n: u32) { self.world.lock().unwrap().withdraw_478.insert(name.into(), n); }
     pub(crate) fn bank_full_for(&self, code: &str) { self.world.lock().unwrap().bank_full_for.push(code.into()); }
     pub(crate) fn set_inv_max(&self, name: &str, max: i32) { self.world.lock().unwrap().chars.get_mut(name).unwrap().inventory_max_items = max; }
@@ -932,7 +935,9 @@ fn sim_full(c: &Character, add: i32) -> bool { c.inv_count() as i32 + add > c.in
 impl ActionClient for SimClient {
     async fn get_character(&self, name: &str) -> Result<Character, GameError> {
         // Personagem que não existe: o mesmo 498 da API.
-        self.world.lock().unwrap().chars.get(name).cloned().ok_or(GameError::CharacterNotFound)
+        let mut w = self.world.lock().unwrap();
+        *w.reads.entry(name.to_string()).or_default() += 1;
+        w.chars.get(name).cloned().ok_or(GameError::CharacterNotFound)
     }
     async fn move_character(&self, name: &str, x: i32, y: i32) -> Result<MoveData, GameError> {
         sim_pause().await;
@@ -948,7 +953,7 @@ impl ActionClient for SimClient {
         let (_, c) = self.with_char(name, "gather".into(), |c, _| {
             let res = k.resources().find(|r| k.resource_tiles(&r.code).contains(&(c.x, c.y)))
                 .ok_or(GameError::Api { code: 598, message: "sem recurso aqui (sim)".into() })?;
-            if sim_full(c, 1) { return Err(GameError::Api { code: 497, message: "inventário cheio (sim)".into() }); }
+            if sim_full(c, 1) { return Err(GameError::InventoryFull); }
             add_to_inventory(c, &res.drops[0].code, 1);
             Ok(())
         })?;
@@ -978,7 +983,8 @@ impl ActionClient for SimClient {
     }
     async fn fight(&self, name: &str) -> Result<FightData, GameError> {
         sim_pause().await;
-        let (_, c) = self.with_char(name, "fight".into(), |_, _| Ok(()))?;
+        // A API também recusa luta com a mochila cheia (497): os drops não caberiam.
+        let (_, c) = self.with_char(name, "fight".into(), |c, _| if sim_full(c, 1) { Err(GameError::InventoryFull) } else { Ok(()) })?;
         Ok(FightData { cooldown: past_cooldown("fight"),
             fight: FightResult { result: "win".into(), turns: 1, opponent: "sim".into(), logs: vec![], characters: vec![] },
             characters: vec![c] })
@@ -1017,7 +1023,7 @@ impl ActionClient for SimClient {
             if k.nearest_bank((c.x, c.y)) != Some((c.x, c.y)) { return Err(GameError::Api { code: 598, message: "fora do banco (sim)".into() }); }
             let b = bank.iter_mut().find(|b| b.code == code && b.quantity >= quantity)
                 .ok_or(GameError::Api { code: 404, message: "item não está no banco (sim)".into() })?;
-            if sim_full(c, quantity) { return Err(GameError::Api { code: 497, message: "inventário cheio (sim)".into() }); }
+            if sim_full(c, quantity) { return Err(GameError::InventoryFull); }
             b.quantity -= quantity;
             add_to_inventory(c, code, quantity);
             Ok(())

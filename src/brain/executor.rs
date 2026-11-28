@@ -31,6 +31,9 @@ pub(crate) struct StepOutcome {
     pub bank_gold: Option<i32>,
     // Só Deposit/DepositExcept: códigos que o banco recusou por estar cheio (462) — pulados.
     pub bank_full: Vec<String>,
+    // Houve ação com cooldown no servidor? false: varredura de depósito vazia, Move já no destino
+    // (490). O live_loop não deixa um tick sem ação girar sem pausa.
+    pub acted: bool,
 }
 
 // Resumo de uma transação de mercado, tirado da RESPOSTA da API (não do plano): é o valor real
@@ -44,7 +47,7 @@ pub(crate) struct Trade {
 }
 
 impl From<Character> for StepOutcome {
-    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, trade: None, bank_gold: None, bank_full: Vec::new() } }
+    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, trade: None, bank_gold: None, bank_full: Vec::new(), acted: true } }
 }
 
 pub(crate) async fn execute_step_outcome<C: ActionClient>(
@@ -58,8 +61,8 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         Step::Rest => game::rest(client, name).await,
         Step::Deposit | Step::DepositExcept { .. } => {
             let keep: &[(String, i32)] = match step { Step::DepositExcept { keep } => keep, _ => &[] };
-            let (character, bank_full) = game::deposit_keeping_report(client, name, keep).await?;
-            return Ok(StepOutcome { character, fight_won: None, trade: None, bank_gold: None, bank_full });
+            let (character, bank_full, deposited) = game::deposit_keeping_report(client, name, keep).await?;
+            return Ok(StepOutcome { character, fight_won: None, trade: None, bank_gold: None, bank_full, acted: deposited > 0 });
         }
         Step::Fight => {
             // game::fight espera o cooldown e devolve FightData (multi-personagem).
@@ -70,7 +73,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
             let won = data.fight.result == "win";
             let character = data.characters.into_iter().find(|c| c.name == name)
                 .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })?;
-            return Ok(StepOutcome { character, fight_won: Some(won), trade: None, bank_gold: None, bank_full: Vec::new() });
+            return Ok(StepOutcome { character, fight_won: Some(won), trade: None, bank_gold: None, bank_full: Vec::new(), acted: true });
         }
         // Mercado: devolve o personagem E a transação (PERF: move os campos da resposta, sem clone).
         Step::GeBuy { id, quantity } => {
@@ -95,7 +98,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         }
         Step::WithdrawGold { quantity } => {
             let d = game::withdraw_gold(client, name, *quantity).await?;
-            return Ok(StepOutcome { character: d.character, fight_won: None, trade: None, bank_gold: Some(d.extra.bank.quantity), bank_full: Vec::new() });
+            return Ok(StepOutcome { character: d.character, fight_won: None, trade: None, bank_gold: Some(d.extra.bank.quantity), bank_full: Vec::new(), acted: true });
         }
         Step::NpcSell { code, quantity } => {
             let d = game::npc_sell(client, name, code, *quantity).await?;
@@ -115,7 +118,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
 }
 
 fn market_outcome(character: Character, code: String, quantity: i32, total_price: i32, order_id: Option<String>) -> StepOutcome {
-    StepOutcome { character, fight_won: None, trade: Some(Trade { code, quantity, total_price, order_id }), bank_gold: None, bank_full: Vec::new() }
+    StepOutcome { character, fight_won: None, trade: Some(Trade { code, quantity, total_price, order_id }), bank_gold: None, bank_full: Vec::new(), acted: true }
 }
 
 // Quantas vezes retentamos um erro transitório antes de desistir, e quanto
@@ -183,7 +186,7 @@ pub(crate) async fn execute_step_resilient_outcome<C: ActionClient>(
             // Já estou no destino (490): para um Move isso é sucesso, não erro.
             // O move não devolveu personagem, então releio o estado atual.
             Err(GameError::AlreadyAtDestination) if matches!(step, Step::Move { .. }) => {
-                return client.get_character(name).await.map(StepOutcome::from);
+                return client.get_character(name).await.map(|c| StepOutcome { acted: false, ..StepOutcome::from(c) });
             }
 
             // Transitório e ainda dentro do orçamento de tentativas: espera e retenta.
