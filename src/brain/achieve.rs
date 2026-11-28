@@ -34,7 +34,8 @@ use crate::world::market::{may_spend, BuyOffer, SellRoute, DAILY_SPEND_CAP, GOLD
 use crate::world::resolver::{resolve_batched, Need, Owned};
 
 /// Score de TODO candidato de meta de conquista (ver a ordem em utility.rs): acima da luta/coleta
-/// da task (0.58) e da faixa de papéis (0.505–0.509), abaixo da preempção de gear (≥ 0.5895), do
+/// da task (0.58) e da faixa de papéis (0.505–0.509), abaixo do pedido de um Fighter (0.586, review
+/// final I4), da preempção de gear (≥ 0.5895), do
 /// AcceptTask (0.6), do EquipLoadout (0.65) e das rampas urgentes de Rest/Deposit.
 pub const ACHIEVEMENT_SCORE: f64 = 0.585;
 /// Teto de unidades por ação (o jogo limita compra/venda/uso a 100 por chamada).

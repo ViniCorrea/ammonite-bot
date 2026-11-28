@@ -156,6 +156,9 @@ pub struct Request {
     pub touched_tick: u64,
     // Unidades já depositadas pelo produtor (Claimed): chega a `qty` → Ready.
     pub delivered: i32,
+    // O solicitante tem papel Fighter (review final, I4): o produtor atende acima da própria meta de
+    // conquista (utility::FULFILL_FIGHTER_SCORE) — gear do lutador destrava luta para a conta toda.
+    pub for_fighter: bool,
 }
 
 impl Request {
@@ -244,6 +247,12 @@ impl RequestBoard {
     /// devolve o MESMO id (não estende qty nem TTL). Em cooldown → None. Teto por solicitante ou
     /// global → None e o item entra em cooldown (a meta volta ao comportamento antigo).
     pub fn post(&mut self, item: &str, qty: i32, requester: &str, now: u64) -> Option<RequestId> {
+        self.post_for(item, qty, requester, false, now)
+    }
+
+    /// `post` registrando se o solicitante é Fighter (`for_fighter`; só vale na criação — repostar
+    /// devolve o pedido existente como está).
+    pub fn post_for(&mut self, item: &str, qty: i32, requester: &str, for_fighter: bool, now: u64) -> Option<RequestId> {
         if let Some(r) = self.requests.iter().find(|r| r.item == item && r.requester == requester) {
             return Some(r.id);
         }
@@ -256,7 +265,7 @@ impl RequestBoard {
         let id = self.next_id;
         self.requests.push(Request {
             id, item: item.to_string(), qty: qty.min(MAX_REQUEST_QTY), requester: requester.to_string(),
-            posted_tick: now, state: RequestState::Open, touched_tick: now, delivered: 0,
+            posted_tick: now, state: RequestState::Open, touched_tick: now, delivered: 0, for_fighter,
         });
         Some(id)
     }
@@ -1399,6 +1408,16 @@ mod tests {
         // Outro solicitante: pedido próprio.
         assert_ne!(b.post("x", 1, "g", 0), Some(id));
         assert_eq!(b.post("y", 0, "f", 0), None, "qty ≤ 0 não posta");
+    }
+
+    #[test]
+    fn post_for_records_whether_the_requester_fights() {
+        let mut b = RequestBoard::default();
+        let f = b.post_for("x", 1, "fighter", true, 0).unwrap();
+        let m = b.post("y", 1, "miner", 0).unwrap();
+        assert!(b.get(f).unwrap().for_fighter);
+        assert!(!b.get(m).unwrap().for_fighter, "post = solicitante que não é Fighter");
+        assert!(b.view("smith", 0).open.iter().any(|r| r.id == f && r.for_fighter), "a vista do produtor carrega o papel");
     }
 
     #[test]

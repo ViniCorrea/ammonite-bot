@@ -263,6 +263,7 @@ pub const TASK_FIGHT_SCORE: f64 = 0.58;
 //   TradeTask 0.9 > TaskCraft 0.85 > CancelTask 0.8 > CompleteTask 0.7 > EquipLoadout 0.65
 //   > Accept 0.6 (0.599… pela ordem do perfil) / Craft/Withdraw 0.6
 //   > [preempção] GearWithdraw/GearStage 0.5902 > GearCraft 0.5900 > GearGather 0.5898 > Train 0.5895
+//   > FulfillRequest de um Fighter 0.586 (review final, I4; ver FULFILL_FIGHTER_SCORE)
 //   > Achieve 0.585 (meta de conquista, slice 6: brain::achieve::ACHIEVEMENT_SCORE)
 //   > TaskFight/TaskGather 0.58 > RestToFight 0.55
 //   > [escalado] GearWithdraw 0.545 > GearCraft 0.54 > GearGather 0.53 > Train 0.52 > Fight/Gather 0.5
@@ -331,7 +332,12 @@ pub const ROLE_MAX_EFFORT_ACTIONS: f64 = 500.0;
 // scores de papel (o produtor prefere produzir o que alguém precisa a treinar/coletar à toa) e
 // ABAIXO da venda ativa (0.51), do gear, das tasks e das rampas urgentes:
 //   SellSurplus ativo 0.51 > FulfillRequest 0.509 > RoleTrain 0.508 > RoleGather 0.505 > Fight/Gather 0.5.
+// Exceção (review final, I4): pedido de um solicitante FIGHTER vale FULFILL_FIGHTER_SCORE 0.586 —
+// logo ACIMA do passo de conquista (0.585) e ainda ABAIXO da preempção de gear (Train 0.5895). Sem
+// isso o quadro ficava desligado na prática: todo produtor com meta de conquista a 0.585 nunca
+// fabricava o gear que o lutador pediu (e gear de lutador destrava luta/XP para a conta).
 pub const FULFILL_SCORE: f64 = 0.509;
+pub const FULFILL_FIGHTER_SCORE: f64 = 0.586;
 // Conquistas (slice 6, Task 4): todo passo da meta de conquista vale ACHIEVEMENT_SCORE = 0.585
 // (definido em brain::achieve): ACIMA de TaskFight/TaskGather 0.58, RestToFight 0.55, Train/gear
 // escalado, venda ativa e da faixa de papéis/pedidos (0.505–0.51) — a meta é o objetivo do bot —
@@ -1553,7 +1559,10 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
         Candidate::CancelStaleOrder { .. } => CANCEL_ORDER_SCORE,
         // Constante: a meta de papel não depende de ganho (só nasce dentro do teto de esforço).
         Candidate::RoleTrain { .. } => ROLE_TRAIN_SCORE,
-        Candidate::FulfillRequest { .. } => FULFILL_SCORE,
+        Candidate::FulfillRequest { request_id, .. } => {
+            let for_fighter = s.board.is_some_and(|b| b.claim.iter().chain(&b.open).any(|r| r.id == *request_id && r.for_fighter));
+            if for_fighter { FULFILL_FIGHTER_SCORE } else { FULFILL_SCORE }
+        }
         Candidate::Achieve { .. } => ACHIEVEMENT_SCORE,
     }
 }
@@ -4106,7 +4115,7 @@ mod tests {
         view(v)
     }
     fn req(id: u64, item: &str, qty: i32, requester: &str, state: crate::brain::account::RequestState) -> Request {
-        Request { id, item: item.into(), qty, requester: requester.into(), posted_tick: 0, state, touched_tick: 0, delivered: 0 }
+        Request { id, item: item.into(), qty, requester: requester.into(), posted_tick: 0, state, touched_tick: 0, delivered: 0, for_fighter: false }
     }
     fn is_train(c: &Option<Candidate>) -> bool { matches!(c, Some(Candidate::Train { .. })) }
 
@@ -4262,6 +4271,38 @@ mod tests {
         assert_eq!(gear_cand(&s), Some(Candidate::GearGather { code: "copper_rocks".into(), tile: (2, 0) }));
         let s = deep_state(&k, &[], &bank, (0, 0), 100, crafter(3));
         assert!(matches!(decide(&s), Some(Candidate::GearWithdraw { .. })), "o solicitante (sem desconto) saca: {:?}", decide(&s));
+    }
+
+    #[test]
+    fn producer_fulfilling_a_fighter_outranks_its_achievement_goal() {
+        // Review final, I4: com o passo de conquista a 0.585, o pedido (0.509) nunca rodava — o
+        // produtor não fabricava para os lutadores. Pedido de um Fighter → FULFILL_FIGHTER_SCORE.
+        use crate::brain::account::RequestState;
+        use crate::brain::profile::Role;
+        let k = deep_world(3, 2, 3);
+        let no_self = Box::leak(Box::new(vec!["copper_sword".to_string()]));
+        let score_for = |for_fighter: bool| {
+            let mut claim = req(7, "copper_sword", 1, "fighter", RequestState::Claimed { by: "smith".into() });
+            claim.for_fighter = for_fighter;
+            let board = view(BoardView { claim: Some(claim), ..Default::default() });
+            let mut s = deep_state(&k, &[], &[], (0, 0), 100, smith_sk());
+            s.skip_gear = no_self;
+            s.profile = role_prof(Role::Crafter);
+            s.board = Some(board);
+            let d = decide(&s).unwrap();
+            assert!(matches!(&d, Candidate::FulfillRequest { request_id: 7, .. }), "{d:?}");
+            score(&d, &s)
+        };
+        assert!((score_for(true) - FULFILL_FIGHTER_SCORE).abs() < 1e-12);
+        assert!((score_for(false) - FULFILL_SCORE).abs() < 1e-12, "outro solicitante: inalterado");
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn fulfill_fighter_score_sits_between_achievement_and_gear_preempt() {
+        assert!(FULFILL_FIGHTER_SCORE > ACHIEVEMENT_SCORE);
+        assert!(FULFILL_FIGHTER_SCORE < PREEMPT_TRAIN && FULFILL_FIGHTER_SCORE < GEAR_PREEMPT_SCORE);
+        assert!(FULFILL_FIGHTER_SCORE < ACCEPT_TASK_SCORE - 0.002 && FULFILL_FIGHTER_SCORE < EQUIP_LOADOUT_SCORE);
     }
 
     #[test]

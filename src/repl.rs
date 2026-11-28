@@ -840,7 +840,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             for r in gone { crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) cancelado — a meta mudou", tick + 1, r.id, r.item)); }
         }
         if let Some((item, qty)) = &wanted && board.mine_for(item).is_none() {
-            match account.with(|a| a.requests.post(item, *qty, name, acct_now)).await {
+            let fighter = profile.role() == crate::brain::profile::Role::Fighter;
+            match account.with(|a| a.requests.post_for(item, *qty, name, fighter, acct_now)).await {
                 Some(id) => crate::live_log::log_line(&format!("[{}] quadro: pedido {} postado — {}× {} (falta a skill de craft; um produtor da conta faz)", tick + 1, id, qty, item)),
                 None => crate::live_log::log_line(&format!("[{}] quadro: pedido de {} recusado (teto/cooldown) — volta ao treino por {} ticks", tick + 1, item, crate::brain::account::REPOST_COOLDOWN_TICKS)),
             }
@@ -3990,7 +3991,7 @@ mod tests {
     #[test]
     fn lost_claim_detected_on_producer_side() {
         use crate::brain::account::{Request, RequestState};
-        let r = |id, state| Request { id, item: "x".into(), qty: 1, requester: "f".into(), posted_tick: 0, state, touched_tick: 0, delivered: 0 };
+        let r = |id, state| Request { id, item: "x".into(), qty: 1, requester: "f".into(), posted_tick: 0, state, touched_tick: 0, delivered: 0, for_fighter: false };
         let last = (1, "x".to_string());
         let mine = r(1, RequestState::Claimed { by: "me".into() });
         assert_eq!(claim_lost(Some(&last), Some(&mine), Some(&mine)), None, "ainda meu");
