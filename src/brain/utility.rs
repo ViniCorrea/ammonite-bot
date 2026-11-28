@@ -845,9 +845,14 @@ fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> 
 fn waits_for_request(s: &WorldState, item: &str, qty: i32) -> bool {
     let Some(b) = s.board else { return false };
     if s.knowledge.recipe(item).is_none() { return false; }
-    if b.mine_for(item).is_some() { return true; }
-    !b.in_cooldown(item) && b.producers.iter()
-        .any(|(_, sk)| producer_effort(s.knowledge, sk, s.bank_all, item, qty, FULFILL_MAX_EFFORT_ACTIONS).is_some())
+    // Já em produção (Claimed) ou pronto: espera. Open: só enquanto algum produtor capaz ainda não
+    // desistiu do item (skip de sessão/janela dele, publicado no quadro) — senão cai no treino já.
+    if b.mine_for(item).is_some_and(|r| !r.is_open()) { return true; }
+    let capable = || b.producers.iter()
+        .filter(|(n, _)| !b.skipped.iter().any(|(i, p)| i == item && p == n))
+        .any(|(_, sk)| producer_effort(s.knowledge, sk, s.bank_all, item, qty, FULFILL_MAX_EFFORT_ACTIONS).is_some());
+    if b.mine_for(item).is_some() { return capable(); }
+    !b.in_cooldown(item) && capable()
 }
 
 /// O que este personagem deve ter postado no quadro neste tick para a meta `goal`: o nó bloqueado
@@ -3993,7 +3998,7 @@ mod tests {
         assert!(!is_train(&d) && !d.as_ref().is_some_and(is_gear_candidate), "{d:?}");
         // Pedido meu já ativo (Open/Claimed/Ready sem o item visível ainda): continua esperando.
         let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
-        s.board = Some(view(BoardView { mine: vec![req(1, "copper_sword", 1, "me", crate::brain::account::RequestState::Open)], ..Default::default() }));
+        s.board = Some(with_producer(|v| v.mine = vec![req(1, "copper_sword", 1, "me", crate::brain::account::RequestState::Open)]));
         assert!(!is_train(&decide(&s)));
         // Quando o item aparece no banco: o resolvedor sozinho dá o saque.
         let bank = [ItemStack { code: "copper_sword".into(), quantity: 1 }];
@@ -4272,5 +4277,31 @@ mod tests {
         let s = mk(blocked);
         assert!(econ_of(&s).iter().any(|c| matches!(c, Candidate::SellSurplus { plan, .. } if plan.item == "feather")), "{:?}", econ_of(&s));
         assert!(matches!(decide(&s), Some(Candidate::SellSurplus { .. })), "{:?}", decide(&s));
+    }
+
+    #[test]
+    fn requester_does_not_wait_for_producer_that_skipped_the_item() {
+        use crate::brain::account::RequestState;
+        let k = deep_world(3, 2, 3);
+        let goal = current_gear_goal(&deep_state(&k, &[], &[], (0, 0), 100, crafter(1)));
+        // O único produtor capaz pôs a espada no skip dele: não posta, treina (comportamento antigo).
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        s.board = Some(with_producer(|v| v.skipped = vec![("copper_sword".into(), "smith".into())]));
+        assert_eq!(requested_item(&s, goal.as_ref()), None);
+        assert!(is_train(&decide(&s)));
+        // Pedido meu Open já postado, ninguém capaz o pega: cai no treino já (não espera o TTL).
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        s.board = Some(with_producer(|v| {
+            v.skipped = vec![("copper_sword".into(), "smith".into())];
+            v.mine = vec![req(1, "copper_sword", 1, "me", RequestState::Open)];
+        }));
+        assert!(is_train(&decide(&s)));
+        // Claimed por alguém: continua esperando.
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        s.board = Some(with_producer(|v| {
+            v.skipped = vec![("copper_sword".into(), "smith".into())];
+            v.mine = vec![req(1, "copper_sword", 1, "me", RequestState::Claimed { by: "smith2".into() })];
+        }));
+        assert!(!is_train(&decide(&s)));
     }
 }

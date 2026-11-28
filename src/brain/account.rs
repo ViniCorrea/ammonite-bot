@@ -199,6 +199,9 @@ pub struct BoardView {
     pub claim: Option<Request>,
     // Códigos com alguma reserva (qualquer solicitante): nunca vendidos.
     pub reserved_codes: Vec<String>,
+    // (item, produtor) que desistiram do item (skip de sessão ou janela ainda valendo): o solicitante
+    // não espera por um produtor que não vai pegar o pedido.
+    pub skipped: Vec<(String, String)>,
     // LOCAL (o live_loop preenche, o quadro nunca): o depósito do produto foi recusado por banco
     // cheio (462) há pouco — o passo de depósito do pedido fica suspenso pela janela.
     pub deposit_blocked: bool,
@@ -217,6 +220,8 @@ pub struct RequestBoard {
     cooldowns: Vec<(String, String, u64)>,
     // Personagens produtores registrados (nome, skills do último tick).
     producers: Vec<(String, Skills)>,
+    // (item, produtor, até o tick; None = sessão): o produtor pôs o item no skip dele.
+    skipped: Vec<(String, String, Option<u64>)>,
 }
 
 impl RequestBoard {
@@ -414,6 +419,15 @@ impl RequestBoard {
         self.producers.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
+    /// `producer` pôs `item` no skip dele (até `until`, tick da conta; None = sessão). O solicitante
+    /// usa isto para não esperar por quem não vai produzir (BoardView::skipped).
+    pub fn note_skip(&mut self, item: &str, producer: &str, until: Option<u64>) {
+        match self.skipped.iter_mut().find(|(i, p, _)| i == item && p == producer) {
+            Some(e) => e.2 = match (e.2, until) { (None, _) | (_, None) => None, (Some(a), Some(b)) => Some(a.max(b)) },
+            None => self.skipped.push((item.to_string(), producer.to_string(), until)),
+        }
+    }
+
     /// O supervisor desistiu de `who`: claims dele voltam a Open, pedidos dele saem (com a
     /// reserva), e ele sai do registro de produtores.
     pub fn forget_character(&mut self, who: &str) {
@@ -424,6 +438,7 @@ impl RequestBoard {
         self.requests.retain(|r| r.requester != who);
         self.cooldowns.retain(|(r, _, _)| r != who);
         self.producers.retain(|(n, _)| n != who);
+        self.skipped.retain(|(_, p, _)| p != who);
     }
 
     /// Vista do quadro para `who` no tick `now` (cópia, para a L1 ler sem o lock).
@@ -436,6 +451,8 @@ impl RequestBoard {
             open: self.open_for(who),
             claim: self.claim_of(who).cloned(),
             reserved_codes: self.reserved_codes(),
+            skipped: self.skipped.iter().filter(|(_, _, until)| until.is_none_or(|u| now < u))
+                .map(|(i, p, _)| (i.clone(), p.clone())).collect(),
             deposit_blocked: false,
         }
     }
@@ -1393,5 +1410,18 @@ mod tests {
         assert_eq!(a.note_bank_full(t0), Some(0));
         assert_eq!(a.note_bank_full(t0 + std::time::Duration::from_secs(599)), None, "outro personagem, mesma janela");
         assert!(a.note_bank_full(t0 + BANK_FULL_LOG_EVERY).is_some());
+    }
+
+    #[test]
+    fn producer_skips_are_visible_to_requesters() {
+        let mut b = RequestBoard::default();
+        b.note_skip("sword", "smith", None);
+        b.note_skip("ring", "smith", Some(20));
+        let v = b.view("fighter", 10);
+        assert!(v.skipped.contains(&("sword".into(), "smith".into())));
+        assert!(v.skipped.contains(&("ring".into(), "smith".into())));
+        assert!(!b.view("fighter", 20).skipped.contains(&("ring".into(), "smith".into())), "janela passou");
+        b.forget_character("smith");
+        assert!(b.view("fighter", 0).skipped.is_empty());
     }
 }

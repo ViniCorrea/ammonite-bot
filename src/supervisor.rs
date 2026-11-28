@@ -518,7 +518,8 @@ mod tests {
             if spec.name == "Long" { tokio::time::sleep(Duration::from_secs(65 * 60)).await; }
             RunEnd::Finished
         };
-        let reports: Arc<Mutex<Vec<Vec<(String, CharState)>>>> = Arc::new(Mutex::new(Vec::new()));
+        type Reports = Arc<Mutex<Vec<Vec<(String, CharState)>>>>;
+        let reports: Reports = Arc::new(Mutex::new(Vec::new()));
         let r = reports.clone();
         let report = move |states: Vec<(String, CharState)>| { let r = r.clone(); async move { r.lock().unwrap().push(states); } };
         supervise_fleet(specs(&["Long", "Short"]), run_one, RestartPolicy::default(), |_: String| std::future::ready(()),

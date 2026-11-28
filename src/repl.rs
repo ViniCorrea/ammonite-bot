@@ -607,7 +607,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // Perdi o claim (não pego de novo nesta sessão: pegaria/largaria em ciclo, travando o pedido).
         if let Some(item) = claim_lost(last_claim.as_ref(), board.claim.as_ref(), last_now.as_ref()) {
             crate::live_log::log_line(&format!("[{}] quadro: perdi o claim de {} — fora pela sessão", tick + 1, item));
-            if !skip_fulfill_session.contains(&item) { skip_fulfill_session.push(item); }
+            if !skip_fulfill_session.contains(&item) { skip_fulfill_session.push(item.clone()); }
+            { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
             deposit_full_fails = 0;
             deposit_block_until = None;
         }
@@ -780,7 +781,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 let (id, item) = (r.id, r.item.clone());
                 account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
                 crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) sem passo possível há {} ticks — claim largado, fora pela sessão", tick + 1, id, item, stuck_ticks));
-                if !skip_fulfill_session.contains(&item) { skip_fulfill_session.push(item); }
+                if !skip_fulfill_session.contains(&item) { skip_fulfill_session.push(item.clone()); }
+                { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
                 last_claim = None;
                 stuck_ticks = 0;
             }
@@ -897,6 +899,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     if deposit_full_fails >= DEPOSIT_FULL_MAX_FAILS {
                         account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
                         if !skip_fulfill_session.contains(item) { skip_fulfill_session.push(item.clone()); }
+                        { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
                         last_claim = None;
                         deposit_full_fails = 0;
                         deposit_block_until = None;
@@ -925,6 +928,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         crate::live_log::log_line(&format!("[{}] quadro: orçamento do pedido {} ({}) esgotado ({} de {} ações) — claim largado, item fora pela sessão", tick + 1, r.id, r.item, spent, limit));
                         account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == r.id) { a.requests.release(r.id) }).await;
                         if !skip_fulfill_session.contains(&r.item) { skip_fulfill_session.push(r.item.clone()); }
+                        { let it = r.item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
                         last_claim = None;
                     }
                 }
@@ -1057,6 +1061,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                             account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
                             last_claim = None;
                             skip_fulfill_window.push((item.clone(), tick));
+                            { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, Some(acct_now + BANK_GEAR_REFRESH_TICKS as u64))).await; }
                         }
                         _ => skip_withdraw.extend(items.iter().map(|(c, _)| (c.clone(), tick))),
                     }
@@ -1127,10 +1132,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         last_claim = None;
                         if refusal {
                             if !skip_fulfill_session.contains(item) { skip_fulfill_session.push(item.clone()); }
+                            { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
                             crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✗ recusado, pedido {} largado e {} fora pela sessão — {}", tick + 1, candidate, step, id, item, e));
                             continue;
                         }
                         skip_fulfill_window.push((item.clone(), tick));
+                        { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, Some(acct_now + BANK_GEAR_REFRESH_TICKS as u64))).await; }
                     }
                 }
                 // Saque de gear falhou (cache do banco velho, inventário...): relê o banco no
