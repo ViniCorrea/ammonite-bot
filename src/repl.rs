@@ -244,6 +244,13 @@ const EMPTY_SWEEP_MAX: u32 = 3;
 // personagem fica ocioso por esta janela (o depósito/venda/supervisor resolvem depois).
 const INVENTORY_FULL_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 const STUCK_CLAIM_TICKS: u32 = 3;
+// Metas de conquista (slice 6, Task 4). Ticks seguidos sem passo possível (goal_stuck) antes de pular a
+// meta; janelas do pulo em ticks da CONTA: travada/erro de estado/497 → 1 período do plano (o
+// próximo plano já não a oferece a este personagem); recusa de regra ou orçamento estourado → 10
+// períodos. Nada é pela sessão: o mundo (nível, gear, eventos) muda.
+const ACH_STUCK_TICKS: u32 = 3;
+const ACH_SKIP_WINDOW: u64 = crate::brain::account::PLAN_REFRESH_TICKS as u64;
+const ACH_SKIP_LONG: u64 = 10 * crate::brain::account::PLAN_REFRESH_TICKS as u64;
 
 // O claim que eu segurava (`last`) sumiu da vista deste tick (`now`) sem eu tê-lo entregue/largado
 // (quem entrega/larga zera `last`): perdi — devolve o item para o skip da sessão.
@@ -284,6 +291,9 @@ struct StepCounts {
     npc_sell: u32,
     ge_cancel: u32,
     gold_withdraw: u32,
+    // Conquistas (slice 6): usos e reciclagens.
+    use_: u32,
+    recycle: u32,
 }
 
 impl StepCounts {
@@ -313,6 +323,8 @@ impl StepCounts {
             Step::NpcSell { .. } => self.npc_sell += 1,
             Step::GeCancel { .. } => self.ge_cancel += 1,
             Step::WithdrawGold { .. } => self.gold_withdraw += 1,
+            Step::Use { .. } => self.use_ += 1,
+            Step::Recycle { .. } => self.recycle += 1,
         }
     }
 
@@ -320,10 +332,12 @@ impl StepCounts {
 
     fn summary(&self) -> String {
         format!(
-            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={} train={} ge_buy={} npc_buy={} ge_sell={} npc_sell={} ge_cancel={} gold_withdraw={}",
+            "move={} gather={} rest={} deposit={} fight={} craft={} withdraw={} equip={} trade_task={} cancel_task={} accept_task={} complete_task={} train={} ge_buy={} npc_buy={} ge_sell={} npc_sell={} ge_cancel={} gold_withdraw={}{}",
             self.move_, self.gather, self.rest, self.deposit, self.fight, self.craft, self.withdraw,
             self.equip, self.trade_task, self.cancel_task, self.accept_task, self.complete_task, self.train,
-            self.ge_buy, self.npc_buy, self.ge_sell, self.npc_sell, self.ge_cancel, self.gold_withdraw
+            self.ge_buy, self.npc_buy, self.ge_sell, self.npc_sell, self.ge_cancel, self.gold_withdraw,
+            // Só aparecem quando houve: os oráculos de transcrição das slices 4/5 ficam idênticos.
+            if self.use_ + self.recycle > 0 { format!(" use={} recycle={}", self.use_, self.recycle) } else { String::new() }
         )
     }
 }
@@ -579,6 +593,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // ficam suprimidos depois de EMPTY_SWEEP_MAX delas.
     let mut empty_sweeps: u32 = 0;
     let mut deposit_suppressed_until: Option<usize> = None;
+    // Metas de conquista (slice 6, Task 4): ticks travados seguidos; (chave, restantes) do início do
+    // orçamento de cada meta — o progresso medido (restantes menores num plano novo) renova o
+    // orçamento, que então só mede ações SEM progresso; e as unidades contadas localmente (usos,
+    // reciclagens, compras, vendas) desde o último plano: (geração, chave, unidades).
+    let mut ach_stuck: u32 = 0;
+    let mut ach_starts: Vec<(String, i32)> = Vec::new();
+    let mut ach_done: (u64, String, i32) = (u64::MAX, String::new(), 0);
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -605,6 +626,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let (mut board, board_events, acct_now, reserved, last_now) = account.with(|a| {
             let now = a.observe_tick(name, tick) as u64;
             // Planejador (slice 6): o estado deste personagem para o plano compartilhado da conta.
+            // PERF: 1 clone de Character (inventário ~dezenas de slots) por tick sob o lock; cold path.
             a.publish_character(&character);
             let ev = a.requests.expire(now);
             a.requests.register(name, produces, skills_now);
@@ -703,6 +725,22 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // metas de todos (fora do lock).
         account.refresh_achievements(client, name, tick, &character.account).await;
         account.refresh_plan(knowledge, name, tick).await;
+        // Meta de conquista deste personagem (None: sem meta, sem dados ou pulada agora).
+        let assigned = account.with(|a| a.goal_for(name, acct_now)).await;
+        let ach_key = assigned.as_ref().map(|g| crate::planner::goal_key(&g.goal));
+        if let (Some(g), Some(key)) = (&assigned, &ach_key) {
+            if ach_done.0 != g.generation || ach_done.1 != *key { ach_done = (g.generation, key.clone(), 0); }
+            match ach_starts.iter_mut().find(|(k, _)| k == key) {
+                Some(e) if g.remaining < e.1 => { budget.forget_owned(|k| k == key); e.1 = g.remaining; }
+                Some(_) => {}
+                None => ach_starts.push((key.clone(), g.remaining)),
+            }
+            budget.observe_with_budget(key, g.seconds / crate::brain::budget::ACH_SECONDS_PER_ACTION, tick,
+                crate::brain::budget::ach_budget_for(g.seconds));
+        }
+        let ach_view = assigned.as_ref().map(|g| crate::brain::achieve::GoalView {
+            goal: &g.goal, remaining: g.remaining - if ach_key.as_deref() == Some(ach_done.1.as_str()) { ach_done.2 } else { 0 },
+        });
         let spent_today = economy.spent_today(clock()).await;
         let stale = economy.stale_order(tick);
         let recent = economy.recently_bought(tick);
@@ -758,7 +796,22 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             stale_order: stale.as_deref(),
             recently_bought: &recent,
             buy_blocked: &blocked,
+            achievement: ach_view,
+            task_cancel_ok: false,
         };
+        // Meta travada (sem passo nem com HP cheio e mochila vazia; o equip não resolve) por
+        // ACH_STUCK_TICKS ticks → pulada por uma janela: o próximo plano dá outra a este personagem.
+        if let (Some(g), Some(key)) = (&assigned, &ach_key) {
+            ach_stuck = if crate::brain::achieve::goal_stuck(&state) { ach_stuck + 1 } else { 0 };
+            if ach_stuck >= ACH_STUCK_TICKS {
+                crate::live_log::log_line(&format!("[{}] meta de conquista {} travada há {} ticks (sem passo possível) — pulada por {} ticks da conta",
+                    tick + 1, key, ach_stuck, ACH_SKIP_WINDOW));
+                account.with(|a| a.skip_goal(name, g.goal.clone(), acct_now + ACH_SKIP_WINDOW)).await;
+                ach_stuck = 0;
+            }
+        } else {
+            ach_stuck = 0;
+        }
         // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
         let goal = crate::brain::utility::current_gear_goal(&state);
         // Meta concluída (item possuído: vestido, inventário ou banco) → orçamento esquecido.
@@ -859,14 +912,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         prev_goal = goal_item;
         let gold_before = character.gold;
         // Custo planejado da compra (piso da contabilidade se a resposta vier sem total).
-        let planned_cost = match &candidate {
-            crate::brain::utility::Candidate::BuyItem { qty, offer, .. } => offer.unit_price.saturating_mul(*qty),
-            _ => 0,
-        };
+        let planned_cost = crate::brain::utility::buy_of(&candidate).map_or(0, |(_, qty, offer)| offer.unit_price.saturating_mul(qty));
         // Código do item de mercado do passo (compra: o item da meta; venda: o do passo) e quanto
         // havia dele antes — para checar se a compra chegou ao inventário (pending items).
-        let market_code: Option<String> = match (&candidate, &step) {
-            (crate::brain::utility::Candidate::BuyItem { item, .. }, _) => Some(item.clone()),
+        let market_code: Option<String> = match (crate::brain::utility::buy_of(&candidate), &step) {
+            (Some((item, _, _)), _) => Some(item.to_string()),
             (_, crate::brain::step::Step::NpcSell { code, .. } | crate::brain::step::Step::GeCreateSell { code, .. }) => Some(code.clone()),
             _ => None,
         };
@@ -883,9 +933,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // Compra: reserva ATÔMICA no teto e na riqueza da CONTA logo antes de executar (outro
         // personagem pode ter gastado desde o início deste tick). Negada → a compra não vai, sai
         // por uma janela e conta como recusa (sem strike); o próximo tick re-decide.
-        if let (crate::brain::utility::Candidate::BuyItem { qty, offer, .. },
-                crate::brain::step::Step::GeBuy { .. } | crate::brain::step::Step::NpcBuy { .. }) = (&candidate, &step)
-            && !economy.reserve_spend(clock(), character.gold, offer.unit_price, *qty).await
+        if let (Some((_, qty, offer)), crate::brain::step::Step::GeBuy { .. } | crate::brain::step::Step::NpcBuy { .. }) =
+                (crate::brain::utility::buy_of(&candidate), &step)
+            && !economy.reserve_spend(clock(), character.gold, offer.unit_price, qty).await
         {
             crate::live_log::log_line(&format!(
                 "[{}] {:?} → {:?} ✗ teto/reserva da conta já comprometidos por outro personagem; compra fora por {} ticks",
@@ -1032,10 +1082,34 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     role_train_start.retain(|(k, _, _)| *k != item);
                     if !skip_gear_session.contains(&item) { skip_gear_session.push(item); }
                 }
+                // Meta de conquista: unidades cumpridas pelo passo (usar/reciclar/comprar/vender; o resto
+                // o progresso da conta mede) e o orçamento (só passos da meta contam, Move incluso).
+                if let crate::brain::utility::Candidate::Achieve { step: astep } = &candidate
+                    && matches!(step, crate::brain::step::Step::Use { .. } | crate::brain::step::Step::Recycle { .. }
+                        | crate::brain::step::Step::NpcBuy { .. } | crate::brain::step::Step::NpcSell { .. })
+                    && ach_key.as_deref() == Some(ach_done.1.as_str())
+                {
+                    ach_done.2 += astep.units();
+                }
+                if let (Some(key), Some(g)) = (&ach_key, &assigned)
+                    && let crate::brain::budget::BudgetVerdict::Exhausted { spent, budget: limit, .. } =
+                        budget.record(key, matches!(candidate, crate::brain::utility::Candidate::Achieve { .. }))
+                {
+                    crate::live_log::log_line(&format!(
+                        "[{}] orçamento da meta de conquista {} esgotado ({} de {} ações sem progresso medido) — pulada por {} ticks da conta",
+                        tick + 1, key, spent, limit, ACH_SKIP_LONG));
+                    account.with(|a| a.skip_goal(name, g.goal.clone(), acct_now + ACH_SKIP_LONG)).await;
+                    ach_starts.retain(|(k, _)| k != key);
+                }
                 // Derrota: o passo foi SUCESSO (não conta para o circuit-breaker), mas o par
-                // (monstro, equipamento atual) entra na lista de perdidas.
+                // (monstro, equipamento atual) entra na lista de perdidas (luta comum ou da meta).
+                let fought = match &candidate {
+                    crate::brain::utility::Candidate::Fight { code, .. } => Some(code),
+                    crate::brain::utility::Candidate::Achieve { step: crate::brain::achieve::AchieveStep::Fight { monster, .. } } => Some(monster),
+                    _ => None,
+                };
                 if outcome.fight_won == Some(false)
-                    && let crate::brain::utility::Candidate::Fight { code, .. } = &candidate
+                    && let Some(code) = fought
                 {
                     let sig = crate::gear::gear_signature(&c.loadout());
                     crate::live_log::log_line(&format!(
@@ -1073,13 +1147,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     if let Ok(c) = crate::game::status(client, name).await {
                         character = c;
                     }
-                    let buy_key = match &candidate {
-                        crate::brain::utility::Candidate::BuyItem { item, offer, .. } => Some(match &offer.source {
-                            crate::world::market::OfferSource::Ge { order_id, .. } => crate::brain::economy::MarketKey::Order(order_id.clone()),
-                            crate::world::market::OfferSource::Npc { .. } => crate::brain::economy::MarketKey::NpcBuy(item.clone()),
-                        }),
-                        _ => None,
-                    };
+                    let buy_key = crate::brain::utility::buy_of(&candidate).map(|(item, _, offer)| match &offer.source {
+                        crate::world::market::OfferSource::Ge { order_id, .. } => crate::brain::economy::MarketKey::Order(order_id.clone()),
+                        crate::world::market::OfferSource::Npc { .. } => crate::brain::economy::MarketKey::NpcBuy(item.to_string()),
+                    });
                     if economy.on_withdraw_failure(buy_key, &e, tick).await {
                         crate::live_log::log_line(&format!(
                             "[{}] {:?} → {:?} ✗ saque recusado; compra fora por {} ticks — {}",
@@ -1125,6 +1196,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     match &candidate {
                         C::GearGather { .. } | C::Train { .. } => if let Some(g) = &goal { skip_gear_window.push((g.item.clone(), tick)); },
                         C::RoleTrain { skill, .. } => skip_gear_window.push((crate::brain::utility::role_train_key(skill), tick)),
+                        C::Achieve { .. } => if let Some(g) = &assigned {
+                            let g = g.goal.clone();
+                            account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
+                        },
                         C::FulfillRequest { request_id, item, .. } => {
                             let id = *request_id;
                             account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
@@ -1151,6 +1226,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     match &candidate {
                         C::GearWithdraw { .. } | C::GearStage { .. } => if let Some(g) = &goal { skip_gear_window.push((g.item.clone(), tick)); },
                         C::RoleTrain { skill, .. } => skip_gear_window.push((crate::brain::utility::role_train_key(skill), tick)),
+                        C::Achieve { .. } => if let Some(g) = &assigned {
+                            let g = g.goal.clone();
+                            account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
+                        },
                         C::FulfillRequest { request_id, item, .. } => {
                             let id = *request_id;
                             account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
@@ -1196,6 +1275,27 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     // Só o resto (estado/regra não mapeada) tira a meta por uma janela.
                     if !e.is_transient_server() {
                         skip_gear_window.push((item, tick));
+                    }
+                }
+                // Passo da meta de conquista falhou: recusa de regra → meta pulada por ACH_SKIP_LONG (sem
+                // strike, como o gear); transitório → nada (repete; o breaker limita); outro erro → pulada
+                // por ACH_SKIP_WINDOW. Saque/staging que falha também relê o banco.
+                if let (crate::brain::utility::Candidate::Achieve { step: astep }, Some(g)) = (&candidate, &assigned) {
+                    if matches!(astep, crate::brain::achieve::AchieveStep::Withdraw(_) | crate::brain::achieve::AchieveStep::Stage(_)) {
+                        account.with(|a| a.invalidate_bank_items()).await;
+                    }
+                    let key = crate::planner::goal_key(&g.goal);
+                    if e.is_gear_refusal() {
+                        crate::live_log::log_line(&format!(
+                            "[{}] {:?} → {:?} ✗ recusado, meta de conquista {} pulada por {} ticks da conta — {}", tick + 1, candidate, step, key, ACH_SKIP_LONG, e
+                        ));
+                        let g = g.goal.clone();
+                        account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_LONG)).await;
+                        continue;
+                    }
+                    if !e.is_transient_server() {
+                        let g = g.goal.clone();
+                        account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
                     }
                 }
                 // Passo do treino de papel falhou: a MESMA política, com a chave role-train:<skill>
@@ -2784,6 +2884,108 @@ mod tests {
         let profile = crate::brain::profile::CharacterProfile::default();
         live_loop_with_clock_shared(&mock, "hero", &k, &profile, Some(3), &chrono::Utc::now, &account).await;
         assert_eq!(mock.achievement_calls(), vec!["get_achievements", "get_account_achievements(someone)"]);
+    }
+
+    // ---------------- Slice 6 (Task 4): metas de conquista no live_loop ----------------
+
+    fn chicken_achievements(total: i32) -> (Vec<crate::world::models::Achievement>, Vec<crate::world::models::AccountAchievement>) {
+        use crate::world::models::{AccountAchievement, AccountObjective, Achievement, Objective};
+        (vec![Achievement { code: "chickens".into(), name: "chickens".into(), points: 1,
+            objectives: vec![Objective { type_: "combat_kill".into(), target: Some("chicken".into()), total }] }],
+         vec![AccountAchievement { code: "chickens".into(), name: "chickens".into(), points: 1, completed_at: None,
+            objectives: vec![AccountObjective { type_: "combat_kill".into(), target: Some("chicken".into()), progress: 0, total }] }])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_goal_is_skipped_for_a_window_without_looping() {
+        // A meta é lutar contra o chicken; a luta é PERDIDA (o simulador errou). O chicken sai da escolha
+        // com este gear, a meta fica travada e é pulada por uma janela — 1 luta só, sem circuit-breaker.
+        let k = gear_world_for_repl(false);
+        let mut hero = stick_character(&[]);
+        hero.account = "acc".into();
+        let mock = MockGameClient::new(hero.clone());
+        mock.set_auto_moves(true);
+        let (cat, prog) = chicken_achievements(100);
+        mock.set_achievements(cat);
+        mock.set_account_achievements(prog);
+        for _ in 0..10 {
+            mock.push_fight(Ok(crate::models::FightData {
+                cooldown: expired("fight"),
+                fight: crate::models::FightResult { result: "loss".into(), turns: 9, opponent: "chicken".into(), logs: vec![], characters: vec![] },
+                characters: vec![Character { x: 3, ..hero.clone() }],
+            }));
+        }
+        let account = crate::brain::account::AccountHandle::new();
+        let out = live_loop_with_clock_shared(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(40), &fixed_clock, &account).await;
+        let calls = mock.calls();
+        assert_eq!(calls.iter().filter(|c| c.starts_with("fight(")).count(), 1, "{calls:?}");
+        assert!(!matches!(out.end, crate::supervisor::RunEnd::Stopped), "sem circuit-breaker");
+        let (g, now) = account.with(|a| (a.goals.get("hero").cloned(), a.account_tick())).await;
+        let g = g.expect("o plano deu a meta");
+        assert!(account.with(|a| a.goal_skipped("hero", &g, now)).await, "meta travada → pulada por uma janela");
+        let log = crate::live_log::take_captured();
+        assert!(log.iter().any(|l| l.contains("travada")), "{log:#?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_progress_data_behaves_exactly_as_without_achievements() {
+        // Catálogo lido mas progresso vazio (falha parcial) = sem dados: nenhuma meta, mesmas chamadas.
+        let run = |with_catalog: bool| async move {
+            let k = gear_world_for_repl(false);
+            let mut hero = stick_character(&[]);
+            hero.account = "acc".into();
+            let mock = MockGameClient::new(hero);
+            mock.set_auto_moves(true);
+            if with_catalog { mock.set_achievements(chicken_achievements(100).0); }
+            let account = crate::brain::account::AccountHandle::new();
+            live_loop_with_clock_shared(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(8), &fixed_clock, &account).await;
+            (mock.calls(), account.with(|a| (a.plans_run(), a.goals.len())).await)
+        };
+        let (plain, p0) = run(false).await;
+        let (with_cat, p1) = run(true).await;
+        assert_eq!(plain, with_cat);
+        assert_eq!((p0, p1), ((0, 0), (0, 0)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_characters_get_goals_and_account_progress_advances() {
+        // Três personagens, catálogo com kills de chicken/wolf e coleta de cobre. O plano da conta dá
+        // uma meta a cada um (até MAX_SHARERS no mesmo spawn), eles lutam/coletam por ela e o progresso
+        // da CONTA (relido a cada período) sobe. Ninguém para por circuit-breaker; ouro intocado.
+        use crate::brain::profile::{CharacterProfile, Role};
+        use crate::world::models::{AccountAchievement, AccountObjective, Achievement, Objective};
+        let k = board_world();
+        let objs = [("chickens", "combat_kill", "chicken"), ("wolves", "combat_kill", "wolf"), ("ores", "gathering", "copper_ore")];
+        let cat: Vec<Achievement> = objs.iter().map(|(c, t, target)| Achievement { code: (*c).into(), name: (*c).into(), points: 1,
+            objectives: vec![Objective { type_: (*t).into(), target: Some((*target).into()), total: 500 }] }).collect();
+        let prog: Vec<AccountAchievement> = objs.iter().map(|(c, t, target)| AccountAchievement { code: (*c).into(), name: (*c).into(), points: 1,
+            completed_at: None, objectives: vec![AccountObjective { type_: (*t).into(), target: Some((*target).into()), progress: 0, total: 500 }] }).collect();
+        let mut chars = vec![board_char("Vang", "iron_sword", 60, 1, 1), board_char("Smith", "iron_sword", 60, 1, 3), board_char("Miner", "iron_sword", 60, 1, 1)];
+        for c in &mut chars { c.account = "acc".into(); }
+        let sim = crate::client::SimClient::new(k, chars, vec![]);
+        sim.set_achievements(cat, prog);
+        let account = crate::brain::account::AccountHandle::new();
+        let (pf, pc, pm) = (CharacterProfile::for_role(Role::Fighter), CharacterProfile::for_role(Role::Crafter), CharacterProfile::for_role(Role::Miner));
+        let ticks = crate::brain::account::PLAN_REFRESH_TICKS + 10;
+        let (a, b, c) = tokio::join!(
+            live_loop_with_clock_shared(&sim, "Vang", k, &pf, Some(ticks), &fixed_clock, &account),
+            live_loop_with_clock_shared(&sim, "Smith", k, &pc, Some(ticks), &fixed_clock, &account),
+            live_loop_with_clock_shared(&sim, "Miner", k, &pm, Some(ticks), &fixed_clock, &account),
+        );
+        for o in [a, b, c] { assert!(matches!(o.end, crate::supervisor::RunEnd::Finished)); }
+        let goals = account.with(|a| a.goals.clone()).await;
+        assert_eq!(goals.len(), 3, "uma meta por personagem: {goals:#?}");
+        let progress = account.with(|a| a.progress.clone()).await;
+        let total: i32 = progress.iter().flat_map(|p| p.objectives.iter()).map(|o| o.progress).sum();
+        assert!(total > 0, "o progresso relido da conta subiu: {progress:#?}");
+        // Cada meta distribuída avançou (sem meta o lutador iria ao wolf, o de maior nível; quem foi ao
+        // chicken foi pela meta). O 2º plano (progresso novo) manteve as metas: `since` do 1º.
+        for (who, g) in &goals {
+            assert!(sim.achievement_progress(&g.achievement) > 0, "{who}: {g:?}");
+            assert!(g.since < crate::brain::account::PLAN_REFRESH_TICKS as u64, "histerese: {who} manteve a meta ({g:?})");
+        }
+        assert!(account.with(|a| a.plans_run()).await >= 2, "replanejado a cada período");
+        for n in ["Vang", "Smith", "Miner"] { assert_eq!(sim.character(n).gold, 77, "ouro de {n} intocado"); }
     }
 
     #[test]

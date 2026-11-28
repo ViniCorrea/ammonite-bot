@@ -408,6 +408,13 @@ impl Market {
         ge_price.filter(|p| reference.is_some_and(|r| *p as f64 >= SELL_FLOOR_FACTOR * r))
     }
 
+    /// Só a oferta de COMPRA do NPC (moeda ouro, tile conhecido), sem comparar com o GE nem com a
+    /// mediana: a conquista npc_buy (slice 6) só conta compras em NPC, então o GE não serve.
+    pub fn npc_buy_offer(&self, item: &str) -> Option<BuyOffer> {
+        let q = self.items.get(item)?.npc_buy.as_ref()?;
+        Some(BuyOffer { source: OfferSource::Npc { npc: q.npc.clone(), tile: q.tile }, unit_price: q.price, tile: q.tile })
+    }
+
     /// Só a rota NPC de venda (o piso NPC de `sell_quote`), mesmo quando o GE pagaria mais. Usada
     /// quando postar no GE não é permitido (limite de ordens ativas atingido).
     pub fn npc_sell_quote(&self, item: &str) -> Option<SellQuote> {

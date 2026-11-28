@@ -113,6 +113,8 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         Step::CompleteTask => game::task_complete(client, name).await,
         Step::TradeTask { code, quantity } => game::task_trade(client, name, code, *quantity).await,
         Step::CancelTask => game::task_cancel(client, name).await,
+        Step::Use { code, quantity } => game::use_item(client, name, code, *quantity).await.map(|d| d.character),
+        Step::Recycle { code, quantity } => game::recycle(client, name, code, *quantity).await.map(|d| d.character),
     }?;
     Ok(character.into())
 }
@@ -153,9 +155,11 @@ fn is_transient(err: &GameError) -> bool {
 // se perdeu) — retentar compraria/venderia de novo (visto na review: 2× abaixo da reserva). Para
 // eles só vale retentar o que o servidor rejeitou ANTES de processar: rate limit (429, também já
 // retentado na camada HTTP) e cooldown (499). Os demais passos seguem is_transient.
+// Usar/reciclar (slice 6) entram na mesma regra: consomem itens, repetir consumiria 2×.
 pub(crate) fn retryable(step: &Step, err: &GameError) -> bool {
     let market = matches!(step, Step::GeBuy { .. } | Step::NpcBuy { .. } | Step::GeCreateSell { .. }
-        | Step::NpcSell { .. } | Step::GeCancel { .. } | Step::WithdrawGold { .. });
+        | Step::NpcSell { .. } | Step::GeCancel { .. } | Step::WithdrawGold { .. }
+        | Step::Use { .. } | Step::Recycle { .. });
     if market {
         matches!(err, GameError::RateLimited { .. } | GameError::OnCooldown { .. })
     } else {
@@ -726,6 +730,22 @@ mod tests {
         mock.set_bank_gold(500);
         let out = execute_step_outcome(&mock, "hero", &Step::WithdrawGold { quantity: 40 }).await.unwrap();
         assert_eq!((out.character.gold, out.bank_gold), (50, Some(460)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn use_and_recycle_steps_call_the_client_and_are_never_retried_on_network_error() {
+        // Usar/reciclar CONSOME itens: um erro de rede pode chegar depois de o servidor executar —
+        // retentar consumiria duas vezes. Só rate limit/cooldown (rejeitados antes) retentam.
+        use crate::client::network_error;
+        let mock = MockGameClient::new(character_with_inv(&[("stew", 3), ("copper_dagger", 1)]));
+        let c = execute_step(&mock, "hero", &Step::Use { code: "stew".into(), quantity: 2 }).await.unwrap();
+        assert_eq!(c.quantity_of("stew"), 1);
+        execute_step(&mock, "hero", &Step::Recycle { code: "copper_dagger".into(), quantity: 1 }).await.unwrap();
+        assert_eq!(mock.calls(), vec!["use(hero,stew,2)".to_string(), "recycle(hero)".to_string()]);
+        for step in [Step::Use { code: "a".into(), quantity: 1 }, Step::Recycle { code: "a".into(), quantity: 1 }] {
+            assert!(!retryable(&step, &network_error()), "{step:?}");
+            assert!(retryable(&step, &GameError::RateLimited { message: "x".into() }), "{step:?}");
+        }
     }
 
     #[tokio::test]

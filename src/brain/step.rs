@@ -31,4 +31,7 @@ pub enum Step {
     NpcBuy { code: String, quantity: i32 },                 // compra do NPC do tile
     NpcSell { code: String, quantity: i32 },                // vende ao NPC do tile
     WithdrawGold { quantity: i32 },                         // saca ouro do banco (no tile do banco), p/ uma compra
+    // ---- Conquistas (slice 6). NÃO idempotentes (consomem itens): sem retry de rede. ----
+    Use { code: String, quantity: i32 },     // consome um item do inventário (comida, poção...) onde estiver
+    Recycle { code: String, quantity: i32 }, // recicla itens no workshop da skill da receita
 }

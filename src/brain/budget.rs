@@ -60,6 +60,21 @@ pub fn role_budget_for(effort: f64) -> u32 {
     budget_for(effort).clamp(GEAR_BUDGET_MIN_ACTIONS, ROLE_BUDGET_MAX_ACTIONS)
 }
 
+/// Metas de conquista (slice 6): segundos por ação para converter a estimativa do planejador em
+/// ações. 15 s ≈ média ponderada da captura (luta 17, coleta 30, craft/banco 3–5, viagens 5/tile):
+/// mais baixo que a coleta, então o orçamento de uma moagem de coleta fica folgado (nunca apertado).
+pub const ACH_SECONDS_PER_ACTION: f64 = 15.0;
+/// Teto do orçamento de uma meta de conquista: moagens de milhares de kills/coletas existem, mas o
+/// orçamento é RENOVADO a cada progresso medido (live_loop), então ele só mede ações SEM progresso
+/// entre dois refreshes; 2000 corta uma meta que não avança em tempo finito.
+pub const ACH_BUDGET_MAX_ACTIONS: u32 = 2000;
+
+/// Orçamento de uma meta de conquista estimada em `seconds`: 2× as ações estimadas, piso 40, teto 2000.
+pub fn ach_budget_for(seconds: f64) -> u32 {
+    let actions = if seconds.is_finite() && seconds > 0.0 { seconds / ACH_SECONDS_PER_ACTION } else { 0.0 };
+    budget_for(actions.min(ACH_BUDGET_MAX_ACTIONS as f64)).clamp(GEAR_BUDGET_MIN_ACTIONS, ACH_BUDGET_MAX_ACTIONS)
+}
+
 impl GoalBudget {
     pub fn new() -> GoalBudget { GoalBudget::default() }
 
@@ -115,6 +130,16 @@ impl GoalBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn achievement_budget_is_twice_the_estimated_actions_capped_at_2000() {
+        // 2× as ações estimadas (segundos / ACH_SECONDS_PER_ACTION), piso 40, teto 2000.
+        assert_eq!(ach_budget_for(ACH_SECONDS_PER_ACTION * 100.0), 200);
+        assert_eq!(ach_budget_for(0.0), GEAR_BUDGET_MIN_ACTIONS);
+        assert_eq!(ach_budget_for(f64::NAN), GEAR_BUDGET_MIN_ACTIONS);
+        assert_eq!(ach_budget_for(1e9), ACH_BUDGET_MAX_ACTIONS);
+        assert_eq!(ACH_BUDGET_MAX_ACTIONS, 2000);
+    }
 
     #[test]
     fn role_train_budget_is_capped_at_300() {

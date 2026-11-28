@@ -939,6 +939,10 @@ pub(crate) struct SimWorld {
     pub(crate) reads: std::collections::HashMap<String, u32>,
     // Depósitos deste código respondem 462 (banco cheio).
     pub(crate) bank_full_for: Vec<String>,
+    // Conquistas (slice 6, Task 4): catálogo e progresso da conta; luta ganha num tile de monstro soma
+    // no combat_kill dele, coleta soma no gathering do item coletado (progresso da conta inteira).
+    pub(crate) achievements: Vec<Achievement>,
+    pub(crate) progress: Vec<AccountAchievement>,
 }
 
 pub(crate) struct SimClient {
@@ -951,6 +955,7 @@ impl SimClient {
         SimClient { k, world: Mutex::new(SimWorld {
             chars: chars.into_iter().map(|c| (c.name.clone(), c)).collect(), bank, bank_gold: 0, calls: vec![],
             withdraw_errors: Default::default(), withdraw_478: Default::default(), withdraw_race_404: Default::default(), reads: Default::default(), bank_full_for: Vec::new(),
+            achievements: Vec::new(), progress: Vec::new(),
         }) }
     }
     // Os próximos `n` saques de `name` são recusados (404).
@@ -964,6 +969,15 @@ impl SimClient {
         self.world.lock().unwrap().calls.iter().filter(|(n, _)| n == name).map(|(_, c)| c.clone()).collect()
     }
     pub(crate) fn character(&self, name: &str) -> Character { self.world.lock().unwrap().chars[name].clone() }
+    pub(crate) fn set_achievements(&self, catalog: Vec<Achievement>, progress: Vec<AccountAchievement>) {
+        let mut w = self.world.lock().unwrap();
+        w.achievements = catalog;
+        w.progress = progress;
+    }
+    // Progresso somado dos objetivos da conquista `code` (0 se não existe).
+    pub(crate) fn achievement_progress(&self, code: &str) -> i32 {
+        self.world.lock().unwrap().progress.iter().filter(|p| p.code == code).flat_map(|p| p.objectives.iter()).map(|o| o.progress).sum()
+    }
     pub(crate) fn bank_qty(&self, code: &str) -> i32 {
         self.world.lock().unwrap().bank.iter().filter(|b| b.code == code).map(|b| b.quantity).sum()
     }
@@ -974,6 +988,18 @@ impl SimClient {
         let c = chars.get_mut(name).expect("SimClient: personagem desconhecido");
         let r = f(c, bank)?;
         Ok((r, c.clone()))
+    }
+}
+
+// Soma 1 ao progresso dos objetivos (tipo, alvo) da conta; marca completed_at quando tudo fecha.
+fn sim_progress(progress: &mut [AccountAchievement], type_: &str, target: &str) {
+    for p in progress.iter_mut() {
+        for o in p.objectives.iter_mut().filter(|o| o.type_ == type_ && o.target.as_deref() == Some(target)) {
+            o.progress = (o.progress + 1).min(o.total);
+        }
+        if p.completed_at.is_none() && p.objectives.iter().all(|o| o.progress >= o.total) {
+            p.completed_at = Some("sim".into());
+        }
     }
 }
 
@@ -1005,8 +1031,8 @@ impl ActionClient for SimClient {
                 .ok_or(GameError::Api { code: 598, message: "sem recurso aqui (sim)".into() })?;
             if sim_full(c, 1) { return Err(GameError::InventoryFull); }
             add_to_inventory(c, &res.drops[0].code, 1);
-            Ok(())
-        })?;
+            Ok(res.drops[0].code.clone())
+        }).map(|(item, c)| { sim_progress(&mut self.world.lock().unwrap().progress, "gathering", &item); ((), c) })?;
         Ok(GatherData { cooldown: past_cooldown("gathering"), character: c, extra: SkillPayload { details: SkillInfo { xp: 0, items: vec![] } } })
     }
     async fn rest(&self, name: &str) -> Result<RestData, GameError> {
@@ -1034,7 +1060,11 @@ impl ActionClient for SimClient {
     async fn fight(&self, name: &str) -> Result<FightData, GameError> {
         sim_pause().await;
         // A API também recusa luta com a mochila cheia (497): os drops não caberiam.
-        let (_, c) = self.with_char(name, "fight".into(), |c, _| if sim_full(c, 1) { Err(GameError::InventoryFull) } else { Ok(()) })?;
+        let k = self.k;
+        let (mob, c) = self.with_char(name, "fight".into(), |c, _| if sim_full(c, 1) { Err(GameError::InventoryFull) } else {
+            Ok(k.monsters().find(|m| k.monster_tiles(&m.code).contains(&(c.x, c.y))).map(|m| m.code.clone()))
+        })?;
+        if let Some(m) = mob { sim_progress(&mut self.world.lock().unwrap().progress, "combat_kill", &m); }
         Ok(FightData { cooldown: past_cooldown("fight"),
             fight: FightResult { result: "win".into(), turns: 1, opponent: "sim".into(), logs: vec![], characters: vec![] },
             characters: vec![c] })
@@ -1151,8 +1181,8 @@ impl crate::client::DataClient for SimClient {
     async fn get_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> { Ok(Vec::new()) }
     async fn get_ge_history(&self, _code: &str) -> Result<Vec<GeHistoryEntry>, GameError> { Ok(Vec::new()) }
     async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> { Ok(Vec::new()) }
-    async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError> { Ok(Vec::new()) }
-    async fn get_account_achievements(&self, _account: &str) -> Result<Vec<AccountAchievement>, GameError> { Ok(Vec::new()) }
+    async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError> { Ok(self.world.lock().unwrap().achievements.clone()) }
+    async fn get_account_achievements(&self, _account: &str) -> Result<Vec<AccountAchievement>, GameError> { Ok(self.world.lock().unwrap().progress.clone()) }
 }
 
 #[cfg(test)]
