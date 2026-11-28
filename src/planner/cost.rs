@@ -349,15 +349,18 @@ pub fn estimate_objective_cached(
             // (no nível do monstro pode faltar gear), mas não mais "1 nível destrava tudo".
             let prerequisite_seconds = match &prerequisite {
                 Some(Prereq::TrainSkill { .. }) => prerequisite_seconds,
-                Some(Prereq::LevelCharacter { name, level }) if reason == BlockReason::MonsterTooStrong => {
-                    let to = cx.locked_monster_level(&obj.type_, target).map_or(*level, |m| m.max(*level));
+                // NotAfford com nível = moedas de task presas atrás de uma task invencível (npc_buy).
+                Some(Prereq::LevelCharacter { name, level })
+                    if matches!(reason, BlockReason::MonsterTooStrong | BlockReason::NotAfford) =>
+                {
+                    let to = cx.locked_monster_level(chars, name, &obj.type_, target).map_or(*level, |m| m.max(*level));
                     cx.prereq_seconds(chars, &Prereq::LevelCharacter { name: name.clone(), level: to })
                 }
                 p => p.as_ref().and_then(|p| cx.prereq_seconds(chars, p)),
             };
             // Piso do trabalho travado só faz sentido com o destravamento precificado.
             let locked_seconds = prerequisite_seconds
-                .map(|_| cx.locked_floor(&obj.type_, target, n) * rates.multiplier(&obj.type_))
+                .map(|_| cx.locked_floor(chars, &obj.type_, target, n) * rates.multiplier(&obj.type_))
                 .filter(|s| s.is_finite());
             Estimate::Blocked { reason, prerequisite, prerequisite_seconds, locked_seconds }
         }
@@ -664,12 +667,16 @@ impl Cx<'_> {
     }
 
     // Nível do monstro que trava um objetivo de luta (o que monster_blk viu): o alvo do kill; no
-    // drop, a fonte de MENOR nível (a mesma de `drop`). Outros tipos → None (o preço fica o do passo).
-    fn locked_monster_level(&self, type_: &str, target: Option<&str>) -> Option<i32> {
-        let t = target?;
-        match type_ {
-            "combat_kill" => self.k.monster(t).map(|m| m.level),
-            "combat_drop" => self.drop_sources(t).iter().map(|(m, _)| m.level).min(),
+    // drop, a fonte de MENOR nível (a mesma de `drop`); em task/npc_buy (moedas de task), o monstro
+    // da task ATUAL de `owner` (preso nela sem moeda para cancelar). Senão None (preço = o do passo).
+    fn locked_monster_level(&self, chars: &[CharView], owner: &str, type_: &str, target: Option<&str>) -> Option<i32> {
+        match (type_, target) {
+            ("combat_kill", Some(t)) => self.k.monster(t).map(|m| m.level),
+            ("combat_drop", Some(t)) => self.drop_sources(t).iter().map(|(m, _)| m.level).min(),
+            ("task", _) | ("npc_buy", _) => {
+                let c = chars.iter().find(|c| c.name == owner)?;
+                self.k.monster(c.monster_task.as_deref()?).map(|m| m.level)
+            }
             _ => None,
         }
     }
@@ -683,10 +690,13 @@ impl Cx<'_> {
     //   task         n × TASK_KILLS × locked_kill_seconds
     //   gathering    n × coletas por unidade (recurso de menor nível) × per_gather(nível dele)
     //   crafting     ⌈n / rendimento⌉ × (1 craft + 1 coleta de nível 1 por unidade de insumo)
-    //   use/recycle  n × 3 s (uma ação por unidade); npc_buy/sell ⌈n / lote⌉ × 3 s
+    //   use/recycle  n × 3 s (uma ação por unidade); npc_sell ⌈n / lote⌉ × 3 s
+    //   npc_buy      ⌈n / lote⌉ × 3 s + (oferta em tasks_coin) as tasks das moedas que faltam ao
+    //                personagem que mais tem: faltam / TASK_COINS_PER_TASK × TASK_KILLS × locked_kill
+    //                (outra moeda: só a troca — a obtenção do item-moeda fica de fora do piso)
     //   combat_level 0 (o trabalho travado É o próprio nível, já no preço)
     // Fonte desconhecida → 1 ação do tipo por unidade (ainda um piso).
-    fn locked_floor(&self, type_: &str, target: Option<&str>, n: f64) -> f64 {
+    fn locked_floor(&self, chars: &[CharView], type_: &str, target: Option<&str>, n: f64) -> f64 {
         let kill = locked_kill_seconds();
         match (type_, target) {
             ("combat_kill", _) => n * kill,
@@ -708,6 +718,21 @@ impl Cx<'_> {
             },
             ("use", _) => n * S.use_item,
             ("recycling", _) => n * S.recycle,
+            ("npc_buy", Some(t)) => {
+                let trade = (n / NPC_TRADE_BATCH).ceil() * S.trade;
+                // Mesma oferta de npc_buy (a mais barata com tile conhecido).
+                let offer = self.npc_items.iter()
+                    .filter(|o| o.code == t && o.buy_price.is_some_and(|p| p > 0) && self.k.npc_tiles().contains_key(&o.npc))
+                    .min_by(|a, b| a.buy_price.cmp(&b.buy_price).then_with(|| a.npc.cmp(&b.npc)));
+                match offer {
+                    Some(o) if o.currency == "tasks_coin" => {
+                        let owned = chars.iter().map(|c| c.owned("tasks_coin")).fold(0.0, f64::max);
+                        let missing = (o.buy_price.unwrap_or(0) as f64 * n - owned).max(0.0);
+                        trade + (missing / TASK_COINS_PER_TASK).ceil() * TASK_KILLS * kill
+                    }
+                    _ => trade,
+                }
+            }
             ("npc_buy", _) | ("npc_sell", _) => (n / NPC_TRADE_BATCH).ceil() * S.trade,
             ("combat_level", _) => 0.0,
             _ => n * S.use_item,
@@ -1557,6 +1582,24 @@ mod tests {
         // Task vencível atual: nada muda.
         let ok_task = Character { task: "chicken".into(), task_type: "monsters".into(), task_total: 10, ..vang("Vang") };
         assert_eq!(work(&est(&k, &[view(&k, &ok_task)], &obj("task", None, 100), 2)).0, free);
+        // Review final, I2: o passo é +1 nível, mas o PREÇO é chegar ao nível do monstro da task (30),
+        // e o trabalho travado tem piso de 2 tasks × TASK_KILLS lutas.
+        let stuck_view = [view(&k, &stuck)];
+        let e = est(&k, &stuck_view, &obj("task", None, 100), 2);
+        let cx = Cx { k: &k, market: None, npc_items: &[], cache: &TrainCache::default() };
+        let one = cx.prereq_seconds(&stuck_view, &Prereq::LevelCharacter { name: "Vang".into(), level: 6 });
+        let price = prereq_seconds(&e);
+        assert!(price.zip(one).is_some_and(|(p, o)| p > 3.0 * o), "{price:?} vs +1 nível {one:?}");
+        let Estimate::Blocked { locked_seconds, .. } = e else { unreachable!() };
+        assert!(locked_seconds.is_some_and(|l| l >= 2.0 * TASK_KILLS * 17.0), "{locked_seconds:?}");
+        // Compra em tasks_coin travada pela mesma task: o piso inclui as tasks das moedas que faltam
+        // (5 × 6 moedas = 30 → 10 tasks), não só as 3 s da troca.
+        let npcs = [npc("feather", "tailor", "tasks_coin", Some(6), None)];
+        let e = estimate_objective(&k, None, &npcs, &stuck_view, &obj("npc_buy", Some("feather"), 5), 5, &RateTable::default());
+        let Estimate::Blocked { reason, locked_seconds, prerequisite_seconds, .. } = e else { panic!("{e:?}") };
+        assert_eq!(reason, BlockReason::NotAfford);
+        assert!(prerequisite_seconds.zip(one).is_some_and(|(p, o)| p > 3.0 * o), "{prerequisite_seconds:?}");
+        assert!(locked_seconds.is_some_and(|l| l >= 10.0 * TASK_KILLS * 17.0), "{locked_seconds:?}");
     }
 
     // ---- NPC ----
