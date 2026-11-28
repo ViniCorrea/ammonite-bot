@@ -25,7 +25,7 @@ use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{Character, InventorySlot, ItemStack, Skills};
 use crate::world::knowledge::{effects_modeled, fight_accepted, Knowledge, SAFE_FINAL_HP_FRAC};
 use crate::world::market::Market;
-use crate::world::models::{Monster, NpcItem, Objective};
+use crate::world::models::{DropRate, Monster, NpcItem, Objective, Resource};
 use crate::world::resolver::{resolve, Owned};
 use crate::world::skills::{max_xp_at, SkillXp};
 
@@ -37,11 +37,12 @@ use crate::world::skills::{max_xp_at, SkillXp};
 /// vivo: assumidos 3 como as outras ações curtas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SecondsPerAction {
+    /// Coleta num recurso de nível 1 (medido); o custo por nível é gather_seconds.
     pub gather: f64,
     /// Mediana geral de luta. O custo de uma luta específica usa os turnos previstos
     /// (FIGHT_SECONDS_PER_TURN); este número é a referência de calibração.
     pub fight: f64,
-    /// Descanso de HP quase cheio (mediana). O custo por luta é a fração do HP perdida × isto.
+    /// Descanso de HP quase cheio (mediana; referência). O custo por luta usa REST_SECONDS_PER_HP.
     pub rest: f64,
     pub move_per_tile: f64,
     pub move_min: f64,
@@ -83,8 +84,17 @@ pub const GATHERS_PER_BANK_TRIP: f64 = 80.0;
 /// Treino de skill aceito como parte de um objetivo: abaixo de 12 h o treino é somado ao preço;
 /// acima, o objetivo fica Blocked com Prereq::TrainSkill (vira meta própria na Task 3/4).
 pub const TRAINING_BOUND_SECONDS: f64 = 12.0 * 3600.0;
-/// Lutas por task de monstro (estimativa grosseira: as tasks reais variam; ver `task`).
-pub const TASK_KILLS: f64 = 100.0;
+/// Lutas por task de monstro. Captura real (tasks de monstro recebidas): chicken 237, cow 120,
+/// sheep 287 → média ~215; 200 é o valor redondo v1 (a Task 5 calibra pelo progresso medido).
+pub const TASK_KILLS: f64 = 200.0;
+/// Segundos de descanso por HP recuperado. Captura real (cooldown de rest × hp_restored):
+/// 98 HP → 51 s, 120 → 60, 134 → 67, 146 → 73 (≈ 0,5 s/HP), 204 → 64 (≈ 0,31 s/HP, outro
+/// personagem). A regra "1 s por 5 HP" (0,2 s/HP) é DESMENTIDA pela captura; usamos a pior taxa
+/// observada (0,5 s/HP), conservador. Descansos curtos têm piso (~50 s), mas o bot descansa só
+/// com HP baixo, então o custo amortizado por HP perdido fica ~0,5 s.
+pub const REST_SECONDS_PER_HP: f64 = 0.5;
+/// Fração dos insumos que a reciclagem devolve (crédito grosseiro sobre a obtenção dos insumos).
+pub const RECYCLE_RETURN_FRAC: f64 = 1.0 / 3.0;
 /// Moedas de task por task concluída (doc: 2 a 5 conforme o nível; média grosseira).
 pub const TASK_COINS_PER_TASK: f64 = 3.0;
 /// Unidades por ação de compra/venda no NPC (a ação aceita `quantity`; limite do inventário).
@@ -98,6 +108,12 @@ const ACQUIRE_MAX_DEPTH: usize = 5;
 const RECYCLE_SKILLS: [&str; 3] = ["weaponcrafting", "gearcrafting", "jewelrycrafting"];
 
 fn avg_move() -> f64 { S.travel(AVG_TRAVEL_TILES) }
+/// Segundos de UMA coleta num recurso de nível `level`: 30 + nível / 2. Só o nível 1 foi medido
+/// (copper_rocks/ash_tree: sempre 30 s em ~1100 coletas da captura); o acréscimo por nível é a
+/// regra v1 pedida na revisão, a confirmar ao vivo nos recursos mais altos.
+fn gather_seconds(level: i32) -> f64 { S.gather + level.max(0) as f64 / 2.0 }
+/// Uma coleta mais a ida ao banco amortizada.
+fn per_gather(level: i32) -> f64 { gather_seconds(level) + bank_trip() / GATHERS_PER_BANK_TRIP }
 // Ida e volta ao banco com depósito.
 fn bank_trip() -> f64 { 2.0 * avg_move() + S.bank }
 
@@ -123,6 +139,9 @@ pub struct CharView {
     // Banco compartilhado da conta: um Arc para os 5 personagens apontarem para a mesma cópia.
     pub bank: Arc<[ItemStack]>,
     pub position: (i32, i32),
+    /// Task ativa de MONSTRO (código do monstro), se houver. Task de item não prende o personagem
+    /// num monstro, então não entra.
+    pub monster_task: Option<String>,
 }
 
 impl CharView {
@@ -143,6 +162,7 @@ impl CharView {
             inventory: c.inventory.clone(),
             bank,
             position: (c.x, c.y),
+            monster_task: (c.task_type == "monsters" && !c.task.is_empty()).then(|| c.task.clone()),
         }
     }
 
@@ -190,6 +210,8 @@ pub enum BlockReason {
     /// Tipo de objetivo que o v1 não sabe fazer (favor, tipos novos) ou monstro com efeitos
     /// que o simulador não modela.
     Unsupported,
+    /// Condição de nível do item (ex.: cooked_wolf_meat exige nível > 14) não atendida.
+    LevelTooLow,
     /// Sem dados: nenhum personagem, alvo vazio ou desconhecido no catálogo.
     NoData,
 }
@@ -208,7 +230,9 @@ pub enum Estimate {
     /// rápido ao mais lento (empate → nome). Se o trabalho exige treino, só o personagem de
     /// menor custo total aparece (o treino é dele).
     Work { seconds: f64, executors: Vec<String>, kind: WorkKind },
-    Blocked { reason: BlockReason, prerequisite: Option<Prereq> },
+    /// `prerequisite_seconds` = custo estimado do pré-requisito (treino até o nível, subir o nível
+    /// por luta); None quando não há preço v1 (GetGear) ou ele próprio não tem limite.
+    Blocked { reason: BlockReason, prerequisite: Option<Prereq>, prerequisite_seconds: Option<f64> },
 }
 
 /// Multiplicador por tipo de objetivo (padrão 1.0). A Task 5 alimenta com o medido/estimado.
@@ -283,12 +307,17 @@ pub fn estimate_objective(
                 blocked(BlockReason::NoData, None)
             }
         }
-        b => b,
+        // O custo do pré-requisito acompanha o bloqueio: o ranking (Task 3) compara "destravar +
+        // fazer" com as outras metas. None = sem preço v1 (gear) ou o próprio pré-requisito sem limite.
+        Estimate::Blocked { reason, prerequisite, .. } => {
+            let prerequisite_seconds = prerequisite.as_ref().and_then(|p| cx.prereq_seconds(chars, p));
+            Estimate::Blocked { reason, prerequisite, prerequisite_seconds }
+        }
     }
 }
 
 fn blocked(reason: BlockReason, prerequisite: Option<Prereq>) -> Estimate {
-    Estimate::Blocked { reason, prerequisite }
+    Estimate::Blocked { reason, prerequisite, prerequisite_seconds: None }
 }
 
 // ---- Miolo ----
@@ -346,6 +375,24 @@ fn combine(results: Vec<(&str, Result<Plan, Blk>)>, single: bool) -> Estimate {
     }
 }
 
+// Lacunas de skill (skill, nível) de um caminho; o maior nível por skill. O treino é cobrado UMA
+// vez por skill no fim (training), não por nó — sem contar duas vezes a mesma lacuna.
+type Gaps = Vec<(String, i32)>;
+
+fn merge_gap(g: &mut Gaps, skill: &str, level: i32) {
+    match g.iter_mut().find(|(s, _)| s == skill) {
+        Some(e) => e.1 = e.1.max(level),
+        None => g.push((skill.to_string(), level)),
+    }
+}
+
+// Obtenção de um item: segundos de trabalho (sem treino) + lacunas de skill do caminho.
+#[derive(Debug, Clone, Default)]
+struct Acq {
+    work: f64,
+    gaps: Gaps,
+}
+
 // Custo de lutar contra um monstro: segundos por kill e preparo único (ir até lá + trocar gear).
 struct KillCost {
     per_kill: f64,
@@ -368,12 +415,16 @@ fn monster_blk(c: &CharView, mob: &Monster) -> Blk {
     Blk { reason: BlockReason::MonsterTooStrong, prereq: Some(prereq), hint: -(c.level as f64) }
 }
 
-// Drop válido de `item` num monstro: (kills por unidade = rate / quantidade média). Taxa ≤ 0
-// ou quantidade média ≤ 0 → None (nunca divide por zero).
-fn kills_per_unit(mob: &Monster, item: &str) -> Option<f64> {
-    let d = mob.drops.iter().find(|d| d.code == item)?;
+// Quantidade média de um drop; taxa ≤ 0 ou média ≤ 0 → None. Mesma guarda para drop de monstro e
+// de recurso: unidades = ações × média / rate, nunca divide por zero.
+fn actions_per_unit(d: &DropRate) -> Option<f64> {
     let avg = (d.min_quantity.max(0) + d.max_quantity.max(0)) as f64 / 2.0;
     (d.rate > 0 && avg > 0.0).then(|| d.rate as f64 / avg)
+}
+
+// Drop válido de `item` num monstro: kills por unidade.
+fn kills_per_unit(mob: &Monster, item: &str) -> Option<f64> {
+    actions_per_unit(mob.drops.iter().find(|d| d.code == item)?)
 }
 
 // XP de combate aproximado por luta. Ajuste v1 sobre a captura real (xp × nível do personagem ≈
@@ -382,6 +433,16 @@ fn kills_per_unit(mob: &Monster, item: &str) -> Option<f64> {
 // Subestima um pouco nos níveis 4–5 (conservador). Nível ≤ 0 tratado como 1.
 fn fight_xp(monster_level: i32, char_level: i32) -> f64 {
     (10.0 + 20.0 * monster_level.max(1) as f64) / char_level.max(1) as f64
+}
+
+// Nível exigido por uma condição de item (`gt v` → v + 1; `eq v` → v). `lt` não se resolve
+// subindo de nível → None.
+fn required_level(op: &str, value: i32) -> Option<i32> {
+    match op {
+        "gt" => Some(value + 1),
+        "eq" => Some(value),
+        _ => None,
+    }
 }
 
 struct Cx<'a> {
@@ -395,7 +456,7 @@ impl Cx<'_> {
     // régua do bot: vitória prevista com hp_final ≥ SAFE_FINAL_HP_FRAC do HP máximo E Monte Carlo
     // P(vitória) ≥ FIGHT_ACCEPT_PROB (fight_accepted). Segundos por kill:
     //   luta     = FIGHT_SECONDS_PER_TURN × 2 × golpes meus (ver a constante)
-    //   descanso = (dano recebido / HP máximo) × descanso cheio (65 s)
+    //   descanso = HP perdido × REST_SECONDS_PER_HP (0,5 s/HP, da captura)
     //   banco    = ida e volta (2 moves + depósito) / KILLS_PER_BANK_TRIP
     // Preparo único = 1 move médio + 1 equip por slot trocado.
     // PERF: best_loadout (milhares de estimate_fight) + 200 lutas de Monte Carlo — o ponto caro
@@ -412,7 +473,7 @@ impl Cx<'_> {
             return None;
         }
         let fight = FIGHT_SECONDS_PER_TURN * 2.0 * out.turns.max(1) as f64;
-        let rest = (max_hp - out.hp_final as f64).max(0.0) / max_hp * S.rest;
+        let rest = (max_hp - out.hp_final as f64).max(0.0) * REST_SECONDS_PER_HP;
         let swaps = Slot::ALL.iter().filter(|s| lo.get(**s) != c.loadout.get(**s)).count() as f64;
         Some(KillCost { per_kill: fight + rest + bank_trip() / KILLS_PER_BANK_TRIP, setup: avg_move() + swaps * S.equip })
     }
@@ -428,28 +489,73 @@ impl Cx<'_> {
         v
     }
 
-    // Segundos de treino de `skill` até `level` para `c` (0 se já está lá): ações de best_training
-    // × segundos de coleta (o treino de craft conta as coletas dos insumos como ações; 30 s para
-    // tudo é conservador). Acima de TRAINING_BOUND_SECONDS, ou sem atividade que dê XP → Blk com
-    // Prereq::TrainSkill. `pos` fixo (0,0): ela só escolhe o tile da atividade, nunca o custo.
-    // PERF: best_training = O(receitas × resolvedor); por lacuna de skill, por personagem.
-    fn train(&self, c: &CharView, skill: &str, level: i32) -> Result<f64, Blk> {
-        if c.skills.level(skill) >= level {
-            return Ok(0.0);
-        }
-        let prereq = Some(Prereq::TrainSkill { name: c.name.clone(), skill: skill.to_string(), level });
-        let plan = best_training(self.k, &c.skills, &c.skill_xp, skill, level, &c.inventory, &c.bank, (0, 0));
-        let secs = plan.map_or(f64::INFINITY, |p| p.actions_to_target * S.gather);
-        if secs.is_finite() && secs < TRAINING_BOUND_SECONDS {
-            Ok(secs)
-        } else {
-            // Treino sem limite (XP 0 no caminho): a dica ainda prefere a skill mais alta, depois
-            // de qualquer treino finito (1e15 s ≫ qualquer treino real).
-            let hint = if secs.is_finite() { secs } else { 1e15 - c.skills.level(skill) as f64 };
-            Err(Blk { reason: BlockReason::SkillTooLow, prereq, hint })
-        }
+    // Recursos (com tile) que dropam `item` com taxa válida: (recurso, coletas por unidade).
+    // PERF: varre os recursos (~30) por consulta; cold path.
+    fn gather_sources(&self, item: &str) -> Vec<(&Resource, f64)> {
+        self.k.resources()
+            .filter(|r| !self.k.resource_tiles(&r.code).is_empty())
+            .filter_map(|r| actions_per_unit(r.drops.iter().find(|d| d.code == item)?).map(|gpu| (r, gpu)))
+            .collect()
     }
 
+    // Melhor recurso para `c` coletar `item` AGORA (skill suficiente): menor segundos por unidade
+    // (coletas por unidade × per_gather do nível); empate → código. Independe da posição.
+    fn gather_source(&self, c: &CharView, item: &str) -> Option<(&Resource, f64)> {
+        self.gather_sources(item).into_iter()
+            .filter(|(r, _)| r.level <= c.skills.level(&r.skill))
+            .min_by(|a, b| (a.1 * per_gather(a.0.level)).total_cmp(&(b.1 * per_gather(b.0.level)))
+                .then_with(|| a.0.code.cmp(&b.0.code)))
+    }
+
+    // Recurso de MENOR nível que dropa `item` (o que destrava a coleta); empate → código.
+    fn lowest_source(&self, item: &str) -> Option<(&Resource, f64)> {
+        self.gather_sources(item).into_iter()
+            .min_by(|a, b| a.0.level.cmp(&b.0.level).then_with(|| a.0.code.cmp(&b.0.code)))
+    }
+
+    // Segundos de treino de UMA lacuna (0 se já está no nível): ações de best_training × 30 s
+    // (o treino de craft conta as coletas dos insumos como ações). Sem atividade que dê XP no
+    // caminho → infinito (quem chama trata). `pos` fixo (0,0): só escolhe o tile, nunca o custo.
+    // PERF: best_training = O(receitas × resolvedor); por lacuna, por personagem.
+    fn train_raw(&self, c: &CharView, skill: &str, level: i32) -> f64 {
+        if c.skills.level(skill) >= level {
+            return 0.0;
+        }
+        best_training(self.k, &c.skills, &c.skill_xp, skill, level, &c.inventory, &c.bank, (0, 0))
+            .map_or(f64::INFINITY, |p| p.actions_to_target * S.gather)
+    }
+
+    // Treino TOTAL das lacunas. O teto TRAINING_BOUND_SECONDS vale para a SOMA (duas lacunas de 9 h
+    // não cabem em 12 h). Estourou, ou alguma lacuna sem limite → Blk SkillTooLow com a lacuna
+    // mais barata como pré-requisito (o passo incremental; empate → skill). Dica: a soma, ou
+    // 1e15 − nível da skill quando infinita (prefere quem tem a skill mais alta).
+    fn training(&self, c: &CharView, gaps: &Gaps) -> Result<f64, Blk> {
+        let mut costs: Vec<(f64, &str, i32)> = gaps.iter()
+            .map(|(s, l)| (self.train_raw(c, s, *l), s.as_str(), *l))
+            .filter(|(t, _, _)| *t != 0.0)
+            .collect();
+        let total: f64 = costs.iter().map(|x| x.0).sum();
+        if total.is_finite() && total < TRAINING_BOUND_SECONDS {
+            return Ok(total);
+        }
+        costs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let (_, skill, level) = costs[0];
+        let hint = if total.is_finite() { total } else { 1e15 - c.skills.level(skill) as f64 };
+        Err(Blk { reason: BlockReason::SkillTooLow,
+            prereq: Some(Prereq::TrainSkill { name: c.name.clone(), skill: skill.to_string(), level }), hint })
+    }
+
+    // Custo de um pré-requisito (para o ranking comparar). Treino: train_raw (None se infinito);
+    // nível: level_seconds do personagem; gear: sem preço v1.
+    fn prereq_seconds(&self, chars: &[CharView], p: &Prereq) -> Option<f64> {
+        let find = |name: &str| chars.iter().find(|c| c.name == name);
+        let s = match p {
+            Prereq::TrainSkill { name, skill, level } => self.train_raw(find(name)?, skill, *level),
+            Prereq::LevelCharacter { name, level } => self.level_seconds(find(name)?, *level).ok()?,
+            Prereq::GetGear { .. } => return None,
+        };
+        s.is_finite().then_some(s)
+    }
 
     // ---- combat_kill ----
     // segundos = preparo + restantes × segundos por kill (kill_cost). Executores = todos que vencem.
@@ -496,25 +602,19 @@ impl Cx<'_> {
     }
 
     // ---- gathering ----
-    // Só COLETA conta (drop/craft não progridem o objetivo). Recurso = o de menor custo por
-    // unidade (best_drop_source: rate / quantidade média) dentro da skill. segundos = 1 move +
-    // restantes × coletas por unidade × (30 s + ida ao banco / GATHERS_PER_BANK_TRIP).
-    // Skill baixa: recurso de menor nível (lowest_level_source) + treino (train) se < 12 h.
+    // Só COLETA conta (drop/craft não progridem o objetivo). Recurso = gather_source (taxa > 0,
+    // menor segundos por unidade). segundos = 1 move + restantes × coletas por unidade ×
+    // per_gather(nível) (30 s + nível/2 + banco amortizado). Skill baixa: recurso de menor nível
+    // (lowest_source) + treino (training, teto de 12 h).
     fn gather(&self, chars: &[CharView], item: &str, n: f64) -> Estimate {
-        let Some(lowest) = self.k.lowest_level_source(item) else { return blocked(BlockReason::NoSource, None) };
-        let per_gather = S.gather + bank_trip() / GATHERS_PER_BANK_TRIP;
+        let Some((lowest, lowest_gpu)) = self.lowest_source(item) else { return blocked(BlockReason::NoSource, None) };
         let results = chars.iter().map(|c| {
-            let r = match self.k.best_drop_source(item, &c.skills) {
-                Some((res, gpu)) => Ok(Plan { seconds: avg_move() + n * gpu * per_gather, trained: false,
-                    kind: WorkKind::Gather { item: item.to_string(), resource: res.to_string() } }),
-                None => self.train(c, &lowest.skill, lowest.level).map(|t| {
-                    // Mesma conta do best_drop_source para o recurso de menor nível.
-                    let gpu = lowest.drops.iter().find(|d| d.code == item).map_or(1.0, |d| {
-                        d.rate.max(1) as f64 / ((d.min_quantity + d.max_quantity) as f64 / 2.0).max(1.0)
-                    });
-                    Plan { seconds: t + avg_move() + n * gpu * per_gather, trained: t > 0.0,
-                        kind: WorkKind::Gather { item: item.to_string(), resource: lowest.code.clone() } }
-                }),
+            let r = match self.gather_source(c, item) {
+                Some((res, gpu)) => Ok(Plan { seconds: avg_move() + n * gpu * per_gather(res.level), trained: false,
+                    kind: WorkKind::Gather { item: item.to_string(), resource: res.code.clone() } }),
+                None => self.training(c, &vec![(lowest.skill.clone(), lowest.level)]).map(|t| Plan {
+                    seconds: t + avg_move() + n * lowest_gpu * per_gather(lowest.level), trained: t > 0.0,
+                    kind: WorkKind::Gather { item: item.to_string(), resource: lowest.code.clone() } }),
             };
             (c.name.as_str(), r)
         }).collect();
@@ -522,111 +622,109 @@ impl Cx<'_> {
     }
 
     // ---- crafting ----
-    // Resolvedor (resolve, market None): a 1ª unidade com o estoque do personagem (inventário +
-    // banco); as demais SEM estoque (o estoque cobre no máximo o começo; ignorá-lo depois mantém o
-    // preço estável entre refreshes). segundos = 1 move + ações × 30 s (coleta; os crafts de 5 s
-    // contados a 30 s — conservador) + treino das lacunas (needs_skills, cada uma via train).
-    // Cadeia inresolvível pelo resolvedor (ex.: insumo que é drop de monstro) → obtenção
-    // recursiva (acquire), que também cobre drops; sem fonte nenhuma → NoSource.
+    // Precisa FABRICAR (o progresso conta crafts): craft_branch força a receita do alvo; os
+    // insumos vêm de acquire (coleta a 30 s + nível/2, drop, sub-craft a 5 s por craft). O estoque
+    // é ignorado (preço estável entre refreshes; conservador). As lacunas do resolvedor
+    // (needs_skills, sem estoque) somam-se às do caminho; treino = training (teto de 12 h na soma).
+    // Resolvedor inresolvível não bloqueia sozinho: ele não conhece drops de monstro, o acquire sim.
     fn craft(&self, chars: &[CharView], item: &str, n: f64) -> Estimate {
         if self.k.item(item).is_none() {
             return blocked(BlockReason::NoData, None);
         }
         let Some(recipe) = self.k.recipe(item) else { return blocked(BlockReason::NoSource, None) };
         let per_craft = recipe.quantity.max(1);
-        let kind = WorkKind::Craft { item: item.to_string() };
         let empty = Owned { inventory: &[], bank: &[] };
         let results = chars.iter().map(|c| {
-            let owned = Owned { inventory: &c.inventory, bank: &c.bank };
-            let first = resolve(self.k, &c.skills, &owned, item, 1, None);
-            let unit = resolve(self.k, &c.skills, &empty, item, per_craft, None);
-            let r = if first.effort.is_finite() && unit.effort.is_finite() {
-                let actions = first.effort + (n - 1.0) * unit.effort / per_craft as f64;
-                // As lacunas da resolução sem estoque contêm as da com estoque (superconjunto).
-                let mut gaps = unit.needs_skills.clone();
-                for g in first.needs_skills {
-                    if !gaps.contains(&g) { gaps.push(g); }
+            let r = self.craft_branch(c, item, n, 0).and_then(|mut acq| {
+                let res = resolve(self.k, &c.skills, &empty, item, per_craft, None);
+                for (s, l) in &res.needs_skills {
+                    merge_gap(&mut acq.gaps, s, *l);
                 }
-                gaps.sort();
-                let training: Result<f64, Blk> = gaps.iter().map(|(s, l)| self.train(c, s, *l)).sum();
-                training.map(|t| Plan { seconds: t + avg_move() + actions * S.gather, trained: t > 0.0, kind: kind.clone() })
-            } else {
-                self.acquire(c, item, n, 0).map(|(s, trained)| Plan { seconds: s, trained, kind: kind.clone() })
-            };
+                self.training(c, &acq.gaps).map(|t| Plan { seconds: t + acq.work, trained: t > 0.0,
+                    kind: WorkKind::Craft { item: item.to_string() } })
+            });
             (c.name.as_str(), r)
         }).collect();
         combine(results, false)
     }
 
     // ---- combat_level ----
-    // Alvo = `total` (nível a atingir; o `remaining` só diz se ainda falta). Por personagem: o
-    // monstro de maior XP por segundo que ele vence agora (empate → código); XP até o alvo =
-    // (max_xp − xp) do nível atual + max_xp_at de cada nível seguinte; XP por luta no nível l =
-    // fight_xp(m + (l − L), l) — supõe que ele troca de alvo mantendo a MESMA folga de nível
-    // (m = nível do monstro de hoje, L = nível de hoje) e que os segundos por kill ficam os de hoje.
-    // Grosseiro, mas monotônico e finito. Só o melhor executa: subir de nível não se divide.
-    // PERF: kill_cost para cada monstro do catálogo, por personagem — o objetivo mais caro.
+    // Por personagem (level_seconds); só o melhor executa: subir de nível não se divide.
     fn combat_level(&self, chars: &[CharView], total: i32) -> Estimate {
-        let target = total.min(MAX_LEVEL);
-        let weakest = self.weakest_monster();
-        let results = chars.iter().map(|c| {
-            let r = if c.level >= target {
-                Ok(Plan { seconds: 0.0, trained: false, kind: WorkKind::LevelUp })
-            } else {
-                let best = self.sorted_monsters().into_iter()
-                    .filter_map(|m| self.kill_cost(c, m).map(|kc| (fight_xp(m.level, c.level) / kc.per_kill, m, kc)))
-                    .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.code.cmp(&a.1.code)));
-                match best {
-                    Some((_, m, kc)) => {
-                        let max_now = if c.max_xp > 0 { c.max_xp } else { max_xp_at(c.level) };
-                        let mut kills = 0.0;
-                        for l in c.level.max(1)..target {
-                            let need = if l == c.level.max(1) { (max_now - c.xp).max(0) } else { max_xp_at(l) } as f64;
-                            kills += need / fight_xp(m.level + (l - c.level.max(1)), l);
-                        }
-                        Ok(Plan { seconds: kc.setup + kills * kc.per_kill, trained: false, kind: WorkKind::LevelUp })
-                    }
-                    None => Err(match weakest {
-                        Some(w) => monster_blk(c, w),
-                        None => Blk::plain(BlockReason::NoSource),
-                    }),
-                }
-            };
-            (c.name.as_str(), r)
-        }).collect();
+        let results = chars.iter()
+            .map(|c| (c.name.as_str(), self.level_seconds(c, total).map(|s| Plan { seconds: s, trained: false, kind: WorkKind::LevelUp })))
+            .collect();
         combine(results, true)
     }
 
+    // Segundos para `c` chegar ao nível `target` (≤ MAX_LEVEL) lutando: o monstro de maior XP por
+    // segundo que ele vence agora (empate → código); XP até o alvo = (max_xp − xp) do nível atual +
+    // max_xp_at de cada nível seguinte; XP por luta no nível l = fight_xp(m + (l − L), l) — supõe
+    // que ele troca de alvo mantendo a MESMA folga de nível (m = nível do monstro de hoje, L = nível
+    // de hoje) e que os segundos por kill ficam os de hoje. Grosseiro, mas monotônico e finito.
+    // PERF: kill_cost para cada monstro do catálogo — o cálculo mais caro do módulo.
+    fn level_seconds(&self, c: &CharView, target: i32) -> Result<f64, Blk> {
+        let target = target.min(MAX_LEVEL);
+        if c.level >= target {
+            return Ok(0.0);
+        }
+        let monsters = self.sorted_monsters();
+        let best = monsters.iter()
+            .filter_map(|m| self.kill_cost(c, m).map(|kc| (fight_xp(m.level, c.level) / kc.per_kill, *m, kc)))
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.code.cmp(&a.1.code)));
+        let Some((_, m, kc)) = best else {
+            return Err(monsters.first().map_or(Blk::plain(BlockReason::NoSource), |w| monster_blk(c, w)));
+        };
+        let from = c.level.max(1);
+        let max_now = if c.max_xp > 0 { c.max_xp } else { max_xp_at(from) };
+        let mut kills = 0.0;
+        for l in from..target {
+            let need = if l == from { (max_now - c.xp).max(0) } else { max_xp_at(l) } as f64;
+            kills += need / fight_xp(m.level + (l - from), l);
+        }
+        Ok(kc.setup + kills * kc.per_kill)
+    }
+
     // Monstros lutáveis em princípio, ordenados por (nível, código).
-    // PERF: Vec de referências (~60) por chamada; ordena O(n log n). Por objetivo.
+    // PERF: Vec de referências (~60) por chamada; ordena O(n log n).
     fn sorted_monsters(&self) -> Vec<&Monster> {
         let mut v: Vec<&Monster> = self.k.monsters().filter(|m| placed_and_modeled(self.k, m)).collect();
         v.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.code.cmp(&b.code)));
         v
     }
 
-    fn weakest_monster(&self) -> Option<&Monster> {
-        self.sorted_monsters().into_iter().next()
-    }
-
     // ---- task ----
-    // Grosseiro (documentado): uma task de monstro ≈ TASK_KILLS lutas no monstro mais fraco que o
-    // personagem vence ("chicken-like") + ir e voltar do Tasks Master (2 moves) + aceitar e
-    // entregar (2 × 3 s). segundos = restantes × isso. As tasks reais sorteiam monstros do nível
-    // do personagem e com quantidades variáveis; o erro fica para a calibração da Task 5.
-    // Obs.: tasks_coins_fan (task, total 1000) provavelmente conta MOEDAS; aqui conta tasks.
-    fn task_seconds(&self, c: &CharView) -> Result<f64, Blk> {
+    // Grosseiro (documentado): o Tasks Master sorteia monstros até o nível do personagem; a task é
+    // precificada no monstro de MAIOR nível ≤ nível do personagem que ele vence (empate → código):
+    // TASK_KILLS lutas + ir e voltar do Tasks Master (2 moves) + aceitar e entregar (2 × 3 s).
+    // Task ATUAL de um monstro que ele não vence: com tasks_coin, custo fixo de cancelar (1 move +
+    // 1 ação); sem moeda, o personagem está preso → bloqueado com o pré-requisito daquele monstro.
+    // Devolve (custo fixo, segundos por task).
+    fn task_cost(&self, c: &CharView) -> Result<(f64, f64), Blk> {
         let monsters = self.sorted_monsters();
         let Some(weakest) = monsters.first() else { return Err(Blk::plain(BlockReason::NoSource)) };
-        // Para no 1º vencível (níveis baixos primeiro): normalmente 1 só kill_cost.
-        monsters.iter().find_map(|m| self.kill_cost(c, m))
+        // Do mais alto para o mais baixo: normalmente o 1º vencível sai em 1–2 kill_cost.
+        let per_task = monsters.iter().rev().filter(|m| m.level <= c.level.max(1))
+            .find_map(|m| self.kill_cost(c, m))
             .map(|kc| TASK_KILLS * kc.per_kill + 2.0 * avg_move() + 2.0 * S.task)
-            .ok_or_else(|| monster_blk(c, weakest))
+            .ok_or_else(|| monster_blk(c, weakest))?;
+        let mut fixed = 0.0;
+        if let Some(mob) = c.monster_task.as_deref().and_then(|code| self.k.monster(code))
+            && self.kill_cost(c, mob).is_none()
+        {
+            if c.owned("tasks_coin") >= 1.0 {
+                fixed = avg_move() + S.task; // cancelar no Tasks Master
+            } else {
+                return Err(monster_blk(c, mob));
+            }
+        }
+        Ok((fixed, per_task))
     }
 
     fn tasks(&self, chars: &[CharView], n: f64) -> Estimate {
         let results = chars.iter()
-            .map(|c| (c.name.as_str(), self.task_seconds(c).map(|s| Plan { seconds: n * s, trained: false, kind: WorkKind::Tasks })))
+            .map(|c| (c.name.as_str(), self.task_cost(c)
+                .map(|(fixed, per)| Plan { seconds: fixed + n * per, trained: false, kind: WorkKind::Tasks })))
             .collect();
         combine(results, false)
     }
@@ -636,8 +734,8 @@ impl Cx<'_> {
     // preço × restantes na moeda do NPC:
     // - "gold": o personagem precisa ter o ouro (ouro do banco não conta no v1) → senão NotAfford;
     // - "tasks_coin": moedas possuídas; as que faltam vêm de tasks (TASK_COINS_PER_TASK cada);
-    // - outra moeda (item, ex.: cowhide): possuídas + obtenção recursiva (acquire) do que falta;
-    //   moeda inobtenível → NotAfford (com o pré-requisito da obtenção, se houver).
+    // - outra moeda (item, ex.: cowhide): possuídas + obtenção (acquire) do que falta; moeda
+    //   inobtenível → NotAfford (com o pré-requisito da obtenção, se houver).
     // segundos = obter a moeda + 1 move + ⌈restantes / NPC_TRADE_BATCH⌉ compras.
     fn npc_buy(&self, chars: &[CharView], item: &str, n: f64) -> Estimate {
         let offer = self.npc_items.iter()
@@ -655,10 +753,12 @@ impl Cx<'_> {
                 "tasks_coin" => {
                     let missing = (cost - c.owned("tasks_coin")).max(0.0);
                     if missing == 0.0 { Ok(0.0) } else {
-                        self.task_seconds(c).map(|s| (missing / TASK_COINS_PER_TASK).ceil() * s).map_err(not_afford)
+                        self.task_cost(c).map(|(fixed, per)| fixed + (missing / TASK_COINS_PER_TASK).ceil() * per)
+                            .map_err(not_afford)
                     }
                 }
-                cur => self.acquire(c, cur, (cost - c.owned(cur)).max(0.0), 0).map(|(s, _)| s).map_err(not_afford),
+                cur => self.acquire(c, cur, (cost - c.owned(cur)).max(0.0), 0).map_err(not_afford)
+                    .and_then(|a| self.training(c, &a.gaps).map(|t| t + a.work)),
             };
             (c.name.as_str(), r.map(|s| Plan { seconds: s + trade, trained: false, kind: kind.clone() }))
         }).collect();
@@ -667,7 +767,7 @@ impl Cx<'_> {
 
     // ---- npc_sell ----
     // Oferta = NPC com sell_price > 0 e tile conhecido, que paga mais (empate → NPC). segundos =
-    // obter o que falta do item (restantes − possuídas, via acquire) + 1 move + vendas em lote.
+    // obter o que falta do item (restantes − possuídas, via acquire) + treino + 1 move + vendas.
     fn npc_sell(&self, chars: &[CharView], item: &str, n: f64) -> Estimate {
         let offer = self.npc_items.iter()
             .filter(|o| o.code == item && o.sell_price.is_some_and(|p| p > 0) && self.k.npc_tiles().contains_key(&o.npc))
@@ -676,35 +776,51 @@ impl Cx<'_> {
         let trade = avg_move() + (n / NPC_TRADE_BATCH).ceil() * S.trade;
         let kind = WorkKind::NpcSell { item: item.to_string(), npc: offer.npc.clone() };
         let results = chars.iter().map(|c| {
-            let r = self.acquire(c, item, (n - c.owned(item)).max(0.0), 0)
-                .map(|(s, trained)| Plan { seconds: s + trade, trained, kind: kind.clone() });
+            let r = self.acquire_trained(c, item, (n - c.owned(item)).max(0.0))
+                .map(|(s, t)| Plan { seconds: s + trade, trained: t > 0.0, kind: kind.clone() });
             (c.name.as_str(), r)
         }).collect();
         combine(results, false)
     }
 
     // ---- use ----
-    // Ciclo: obter o consumível (possuídos primeiro; o resto via acquire: coleta, drop, craft ou
-    // compra) + 1 ação de `use` por unidade (3 s; a ação aceita quantidade, mas o cooldown por
-    // unidade não foi medido — conservador).
+    // Condições do item (Item::conditions, como no equip): nível não atendido → LevelTooLow com
+    // LevelCharacter(nível exigido); skill → SkillTooLow com TrainSkill; outras (conquista, `lt`)
+    // → Unsupported. Atendidas: obter o consumível (possuídos primeiro; o resto via acquire) +
+    // 1 ação de `use` por unidade (3 s; o cooldown por unidade não foi medido — conservador).
     fn use_item(&self, chars: &[CharView], item: &str, n: f64) -> Estimate {
-        if self.k.item(item).is_none() {
-            return blocked(BlockReason::NoData, None);
-        }
+        let Some(it) = self.k.item(item) else { return blocked(BlockReason::NoData, None) };
         let kind = WorkKind::Use { item: item.to_string() };
         let results = chars.iter().map(|c| {
-            let r = self.acquire(c, item, (n - c.owned(item)).max(0.0), 0)
-                .map(|(s, trained)| Plan { seconds: s + n * S.use_item, trained, kind: kind.clone() });
+            let r = self.use_conditions(c, it).and_then(|()| self.acquire_trained(c, item, (n - c.owned(item)).max(0.0)))
+                .map(|(s, t)| Plan { seconds: s + n * S.use_item, trained: t > 0.0, kind: kind.clone() });
             (c.name.as_str(), r)
         }).collect();
         combine(results, false)
     }
 
+    // A 1ª condição não atendida vira o bloqueio (dica: níveis que faltam, o mais perto vence).
+    fn use_conditions(&self, c: &CharView, it: &crate::world::models::Item) -> Result<(), Blk> {
+        let Some(cond) = it.conditions.iter().find(|x| !x.met(c.level, &c.skills)) else { return Ok(()) };
+        let req = required_level(&cond.operator, cond.value);
+        Err(match (cond.code.as_str(), req) {
+            ("level", Some(l)) => Blk { reason: BlockReason::LevelTooLow,
+                prereq: Some(Prereq::LevelCharacter { name: c.name.clone(), level: l }), hint: (l - c.level) as f64 },
+            (code, Some(l)) if code.strip_suffix("_level").is_some_and(|s| Skills::KNOWN.contains(&s)) => {
+                let skill = code.trim_end_matches("_level");
+                Blk { reason: BlockReason::SkillTooLow,
+                    prereq: Some(Prereq::TrainSkill { name: c.name.clone(), skill: skill.to_string(), level: l }),
+                    hint: (l - c.skills.level(skill)) as f64 }
+            }
+            _ => Blk::plain(BlockReason::Unsupported),
+        })
+    }
+
     // ---- recycling ----
-    // Ciclo por unidade: fabricar 1 item reciclável (RECYCLE_SKILLS) + reciclá-lo. A receita é a
-    // de MENOR esforço do resolvedor (sem estoque, sem lacuna de skill; empate → código) que o
-    // personagem já fabrica. segundos = 1 move + restantes × (ações × 30 s + 3 s de reciclagem).
-    // Os insumos devolvidos pela reciclagem são ignorados (conservador).
+    // Ciclo: fabricar 1 item reciclável (RECYCLE_SKILLS) + reciclá-lo. A receita é a de MENOR
+    // esforço do resolvedor (sem estoque, sem lacuna de skill; empate → código) que o personagem já
+    // fabrica. segundos = 1 move + obtenção dos insumos × (1 − RECYCLE_RETURN_FRAC) (a reciclagem
+    // devolve ~1/3 deles) + crafts × 5 s + restantes × 3 s de reciclagem.
     // PERF: um resolve por receita reciclável do catálogo (~centenas), por personagem.
     fn recycling(&self, chars: &[CharView], n: f64) -> Estimate {
         let empty = Owned { inventory: &[], bank: &[] };
@@ -717,12 +833,12 @@ impl Cx<'_> {
                     if !ok { return None; }
                     let res = resolve(self.k, &c.skills, &empty, &it.code, r.quantity, None);
                     (res.effort.is_finite() && res.needs_skills.is_empty())
-                        .then(|| (res.effort / r.quantity as f64, it.code.as_str()))
+                        .then(|| (res.effort / r.quantity as f64, it))
                 })
-                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.code.cmp(&b.1.code)));
             let r = match best {
-                Some((actions, code)) => Ok(Plan { seconds: avg_move() + n * (actions * S.gather + S.recycle),
-                    trained: false, kind: WorkKind::Recycle { item: code.to_string() } }),
+                Some((_, it)) => self.recycle_cycle(c, it, n).map(|(s, t)| Plan { seconds: s, trained: t > 0.0,
+                    kind: WorkKind::Recycle { item: it.code.clone() } }),
                 None => Err(Blk::plain(BlockReason::NoSource)),
             };
             (c.name.as_str(), r)
@@ -730,56 +846,91 @@ impl Cx<'_> {
         combine(results, false)
     }
 
+    fn recycle_cycle(&self, c: &CharView, it: &crate::world::models::Item, n: f64) -> Result<(f64, f64), Blk> {
+        let r = it.craft.as_ref().ok_or(Blk::plain(BlockReason::NoSource))?;
+        let crafts = (n / r.quantity.max(1) as f64).ceil();
+        let mut ings = Acq::default();
+        for ing in &r.items {
+            let a = self.acquire(c, &ing.code, crafts * ing.quantity.max(0) as f64, 1)?;
+            ings.work += a.work;
+            for (s, l) in &a.gaps { merge_gap(&mut ings.gaps, s, *l); }
+        }
+        let t = self.training(c, &ings.gaps)?;
+        Ok((t + avg_move() + ings.work * (1.0 - RECYCLE_RETURN_FRAC) + crafts * S.craft + n * S.recycle, t))
+    }
+
     // ---- obtenção recursiva de itens ----
-    // Segundos para `c` ter `qty` unidades de `item` (sem contar o estoque — quem chama desconta),
-    // e se o caminho inclui treino. Fontes, a mais barata vence:
-    //   1. coleta (best_drop_source; skill baixa → recurso de menor nível + treino < 12 h);
+
+    // acquire + treino das lacunas (teto na soma): (segundos totais, segundos de treino).
+    fn acquire_trained(&self, c: &CharView, item: &str, qty: f64) -> Result<(f64, f64), Blk> {
+        let a = self.acquire(c, item, qty, 0)?;
+        let t = self.training(c, &a.gaps)?;
+        Ok((t + a.work, t))
+    }
+
+    // Fabricar `qty` unidades de `item` pela receita: 1 move + ⌈qty / rendimento⌉ crafts × 5 s +
+    // insumos (acquire, recursivo). Skill abaixo do nível da receita → lacuna. Sem receita ou sem
+    // workshop conhecido → NoSource.
+    fn craft_branch(&self, c: &CharView, item: &str, qty: f64, depth: usize) -> Result<Acq, Blk> {
+        let r = self.k.recipe(item)
+            .filter(|r| r.quantity > 0 && !self.k.workshop_tiles(&r.skill).is_empty())
+            .ok_or(Blk::plain(BlockReason::NoSource))?;
+        let crafts = (qty / r.quantity as f64).ceil();
+        let mut acq = Acq { work: avg_move() + crafts * S.craft, gaps: Vec::new() };
+        if c.skills.level(&r.skill) < r.level {
+            merge_gap(&mut acq.gaps, &r.skill, r.level);
+        }
+        for ing in &r.items {
+            let a = self.acquire(c, &ing.code, crafts * ing.quantity.max(0) as f64, depth + 1)?;
+            acq.work += a.work;
+            for (s, l) in &a.gaps { merge_gap(&mut acq.gaps, s, *l); }
+        }
+        Ok(acq)
+    }
+
+    // Trabalho para `c` ter `qty` unidades de `item` (sem contar o estoque — quem chama desconta),
+    // com as lacunas de skill do caminho. Fontes; vence a de menor (trabalho + treino):
+    //   1. coleta (gather_source; skill baixa → lowest_source com a lacuna);
     //   2. drop de monstro vencível (kills = qty × rate / quantidade média);
-    //   3. receita: treino da skill + insumos (recursivo, até ACQUIRE_MAX_DEPTH) + crafts × 5 s;
+    //   3. receita (craft_branch, recursivo até ACQUIRE_MAX_DEPTH);
     //   4. só se nada acima serve: compra no mercado (buy_offer) com o ouro do personagem.
     // Sem fonte → o bloqueio mais barato encontrado (ou NoSource).
-    // PERF: recursão limitada; cada nível varre recursos e monstros (~dezenas). Por objetivo.
-    fn acquire(&self, c: &CharView, item: &str, qty: f64, depth: usize) -> Result<(f64, bool), Blk> {
+    // PERF: recursão limitada; cada nível varre recursos e monstros (~dezenas) e o treino chama
+    // best_training por lacuna candidata. Por objetivo, no refresh.
+    fn acquire(&self, c: &CharView, item: &str, qty: f64, depth: usize) -> Result<Acq, Blk> {
         if qty <= 0.0 {
-            return Ok((0.0, false));
+            return Ok(Acq::default());
         }
         if depth > ACQUIRE_MAX_DEPTH {
             return Err(Blk::plain(BlockReason::NoSource));
         }
-        let mut best: Option<(f64, bool)> = None;
+        let mut best: Option<(f64, Acq)> = None;
         let mut errs: Vec<Blk> = Vec::new();
-        let mut consider = |r: Result<(f64, bool), Blk>, best: &mut Option<(f64, bool)>| match r {
-            Ok(v) if v.0.is_finite() => {
-                if best.is_none_or(|b| v.0 < b.0) { *best = Some(v); }
+        let mut consider = |r: Result<Acq, Blk>, best: &mut Option<(f64, Acq)>| {
+            match r.and_then(|a| self.training(c, &a.gaps).map(|t| (a.work + t, a))) {
+                Ok((cost, a)) if cost.is_finite() => {
+                    if best.as_ref().is_none_or(|b| cost < b.0) { *best = Some((cost, a)); }
+                }
+                Ok(_) => errs.push(Blk::plain(BlockReason::NoSource)),
+                Err(b) => errs.push(b),
             }
-            Ok(_) => errs.push(Blk::plain(BlockReason::NoSource)),
-            Err(b) => errs.push(b),
         };
-        let per_gather = S.gather + bank_trip() / GATHERS_PER_BANK_TRIP;
         // 1. coleta
-        if let Some((_, gpu)) = self.k.best_drop_source(item, &c.skills) {
-            consider(Ok((avg_move() + qty * gpu * per_gather, false)), &mut best);
-        } else if let Some(r) = self.k.lowest_level_source(item) {
-            let gpu = r.drops.iter().find(|d| d.code == item).map_or(1.0, |d| {
-                d.rate.max(1) as f64 / ((d.min_quantity + d.max_quantity) as f64 / 2.0).max(1.0)
-            });
-            consider(self.train(c, &r.skill, r.level).map(|t| (t + avg_move() + qty * gpu * per_gather, t > 0.0)), &mut best);
+        if let Some((res, gpu)) = self.gather_source(c, item) {
+            consider(Ok(Acq { work: avg_move() + qty * gpu * per_gather(res.level), gaps: Vec::new() }), &mut best);
+        } else if let Some((res, gpu)) = self.lowest_source(item) {
+            consider(Ok(Acq { work: avg_move() + qty * gpu * per_gather(res.level), gaps: vec![(res.skill.clone(), res.level)] }),
+                &mut best);
         }
         // 2. drop de monstro
         for (m, kpu) in self.drop_sources(item) {
-            let r = self.kill_cost(c, m).map(|kc| (kc.setup + qty * kpu * kc.per_kill, false)).ok_or_else(|| monster_blk(c, m));
+            let r = self.kill_cost(c, m).map(|kc| Acq { work: kc.setup + qty * kpu * kc.per_kill, gaps: Vec::new() })
+                .ok_or_else(|| monster_blk(c, m));
             consider(r, &mut best);
         }
         // 3. receita
-        if let Some(r) = self.k.recipe(item).filter(|r| r.quantity > 0 && !self.k.workshop_tiles(&r.skill).is_empty()) {
-            let crafts = (qty / r.quantity as f64).ceil();
-            let mut total = self.train(c, &r.skill, r.level).map(|t| (t + avg_move() + crafts * S.craft, t > 0.0));
-            for ing in &r.items {
-                total = total.and_then(|(s, tr)| {
-                    self.acquire(c, &ing.code, crafts * ing.quantity.max(0) as f64, depth + 1).map(|(s2, tr2)| (s + s2, tr || tr2))
-                });
-            }
-            consider(total, &mut best);
+        if self.k.recipe(item).is_some() {
+            consider(self.craft_branch(c, item, qty, depth), &mut best);
         }
         // 4. compra (último recurso)
         if best.is_none()
@@ -787,14 +938,14 @@ impl Cx<'_> {
             && let Some(o) = m.buy_offer(item, qty.min(i32::MAX as f64) as i32)
         {
             let r = if c.gold as f64 >= o.unit_price as f64 * qty {
-                Ok((avg_move() + S.trade, false))
+                Ok(Acq { work: avg_move() + S.trade, gaps: Vec::new() })
             } else {
                 Err(Blk { reason: BlockReason::NotAfford, prereq: None, hint: f64::INFINITY })
             };
             consider(r, &mut best);
         }
         match best {
-            Some(v) => Ok(v),
+            Some((_, a)) => Ok(a),
             None => Err(errs.into_iter().min_by(|a, b| a.hint.total_cmp(&b.hint)).unwrap_or(Blk::plain(BlockReason::NoSource))),
         }
     }
@@ -856,6 +1007,8 @@ mod tests {
             mob("chicken", 1, 60, 4, 0, 50, vec![drop("raw_chicken", 2), drop("feather", 8), drop("golden_egg", 1000)]),
             mob("blue_slime", 6, 120, 15, 25, 100, vec![drop("blue_slimeball", 10)]),
             mob("dragon", 30, 5000, 200, 50, 300, vec![drop("dragon_bone", 1)]),
+            // Vencível pelo Vang (nível 5): 7 golpes, 6 × 4 de dano recebido.
+            mob("sheep", 5, 120, 4, 0, 50, vec![]),
             slimy,
             zero,
             mob("event_mob", 1, 10, 0, 0, 0, vec![drop("event_item", 1)]), // sem tile no mapa
@@ -864,16 +1017,26 @@ mod tests {
             res("copper_rocks", "mining", 1, "copper_ore"),
             res("iron_rocks", "mining", 10, "iron_ore"),
             res("gold_rocks", "mining", 20, "gold_ore"),
+            res("ash_tree", "woodcutting", 1, "ash_wood"),
+            res("birch_tree", "woodcutting", 10, "birch_wood"),
+            Resource { code: "fake_rocks".into(), skill: "mining".into(), level: 1, drops: vec![drop("fake_ore", 0)] },
         ];
         let items = vec![
             raw("copper_ore"), raw("iron_ore"), raw("gold_ore"), raw("raw_chicken"), raw("feather"),
             raw("golden_egg"), raw("unobtainium"), raw("cowhide"), raw("blue_slimeball"), raw("dragon_bone"),
-            raw("hard_leather"),
+            raw("hard_leather"), raw("ash_wood"), raw("birch_wood"), raw("fake_ore"),
+            craft("alloy_bar", "resource", "mining", 10, &[("iron_ore", 5), ("birch_wood", 5)]),
             craft("copper_bar", "resource", "mining", 1, &[("copper_ore", 10)]),
             craft("iron_bar", "resource", "mining", 10, &[("iron_ore", 10)]),
             craft("copper_dagger", "weapon", "weaponcrafting", 1, &[("copper_bar", 6)]),
             craft("cooked_chicken", "consumable", "cooking", 1, &[("raw_chicken", 1)]),
             craft("mystery_bar", "resource", "mining", 1, &[("unobtainium", 3)]),
+            {
+                // Condição real: cooked_wolf_meat exige nível > 14.
+                let mut m = craft("cooked_wolf_meat", "consumable", "cooking", 1, &[("raw_chicken", 1)]);
+                m.conditions = vec![crate::gear::Condition { code: "level".into(), operator: "gt".into(), value: 14 }];
+                m
+            },
             {
                 let mut b = gear("water_bow", "weapon", &[("attack_water", 16), ("critical_strike", 35)]);
                 b.level = 5;
@@ -882,9 +1045,10 @@ mod tests {
             gear("copper_helmet", "helmet", &[("hp", 20), ("dmg", 3)]),
         ];
         let maps = vec![
-            tile(0, 1, "monster", "chicken"), tile(2, 2, "monster", "blue_slime"), tile(9, 9, "monster", "dragon"),
+            tile(0, 1, "monster", "chicken"), tile(2, 2, "monster", "blue_slime"), tile(9, 9, "monster", "dragon"), tile(7, 1, "monster", "sheep"),
             tile(3, 3, "monster", "slimy"), tile(5, 5, "monster", "zero_mob"),
             tile(2, 0, "resource", "copper_rocks"), tile(1, 7, "resource", "iron_rocks"), tile(8, 8, "resource", "gold_rocks"),
+            tile(0, 8, "resource", "ash_tree"), tile(0, 9, "resource", "birch_tree"), tile(9, 0, "resource", "fake_rocks"),
             tile(4, 1, "bank", "bank"),
             tile(1, 5, "workshop", "mining"), tile(2, 1, "workshop", "weaponcrafting"), tile(1, 1, "workshop", "cooking"),
             tile(3, 4, "npc", "tailor"), tile(6, 6, "npc", "nomadic_merchant"),
@@ -928,7 +1092,13 @@ mod tests {
     }
     fn blocked(e: &Estimate) -> (BlockReason, Option<Prereq>) {
         match e {
-            Estimate::Blocked { reason, prerequisite } => (*reason, prerequisite.clone()),
+            Estimate::Blocked { reason, prerequisite, .. } => (*reason, prerequisite.clone()),
+            other => panic!("esperava Blocked, veio {other:?}"),
+        }
+    }
+    fn prereq_seconds(e: &Estimate) -> Option<f64> {
+        match e {
+            Estimate::Blocked { prerequisite_seconds, .. } => *prerequisite_seconds,
             other => panic!("esperava Blocked, veio {other:?}"),
         }
     }
@@ -970,6 +1140,10 @@ mod tests {
         let (r, p) = blocked(&est(&k, &chars, &obj("combat_kill", Some("dragon"), 10), 10));
         assert_eq!(r, BlockReason::MonsterTooStrong);
         assert_eq!(p, Some(Prereq::LevelCharacter { name: "Vang".into(), level: 6 }));
+        // O custo do pré-requisito vem junto: subir o Vang ao 6 (finito); gear ainda não tem preço.
+        let e = est(&k, &chars, &obj("combat_kill", Some("dragon"), 10), 10);
+        assert!(prereq_seconds(&e).is_some_and(|s| s.is_finite() && s > 0.0));
+        assert_eq!(prereq_seconds(&est(&k, &[view(&k, &plain("Ana", 5))], &obj("combat_kill", Some("chicken"), 10), 10)), None);
     }
 
     #[test]
@@ -989,6 +1163,10 @@ mod tests {
         let (s, _, _) = work(&est(&k, &[view(&k, &vang("Vang"))], &obj("combat_kill", Some("chicken"), 1000), 1000));
         let per_kill = s / 1000.0;
         assert!((17.0..=40.0).contains(&per_kill), "segundos por kill = {per_kill}");
+        // Exato: luta 2 × 2 × 4 golpes = 16 s; descanso 12 HP × 0,5 s/HP = 6 s; banco 63 s / 50 kills.
+        let (s1, _, _) = work(&est(&k, &[view(&k, &vang("Vang"))], &obj("combat_kill", Some("chicken"), 1000), 1));
+        let (s1001, _, _) = work(&est(&k, &[view(&k, &vang("Vang"))], &obj("combat_kill", Some("chicken"), 1001), 1001));
+        assert!(((s1001 - s1) / 1000.0 - (16.0 + 6.0 + 63.0 / 50.0)).abs() < 1e-9);
     }
 
     #[test]
@@ -1019,7 +1197,8 @@ mod tests {
         let (s, ex, kind) = work(&est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("copper_ore"), 100), 100));
         assert_eq!(kind, WorkKind::Gather { item: "copper_ore".into(), resource: "copper_rocks".into() });
         assert_eq!(ex, vec!["Ana".to_string()]);
-        assert!((100.0 * 30.0..100.0 * 30.0 * 1.2).contains(&s), "s = {s}");
+        // 1 move + 100 × (30 s + nível 1 / 2 + banco 63 s / 80 coletas).
+        assert!((s - (30.0 + 100.0 * (30.5 + 63.0 / 80.0))).abs() < 1e-9, "s = {s}");
     }
 
     #[test]
@@ -1055,6 +1234,11 @@ mod tests {
         // Item sem recurso algum.
         assert_eq!(blocked(&est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("feather"), 10), 10)).0,
             BlockReason::NoSource);
+        // Drop de recurso com taxa 0: mesma guarda dos drops de monstro.
+        assert_eq!(blocked(&est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("fake_ore"), 10), 10)).0,
+            BlockReason::NoSource);
+        // Treino sem limite: sem custo de pré-requisito finito.
+        assert_eq!(prereq_seconds(&est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("gold_ore"), 10), 10)), None);
     }
 
     // ---- craft ----
@@ -1070,7 +1254,9 @@ mod tests {
         let r = crate::world::resolver::resolve(&k, &a.skills, &crate::world::resolver::Owned { inventory: &[], bank: &[] },
             "copper_bar", 1, None);
         assert_eq!(r.effort, 11.0);
-        assert!((5.0 * 11.0 * 30.0..5.0 * 11.0 * 30.0 + 120.0).contains(&s), "s = {s}");
+        // Crafts a 5 s, coletas a 30,5 s: 1 move + 5 crafts + (1 move + 50 coletas com banco).
+        let expect = 30.0 + 5.0 * 5.0 + 30.0 + 50.0 * (30.5 + 63.0 / 80.0);
+        assert!((s - expect).abs() < 1e-9, "s = {s}, esperado {expect}");
     }
 
     #[test]
@@ -1081,6 +1267,12 @@ mod tests {
         let (iron_s, _, _) = work(&est(&k, &a, &obj("crafting", Some("iron_bar"), 1), 1));
         assert!(iron_s > plain_s + 3600.0, "treino de mining 10 somado: {iron_s}");
         assert_eq!(blocked(&est(&k, &a, &obj("crafting", Some("mystery_bar"), 1), 1)).0, BlockReason::NoSource);
+        // Duas lacunas (mining 10 e woodcutting 10, ~9 h cada): o teto de 12 h vale para a SOMA.
+        let e = est(&k, &a, &obj("crafting", Some("alloy_bar"), 1), 1);
+        let (r, p) = blocked(&e);
+        assert_eq!(r, BlockReason::SkillTooLow);
+        assert!(matches!(p, Some(Prereq::TrainSkill { ref skill, level: 10, .. }) if skill == "mining" || skill == "woodcutting"));
+        assert!(prereq_seconds(&e).is_some_and(|s| s > 3600.0 && s < 12.0 * 3600.0));
         assert_eq!(blocked(&est(&k, &a, &obj("crafting", Some("nope"), 1), 1)).0, BlockReason::NoData);
     }
 
@@ -1102,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn task_estimate_is_rough_kills_per_task() {
+    fn task_prices_task_kills_on_the_strongest_beatable_monster_up_to_own_level() {
         let k = world();
         let chars = [view(&k, &vang("Vang"))];
         let (one, ex, kind) = work(&est(&k, &chars, &obj("task", None, 100), 1));
@@ -1110,8 +1302,36 @@ mod tests {
         assert_eq!(kind, WorkKind::Tasks);
         assert_eq!(ex, vec!["Vang".to_string()]);
         assert!((two - 2.0 * one).abs() < 1e-6);
-        let (kill, _, _) = work(&est(&k, &chars, &obj("combat_kill", Some("chicken"), 100), 100));
-        assert!(one >= kill, "uma task ≥ 100 kills de chicken");
+        // Vang (nível 5) vence chicken (1) e sheep (5): a task é precificada no sheep, não no chicken.
+        let kills = TASK_KILLS as i32;
+        assert_eq!(kills, 200);
+        let (sheep, _, _) = work(&est(&k, &chars, &obj("combat_kill", Some("sheep"), kills), kills));
+        let (chicken, _, _) = work(&est(&k, &chars, &obj("combat_kill", Some("chicken"), kills), kills));
+        assert!(sheep > chicken);
+        assert!(one >= sheep, "uma task ≥ {kills} kills de sheep: {one} vs {sheep}");
+        // Ninguém vence nada até o próprio nível → bloqueado.
+        assert_eq!(blocked(&est(&k, &[view(&k, &plain("Ana", 5))], &obj("task", None, 100), 1)).0,
+            BlockReason::MonsterTooStrong);
+    }
+
+    #[test]
+    fn task_with_unbeatable_current_monster_needs_cancel_or_blocks() {
+        let k = world();
+        let base = [view(&k, &vang("Vang"))];
+        let (free, _, _) = work(&est(&k, &base, &obj("task", None, 100), 2));
+        let stuck = Character { task: "dragon".into(), task_type: "monsters".into(), task_total: 10, ..vang("Vang") };
+        // Com 1 tasks_coin: cancela (1 move + 1 ação) e segue.
+        let with_coin = Character { inventory: vec![InventorySlot { slot: 1, code: "tasks_coin".into(), quantity: 1 }],
+            ..stuck.clone() };
+        let (s, _, _) = work(&est(&k, &[view(&k, &with_coin)], &obj("task", None, 100), 2));
+        assert!((s - free - (30.0 + 3.0)).abs() < 1e-6, "{s} vs {free}");
+        // Sem moeda: preso na task do dragon → bloqueado com o pré-requisito de combate.
+        let (r, p) = blocked(&est(&k, &[view(&k, &stuck)], &obj("task", None, 100), 2));
+        assert_eq!(r, BlockReason::MonsterTooStrong);
+        assert_eq!(p, Some(Prereq::LevelCharacter { name: "Vang".into(), level: 6 }));
+        // Task vencível atual: nada muda.
+        let ok_task = Character { task: "chicken".into(), task_type: "monsters".into(), task_total: 10, ..vang("Vang") };
+        assert_eq!(work(&est(&k, &[view(&k, &ok_task)], &obj("task", None, 100), 2)).0, free);
     }
 
     // ---- NPC ----
@@ -1167,9 +1387,28 @@ mod tests {
         assert!(u > 20.0 * 17.0, "u = {u}");
         let (r, _, kind) = work(&est(&k, &chars, &obj("recycling", None, 1000), 10));
         assert_eq!(kind, WorkKind::Recycle { item: "copper_dagger".into() });
-        // copper_dagger = 6 barras × 11 + 1 craft = 67 ações por unidade.
-        assert!(r >= 10.0 * 67.0 * 30.0, "r = {r}");
+        // 10 adagas = 60 barras = 600 minérios. Barras: 1 move + 60 crafts × 5 s + minério (1 move +
+        // 600 × (30.5 s + 63/80 s de banco)). Reciclagem devolve ~1/3 dos insumos: crédito sobre os
+        // insumos. Total = 1 move + 2/3 × barras + 10 crafts × 5 s + 10 reciclagens × 3 s.
+        let bars = 30.0 + 60.0 * 5.0 + 30.0 + 600.0 * (30.5 + 63.0 / 80.0);
+        let expect = 30.0 + bars * 2.0 / 3.0 + 10.0 * 5.0 + 10.0 * 3.0;
+        assert!((r - expect).abs() < 1e-6, "r = {r}, esperado {expect}");
         assert_eq!(blocked(&est(&k, &chars, &obj("use", Some("unobtainium"), 1), 1)).0, BlockReason::NoSource);
+    }
+
+    #[test]
+    fn use_respects_item_conditions() {
+        let k = world();
+        let chars = [view(&k, &vang("Vang"))];
+        let e = est(&k, &chars, &obj("use", Some("cooked_wolf_meat"), 100), 10);
+        let (r, p) = blocked(&e);
+        assert_eq!(r, BlockReason::LevelTooLow);
+        assert_eq!(p, Some(Prereq::LevelCharacter { name: "Vang".into(), level: 15 }));
+        // O custo do pré-requisito (subir do 5 ao 15) vem junto, finito e positivo.
+        assert!(prereq_seconds(&e).is_some_and(|s| s.is_finite() && s > 0.0));
+        // Nível 15: pode usar.
+        let lvl15 = [view(&k, &Character { level: 15, ..vang("Vang") })];
+        assert!(matches!(est(&k, &lvl15, &obj("use", Some("cooked_wolf_meat"), 100), 10), Estimate::Work { .. }));
     }
 
     // ---- tipos sem suporte, bordas ----
