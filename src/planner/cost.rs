@@ -180,7 +180,8 @@ impl CharView {
 // ---- Saída ----
 
 /// O que fazer para avançar o objetivo (a Task 4 transforma em candidatos da L1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Hash`: a distribuição (rank::assign) usa o tipo de trabalho como chave de vaga.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WorkKind {
     Kill { monster: String },
     Drop { item: String, monster: String },
@@ -195,6 +196,9 @@ pub enum WorkKind {
     Recycle { item: String },
     /// Objetivo já cumprido (`remaining ≤ 0`).
     Done,
+    /// Meta de destravamento: o que fazer está em `Goal.prerequisite` (rank::assign). Nunca sai
+    /// de estimate_objective.
+    Unblock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,7 +221,7 @@ pub enum BlockReason {
 }
 
 /// Meta intermediária que destrava um objetivo bloqueado.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Prereq {
     LevelCharacter { name: String, level: i32 },
     TrainSkill { name: String, skill: String, level: i32 },
