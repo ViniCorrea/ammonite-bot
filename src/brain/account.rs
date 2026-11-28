@@ -572,6 +572,8 @@ pub struct AccountState {
     // instante da última leitura de progresso aplicada.
     rates: crate::planner::cost::RateTable,
     ranked_rates: crate::planner::cost::RateTable,
+    // Metas que valem desde o 1º plano da janela de medição (só quem a manteve a janela inteira).
+    window_goals: Option<HashMap<String, Goal>>,
     progress_applied_at: Option<tokio::time::Instant>,
     // Metas puladas por personagem até um tick da conta (falha, travada, orçamento) — sempre por janela.
     goal_skips: Vec<(String, Goal, u64)>,
@@ -720,6 +722,7 @@ impl AccountState {
         // Planejador: sem snapshot nem meta (a vaga do grind volta para os outros no próximo plano).
         self.chars_seen.remove(who);
         self.goals.remove(who);
+        if let Some(w) = &mut self.window_goals { w.remove(who); }
         // Quadro: claims dele voltam a Open, pedidos dele (e reservas) saem, sai dos produtores.
         self.requests.forget_character(who);
         let lost: i32 = self.in_flight.iter().filter(|f| f.owner == who).map(|f| f.cost).sum();
@@ -799,9 +802,10 @@ impl AccountState {
     // (chamado ANTES de trocar o progresso; o replanejamento vem depois).
     fn calibrate(&mut self, new: &[AccountAchievement]) {
         let now = tokio::time::Instant::now();
+        let goals = self.window_goals.take().unwrap_or_default();
         if let Some(since) = self.progress_applied_at.replace(now) {
             crate::planner::feedback::observe(&mut self.rates, &crate::planner::feedback::Window {
-                achievements: &self.achievements, before: &self.progress, after: new, goals: &self.goals,
+                achievements: &self.achievements, before: &self.progress, after: new, goals: &goals,
                 ranked: &self.ranked, used: &self.ranked_rates, elapsed_seconds: (now - since).as_secs_f64(),
             });
         }
@@ -869,6 +873,11 @@ impl AccountState {
         let chars: Vec<&str> = self.chars_seen.keys().map(String::as_str).collect();
         lines.push(crate::planner::summary_line(&out, &chars, &rates));
         self.ranked_rates = rates;
+        // Meta que mudou (ou surgiu) no meio da janela não é medida: não valeu a janela toda.
+        match &mut self.window_goals {
+            Some(w) => w.retain(|n, g| out.goals.get(n).is_some_and(|new| crate::planner::same_goal(g, new))),
+            None => self.window_goals = Some(out.goals.clone()),
+        }
         self.goals = out.goals;
         self.ranked = Arc::new(out.ranked);
         self.plans_run += 1;
@@ -1891,6 +1900,21 @@ mod tests {
         let after = h.with(|a| a.goal_for("a", PLAN_REFRESH_TICKS as u64)).await.unwrap();
         assert!(after.seconds / after.remaining as f64 > 1.5 * before.seconds / before.remaining as f64,
             "{after:?} vs {before:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn goal_assigned_mid_window_is_not_measured() {
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        for t in 0..3 { plan_tick(&h, &mock, &k, "a", t).await; }
+        let g = h.with(|a| a.goal_for("a", 2)).await.unwrap().goal;
+        assert_eq!(g.achievement, "chickens");
+        // Pula a meta no meio da janela: o replanejamento dá "ores", que não valeu a janela toda.
+        h.with(|a| a.skip_goal("a", g, 500)).await;
+        plan_tick(&h, &mock, &k, "a", 3).await;
+        assert_eq!(h.with(|a| a.goal_for("a", 3)).await.unwrap().goal.achievement, "ores");
+        tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+        h.refresh_achievements(&mock, "a", PLAN_REFRESH_TICKS, "acc").await;
+        assert_eq!(h.with(|a| a.rates().clone()).await, crate::planner::cost::RateTable::default());
     }
 
     #[tokio::test]

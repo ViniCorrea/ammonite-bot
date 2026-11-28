@@ -23,7 +23,7 @@
 //   graça ao terminar `o`. Só entre conquistas não bloqueadas de vez.
 // - pontos/hora(a) = valor(a) × 3600 / max(S(a), MIN_SECONDS).
 // - Ordem: pontos/hora decrescente (empate → código); bloqueadas de vez no fim, por código.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::planner::cost::{BlockReason, Estimate, Prereq, WorkKind};
 use crate::world::models::{AccountAchievement, AccountObjective, Achievement};
@@ -200,7 +200,8 @@ struct Base {
 
 fn base_seconds(objectives: &[RankedObjective]) -> Base {
     let mut sum = 0.0;
-    let mut distinct: BTreeSet<&Prereq> = BTreeSet::new();
+    // Pré-requisito → o maior preço pedido (o mesmo passo de treino pode ter alvos diferentes).
+    let mut distinct: BTreeMap<&Prereq, f64> = BTreeMap::new();
     let (mut reason, mut hard, mut any_priced) = (None, false, false);
     for o in objectives {
         match &o.estimate {
@@ -211,8 +212,10 @@ fn base_seconds(objectives: &[RankedObjective]) -> Base {
                     (Some(p), Some(s)) => {
                         any_priced = true;
                         sum += locked_guess(*s, o.remaining);
-                        if distinct.insert(p) {
-                            sum += s;
+                        let paid = distinct.entry(p).or_insert(0.0);
+                        if *s > *paid {
+                            sum += s - *paid;
+                            *paid = *s;
                         }
                     }
                     _ => hard = true,
@@ -604,6 +607,20 @@ mod tests {
         let r = run(&[a], &[], &t);
         // 1 nível (1000) + palpite por objetivo (2 × 1000 × 10/100).
         assert!((r[0].seconds - 1200.0).abs() < 1e-9, "{}", r[0].seconds);
+    }
+
+    #[test]
+    fn same_step_with_different_full_prices_pays_the_most_expensive() {
+        // O passo (nível seguinte) é igual; o preço é o caminho até o que cada objetivo exige.
+        let p = Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 2 };
+        let a = ach("two", 2, vec![obj("gathering", Some("x"), 1), obj("gathering", Some("y"), 1)]);
+        for (first, second) in [(100.0, 1000.0), (1000.0, 100.0)] {
+            let t = table(&[("two", 0, blk(BlockReason::SkillTooLow, Some(p.clone()), Some(first))),
+                ("two", 1, blk(BlockReason::SkillTooLow, Some(p.clone()), Some(second)))]);
+            let r = run(std::slice::from_ref(&a), &[], &t);
+            let expect = 1000.0 + locked_guess(first, 1) + locked_guess(second, 1);
+            assert!((r[0].seconds - expect).abs() < 1e-9, "{} vs {expect}", r[0].seconds);
+        }
     }
 
     #[test]

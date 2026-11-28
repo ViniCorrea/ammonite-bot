@@ -16,7 +16,8 @@
 // caso ~centenas de buscas → dezenas a centenas de ms por refresh — irrelevante frente ao
 // cooldown (o bot é I/O-bound). Se pesar: cache de kill_cost por (personagem, monstro) válido
 // durante UM refresh (o gear e o pool não mudam dentro dele), compartilhado entre objetivos.
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::brain::loadout::{best_loadout, build_pool, loadout_stats, GearPool};
@@ -82,7 +83,8 @@ pub const KILLS_PER_BANK_TRIP: f64 = 50.0;
 /// Coletas entre idas ao banco (inventário ~100 itens, folga para outras coisas).
 pub const GATHERS_PER_BANK_TRIP: f64 = 80.0;
 /// Treino de skill aceito como parte de um objetivo: abaixo de 12 h o treino é somado ao preço;
-/// acima, o objetivo fica Blocked com Prereq::TrainSkill de UM nível (vira meta própria).
+/// acima, o objetivo fica Blocked com Prereq::TrainSkill de UM nível (vira meta própria), com o
+/// preço do caminho inteiro.
 pub const TRAINING_BOUND_SECONDS: f64 = 12.0 * 3600.0;
 /// Lutas por task de monstro. Captura real (tasks de monstro recebidas): chicken 237, cow 120,
 /// sheep 287 → média ~215; 200 é o valor redondo v1 (a Task 5 calibra pelo progresso medido).
@@ -234,8 +236,8 @@ pub enum Estimate {
     /// rápido ao mais lento (empate → nome). Se o trabalho exige treino, só o personagem de
     /// menor custo total aparece (o treino é dele).
     Work { seconds: f64, executors: Vec<String>, kind: WorkKind },
-    /// `prerequisite_seconds` = custo estimado do pré-requisito (treino até o nível, subir o nível
-    /// por luta; GetGear = subir 1 nível); None quando ele próprio não tem limite.
+    /// `prerequisite_seconds` = custo estimado do pré-requisito (treino: caminho INTEIRO até o nível
+    /// que o objetivo exige, embora o passo peça só o seguinte; subir o nível por luta; GetGear = subir 1 nível); None quando ele próprio não tem limite.
     Blocked { reason: BlockReason, prerequisite: Option<Prereq>, prerequisite_seconds: Option<f64> },
 }
 
@@ -277,6 +279,16 @@ pub fn estimate_objective(
     k: &Knowledge, market: Option<&Market>, npc_items: &[NpcItem], chars: &[CharView], obj: &Objective,
     remaining: i32, rates: &RateTable,
 ) -> Estimate {
+    estimate_objective_cached(k, market, npc_items, chars, obj, remaining, rates, &TrainCache::default())
+}
+
+/// estimate_objective com o memo de treino compartilhado entre os objetivos de um refresh (os
+/// personagens não mudam dentro dele).
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_objective_cached(
+    k: &Knowledge, market: Option<&Market>, npc_items: &[NpcItem], chars: &[CharView], obj: &Objective,
+    remaining: i32, rates: &RateTable, cache: &TrainCache,
+) -> Estimate {
     if remaining <= 0 {
         return Estimate::Work { seconds: 0.0, executors: Vec::new(), kind: WorkKind::Done };
     }
@@ -288,7 +300,7 @@ pub fn estimate_objective(
     if chars.is_empty() {
         return blocked(BlockReason::NoData, None);
     }
-    let cx = Cx { k, market, npc_items };
+    let cx = Cx { k, market, npc_items, cache };
     let target = obj.target.as_deref().filter(|t| !t.is_empty());
     let n = remaining as f64;
     let raw = match (obj.type_.as_str(), target) {
@@ -318,8 +330,13 @@ pub fn estimate_objective(
         }
         // O custo do pré-requisito acompanha o bloqueio: o ranking (Task 3) compara "destravar +
         // fazer" com as outras metas. None = sem preço v1 (gear) ou o próprio pré-requisito sem limite.
-        Estimate::Blocked { reason, prerequisite, .. } => {
-            let prerequisite_seconds = prerequisite.as_ref().and_then(|p| cx.prereq_seconds(chars, p));
+        Estimate::Blocked { reason, prerequisite, prerequisite_seconds } => {
+            // Treino já chega com o preço do caminho inteiro (None = sem limite): o passo
+            // (nível seguinte) não diz quanto falta. Nível/gear são precificados aqui.
+            let prerequisite_seconds = match &prerequisite {
+                Some(Prereq::TrainSkill { .. }) => prerequisite_seconds,
+                p => p.as_ref().and_then(|p| cx.prereq_seconds(chars, p)),
+            };
             Estimate::Blocked { reason, prerequisite, prerequisite_seconds }
         }
     }
@@ -338,10 +355,12 @@ struct Blk {
     reason: BlockReason,
     prereq: Option<Prereq>,
     hint: f64,
+    // Preço do caminho de treino inteiro (só com Prereq::TrainSkill; None = sem limite).
+    price: Option<f64>,
 }
 
 impl Blk {
-    fn plain(reason: BlockReason) -> Blk { Blk { reason, prereq: None, hint: f64::INFINITY } }
+    fn plain(reason: BlockReason) -> Blk { Blk { reason, prereq: None, hint: f64::INFINITY, price: None } }
 }
 
 // Plano de UM personagem: segundos totais, se inclui treino, o que fazer.
@@ -379,7 +398,7 @@ fn combine(results: Vec<(&str, Result<Plan, Blk>)>, single: bool) -> Estimate {
     }
     errs.sort_by(|a, b| a.1.hint.total_cmp(&b.1.hint).then_with(|| a.0.cmp(b.0)));
     match errs.into_iter().next() {
-        Some((_, b)) => blocked(b.reason, b.prereq),
+        Some((_, b)) => Estimate::Blocked { reason: b.reason, prerequisite: b.prereq, prerequisite_seconds: b.price },
         None => blocked(BlockReason::NoData, None),
     }
 }
@@ -421,7 +440,7 @@ fn monster_blk(c: &CharView, mob: &Monster) -> Blk {
     } else {
         Prereq::LevelCharacter { name: c.name.clone(), level: c.level + 1 }
     };
-    Blk { reason: BlockReason::MonsterTooStrong, prereq: Some(prereq), hint: -(c.level as f64) }
+    Blk { reason: BlockReason::MonsterTooStrong, prereq: Some(prereq), hint: -(c.level as f64), price: None }
 }
 
 // Quantidade média de um drop; taxa ≤ 0 ou média ≤ 0 → None. Mesma guarda para drop de monstro e
@@ -454,7 +473,16 @@ fn required_level(op: &str, value: i32) -> Option<i32> {
     }
 }
 
+/// Memo de UM refresh: (personagem, skill, nível) → segundos para sair daquele nível.
+// PERF: as chaves clonam 2 Strings por consulta; um índice (usize, u8, u8) evitaria, mas são
+// poucas centenas de consultas por refresh.
+#[derive(Debug, Default)]
+pub struct TrainCache {
+    level_seconds: RefCell<HashMap<(String, String, i32), f64>>,
+}
+
 struct Cx<'a> {
+    cache: &'a TrainCache,
     k: &'a Knowledge,
     market: Option<&'a Market>,
     npc_items: &'a [NpcItem],
@@ -534,13 +562,50 @@ impl Cx<'_> {
             .map_or(f64::INFINITY, |p| p.actions_to_target * S.gather)
     }
 
+    // Segundos do treino INTEIRO de `skill` até `to`, somando nível a nível com a melhor atividade
+    // de CADA nível (recursos/receitas novos destravam no caminho; train_raw, com uma atividade só,
+    // daria infinito assim que a penalidade de nível zera o XP). Algum nível sem atividade que dê
+    // XP → infinito. As OUTRAS skills ficam como estão (insumo que exige outra skill não conta).
+    // PERF: 1 best_training por nível (≤ 50) por (personagem, skill), memorizado no refresh.
+    fn full_training(&self, c: &CharView, skill: &str, to: i32) -> f64 {
+        let from = c.skills.level(skill);
+        let mut total = 0.0;
+        for level in from..to.min(MAX_LEVEL) {
+            let key = (c.name.clone(), skill.to_string(), level);
+            let cached = self.cache.level_seconds.borrow().get(&key).copied();
+            let seconds = cached.unwrap_or_else(|| {
+                let mut skills = c.skills;
+                skills.set(skill, level);
+                // Níveis futuros começam com 0 de XP (best_training usa a curva).
+                let xp = if level == from { c.skill_xp } else { SkillXp::default() };
+                let s = best_training(self.k, &skills, &xp, skill, level + 1, &c.inventory, &c.bank, (0, 0))
+                    .map_or(f64::INFINITY, |p| p.actions_to_target * S.gather);
+                self.cache.level_seconds.borrow_mut().insert(key, s);
+                s
+            });
+            total += seconds;
+            if !total.is_finite() {
+                break;
+            }
+        }
+        total
+    }
+
+    // Bloqueio por treino: o passo executado é UM nível de `skill`; o preço (para o ranking) é o
+    // caminho inteiro de `gaps` (None se sem limite). Dica: o preço, ou 1e15 − nível da skill
+    // quando sem limite (prefere quem tem a skill mais alta).
+    fn skill_blk(&self, c: &CharView, skill: &str, gaps: &[(&str, i32)]) -> Blk {
+        let total: f64 = gaps.iter().map(|(s, l)| self.full_training(c, s, *l)).sum();
+        let price = total.is_finite().then_some(total);
+        let next = c.skills.level(skill) + 1;
+        Blk { reason: BlockReason::SkillTooLow,
+            prereq: Some(Prereq::TrainSkill { name: c.name.clone(), skill: skill.to_string(), level: next }),
+            hint: price.unwrap_or(1e15 - c.skills.level(skill) as f64), price }
+    }
+
     // Treino TOTAL das lacunas. O teto TRAINING_BOUND_SECONDS vale para a SOMA (duas lacunas de 9 h
-    // não cabem em 12 h). Estourou, ou alguma lacuna sem limite → Blk SkillTooLow com UM passo de
-    // treino como pré-requisito (skill atual + 1, como o "subir 1 nível" do combate), na lacuna de
-    // passo mais barato (empate → skill): o preço de um nível a torna candidata a destravamento, e
-    // o próximo refresh pede o nível seguinte. Dica: a soma, ou 1e15 − nível da skill quando
-    // infinita (prefere quem tem a skill mais alta).
-    // PERF: no caminho bloqueado, 1 best_training a mais por lacuna (o passo); cold path.
+    // não cabem em 12 h). Estourou, ou alguma lacuna sem limite → Blk SkillTooLow (skill_blk) com
+    // o passo na lacuna de passo mais barato (empate → skill).
     fn training(&self, c: &CharView, gaps: &Gaps) -> Result<f64, Blk> {
         let costs: Vec<(f64, &str, i32)> = gaps.iter()
             .map(|(s, l)| (self.train_raw(c, s, *l), s.as_str(), *l))
@@ -550,22 +615,25 @@ impl Cx<'_> {
         if total.is_finite() && total < TRAINING_BOUND_SECONDS {
             return Ok(total);
         }
-        let (_, skill, level) = costs.iter()
-            .map(|(_, s, _)| { let next = c.skills.level(s) + 1; (self.train_raw(c, s, next), *s, next) })
+        let step = costs.iter()
+            .map(|(_, s, _)| (self.train_raw(c, s, c.skills.level(s) + 1), *s))
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)))
-            .expect("estourar o teto exige ao menos uma lacuna");
-        let hint = if total.is_finite() { total } else { 1e15 - c.skills.level(skill) as f64 };
-        Err(Blk { reason: BlockReason::SkillTooLow,
-            prereq: Some(Prereq::TrainSkill { name: c.name.clone(), skill: skill.to_string(), level }), hint })
+            .expect("estourar o teto exige ao menos uma lacuna")
+            .1;
+        let all: Vec<(&str, i32)> = costs.iter().map(|(_, s, l)| (*s, *l)).collect();
+        Err(self.skill_blk(c, step, &all))
     }
 
-    // Custo de um pré-requisito (para o ranking comparar). Treino: train_raw (None se infinito);
-    // nível: level_seconds do personagem; gear (v1): o preço de subir 1 nível — subir libera gear
+    // Custo de um pré-requisito de COMBATE (para o ranking comparar; o de treino vem pronto de
+    // skill_blk). Nível: level_seconds até o nível pedido — o exigido pela condição do item quando
+    // conhecido (LevelTooLow); para monstro forte demais (monster_blk) NÃO se sabe em que nível o
+    // simulador passa a aceitar a luta, então fica o passo de 1 nível (v1, otimista quando faltam
+    // vários). Gear (v1): o preço de subir 1 nível — subir libera gear
     // melhor e o próprio nível ajuda na luta; sem isso a conquista ficava bloqueada para sempre.
     fn prereq_seconds(&self, chars: &[CharView], p: &Prereq) -> Option<f64> {
         let find = |name: &str| chars.iter().find(|c| c.name == name);
         let s = match p {
-            Prereq::TrainSkill { name, skill, level } => self.train_raw(find(name)?, skill, *level),
+            Prereq::TrainSkill { .. } => return None, // precificado em skill_blk
             Prereq::LevelCharacter { name, level } => self.level_seconds(find(name)?, *level).ok()?,
             Prereq::GetGear { name, .. } => {
                 let c = find(name)?;
@@ -767,7 +835,7 @@ impl Cx<'_> {
         let results = chars.iter().map(|c| {
             let r = match offer.currency.as_str() {
                 "gold" if c.gold as f64 >= cost => Ok(0.0),
-                "gold" => Err(Blk { reason: BlockReason::NotAfford, prereq: None, hint: -(c.gold as f64) }),
+                "gold" => Err(Blk { reason: BlockReason::NotAfford, prereq: None, hint: -(c.gold as f64), price: None }),
                 "tasks_coin" => {
                     let missing = (cost - c.owned("tasks_coin")).max(0.0);
                     if missing == 0.0 { Ok(0.0) } else {
@@ -823,12 +891,10 @@ impl Cx<'_> {
         let req = required_level(&cond.operator, cond.value);
         Err(match (cond.code.as_str(), req) {
             ("level", Some(l)) => Blk { reason: BlockReason::LevelTooLow,
-                prereq: Some(Prereq::LevelCharacter { name: c.name.clone(), level: l }), hint: (l - c.level) as f64 },
+                prereq: Some(Prereq::LevelCharacter { name: c.name.clone(), level: l }), hint: (l - c.level) as f64, price: None },
             (code, Some(l)) if code.strip_suffix("_level").is_some_and(|s| Skills::KNOWN.contains(&s)) => {
                 let skill = code.trim_end_matches("_level");
-                Blk { reason: BlockReason::SkillTooLow,
-                    prereq: Some(Prereq::TrainSkill { name: c.name.clone(), skill: skill.to_string(), level: l }),
-                    hint: (l - c.skills.level(skill)) as f64 }
+                self.skill_blk(c, skill, &[(skill, l)])
             }
             _ => Blk::plain(BlockReason::Unsupported),
         })
@@ -958,7 +1024,7 @@ impl Cx<'_> {
             let r = if c.gold as f64 >= o.unit_price as f64 * qty {
                 Ok(Acq { work: avg_move() + S.trade, gaps: Vec::new() })
             } else {
-                Err(Blk { reason: BlockReason::NotAfford, prereq: None, hint: f64::INFINITY })
+                Err(Blk { reason: BlockReason::NotAfford, prereq: None, hint: f64::INFINITY, price: None })
             };
             consider(r, &mut best);
         }
@@ -1053,6 +1119,11 @@ mod tests {
                 // Condição real: cooked_wolf_meat exige nível > 14.
                 let mut m = craft("cooked_wolf_meat", "consumable", "cooking", 1, &[("raw_chicken", 1)]);
                 m.conditions = vec![crate::gear::Condition { code: "level".into(), operator: "gt".into(), value: 14 }];
+                m
+            },
+            {
+                let mut m = craft("miner_snack", "consumable", "cooking", 1, &[("raw_chicken", 1)]);
+                m.conditions = vec![crate::gear::Condition { code: "mining_level".into(), operator: "gt".into(), value: 14 }];
                 m
             },
             {
@@ -1162,7 +1233,7 @@ mod tests {
         let e = est(&k, &chars, &obj("combat_kill", Some("dragon"), 10), 10);
         assert!(prereq_seconds(&e).is_some_and(|s| s.is_finite() && s > 0.0));
         // Gear tem o preço de subir 1 nível (v1): o mesmo que LevelCharacter{nível + 1}.
-        let cx = Cx { k: &k, market: None, npc_items: &[] };
+        let cx = Cx { k: &k, market: None, npc_items: &[], cache: &TrainCache::default() };
         let gear = cx.prereq_seconds(&chars, &Prereq::GetGear { name: "Vang".into(), monster: "chicken".into() });
         assert!(gear.is_some_and(|s| s.is_finite() && s > 0.0), "{gear:?}");
         assert_eq!(gear, cx.prereq_seconds(&chars, &Prereq::LevelCharacter { name: "Vang".into(), level: 6 }));
@@ -1263,18 +1334,65 @@ mod tests {
             BlockReason::NoSource);
     }
 
+    // Oráculo: Σ por nível das ações até o próximo, cada nível com a melhor atividade DELE.
+    fn per_level_seconds(k: &Knowledge, c: &Character, skill: &str, to: i32) -> f64 {
+        let cache = TrainCache::default();
+        let cx = Cx { k, market: None, npc_items: &[], cache: &cache };
+        let from = view(k, c).skills.level(skill);
+        (from..to).map(|l| {
+            let mut v = view(k, c);
+            v.skills.set(skill, l);
+            if l > from { v.skill_xp = Default::default(); }
+            cx.train_raw(&v, skill, l + 1)
+        }).sum()
+    }
+
     #[test]
-    fn training_beyond_the_bound_prices_one_level_step() {
-        // Total até mining 20 estoura as 12 h: o pré-requisito é UM nível, com o preço de um nível
-        // (vira candidato a destravamento em vez de bloqueio sem preço).
+    fn training_beyond_the_bound_steps_one_level_but_prices_the_whole_path() {
+        // Mining 20 estoura as 12 h: o passo executado é UM nível, mas o preço do pré-requisito
+        // (o que o ranking usa) é o caminho inteiro até o nível que o objetivo exige.
         let k = world();
-        let a = [view(&k, &plain("Ana", 1))];
-        let e = est(&k, &a, &obj("gathering", Some("gold_ore"), 10), 10);
+        let c = plain("Ana", 1);
+        let e = est(&k, &[view(&k, &c)], &obj("gathering", Some("gold_ore"), 10), 10);
         assert_eq!(blocked(&e).1, Some(Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 2 }));
-        let step = prereq_seconds(&e).expect("passo de treino com preço");
-        assert!(step > 0.0 && step < TRAINING_BOUND_SECONDS, "um nível só: {step}");
-        let cx = Cx { k: &k, market: None, npc_items: &[] };
-        assert_eq!(step, cx.train_raw(&a[0], "mining", 2));
+        let full = prereq_seconds(&e).expect("caminho com preço");
+        let expect = per_level_seconds(&k, &c, "mining", 20);
+        assert!(expect.is_finite() && expect > TRAINING_BOUND_SECONDS, "{expect}");
+        assert!((full - expect).abs() < 1e-6, "{full} vs {expect}");
+    }
+
+    #[test]
+    fn unbounded_full_training_stays_unpriced() {
+        // Só copper_rocks (nível 1) e gold_rocks (20): o copper para de dar XP no nível 12.
+        let k = Knowledge::build(
+            vec![res("copper_rocks", "mining", 1, "copper_ore"), res("gold_rocks", "mining", 20, "gold_ore")],
+            vec![tile(2, 0, "resource", "copper_rocks"), tile(8, 8, "resource", "gold_rocks")],
+            vec![], vec![raw("copper_ore"), raw("gold_ore")],
+        );
+        let e = est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("gold_ore"), 10), 10);
+        assert_eq!(blocked(&e).1, Some(Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 2 }));
+        assert_eq!(prereq_seconds(&e), None);
+    }
+
+    #[test]
+    fn two_gaps_are_priced_together() {
+        let k = world();
+        let c = plain("Ana", 1);
+        let e = est(&k, &[view(&k, &c)], &obj("crafting", Some("alloy_bar"), 1), 1);
+        let expect = per_level_seconds(&k, &c, "mining", 10) + per_level_seconds(&k, &c, "woodcutting", 10);
+        let got = prereq_seconds(&e).expect("preço das duas lacunas");
+        assert!((got - expect).abs() < 1e-6, "{got} vs {expect}");
+    }
+
+    #[test]
+    fn use_skill_condition_also_steps_one_level_with_the_full_price() {
+        let k = world();
+        let c = plain("Ana", 1);
+        let e = est(&k, &[view(&k, &c)], &obj("use", Some("miner_snack"), 10), 10);
+        assert_eq!(blocked(&e), (BlockReason::SkillTooLow,
+            Some(Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 2 })));
+        let got = prereq_seconds(&e).expect("preço até mining 15");
+        assert!((got - per_level_seconds(&k, &c, "mining", 15)).abs() < 1e-6, "{got}");
     }
 
     // ---- craft ----
@@ -1308,7 +1426,7 @@ mod tests {
         let (r, p) = blocked(&e);
         assert_eq!(r, BlockReason::SkillTooLow);
         assert!(matches!(p, Some(Prereq::TrainSkill { ref skill, level: 2, .. }) if skill == "mining" || skill == "woodcutting"));
-        assert!(prereq_seconds(&e).is_some_and(|s| s > 0.0 && s < 3600.0), "um nível, não a lacuna inteira");
+        assert!(prereq_seconds(&e).is_some_and(|s| s > TRAINING_BOUND_SECONDS), "o caminho inteiro das duas lacunas");
         assert_eq!(blocked(&est(&k, &a, &obj("crafting", Some("nope"), 1), 1)).0, BlockReason::NoData);
     }
 

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::models::{Character, ItemStack};
-use crate::planner::cost::{estimate_objective, CharView, Estimate, RateTable};
+use crate::planner::cost::{estimate_objective_cached, CharView, Estimate, RateTable, TrainCache};
 use crate::planner::rank::{assign, rank, Goal, PrereqKey, Ranked, RankedObjective};
 use crate::world::knowledge::Knowledge;
 use crate::world::market::Market;
@@ -148,8 +148,9 @@ pub fn plan(i: &PlanInputs) -> Plan {
         return Plan::default();
     }
     let views: Vec<CharView> = i.chars.iter().map(|c| CharView::from_character(i.knowledge, c, i.bank.clone())).collect();
+    let cache = TrainCache::default();
     let ranked = rank(i.achievements, i.progress, |a, idx, rem| {
-        estimate_objective(i.knowledge, i.market, i.npc_items, &views, &a.objectives[idx], rem, i.rates)
+        estimate_objective_cached(i.knowledge, i.market, i.npc_items, &views, &a.objectives[idx], rem, i.rates, &cache)
     });
     // PERF: clona o ranking (≤ ~90 entradas) só quando há metas puladas.
     let goals = if i.skips.is_empty() {

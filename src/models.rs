@@ -121,6 +121,18 @@ impl Skills {
     pub const KNOWN: [&'static str; 8] = ["mining", "woodcutting", "fishing", "cooking",
         "alchemy", "weaponcrafting", "gearcrafting", "jewelrycrafting"];
 
+    /// Troca o nível de `skill` (desconhecida → nada).
+    pub fn set(&mut self, skill: &str, level: i32) {
+        let slot = match skill {
+            "mining" => &mut self.mining, "woodcutting" => &mut self.woodcutting, "fishing" => &mut self.fishing,
+            "cooking" => &mut self.cooking, "alchemy" => &mut self.alchemy,
+            "weaponcrafting" => &mut self.weaponcrafting, "gearcrafting" => &mut self.gearcrafting,
+            "jewelrycrafting" => &mut self.jewelrycrafting,
+            _ => return,
+        };
+        *slot = level;
+    }
+
     pub fn level(&self, skill: &str) -> i32 {
         match skill {
             "mining" => self.mining, "woodcutting" => self.woodcutting, "fishing" => self.fishing,

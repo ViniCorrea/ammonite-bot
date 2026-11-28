@@ -3,7 +3,7 @@
 // A cada leitura nova do progresso da conta, comparamos com a anterior: para cada (tipo, alvo) que
 // alguém tinha como meta de TRABALHO,
 //   medido   = segundos decorridos × personagens na moagem   (personagem-segundo)
-//   estimado = unidades avançadas × segundos por unidade do modelo SEM multiplicador
+//   estimado = unidades avançadas (0 conta) × segundos por unidade do modelo SEM multiplicador
 // e a razão Σmedido / Σestimado por tipo entra numa média móvel exponencial (ALPHA), limitada a
 // [MIN_MULTIPLIER, MAX_MULTIPLIER]. O resultado é a RateTable usada nas estimativas seguintes.
 use std::collections::{BTreeMap, HashMap};
@@ -43,11 +43,12 @@ pub fn blend(rates: &mut RateTable, type_: &str, ratio: f64) {
     rates.set(type_, next.clamp(MIN_MULTIPLIER, MAX_MULTIPLIER));
 }
 
-/// Aplica uma janela de medição à tabela. Ignoradas: janela < MIN_ELAPSED_SECONDS, avanço ≤ 0,
-/// objetivo sem personagem com meta de trabalho (pré-requisito não conta).
-/// Limites (v1): progresso de quem não tem a meta (task, papel) entra no avanço e faz a moagem
-/// parecer mais rápida; um drop raro sem avanço na janela é descartado (viés otimista). O clamp
-/// limita o estrago dos dois.
+/// Aplica uma janela de medição à tabela. Só mede objetivos com personagem com meta de TRABALHO
+/// (pré-requisito não conta) — quem chama passa as metas que valeram a janela INTEIRA. Janela sem
+/// avanço entra como lenta (no teto). Ignoradas: janela < MIN_ELAPSED_SECONDS, avanço negativo,
+/// objetivo já cumprido, e janela sem avanço em que menos de 1 unidade era esperada.
+/// Limite (v1): progresso de quem não tem a meta (task, papel) numa moagem medida ainda entra no
+/// avanço e a faz parecer mais rápida; o clamp limita o estrago.
 // PERF: O(metas × conquistas) com buscas lineares; ≤ 5 metas × ~90, 1x por período.
 pub fn observe(rates: &mut RateTable, w: &Window) {
     if !w.elapsed_seconds.is_finite() || w.elapsed_seconds < MIN_ELAPSED_SECONDS {
@@ -72,22 +73,32 @@ pub fn observe(rates: &mut RateTable, w: &Window) {
     for ((type_, target), (workers, g)) in grinds {
         let done = |list: &[AccountAchievement]| list.iter().find(|a| a.code == g.achievement)
             .map(|a| progress_of(a, g.objective, type_, target));
+        let total = w.achievements.iter().find(|a| a.code == g.achievement)
+            .and_then(|a| a.objectives.get(g.objective)).map_or(0, |o| o.total);
         let (Some(before), Some(after)) = (done(w.before), done(w.after)) else { continue };
         let delta = after.saturating_sub(before);
         let Some(o) = w.ranked.iter().find(|r| r.code == g.achievement)
             .and_then(|r| r.objectives.iter().find(|o| o.index == g.objective))
         else { continue };
         let Estimate::Work { seconds, .. } = o.estimate else { continue };
-        if delta <= 0 || o.remaining <= 0 || seconds <= 0.0 {
+        // Avanço negativo (leitura inconsistente) ou objetivo já cumprido antes da janela: nada.
+        if delta < 0 || before >= total || o.remaining <= 0 || seconds <= 0.0 {
             continue;
         }
         let per_unit = seconds / w.used.multiplier(type_) / o.remaining as f64;
+        let measured = w.elapsed_seconds * workers as f64;
+        // Janela sem avanço conta como lenta — mas só se o modelo esperava ao menos 1 unidade
+        // (drop raro sem nada em poucos minutos não diz nada).
+        if delta == 0 && measured < per_unit * w.used.multiplier(type_) {
+            continue;
+        }
         let e = by_type.entry(type_).or_default();
-        e.0 += w.elapsed_seconds * workers as f64;
+        e.0 += measured;
         e.1 += delta as f64 * per_unit;
     }
     for (type_, (measured, estimated)) in by_type {
-        blend(rates, type_, measured / estimated);
+        // Nada avançou no tipo inteiro → o mais lento que a calibração admite.
+        blend(rates, type_, if estimated > 0.0 { measured / estimated } else { MAX_MULTIPLIER });
     }
 }
 
@@ -171,7 +182,6 @@ mod tests {
     fn ignores_unassigned_zero_negative_and_short_windows() {
         let mut rates = RateTable::default();
         run(&mut rates, &[], 10, 600.0);
-        run(&mut rates, &["Ana"], 0, 600.0);
         run(&mut rates, &["Ana"], -5, 600.0);
         run(&mut rates, &["Ana"], 10, 59.0);
         assert_eq!(rates, RateTable::default());
@@ -182,6 +192,39 @@ mod tests {
         g.prerequisite = Some(crate::planner::cost::Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 2 });
         let goals = HashMap::from([("Ana".to_string(), g)]);
         observe(&mut rates, &Window { achievements: &achs, before: &before, after: &after, goals: &goals,
+            ranked: &[ranked("ores")], used: &RateTable::default(), elapsed_seconds: 600.0 });
+        assert_eq!(rates, RateTable::default());
+    }
+
+    #[test]
+    fn zero_progress_window_counts_as_slow() {
+        let mut rates = RateTable::default();
+        // 600 s a 30 s/un: esperadas 20 unidades, vieram 0 → amostra no teto.
+        run(&mut rates, &["Ana"], 0, 600.0);
+        assert!((rates.multiplier("gathering") - 1.9).abs() < 1e-9, "{}", rates.multiplier("gathering"));
+    }
+
+    #[test]
+    fn zero_progress_with_less_than_one_expected_unit_says_nothing() {
+        // Drop raro: 900 s por unidade; 600 s sem nada é o esperado.
+        let achs = [ach("ores", "gathering", "ore")];
+        let p = [prog("ores", "gathering", "ore", 100)];
+        let goals = HashMap::from([("Ana".to_string(), goal("ores"))]);
+        let mut r = ranked("ores");
+        if let Estimate::Work { seconds, .. } = &mut r.objectives[0].estimate { *seconds = 90_000.0; }
+        let mut rates = RateTable::default();
+        observe(&mut rates, &Window { achievements: &achs, before: &p, after: &p, goals: &goals,
+            ranked: std::slice::from_ref(&r), used: &RateTable::default(), elapsed_seconds: 600.0 });
+        assert_eq!(rates, RateTable::default());
+    }
+
+    #[test]
+    fn finished_objective_is_not_a_slow_window() {
+        let achs = [ach("ores", "gathering", "ore")];
+        let p = [prog("ores", "gathering", "ore", 1000)];
+        let goals = HashMap::from([("Ana".to_string(), goal("ores"))]);
+        let mut rates = RateTable::default();
+        observe(&mut rates, &Window { achievements: &achs, before: &p, after: &p, goals: &goals,
             ranked: &[ranked("ores")], used: &RateTable::default(), elapsed_seconds: 600.0 });
         assert_eq!(rates, RateTable::default());
     }

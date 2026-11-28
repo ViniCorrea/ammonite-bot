@@ -51,7 +51,7 @@ pub async fn run(client: &HttpGameClient, k: &Knowledge) -> Result<String, GameE
     Ok(report)
 }
 
-// "SkillTooLow → treinar X mining 5 (1.2h)": motivo e pré-requisito do 1º objetivo bloqueado.
+// "SkillTooLow → próximo passo: X mining 5 (caminho todo: 1.2h)": motivo e pré-requisito do 1º objetivo bloqueado.
 fn blocked_text(r: &Ranked) -> String {
     let first = r.objectives.iter().find_map(|o| match &o.estimate {
         Estimate::Blocked { reason, prerequisite, prerequisite_seconds } => Some((*reason, prerequisite, *prerequisite_seconds)),
@@ -62,10 +62,12 @@ fn blocked_text(r: &Ranked) -> String {
     if let Some(p) = prerequisite {
         let what = match p {
             Prereq::LevelCharacter { name, level } => format!("{name} até o nível {level}"),
-            Prereq::TrainSkill { name, skill, level } => format!("treinar {name} {skill} {level}"),
+            Prereq::TrainSkill { name, skill, level } => format!("próximo passo: {name} {skill} {level}"),
             Prereq::GetGear { name, monster } => format!("gear de {name} contra {monster}"),
         };
-        let price = seconds.map_or("sem preço".to_string(), |s| format!("{:.1}h", s / 3600.0));
+        // No treino o preço é o do caminho inteiro, não o do passo mostrado.
+        let whole = if matches!(p, Prereq::TrainSkill { .. }) { "caminho todo: " } else { "" };
+        let price = seconds.map_or("sem preço".to_string(), |s| format!("{whole}{:.1}h", s / 3600.0));
         let _ = write!(text, " → {what} ({price})");
     }
     text
@@ -150,6 +152,18 @@ mod tests {
         let reqs = server.received_requests().await.unwrap();
         assert!(reqs.len() >= 5);
         assert!(reqs.iter().all(|r| r.method.as_str() == "GET"), "{reqs:?}");
+    }
+
+    #[test]
+    fn training_price_is_labelled_as_the_whole_path() {
+        use crate::planner::cost::BlockReason;
+        use crate::planner::rank::RankedObjective;
+        let prerequisite = Some(Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 10 });
+        let r = Ranked { code: "x".into(), points: 1, value: 1.0, seconds: 7200.0, points_per_hour: 0.5,
+            priced_points_per_hour: 0.5, blocked: Some(BlockReason::SkillTooLow),
+            objectives: vec![RankedObjective { index: 0, remaining: 1, estimate: Estimate::Blocked {
+                reason: BlockReason::SkillTooLow, prerequisite, prerequisite_seconds: Some(7200.0) } }] };
+        assert_eq!(blocked_text(&r), "SkillTooLow → próximo passo: Ana mining 10 (caminho todo: 2.0h)");
     }
 
     #[tokio::test]
