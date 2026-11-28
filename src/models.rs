@@ -9,6 +9,10 @@ pub struct Character {
     #[serde(default)]
     pub account: String,
     pub level: i32,
+    // XP de combate atual e do próximo nível (a API manda `xp`/`max_xp`). O planejador de
+    // conquistas (combat_level) usa. serde(default) → 0 nos shapes legados.
+    #[serde(default)] pub xp: i32,
+    #[serde(default)] pub max_xp: i32,
     pub hp: i32,
     pub max_hp: i32,
     pub x: i32,

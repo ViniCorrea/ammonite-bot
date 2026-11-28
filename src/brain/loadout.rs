@@ -375,8 +375,9 @@ fn loadout_max_hp(k: &Knowledge, hp_base: i32, l: &Loadout) -> i32 {
 // Stats de combate de um Loadout já materializado, a HP CHEIO (mesma conta de Search::stats:
 // `base.hp` ignorado, HP sem gear vem de `hp_base`). Alimenta o Monte Carlo do alvo potencial.
 // PERF: 16 lookups no catálogo + item_stats (aloca 1 Vec por item); 1x por candidato que já
-// passou no valor esperado — cold path.
-fn loadout_stats(k: &Knowledge, base: &GearStats, hp_base: i32, l: &Loadout) -> CombatStats {
+// passou no valor esperado — cold path. Pública: o modelo de custo (planner) roda o mesmo
+// Monte Carlo sobre o loadout que best_loadout escolheu.
+pub fn loadout_stats(k: &Knowledge, base: &GearStats, hp_base: i32, l: &Loadout) -> CombatStats {
     let g = Slot::ALL.iter().filter_map(|s| k.item(l.get(*s))).fold(GearStats::default(), |acc, it| acc + item_stats(it));
     let t = *base + g;
     let max_hp = (hp_base + g.hp).max(1);

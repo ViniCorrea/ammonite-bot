@@ -194,6 +194,11 @@ impl Knowledge {
         self.monster_tiles.get(code).map_or(&[][..], |v| v.as_slice())
     }
 
+    // Catálogo inteiro de monstros (ordem do HashMap: quem itera desempata por código).
+    pub fn monsters(&self) -> impl Iterator<Item = &Monster> {
+        self.monsters.values()
+    }
+
     // Receita de um item conhecido, se houver. None se o item não existe no
     // catálogo OU existe mas não é craftável (craft: None, ex.: matéria-prima).
     // Item do catálogo por código (empréstimo; None se desconhecido). Usado pela busca de
