@@ -235,6 +235,8 @@ const BANK_FULL_WINDOW_TICKS: usize = 50;
 // Re-review: tick sem ação com cooldown no servidor (varredura de depósito vazia, Move já no
 // destino) dorme isto antes do próximo — o laço nunca gira sem cooldown (GET + releitura do banco).
 const NOOP_TICK_SECS: u64 = 5;
+// Varreduras de depósito vazias seguidas antes de suprimir depósito/staging por BANK_FULL_WINDOW_TICKS.
+const EMPTY_SWEEP_MAX: u32 = 3;
 // 497 (mochila cheia) numa coleta/luta que escapou da L1: é estado, não falha — sem strike, o
 // personagem fica ocioso por esta janela (o depósito/venda/supervisor resolvem depois).
 const INVENTORY_FULL_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
@@ -570,6 +572,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     let mut stuck_ticks: u32 = 0;
     // Banco cheio (C1): códigos que o banco recusou (462) e o tick — fora do Deposit por uma janela.
     let mut bank_full_window: Vec<(String, usize)> = Vec::new();
+    // Varreduras de depósito VAZIAS seguidas (re-check) e a janela em que passos de depósito/staging
+    // ficam suprimidos depois de EMPTY_SWEEP_MAX delas.
+    let mut empty_sweeps: u32 = 0;
+    let mut deposit_suppressed_until: Option<usize> = None;
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -694,7 +700,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
 
         bank_full_window.retain(|(_, t)| tick < t + BANK_FULL_WINDOW_TICKS);
         // PERF: poucos códigos por janela; clone por tick.
-        let bank_full_codes: Vec<String> = bank_full_window.iter().map(|(c, _)| c.clone()).collect();
+        let mut bank_full_codes: Vec<String> = bank_full_window.iter().map(|(c, _)| c.clone()).collect();
+        // Depósito suprimido (3 varreduras vazias seguidas): para a L1, nada da mochila cabe no banco
+        // — nem Deposit nem staging pontuam/são emitidos até a janela passar.
+        if deposit_suppressed_until.is_some_and(|t| tick < t) {
+            for x in character.inventory.iter().filter(|x| x.quantity > 0 && !x.code.is_empty()) {
+                if !bank_full_codes.contains(&x.code) { bank_full_codes.push(x.code.clone()); }
+            }
+        }
         // Cópia do tick dos produtos de treino (o `state` empresta; track_role_train abaixo anota).
         // PERF: clona um punhado de Strings por tick; cold path.
         let role_junk = role_products.clone();
@@ -819,6 +832,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         {
             if !account.with(|a| a.requests.claim(tid, name, acct_now)).await {
                 crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) já pego por outro produtor", tick + 1, tid, item));
+                // Sem ação no servidor: pausa de no-op (o próximo tick já não vê o pedido como Open).
+                crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
                 continue;
             }
             budget.observe_with_budget(&crate::brain::requests::fulfill_key(tid), e, tick, crate::brain::requests::fulfill_budget_for(e));
@@ -846,6 +861,15 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             _ => None,
         };
         let qty_before = market_code.as_deref().map_or(0, |c| character.quantity_of(c));
+        // Defesa: passo de depósito/staging dentro da supressão (a L1 já não deveria emiti-lo) — não vai
+        // ao servidor; tick sem progresso (as janelas andam) com a pausa de no-op.
+        if deposit_suppressed_until.is_some_and(|t| tick < t)
+            && matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. })
+        {
+            tick += 1;
+            crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
+            continue;
+        }
         // Compra: reserva ATÔMICA no teto e na riqueza da CONTA logo antes de executar (outro
         // personagem pode ter gastado desde o início deste tick). Negada → a compra não vai, sai
         // por uma janela e conta como recusa (sem strike); o próximo tick re-decide.
@@ -892,10 +916,20 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     }
                     crate::live_log::log_line(&format!("[{}] {:?} → {:?} — nada depositado; Deposit fora por {} ticks", tick + 1, candidate, step, BANK_FULL_WINDOW_TICKS));
                     character = outcome.character;
+                    // Conta como tick SEM progresso (re-check): o tick avança, então toda janela medida
+                    // em ticks expira mesmo se nada mais der certo; 3 seguidas suprimem depósito/staging.
+                    tick += 1;
+                    empty_sweeps += 1;
+                    if empty_sweeps >= EMPTY_SWEEP_MAX {
+                        deposit_suppressed_until = Some(tick + BANK_FULL_WINDOW_TICKS);
+                        empty_sweeps = 0;
+                        crate::live_log::log_line(&format!("[{}] {} varreduras de depósito vazias seguidas — depósito/staging fora por {} ticks", tick, EMPTY_SWEEP_MAX, BANK_FULL_WINDOW_TICKS));
+                    }
                     // Parada durante a pausa: o topo do laço a vê de qualquer jeito.
                     crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
                     continue;
                 }
+                if outcome.acted { empty_sweeps = 0; }
                 if !outcome.acted {
                     // Sem cooldown no servidor (ex.: 490): nunca gira sem pausa.
                     crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
@@ -1120,6 +1154,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         "[{}] {:?} → {:?} ✗ estoque do banco já levado (vista velha) — relê o banco, fora por {} ticks — {}",
                         tick + 1, candidate, step, BANK_GEAR_REFRESH_TICKS, e
                     ));
+                    // Recusa sem cooldown: pausa de no-op antes do próximo tick (re-check).
+                    crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
                     continue;
                 }
                 // Passo de uma meta de gear falhou (GearCraft/GearGather/GearWithdraw/Train): recusa
@@ -3840,5 +3876,32 @@ mod tests {
         let account = crate::brain::account::AccountHandle::new();
         let out = live_loop_with_clock_shared(&sim, "Solo", k, &prof(), Some(30), &fixed_clock, &account).await;
         (sim, out)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_sweeps_advance_windows_and_never_spin() {
+        // Probe do re-check: Vang (weaponcrafting 3) 8/10 só com junk (banco cheio para junk), 2
+        // barras no banco. Antes: GearStage → Deposit vazio sem avançar o tick por 1 h (600 POSTs).
+        let k = board_world();
+        let mut c = board_char("Vang", "wooden_stick", 4, 1, 3);
+        c.inventory_max_items = 10;
+        (c.x, c.y) = (5, 5);
+        c.inventory = vec![crate::models::InventorySlot { slot: 1, code: "junk".into(), quantity: 8 }];
+        let bank = vec![crate::models::ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let sim = crate::client::SimClient::new(k, vec![c], bank);
+        sim.bank_full_for("junk");
+        let account = crate::brain::account::AccountHandle::new();
+        let p = crate::brain::profile::CharacterProfile::for_role(crate::brain::profile::Role::Fighter);
+        let t0 = tokio::time::Instant::now();
+        let r = tokio::time::timeout(std::time::Duration::from_secs(3600),
+            live_loop_with_clock_shared(&sim, "Vang", k, &p, Some(500), &fixed_clock, &account)).await;
+        let v = sim.calls_of("Vang");
+        assert!(r.is_ok(), "o tick anda: chega ao limite de 500 ticks dentro de 1 h virtual");
+        // No máximo 1 nova tentativa por janela (o banco pode ter liberado espaço), nunca em laço.
+        let windows = 500 / BANK_FULL_WINDOW_TICKS + 1;
+        assert!(count(&v, "deposit(") <= windows, "varreduras: {} > {windows}", count(&v, "deposit("));
+        assert!(t0.elapsed().as_secs() >= 400, "{:?}", t0.elapsed());
+        assert!(sim.reads_of("Vang") <= 1_200, "leituras: {}", sim.reads_of("Vang"));
+        assert!(count(&v, "fight") > 0, "faz outra coisa: {:?}", &v[..v.len().min(20)]);
     }
 }

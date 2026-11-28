@@ -792,8 +792,19 @@ fn stage_room(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
 
 // Keep do staging (o próximo craft de cada receita de `per`), ou None se o staging não
 // depositaria nada (já está no mínimo: nunca repete em ciclo).
+// Banco cheio (re-check): os códigos recusados (bank_full_codes) ficam INTEIROS no keep — o staging
+// nunca tenta de novo o que não entra, e se só eles sobram não há staging (nada a depositar).
 fn stage_keep(s: &WorldState, per: &std::collections::BTreeMap<String, i32>) -> Option<Vec<(String, i32)>> {
-    let keep = trimmed_keep(s.inventory, per);
+    let mut keep = trimmed_keep(s.inventory, per);
+    for code in s.bank_full_codes {
+        let have = qty_in(s.inventory, code);
+        if have <= 0 { continue; }
+        match keep.iter_mut().find(|(c, _)| c == code) {
+            Some(e) => e.1 = e.1.max(have),
+            None => keep.push((code.clone(), have)),
+        }
+    }
+    keep.sort();
     let held: i32 = s.inventory.iter().filter(|x| x.code != TASKS_COIN).map(|x| x.quantity.max(0)).sum();
     let kept: i32 = keep.iter().filter(|(c, _)| c != TASKS_COIN).map(|(_, q)| *q).sum();
     (held > kept).then_some(keep)
@@ -4353,5 +4364,47 @@ mod tests {
             v.mine = vec![req(1, "copper_sword", 1, "me", RequestState::Claimed { by: "smith2".into() })];
         }));
         assert!(!is_train(&decide(&s)));
+    }
+
+    // ---------------- re-check: staging com banco cheio ----------------
+
+    #[test]
+    fn gear_stage_not_emitted_when_nothing_can_be_deposited() {
+        // Probe: weaponcrafting 3, mochila 8/10 só com `junk` (banco cheio para junk), 2 barras no
+        // banco. O saque não cabe (75%) e o staging só depositaria junk — que não entra: sem GearStage.
+        let k = deep_world(3, 2, 3);
+        let bank = [ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let junk = inv(&[("junk", 8)]);
+        let mut s = deep_state(&k, &junk, &bank, (5, 5), 10, crafter(3));
+        assert!(candidates(&s).any(|c| matches!(c, Candidate::GearStage { .. })), "controle: sem bloqueio, faz staging");
+        s.bank_full_codes = Box::leak(Box::new(vec!["junk".to_string()]));
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::GearStage { .. })), "{:?}", candidates(&s).collect::<Vec<_>>());
+        // Com um código depositável a mais: staging volta, guardando o bloqueado inteiro.
+        let mixed = inv(&[("junk", 6), ("feather", 2)]);
+        let mut s = deep_state(&k, &mixed, &bank, (5, 5), 10, crafter(3));
+        s.bank_full_codes = Box::leak(Box::new(vec!["junk".to_string()]));
+        let st = candidates(&s).find(|c| matches!(c, Candidate::GearStage { .. }));
+        assert!(matches!(&st, Some(Candidate::GearStage { keep }) if keep.contains(&("junk".to_string(), 6))), "{st:?}");
+    }
+
+    #[test]
+    fn role_and_fulfill_stage_respect_blocked_codes() {
+        use crate::brain::account::RequestState;
+        use crate::brain::profile::Role;
+        let k = deep_world(3, 2, 3);
+        let bank = [ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let junk = inv(&[("junk", 8)]);
+        let claim = req(7, "copper_sword", 1, "fighter", RequestState::Claimed { by: "smith".into() });
+        let board = view(BoardView { claim: Some(claim), ..Default::default() });
+        let mut s = deep_state(&k, &junk, &bank, (5, 5), 10, smith_sk());
+        s.profile = role_prof(Role::Crafter);
+        s.board = Some(board);
+        s.skip_gear = Box::leak(Box::new(vec!["copper_sword".to_string()]));
+        let is_stage = |c: &Candidate| matches!(c, Candidate::FulfillRequest { step: FulfillStep::Stage(_), .. } | Candidate::RoleTrain { step: RoleTrainStep::Stage(_), .. });
+        assert!(candidates(&s).any(|c| is_stage(&c)), "controle: staging do pedido");
+        s.bank_full_codes = Box::leak(Box::new(vec!["junk".to_string()]));
+        assert!(!candidates(&s).any(|c| is_stage(&c)), "{:?}", candidates(&s).collect::<Vec<_>>());
+        // O staging do treino de papel usa o mesmo stage_keep: nada a depositar → None.
+        assert_eq!(stage_keep(&s, &chain_per_craft(&k, "copper_sword")), None);
     }
 }
