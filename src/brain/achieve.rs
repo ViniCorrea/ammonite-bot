@@ -173,6 +173,13 @@ pub(crate) fn achieve_candidates(s: &WorldState, pt: Option<&PotentialTarget>, r
     }
 }
 
+/// A meta é um pré-requisito (nível/skill) cujo degrau já foi alcançado? O live_loop pede um
+/// replanejamento (review final, M2): sem isso o personagem esperava até o próximo período de
+/// progresso sem meta útil. Trabalho contado localmente zerado não conta (o progresso decide).
+pub fn prerequisite_reached(s: &WorldState) -> bool {
+    s.achievement.is_some_and(|g| g.goal.prerequisite.is_some()) && matches!(want(s), Some(Want::Satisfied))
+}
+
 /// A meta não tem passo possível nem com HP cheio e mochila vazia (e nenhum equip a destrava)?
 /// Sem meta / cumprida → false. O live_loop pula a meta travada por uma janela.
 // PERF: refaz o alvo potencial (best_loadout + Monte Carlo) num estado relaxado, 1x por tick com
@@ -572,6 +579,27 @@ mod tests {
         s.level = 5;
         assert_eq!(achieve_of(&s), None);
         assert!(!goal_stuck(&s));
+    }
+
+    #[test]
+    fn reached_prerequisite_is_detected_only_for_prerequisite_goals() {
+        // Review final, M2: o degrau alcançado pede um replanejamento (o próximo degrau é atribuído já).
+        let lvl = goal(WorkKind::Unblock, Some(Prereq::LevelCharacter { name: "hero".into(), level: 5 }));
+        let mut s = sword_state(Some(lvl));
+        assert!(!prerequisite_reached(&s), "ainda no nível 1");
+        s.level = 5;
+        assert!(prerequisite_reached(&s));
+        let train = goal(WorkKind::Unblock, Some(Prereq::TrainSkill { name: "hero".into(), skill: "mining".into(), level: 3 }));
+        let mut s = sword_state(Some(train));
+        assert!(!prerequisite_reached(&s));
+        s.skills.mining = 3;
+        assert!(prerequisite_reached(&s));
+        // Trabalho contado localmente zerado também é "Satisfied", mas não é pré-requisito: o progresso
+        // da conta decide (sem replanejar sobre o mesmo snapshot).
+        let mut s = sword_state(Some(goal(WorkKind::Use { item: "x".into() }, None)));
+        s.achievement = Some(GoalView { goal: s.achievement.unwrap().goal, remaining: 0 });
+        assert!(!prerequisite_reached(&s));
+        assert!(!prerequisite_reached(&sword_state(None)));
     }
 
     #[test]

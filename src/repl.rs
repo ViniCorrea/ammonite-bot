@@ -252,8 +252,14 @@ const ACH_STUCK_TICKS: u32 = 3;
 const ACH_SKIP_WINDOW: u64 = crate::brain::account::PLAN_REFRESH_TICKS as u64;
 const ACH_SKIP_LONG: u64 = 10 * crate::brain::account::PLAN_REFRESH_TICKS as u64;
 // Depois de cancelar uma task de monstro impossível, ticks sem outro cancelamento desses: o mestre
-// pode sortear o mesmo monstro e cada cancelamento custa 1 tasks_coin (nunca em laço).
+// pode sortear o mesmo monstro e cada cancelamento custa 1 tasks_coin (nunca em laço). A janela
+// DOBRA a cada cancelamento repetido do personagem (review final, M5), até UNBEATABLE_CANCEL_MAX:
+// 100 → 200 → 400 … → 2000 ticks — um mestre que insiste no mesmo monstro não drena as moedas.
 const UNBEATABLE_CANCEL_WINDOW: usize = 100;
+const UNBEATABLE_CANCEL_MAX: usize = 2000;
+
+// Janela do próximo cancelamento depois de um que usou `prev`.
+fn next_cancel_window(prev: usize) -> usize { prev.saturating_mul(2).min(UNBEATABLE_CANCEL_MAX) }
 
 // O claim que eu segurava (`last`) sumiu da vista deste tick (`now`) sem eu tê-lo entregue/largado
 // (quem entrega/larga zera `last`): perdi — devolve o item para o skip da sessão.
@@ -603,8 +609,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     let mut ach_stuck: u32 = 0;
     let mut ach_starts: Vec<(String, i32)> = Vec::new();
     let mut ach_done: (u64, String, i32) = (u64::MAX, String::new(), 0);
-    // Último cancelamento de task de monstro (janela UNBEATABLE_CANCEL_WINDOW).
+    // Último cancelamento de task de monstro: até quando bloqueia outro e a janela do próximo
+    // (cresce a cada repetição; ver next_cancel_window).
     let mut cancel_block_until: Option<usize> = None;
+    let mut cancel_window: usize = UNBEATABLE_CANCEL_WINDOW;
+    // Chave da meta de pré-requisito cujo degrau já pediu replanejamento (1 pedido por degrau).
+    let mut ach_reached: Option<String> = None;
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -816,6 +826,17 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             }
         } else {
             ach_stuck = 0;
+        }
+        // Degrau do pré-requisito (nível/skill) alcançado → replaneja já (review final, M2), 1x por
+        // degrau: o próximo degrau é uma chave nova (goal_key inclui o alvo). Seguro: o replanejamento
+        // sobre o mesmo progresso mantém a contagem local (geração por progresso, I1).
+        if let Some(key) = &ach_key
+            && crate::brain::achieve::prerequisite_reached(&state)
+            && ach_reached.as_deref() != Some(key.as_str())
+        {
+            ach_reached = Some(key.clone());
+            crate::live_log::log_line(&format!("[{}] meta de conquista {} alcançada — replanejando", tick + 1, key));
+            account.with(|a| a.request_replan()).await;
         }
         // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
         let goal = crate::brain::utility::current_gear_goal(&state);
@@ -1090,9 +1111,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 }
                 // Task de monstro cancelada (a impossível): janela sem outro cancelamento desses.
                 if matches!(step, crate::brain::step::Step::CancelTask) && character.task_type == "monsters" {
-                    cancel_block_until = Some(tick + UNBEATABLE_CANCEL_WINDOW);
+                    cancel_block_until = Some(tick + cancel_window);
                     crate::live_log::log_line(&format!("[{}] task de monstro {} cancelada (impossível com o gear possuído); sem outro cancelamento por {} ticks",
-                        tick + 1, character.task, UNBEATABLE_CANCEL_WINDOW));
+                        tick + 1, character.task, cancel_window));
+                    cancel_window = next_cancel_window(cancel_window);
                 }
                 // Meta de conquista: unidades cumpridas pelo passo (usar/reciclar/comprar/vender; o resto
                 // o progresso da conta mede) e o orçamento (só passos da meta contam, Move incluso).
@@ -1303,6 +1325,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         ));
                         let g = g.goal.clone();
                         account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_LONG)).await;
+                        // Recusa sem cooldown: pausa de no-op antes do próximo tick (review final, M1).
+                        crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
                         continue;
                     }
                     if !e.is_transient_server() {
@@ -3025,6 +3049,15 @@ mod tests {
         }
         assert!(account.with(|a| a.plans_run()).await >= 2, "replanejado a cada período");
         for n in ["Vang", "Smith", "Miner"] { assert_eq!(sim.character(n).gold, 77, "ouro de {n} intocado"); }
+    }
+
+    #[test]
+    fn unbeatable_cancel_window_doubles_up_to_the_cap() {
+        // Review final, M5: cada cancelamento repetido custa 1 tasks_coin — a janela cresce.
+        let mut w = UNBEATABLE_CANCEL_WINDOW;
+        let mut seen = vec![w];
+        for _ in 0..6 { w = next_cancel_window(w); seen.push(w); }
+        assert_eq!(seen, vec![100, 200, 400, 800, 1600, 2000, 2000]);
     }
 
     #[test]

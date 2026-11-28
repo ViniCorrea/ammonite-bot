@@ -918,6 +918,10 @@ impl AccountState {
         self.goal_skips.iter().any(|(w, sg, until)| w == who && *until > now && crate::planner::same_goal(sg, g))
     }
 
+    /// Pede um replanejamento sobre o progresso atual (degrau de pré-requisito alcançado, review
+    /// final M2). Seguro com a geração por progresso (I1): a contagem local não zera.
+    pub fn request_replan(&mut self) { self.plan_dirty = true; }
+
     /// `who` desiste da meta `g` até `until` (falha, travada, orçamento): some já da vista dele e o
     /// próximo tick replaneja sem ela. Sempre por janela — o mundo muda, nada é permanente.
     pub fn skip_goal(&mut self, who: &str, g: Goal, until: u64) {
@@ -1971,6 +1975,17 @@ mod tests {
         assert_ne!(other.achievement, g.achievement, "o replanejamento não devolve a meta pulada");
         // A janela acaba: o pulo expira (nada permanente).
         assert!(!h.with(|a| a.goal_skipped("a", &g, 52)).await);
+    }
+
+    #[tokio::test]
+    async fn requested_replan_runs_once_on_the_same_progress() {
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        for t in 0..3 { plan_tick(&h, &mock, &k, "a", t).await; }
+        let runs = h.with(|a| a.plans_run()).await;
+        h.with(|a| a.request_replan()).await;
+        plan_tick(&h, &mock, &k, "a", 3).await;
+        plan_tick(&h, &mock, &k, "a", 4).await;
+        assert_eq!(h.with(|a| a.plans_run()).await, runs + 1, "um pedido → exatamente um plano");
     }
 
     #[tokio::test]
