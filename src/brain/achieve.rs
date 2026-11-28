@@ -22,7 +22,7 @@ use crate::brain::loadout::PotentialTarget;
 use crate::brain::training::{best_training, TrainAction};
 use crate::brain::utility::{
     active_task_monster, cap_to_room, chain_per_craft, hp_frac, hp_urgent, item_task_candidates, lost_with_current_gear,
-    nearest_tile, potential, qty_in, stage_keep, withdraw_needed, workshop_for, Candidate, WorldState, FIGHT_HP_FLOOR,
+    nearest_tile, potential, qty_in, stage_keep, unbeatable_task_cancel, withdraw_needed, workshop_for, Candidate, WorldState, FIGHT_HP_FLOOR,
     GEAR_WITHDRAW_MAX_FULL,
 };
 use crate::models::{CombatStats, InventorySlot, ItemStack, TaskKind};
@@ -361,8 +361,11 @@ fn tasks_candidates(s: &WorldState, pt: Option<&PotentialTarget>, relaxed: bool)
             .map(|tile| Candidate::AcceptTask { kind: TaskKind::Monsters, tile }).into_iter().collect(),
         Some(t) if t.is_done() => t.kind.and_then(|kind| k.task_master_tile(kind, s.pos).map(|tile| Candidate::CompleteTask { kind, tile }))
             .into_iter().collect(),
+        // Impossível de vencer: o cancelamento (com moeda) é o passo — não é meta travada.
         Some(t) if t.kind == Some(TaskKind::Monsters) => fight_step(s, Some(t.code), pt, relaxed)
-            .map(|step| Candidate::Achieve { step }).into_iter().collect(),
+            .map(|step| Candidate::Achieve { step })
+            .or_else(|| relaxed.then(|| unbeatable_task_cancel(s, pt)).flatten())
+            .into_iter().collect(),
         Some(_) => if relaxed { item_task_candidates(s) } else { Vec::new() },
     }
 }
@@ -683,6 +686,35 @@ mod tests {
         assert!(matches!(decide(&s), Some(Candidate::Achieve { step: AchieveStep::Fight { monster, .. } }) if monster == "chicken"));
         s.task = Some(ActiveTask { code: "chicken", kind: Some(TaskKind::Monsters), progress: 10, total: 10 });
         assert_eq!(decide(&s), Some(Candidate::CompleteTask { kind: TaskKind::Monsters, tile: (1, 3) }));
+    }
+
+    #[test]
+    fn unbeatable_monster_task_is_cancelled_when_a_coin_is_available() {
+        // Task de boar e nenhum gear do pool o vence: com 1 tasks_coin, cancelar no mestre de monstros.
+        let task = Some(ActiveTask { code: "boar", kind: Some(TaskKind::Monsters), progress: 2, total: 10 });
+        let base = |coins: i32, ok: bool, gear: &'static GearPool| {
+            let mut s = st("wooden_stick", gear, None, 0);
+            s.task = task;
+            s.inventory = inv(&[("tasks_coin", coins)]);
+            s.task_cancel_ok = ok;
+            s
+        };
+        let stick = pool(&[("wooden_stick", Source::Worn)]);
+        assert_eq!(decide(&base(1, true, stick)), Some(Candidate::CancelTask { tile: (1, 3) }));
+        let cancels = |s: &WorldState| candidates(s).any(|c| matches!(c, Candidate::CancelTask { .. }));
+        assert!(!cancels(&base(0, true, stick)), "sem moeda: nada a fazer (comportamento anterior)");
+        assert!(!cancels(&base(1, false, stick)), "janela depois de um cancelamento: não queima moedas em laço");
+        // Vencível com o gear possuído: não cancela (o EquipLoadout prepara a luta da task).
+        let with_sword = pool(&[("wooden_stick", Source::Worn), ("sword", Source::Inventory)]);
+        assert!(!cancels(&base(1, true, with_sword)));
+        // Task concluída: entrega, não cancela.
+        let mut done = base(1, true, stick);
+        done.task = Some(ActiveTask { code: "boar", kind: Some(TaskKind::Monsters), progress: 10, total: 10 });
+        assert!(!cancels(&done));
+        // Meta de tasks com a task impossível e com moeda: não é travada (o cancelamento resolve).
+        let mut g = base(1, true, stick);
+        g.achievement = Some(GoalView { goal: goal(WorkKind::Tasks, None), remaining: 5 });
+        assert!(!goal_stuck(&g));
     }
 
     #[test]

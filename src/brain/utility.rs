@@ -474,6 +474,23 @@ pub(crate) fn item_task_candidates(s: &WorldState) -> Vec<Candidate> {
     out
 }
 
+// Task de MONSTRO que este personagem não vence (slice 6, fix do Vangorime ignorando a task de cow):
+// nem o melhor loadout do pool passa no gate de vitória segura (valor esperado + Monte Carlo, sem as
+// lutas perdidas com o gear proposto). Com 1 tasks_coin e o mestre de monstros conhecido → cancelar
+// (CANCEL_TASK_SCORE). Sem moeda: o comportamento anterior (a task fica parada). `task_cancel_ok`
+// falso (janela do live_loop depois de um cancelamento) → nada: o mestre pode sortear o mesmo monstro.
+// PERF: se o alvo potencial do tick já é o monstro da task, sai de graça; senão 1 potential_target
+// (best_loadout por monstro até o 1º vencível) — só com task de monstro ativa e moeda na mão.
+pub(crate) fn unbeatable_task_cancel(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<Candidate> {
+    if !s.task_cancel_ok || coins(s) < 1 { return None; }
+    let m = active_task_monster(s)?;
+    let tile = s.knowledge.task_master_tile(TaskKind::Monsters, s.pos)?;
+    if pt.is_some_and(|p| p.code == m) { return None; }
+    let beatable = potential_target_excluding(s.knowledge, &s.base, s.loadout, s.gear_pool, Some(m), s.pos, s.lost_fights)
+        .is_some_and(|p| p.code == m);
+    (!beatable).then_some(Candidate::CancelTask { tile })
+}
+
 // Pilha vestida num slot (utility tem quantidade; o resto é 1).
 fn worn_qty(l: &Loadout, slot: Slot) -> i32 {
     match slot {
@@ -1317,13 +1334,14 @@ fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<It
     let fulfill = my_claim(s).and_then(|r| fulfill_candidate(s, r));
     // Meta de conquista (slice 6): vazio sem meta.
     let achieve = crate::brain::achieve::achieve_candidates(s, cache.pt.as_ref(), false);
+    let cancel_unbeatable = unbeatable_task_cancel(s, cache.pt.as_ref());
 
     // Mochila sem vaga: nada de coletar/lutar (497). Com banco, o Deposit (rampa ~1.0) já venceria;
     // isto só muda algo quando o Deposit não progride (banco cheio) ou não há banco.
     let full = s.inv_max > 0 && s.inv_count >= s.inv_max;
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
         .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s)).chain(gear)
-        .chain(economy).chain(role_gather).chain(role_train).chain(fulfill).chain(achieve)
+        .chain(economy).chain(role_gather).chain(role_train).chain(fulfill).chain(achieve).chain(cancel_unbeatable)
         .filter(move |c| !(full && needs_room(c)))
 }
 

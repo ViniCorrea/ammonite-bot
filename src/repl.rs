@@ -251,6 +251,9 @@ const STUCK_CLAIM_TICKS: u32 = 3;
 const ACH_STUCK_TICKS: u32 = 3;
 const ACH_SKIP_WINDOW: u64 = crate::brain::account::PLAN_REFRESH_TICKS as u64;
 const ACH_SKIP_LONG: u64 = 10 * crate::brain::account::PLAN_REFRESH_TICKS as u64;
+// Depois de cancelar uma task de monstro impossível, ticks sem outro cancelamento desses: o mestre
+// pode sortear o mesmo monstro e cada cancelamento custa 1 tasks_coin (nunca em laço).
+const UNBEATABLE_CANCEL_WINDOW: usize = 100;
 
 // O claim que eu segurava (`last`) sumiu da vista deste tick (`now`) sem eu tê-lo entregue/largado
 // (quem entrega/larga zera `last`): perdi — devolve o item para o skip da sessão.
@@ -600,6 +603,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     let mut ach_stuck: u32 = 0;
     let mut ach_starts: Vec<(String, i32)> = Vec::new();
     let mut ach_done: (u64, String, i32) = (u64::MAX, String::new(), 0);
+    // Último cancelamento de task de monstro (janela UNBEATABLE_CANCEL_WINDOW).
+    let mut cancel_block_until: Option<usize> = None;
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -797,7 +802,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             recently_bought: &recent,
             buy_blocked: &blocked,
             achievement: ach_view,
-            task_cancel_ok: false,
+            task_cancel_ok: !cancel_block_until.is_some_and(|t| tick < t),
         };
         // Meta travada (sem passo nem com HP cheio e mochila vazia; o equip não resolve) por
         // ACH_STUCK_TICKS ticks → pulada por uma janela: o próximo plano dá outra a este personagem.
@@ -1081,6 +1086,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     ));
                     role_train_start.retain(|(k, _, _)| *k != item);
                     if !skip_gear_session.contains(&item) { skip_gear_session.push(item); }
+                }
+                // Task de monstro cancelada (a impossível): janela sem outro cancelamento desses.
+                if matches!(step, crate::brain::step::Step::CancelTask) && character.task_type == "monsters" {
+                    cancel_block_until = Some(tick + UNBEATABLE_CANCEL_WINDOW);
+                    crate::live_log::log_line(&format!("[{}] task de monstro {} cancelada (impossível com o gear possuído); sem outro cancelamento por {} ticks",
+                        tick + 1, character.task, UNBEATABLE_CANCEL_WINDOW));
                 }
                 // Meta de conquista: unidades cumpridas pelo passo (usar/reciclar/comprar/vender; o resto
                 // o progresso da conta mede) e o orçamento (só passos da meta contam, Move incluso).
@@ -2894,6 +2905,33 @@ mod tests {
             objectives: vec![Objective { type_: "combat_kill".into(), target: Some("chicken".into()), total }] }],
          vec![AccountAchievement { code: "chickens".into(), name: "chickens".into(), points: 1, completed_at: None,
             objectives: vec![AccountObjective { type_: "combat_kill".into(), target: Some("chicken".into()), progress: 0, total }] }])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbeatable_monster_task_is_cancelled_once_and_not_in_a_loop() {
+        // Vangorime e a task de cow: ninguém do pool vence a cow → com moeda, cancela no mestre. O mestre
+        // sorteia a cow DE NOVO: dentro da janela não cancela outra vez (as moedas não somem em laço).
+        let mon = |code: &str, level: i32, hp: i32, atk: i32| crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: code.into(), name: code.into(), level, hp, attack_fire: 0, attack_earth: atk, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![] };
+        let k = Knowledge::build(vec![], vec![mtile(3, 0, "monster", "chicken"), mtile(6, 6, "monster", "cow"), mtile(1, 2, "tasks_master", "monsters")],
+            vec![mon("chicken", 1, 30, 5), mon("cow", 1, 500, 50)],
+            vec![crate::world::models::Item { conditions: vec![], effects: vec![crate::world::models::Effect { code: "attack_earth".into(), value: 4 }],
+                code: "wooden_stick".into(), name: "s".into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None }]);
+        let mut hero = stick_character(&[(crate::models::TASKS_COIN, 3)]);
+        hero.task = "cow".into(); hero.task_type = "monsters".into(); hero.task_total = 10;
+        let mock = MockGameClient::new(hero.clone());
+        mock.set_auto_moves(true);
+        let mut again = hero.clone();
+        again.x = 1; again.y = 2;
+        again.inventory[0].quantity = 2;
+        mock.push_task_new(Ok(crate::models::TaskData { cooldown: expired("task"), character: again,
+            extra: crate::models::TaskPayload { task: crate::models::TaskInfo { code: "cow".into(), type_: "monsters".into(), total: 10 } } }));
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(30)).await;
+        let calls = mock.calls();
+        assert_eq!(calls.iter().filter(|c| c.starts_with("task_cancel(")).count(), 1, "{calls:?}");
+        assert_eq!(calls.iter().filter(|c| c.starts_with("task_new(")).count(), 1, "{calls:?}");
+        assert!(calls.iter().any(|c| c.starts_with("fight(")), "segue lutando com o que vence: {calls:?}");
     }
 
     #[tokio::test(start_paused = true)]
