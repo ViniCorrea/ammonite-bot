@@ -349,15 +349,25 @@ impl Economy {
         let own_lc = self.account_name.to_ascii_lowercase();
         let has_npc = !self.npc_tiles.is_empty();
         let hist_due = self.local.history_due;
+        // Orçamento de dados da hora quase no fim (< 10% da guarda): o refresh é opcional — pula a
+        // rodada (sem marcar como lido: tenta de novo no próximo tick, só aritmética) e deixa a
+        // folga para as leituras essenciais (estado, banco). Loga 1x por episódio.
+        let throttled = client.rate_budget().is_some_and(|b| b.nearly_exhausted(crate::client::Bucket::Data));
         // Fase 1 (lock): o que está vencido e, se ninguém estiver lendo, o direito de ler.
-        let (at, plan) = self.account.with(|a| {
+        let (at, plan, throttle_log) = self.account.with(|a| {
             let at = a.observe_tick(who, tick);
             let scheduled = a.orders_read_at.is_none_or(|t| at >= t + MARKET_REFRESH_TICKS);
             let (book, bank, hist) = (scheduled || a.orders_due, scheduled || a.bank_due, scheduled || hist_due);
             if !(book || bank || hist) {
-                return (at, None);
+                return (at, None, false);
             }
-            let Some(claim) = a.try_claim_refresh() else { return (at, None) };
+            if throttled {
+                let first = !a.data_throttled;
+                a.data_throttled = true;
+                return (at, None, first);
+            }
+            let Some(claim) = a.try_claim_refresh() else { return (at, None, false) };
+            a.data_throttled = false;
             if book {
                 // Falha também conta como leitura: não martela a API a cada tick.
                 a.orders_read_at = Some(at);
@@ -365,8 +375,11 @@ impl Economy {
             }
             let codes = if hist { listed_codes(&a.orders, &own_lc, wanted) } else { Vec::new() };
             (at, Some(ReadPlan { _claim: claim, book, bank, hist, npc: book && a.npc_items.is_none() && has_npc,
-                bank_ver: a.bank_ver(), own_seq: a.own_seq(), codes }))
+                bank_ver: a.bank_ver(), own_seq: a.own_seq(), codes }), false)
         }).await;
+        if throttle_log {
+            crate::live_log::log_line("economia: orçamento de dados da última hora quase no fim (< 10%) — refresh do mercado adiado até a janela andar");
+        }
 
         // Fase 2 (SEM lock): as leituras HTTP. Outro personagem segue o tick dele enquanto isso.
         let claimed = plan.is_some();
@@ -407,7 +420,9 @@ impl Economy {
             };
             // Teto da fase inteira: leitura pendurada não segura `refreshing` para sempre. O que
             // já foi lido é aplicado; o resto fica para o próximo refresh (snapshot anterior fica).
-            let timed_out = tokio::time::timeout(REFRESH_TIMEOUT, reading).await.is_err();
+            // O teto conta só o tempo FORA da fila do limitador de taxa: esperar a vez (balde de
+            // dados cheio, Retry-After) não é leitura pendurada e não pode matar o refresh.
+            let timed_out = crate::client::timeout_excluding_limiter(REFRESH_TIMEOUT, reading).await.is_err();
             if timed_out && do_hist {
                 self.local.history_due = true;
             }
@@ -1500,6 +1515,60 @@ mod tests {
         assert_eq!(b_reads, 1, "B leu depois do timeout de A");
         assert!(b.market().is_some());
         assert!(!handle.with(|s| s.refreshing()).await);
+    }
+
+    // ---- Limitador de taxa x refresh (slice 5, Task 5 fix I2) ----
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_not_killed_by_limiter_wait() {
+        // Balde de dados bloqueado 60 s (Retry-After) + 20 s por leitura de "HTTP": a fase passa
+        // de 90 s no relógio, mas só ~40–60 s são HTTP. O teto conta só o HTTP: a leitura termina.
+        use crate::client::{Bucket, RateBudget};
+        let handle = AccountHandle::new();
+        let mock = mock_with_book();
+        let budget = std::sync::Arc::new(RateBudget::new());
+        mock.set_limiter(budget.clone());
+        let (mut a, _b) = pair(&handle).await;
+        crate::live_log::take_captured();
+        budget.on_429_retry_after(Bucket::Data, Some(std::time::Duration::from_secs(60)));
+        mock.set_read_delay(std::time::Duration::from_secs(20));
+        let start = tokio::time::Instant::now();
+        a.refresh(&mock, 0, &[]).await;
+        let took = start.elapsed();
+        assert!(took > REFRESH_TIMEOUT, "o cenário precisa passar de 90 s no relógio: {took:?}");
+        assert!(a.market().unwrap().buy_offer("copper_bar", 1).is_some(), "leitura aplicada");
+        let logs = crate::live_log::take_captured();
+        assert!(!logs.iter().any(|l| l.contains("tempo esgotado")), "{logs:?}");
+        assert!(!handle.with(|s| s.refreshing()).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_skipped_when_hourly_data_budget_nearly_exhausted() {
+        use crate::client::{Bucket, RateBudget};
+        let handle = AccountHandle::new();
+        let mock = mock_with_book();
+        let budget = std::sync::Arc::new(RateBudget::new());
+        mock.set_limiter(budget.clone());
+        budget.record_hourly_for_test(Bucket::Data, 1500); // sobram 80 de 1580 (< 10%)
+        let (mut a, _b) = pair(&handle).await;
+        crate::live_log::take_captured();
+        a.refresh(&mock, 0, &[]).await;
+        assert_eq!(count(&mock, "get_ge_orders"), 0);
+        assert!(a.market().is_none());
+        a.refresh(&mock, 1, &[]).await;
+        assert_eq!(count(&mock, "get_ge_orders"), 0);
+        let skip = |l: Vec<String>| l.into_iter().filter(|x| x.contains("orçamento de dados")).count();
+        assert_eq!(skip(crate::live_log::take_captured()), 1, "loga 1x por episódio");
+        // A janela de 1 h andou: volta a ler, e um novo aperto loga de novo.
+        tokio::time::advance(std::time::Duration::from_secs(3601)).await;
+        a.refresh(&mock, 2, &[]).await;
+        assert_eq!(count(&mock, "get_ge_orders"), 1);
+        assert!(a.market().is_some());
+        budget.record_hourly_for_test(Bucket::Data, 1500);
+        handle.with(|s| s.orders_due = true).await;
+        a.refresh(&mock, 3, &[]).await;
+        assert_eq!(count(&mock, "get_ge_orders"), 1);
+        assert_eq!(skip(crate::live_log::take_captured()), 1);
     }
 }
 

@@ -502,8 +502,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // (dezenas por tick). Só lemos se há monstro E banco conhecidos: sem monstro, gear não
     // muda nenhuma decisão. O cache pode ficar velho por fora (outro cliente mexendo no
     // banco): no pior caso um Withdraw falha e cai no caminho normal de falha.
-    let mut bank_gear: Vec<crate::models::ItemStack> = Vec::new();
-    let mut bank_gear_read_at: Option<usize> = None;
+    // (slice 5, Task 5 fix) O banco inteiro agora é um snapshot da CONTA (AccountState): 1 leitura
+    // por BANK_SNAPSHOT_TICKS da conta para todos os personagens, sujo em qualquer depósito/saque.
     // Códigos cujo saque de gear falhou (code, tick): ficam fora do pool por
     // BANK_GEAR_REFRESH_TICKS ticks, para o mesmo plano não ser repetido em seguida.
     let mut skip_withdraw: Vec<(String, usize)> = Vec::new();
@@ -604,7 +604,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         board.deposit_blocked = deposit_block_until.is_some_and(|t| tick < t);
         if let Some(r) = board.mine.iter().find(|r| r.is_ready() && !seen_ready.contains(&r.id)) {
             seen_ready.push(r.id);
-            bank_gear_read_at = None; // o item pedido chegou ao banco: relê já
+            account.with(|a| a.invalidate_bank_items()).await; // o item pedido chegou ao banco: relê já
         }
 
         // Pré-checagem PURA (sem I/O): só busca bank_items se realmente falta
@@ -614,31 +614,25 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             .map(|r| crate::brain::utility::recipe_deficit(r, &character.inventory))
             .unwrap_or_default();
 
-        let bank_items_raw: Vec<crate::models::ItemStack> = if deficit.is_empty() {
-            Vec::new()
+        // Banco do snapshot da CONTA (compartilhado): o déficit do CRAFT_TARGET e o pool de gear
+        // saem da mesma leitura — N personagens não multiplicam leituras (antes: 1 GET por código
+        // de déficit por tick, por personagem, + o banco inteiro a cada 20 ticks de cada um).
+        let bank_all: Vec<crate::models::ItemStack> = if gear_matters || !deficit.is_empty() {
+            account.bank_items_snapshot(client, name, tick).await
         } else {
-            let mut acc = Vec::new();
-            for (code, _) in &deficit {
-                if let Ok(items) = crate::game::bank_items(client, code).await {
-                    acc.extend(items);
-                }
-            }
-            acc
+            Vec::new()
         };
+        let bank_items_raw: Vec<crate::models::ItemStack> = bank_all.iter()
+            .filter(|b| deficit.iter().any(|(c, _)| *c == b.code))
+            .cloned().collect();
         // Reservas de OUTROS personagens não existem para mim (nem no caminho legado do CRAFT_TARGET).
         let bank_items = crate::brain::requests::bank_minus_reserved(&bank_items_raw, &reserved);
 
         // O mesmo cache alimenta a meta de gear e o resolvedor (WorldState.bank_all): uma meta
         // de gear só existe com monstro conhecido (best_gear_goal avalia contra monstros) e
         // banco só serve se há banco no mapa — exatamente `gear_matters`, então não há leitura
-        // extra: continua 1 GET a cada BANK_GEAR_REFRESH_TICKS (ou após depósito/saque).
-        if gear_matters && bank_gear_read_at.is_none_or(|t| tick >= t + BANK_GEAR_REFRESH_TICKS) {
-            match crate::game::bank_items(client, "").await {
-                Ok(items) => bank_gear = items,
-                Err(e) => crate::live_log::log_line(&format!("live: falha lendo o banco (mantém cache): {}", e)),
-            }
-            bank_gear_read_at = Some(tick); // falha também conta: não martela a API a cada tick
-        }
+        // extra: o snapshot da conta (1 GET por BANK_SNAPSHOT_TICKS da conta, ou após depósito/saque).
+        let bank_gear: Vec<crate::models::ItemStack> = if gear_matters { bank_all } else { Vec::new() };
         let loadout = character.loadout();
         skip_withdraw.retain(|(_, t)| tick < t + BANK_GEAR_REFRESH_TICKS);
         // PERF: clona o cache do banco por tick (dezenas de ItemStack) só para filtrar; cold path.
@@ -863,7 +857,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     counts.record_train();
                 }
                 if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. } | crate::brain::step::Step::Withdraw { .. }) {
-                    bank_gear_read_at = None; // banco mudou: relê no próximo tick
+                    account.with(|a| a.invalidate_bank_items()).await; // banco mudou (para TODOS): relê no próximo tick
                 }
                 // Quadro de pedidos: progresso/orçamento do produtor, depósito do produto (→ Ready) e
                 // saque do solicitante (→ reserva consumida, pedido completo).
@@ -1005,7 +999,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 // tick); outro erro → META fora por uma janela (ver política em skip_gear_*). Recusa de regra não conta no
                 // circuit-breaker (como o equip). Saque falho também relê o banco (cache velho).
                 if matches!(candidate, crate::brain::utility::Candidate::GearWithdraw { .. } | crate::brain::utility::Candidate::GearStage { .. }) {
-                    bank_gear_read_at = None;
+                    account.with(|a| a.invalidate_bank_items()).await;
                 }
                 if matches!(candidate,
                         crate::brain::utility::Candidate::GearCraft { .. } | crate::brain::utility::Candidate::GearGather { .. }
@@ -1034,7 +1028,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 // no lugar do item (o skip tira só aquela skill; a próxima de menor nível assume).
                 if let crate::brain::utility::Candidate::RoleTrain { skill, step: rstep } = &candidate {
                     if matches!(rstep, crate::brain::utility::RoleTrainStep::Withdraw(_) | crate::brain::utility::RoleTrainStep::Stage(_)) {
-                        bank_gear_read_at = None;
+                        account.with(|a| a.invalidate_bank_items()).await;
                     }
                     let key = crate::brain::utility::role_train_key(skill);
                     if e.is_gear_refusal() {
@@ -1052,7 +1046,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 // outro erro de estado → largado e fora por uma janela; transitório → repete.
                 if let crate::brain::utility::Candidate::FulfillRequest { request_id, item, step: fstep, .. } = &candidate {
                     if matches!(fstep, crate::brain::utility::FulfillStep::Withdraw(_) | crate::brain::utility::FulfillStep::Stage(_)) {
-                        bank_gear_read_at = None;
+                        account.with(|a| a.invalidate_bank_items()).await;
                     }
                     let id = *request_id;
                     // Banco cheio (462) no depósito do PRODUTO: não larga nem conta strike — o produto
@@ -1090,7 +1084,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 // volta, então isto conta no máximo UMA falha para o circuit-breaker.
                 if let (crate::brain::utility::Candidate::EquipLoadout { .. }, crate::brain::step::Step::Withdraw { items }) = (&candidate, &step) {
                     skip_withdraw.extend(items.iter().map(|(c, _)| (c.clone(), tick)));
-                    bank_gear_read_at = None;
+                    account.with(|a| a.invalidate_bank_items()).await;
                 }
                 consecutive_failures += 1;
                 crate::live_log::log_line(&format!(
@@ -2297,9 +2291,9 @@ mod tests {
             mock.calls(),
             vec![
                 "get_character(hero)".to_string(),
-                "get_bank_items(copper_bar)".to_string(),
+                // Snapshot do banco da CONTA (inteiro, 1x por período; o move não o invalida).
+                "get_bank_items()".to_string(),
                 "move_character(5,5)".to_string(),
-                "get_bank_items(copper_bar)".to_string(),
                 "withdraw(hero)".to_string(),
             ]
         );
@@ -3188,6 +3182,39 @@ mod tests {
     }
 
     // --- Slice 5 (Task 2): vários personagens na MESMA conta ---
+
+    #[tokio::test(start_paused = true)]
+    async fn five_characters_share_one_bank_read_per_period() {
+        // 5 personagens lutando em passo com banco no mapa (gear importa): o banco inteiro é lido
+        // nos ticks 0, 20, 40 DA CONTA — 3 leituras somando os 5, não 15.
+        let mtile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let base = fight_market_world();
+        let k = Knowledge::build(vec![], vec![mtile(3, 0, "monster", "chicken"), mtile(5, 1, "grand_exchange", "grand_exchange"),
+            mtile(2, 3, "npc", "merchant"), mtile(6, 6, "bank", "bank")],
+            base.monsters_by_priority((0, 0)).into_iter().map(|(m, _)| m.clone()).collect(),
+            vec![base.item("wooden_stick").unwrap().clone()]);
+        let names = ["a", "b", "c", "d", "e"];
+        let mocks: Vec<MockGameClient> = names.iter().map(|n| {
+            let mut c = trader(1_000, 3, 0);
+            c.name = n.to_string();
+            let m = MockGameClient::new(c);
+            m.set_action_delay(std::time::Duration::from_secs(1));
+            bar_book(&m);
+            m
+        }).collect();
+        let account = crate::brain::account::AccountHandle::new();
+        let p = prof();
+        tokio::join!(
+            live_loop_with_clock_shared(&mocks[0], "a", &k, &p, Some(45), &fixed_clock, &account),
+            live_loop_with_clock_shared(&mocks[1], "b", &k, &p, Some(45), &fixed_clock, &account),
+            live_loop_with_clock_shared(&mocks[2], "c", &k, &p, Some(45), &fixed_clock, &account),
+            live_loop_with_clock_shared(&mocks[3], "d", &k, &p, Some(45), &fixed_clock, &account),
+            live_loop_with_clock_shared(&mocks[4], "e", &k, &p, Some(45), &fixed_clock, &account),
+        );
+        let calls: Vec<String> = mocks.iter().flat_map(|m| m.calls()).collect();
+        assert_eq!(n_calls(&calls, "fight("), 225, "{calls:?}");
+        assert_eq!(n_calls(&calls, "get_bank_items"), 3, "{calls:?}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn market_refresh_runs_once_per_period_across_characters() {

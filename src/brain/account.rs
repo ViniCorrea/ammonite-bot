@@ -481,6 +481,8 @@ pub struct AccountState {
     pub(crate) failing: bool,
     pub(crate) has_data: bool,
     refreshing: Arc<AtomicBool>,
+    // Refresh adiado por falta de orçamento de dados (log 1x por episódio).
+    pub(crate) data_throttled: bool,
     // --- ordens próprias (da CONTA) e quem criou cada uma ---
     pub(crate) own_orders: Vec<GeOrder>,
     own_seq: u64,
@@ -494,6 +496,16 @@ pub struct AccountState {
     pub(crate) bank_due: bool,
     // Sobe a cada escrita local do saldo: leitura HTTP que começou antes é descartada.
     bank_ver: u64,
+    // --- itens do banco: snapshot da CONTA (slice 5, Task 5 fix) ---
+    // Um GET paginado do banco inteiro serve a TODOS os personagens por BANK_SNAPSHOT_TICKS
+    // ticks da conta; qualquer depósito/saque (de qualquer um) o suja e o próximo a pedir relê.
+    bank_items: Vec<crate::models::ItemStack>,
+    bank_items_read_at: Option<usize>,
+    bank_items_dirty: bool,
+    // Sobe a cada invalidação: leitura que começou antes fica suja ao ser aplicada.
+    bank_items_ver: u64,
+    bank_items_reading: Arc<AtomicBool>,
+    bank_items_failing: bool,
     // --- gasto ---
     ledger: SpendLedger,
     in_flight: Vec<InFlight>,
@@ -510,8 +522,30 @@ pub struct AccountState {
 #[derive(Debug, Clone, Default)]
 pub struct AccountHandle(Arc<tokio::sync::Mutex<AccountState>>);
 
+/// Ticks da CONTA entre leituras do banco inteiro (mesmo ritmo do antigo cache por personagem,
+/// agora 1 leitura por período para todos).
+pub(crate) const BANK_SNAPSHOT_TICKS: usize = 20;
+
 impl AccountHandle {
     pub fn new() -> AccountHandle { AccountHandle::default() }
+
+    /// Itens do banco para o tick `char_tick` de `who`: se o snapshot da conta venceu e ninguém
+    /// está lendo, ESTE personagem lê (fora do lock) e troca; senão usa o que houver (mesmo
+    /// padrão sem bloqueio do refresh do mercado — quem não lê nunca espera quem lê).
+    /// PERF: clona o snapshot (dezenas de ItemStack) por chamada, 1x por tick; cold path.
+    pub async fn bank_items_snapshot<C: crate::client::ActionClient>(&self, client: &C, who: &str, char_tick: usize) -> Vec<crate::models::ItemStack> {
+        let plan = self.with(|a| {
+            let at = a.observe_tick(who, char_tick);
+            a.begin_bank_read(at)
+        }).await;
+        if let Some((claim, ver)) = plan {
+            let r = crate::game::bank_items(client, "").await;
+            let log = self.with(|a| a.apply_bank_read(r, ver)).await;
+            drop(claim);
+            if let Some(l) = log { crate::live_log::log_line(&l); }
+        }
+        self.with(|a| a.bank_items.clone()).await
+    }
 
     /// Roda `f` com o estado travado. A closure é síncrona: o lock é solto ao retornar e nunca
     /// atravessa um `.await`. Um pânico dentro de `f` solta o lock no unwind (o Mutex do tokio
@@ -569,6 +603,49 @@ impl AccountState {
     pub(crate) fn try_claim_refresh(&mut self) -> Option<RefreshClaim> {
         self.refreshing.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
         Some(RefreshClaim(self.refreshing.clone()))
+    }
+
+    // --- itens do banco (snapshot compartilhado) ---
+
+    /// Depósito/saque (ou saque recusado: cache velho) por QUALQUER personagem: o snapshot não
+    /// vale mais; o próximo personagem que precisar relê.
+    pub fn invalidate_bank_items(&mut self) {
+        self.bank_items_dirty = true;
+        self.bank_items_ver += 1;
+    }
+
+    /// Snapshot atual (pode estar velho ou vazio se nunca lido). Só os testes leem direto.
+    #[cfg(test)]
+    pub(crate) fn bank_items(&self) -> &[crate::models::ItemStack] { &self.bank_items }
+
+    /// Vencido (nunca lido, sujo ou ≥ BANK_SNAPSHOT_TICKS da conta) e ninguém lendo → o direito
+    /// de ler + a versão do início. Marca como lido já (falha também conta: não martela a API).
+    pub(crate) fn begin_bank_read(&mut self, at: usize) -> Option<(RefreshClaim, u64)> {
+        let due = self.bank_items_dirty || self.bank_items_read_at.is_none_or(|t| at >= t + BANK_SNAPSHOT_TICKS);
+        if !due { return None; }
+        self.bank_items_reading.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        self.bank_items_read_at = Some(at);
+        self.bank_items_dirty = false;
+        Some((RefreshClaim(self.bank_items_reading.clone()), self.bank_items_ver))
+    }
+
+    /// Aplica a leitura. Invalidação durante a leitura (`ver` mudou) → aplica, mas fica sujo
+    /// (o resultado pode ser anterior ao depósito). Erro mantém o anterior; devolve se deve logar
+    /// (1ª falha de uma sequência).
+    pub(crate) fn apply_bank_read(&mut self, r: Result<Vec<crate::models::ItemStack>, crate::client::GameError>, ver: u64) -> Option<String> {
+        match r {
+            Ok(items) => {
+                self.bank_items = items;
+                self.bank_items_failing = false;
+                if ver != self.bank_items_ver { self.bank_items_dirty = true; }
+                None
+            }
+            Err(e) => {
+                let first = !self.bank_items_failing;
+                self.bank_items_failing = true;
+                first.then(|| format!("live: falha lendo o banco (mantém o snapshot da conta): {e}"))
+            }
+        }
     }
 
     // --- banco ---
@@ -1242,4 +1319,47 @@ mod tests {
         assert!(b.get(id).is_none());
         assert_eq!(b.reserved_for_others("plate", "miner"), 0);
     }
+
+    // ---- Snapshot do banco compartilhado (slice 5, Task 5 fix I2) ----
+
+    #[tokio::test]
+    async fn deposit_or_withdraw_by_any_character_invalidates_shared_bank_snapshot() {
+        use crate::client::MockGameClient;
+        let handle = AccountHandle::new();
+        let ma = MockGameClient::new(crate::client::character_at(0, 0));
+        let mb = MockGameClient::new(crate::client::character_at(0, 0));
+        ma.set_bank_items(vec![ItemStack { code: "copper_ore".into(), quantity: 3 }]);
+        mb.set_bank_items(vec![ItemStack { code: "copper_ore".into(), quantity: 9 }]);
+        let reads = |m: &MockGameClient| m.calls().iter().filter(|c| c.starts_with("get_bank_items")).count();
+        // A lê (1ª vez); B, no mesmo período, usa o snapshot de A sem ler.
+        let sa = handle.bank_items_snapshot(&ma, "a", 0).await;
+        let sb = handle.bank_items_snapshot(&mb, "b", 0).await;
+        assert_eq!((reads(&ma), reads(&mb)), (1, 0));
+        assert_eq!((sa.len(), sa[0].quantity), (sb.len(), sb[0].quantity));
+        assert_eq!(sb[0].quantity, 3);
+        // B depositou/sacou: o snapshot fica inválido para TODOS — o próximo a pedir relê.
+        handle.with(|s| s.invalidate_bank_items()).await;
+        let sa2 = handle.bank_items_snapshot(&mb, "a", 1).await;
+        assert_eq!(reads(&mb), 1);
+        assert_eq!(sa2[0].quantity, 9);
+        let _ = handle.bank_items_snapshot(&ma, "b", 1).await;
+        assert_eq!(reads(&ma), 1, "já relido: ninguém lê de novo no período");
+        // Período vencido (tick da conta ≥ leitura + BANK_SNAPSHOT_TICKS): relê.
+        let _ = handle.bank_items_snapshot(&ma, "a", 1 + BANK_SNAPSHOT_TICKS).await;
+        assert_eq!(reads(&ma), 2);
+    }
+
+    #[test]
+    fn bank_snapshot_read_that_overlaps_an_invalidation_stays_dirty() {
+        let mut a = AccountState::default();
+        let (claim, ver) = a.begin_bank_read(0).expect("nunca lido: vencido");
+        assert!(a.begin_bank_read(0).is_none(), "um leitor por vez");
+        // Depósito de outro personagem DURANTE a leitura: o resultado pode ser anterior a ele.
+        a.invalidate_bank_items();
+        a.apply_bank_read(Ok(vec![ItemStack { code: "x".into(), quantity: 1 }]), ver);
+        drop(claim);
+        assert_eq!(a.bank_items().len(), 1, "aplica o que leu (melhor que nada)");
+        assert!(a.begin_bank_read(0).is_some(), "mas continua sujo: relê já");
+    }
 }
+

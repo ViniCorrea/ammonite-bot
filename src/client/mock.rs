@@ -70,6 +70,8 @@ pub(crate) struct MockGameClient {
     // INÍCIO da chamada (como um GET que sai antes de uma mudança e volta depois).
     read_delay: Mutex<Option<std::time::Duration>>,
     action_delay: Mutex<Option<std::time::Duration>>,
+    // Limitador opcional (slice 5, Task 5): leituras de mercado pegam ficha de Data antes do atraso.
+    limiter: Mutex<Option<std::sync::Arc<crate::client::RateBudget>>>,
 }
 
 impl MockGameClient {
@@ -109,6 +111,7 @@ impl MockGameClient {
             lose_after: Mutex::new(None),
             read_delay: Mutex::new(None),
             action_delay: Mutex::new(None),
+            limiter: Mutex::new(None),
         }
     }
 
@@ -118,7 +121,10 @@ impl MockGameClient {
     pub(crate) fn fail_market_reads(&self, fail: bool) { *self.fail_market_reads.lock().unwrap() = fail; }
     pub(crate) fn set_read_delay(&self, d: std::time::Duration) { *self.read_delay.lock().unwrap() = Some(d); }
     pub(crate) fn set_action_delay(&self, d: std::time::Duration) { *self.action_delay.lock().unwrap() = Some(d); }
+    pub(crate) fn set_limiter(&self, b: std::sync::Arc<crate::client::RateBudget>) { *self.limiter.lock().unwrap() = Some(b); }
     async fn read_pause(&self) {
+        let limiter = self.limiter.lock().unwrap().clone();
+        if let Some(b) = limiter { b.acquire_request(crate::client::Bucket::Data).await; }
         let d = *self.read_delay.lock().unwrap();
         if let Some(d) = d { tokio::time::sleep(d).await; }
     }
@@ -632,6 +638,7 @@ impl ActionClient for MockGameClient {
 // público = ordens alheias (`ge_book`) + as próprias (`my_ge_orders`, conta "mock-account"), como
 // a API real (que lista todas as contas). Chamadas vão para `data_calls`.
 impl crate::client::DataClient for MockGameClient {
+    fn rate_budget(&self) -> Option<std::sync::Arc<crate::client::RateBudget>> { self.limiter.lock().unwrap().clone() }
     async fn get_resources(&self) -> Result<Vec<crate::world::models::Resource>, GameError> { Ok(Vec::new()) }
     async fn get_maps(&self) -> Result<Vec<crate::world::models::MapTile>, GameError> { Ok(Vec::new()) }
     async fn get_server_version(&self) -> Result<String, GameError> { Ok("mock".into()) }
