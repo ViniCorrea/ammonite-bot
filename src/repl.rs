@@ -605,10 +605,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // Metas de conquista (slice 6, Task 4): ticks travados seguidos; (chave, restantes) do início do
     // orçamento de cada meta — o progresso medido (restantes menores num plano novo) renova o
     // orçamento, que então só mede ações SEM progresso; e as unidades contadas localmente (usos,
-    // reciclagens, compras, vendas) desde o último plano: (geração, chave, unidades).
+    // reciclagens, compras, vendas, vitórias de kill) ficam na conta (AccountState::goal_units,
+    // compartilhadas entre quem tem a mesma meta).
     let mut ach_stuck: u32 = 0;
     let mut ach_starts: Vec<(String, i32)> = Vec::new();
-    let mut ach_done: (u64, String, i32) = (u64::MAX, String::new(), 0);
+    // Chave+geração da meta contada zerada que já pediu leitura de progresso (1 pedido por geração).
+    let mut ach_read_asked: Option<(String, u64)> = None;
     // Último cancelamento de task de monstro: até quando bloqueia outro e a janela do próximo
     // (cresce a cada repetição; ver next_cancel_window).
     let mut cancel_block_until: Option<usize> = None;
@@ -743,8 +745,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // Meta de conquista deste personagem (None: sem meta, sem dados ou pulada agora).
         let assigned = account.with(|a| a.goal_for(name, acct_now)).await;
         let ach_key = assigned.as_ref().map(|g| crate::planner::goal_key(&g.goal));
+        let ach_units = match (&assigned, &ach_key) {
+            (Some(g), Some(key)) => account.with(|a| a.goal_units(key, g.generation)).await,
+            _ => 0,
+        };
         if let (Some(g), Some(key)) = (&assigned, &ach_key) {
-            if ach_done.0 != g.generation || ach_done.1 != *key { ach_done = (g.generation, key.clone(), 0); }
             match ach_starts.iter_mut().find(|(k, _)| k == key) {
                 Some(e) if g.remaining < e.1 => { budget.forget_owned(|k| k == key); e.1 = g.remaining; }
                 Some(_) => {}
@@ -754,7 +759,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 crate::brain::budget::ach_budget_for(g.seconds));
         }
         let ach_view = assigned.as_ref().map(|g| crate::brain::achieve::GoalView {
-            goal: &g.goal, remaining: g.remaining - if ach_key.as_deref() == Some(ach_done.1.as_str()) { ach_done.2 } else { 0 },
+            goal: &g.goal, remaining: g.remaining - ach_units,
         });
         let spent_today = economy.spent_today(clock()).await;
         let stale = economy.stale_order(tick);
@@ -838,6 +843,16 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             ach_reached = Some(key.clone());
             crate::live_log::log_line(&format!("[{}] meta de conquista {} alcançada — replanejando", tick + 1, key));
             account.with(|a| a.request_replan()).await;
+        }
+        // Trabalho contado localmente zerado (Task 6: kill cumprido) → leitura de progresso já, 1x
+        // por geração: o plano na geração nova tira a meta (sem esperar o período inteiro).
+        if let (Some(key), Some(g)) = (&ach_key, &assigned)
+            && crate::brain::achieve::counted_work_done(&state)
+            && ach_read_asked.as_ref() != Some(&(key.clone(), g.generation))
+        {
+            ach_read_asked = Some((key.clone(), g.generation));
+            crate::live_log::log_line(&format!("[{}] meta de conquista {} cumprida localmente — lendo o progresso", tick + 1, key));
+            account.with(|a| a.request_progress_read()).await;
         }
         // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
         let goal = crate::brain::utility::current_gear_goal(&state);
@@ -1117,14 +1132,18 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         tick + 1, character.task, cancel_window));
                     cancel_window = next_cancel_window(cancel_window);
                 }
-                // Meta de conquista: unidades cumpridas pelo passo (usar/reciclar/comprar/vender; o resto
-                // o progresso da conta mede) e o orçamento (só passos da meta contam, Move incluso).
-                if let crate::brain::utility::Candidate::Achieve { step: astep } = &candidate
-                    && matches!(step, crate::brain::step::Step::Use { .. } | crate::brain::step::Step::Recycle { .. }
-                        | crate::brain::step::Step::NpcBuy { .. } | crate::brain::step::Step::NpcSell { .. })
-                    && ach_key.as_deref() == Some(ach_done.1.as_str())
-                {
-                    ach_done.2 += astep.units();
+                // Meta de conquista: unidades cumpridas pelo passo (usar/reciclar/comprar/vender; vitória
+                // contra o monstro de uma meta de kill — Task 6; o resto o progresso da conta mede) e o
+                // orçamento (só passos da meta contam, Move incluso).
+                if let (crate::brain::utility::Candidate::Achieve { step: astep }, Some(key), Some(g)) = (&candidate, &ach_key, &assigned) {
+                    let n = match (astep, &step) {
+                        (_, crate::brain::step::Step::Use { .. } | crate::brain::step::Step::Recycle { .. }
+                            | crate::brain::step::Step::NpcBuy { .. } | crate::brain::step::Step::NpcSell { .. }) => astep.units(),
+                        (crate::brain::achieve::AchieveStep::Fight { monster, .. }, crate::brain::step::Step::Fight) =>
+                            crate::brain::achieve::fight_units(&g.goal, monster, outcome.fight_won),
+                        _ => 0,
+                    };
+                    if n > 0 { account.with(|a| a.add_goal_units(key, g.generation, n)).await; }
                 }
                 if let (Some(key), Some(g)) = (&ach_key, &assigned)
                     && let crate::brain::budget::BudgetVerdict::Exhausted { spent, budget: limit, .. } =

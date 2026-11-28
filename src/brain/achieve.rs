@@ -122,8 +122,7 @@ fn want<'a>(s: &WorldState<'a>) -> Option<Want<'a>> {
             }
         });
     }
-    let counted = matches!(g.kind, WorkKind::Use { .. } | WorkKind::Recycle { .. } | WorkKind::NpcBuy { .. } | WorkKind::NpcSell { .. });
-    if counted && gv.remaining <= 0 {
+    if counted_kind(&g.kind) && gv.remaining <= 0 {
         return Some(Want::Satisfied);
     }
     Some(match &g.kind {
@@ -171,6 +170,27 @@ pub(crate) fn achieve_candidates(s: &WorldState, pt: Option<&PotentialTarget>, r
         Want::Sell(item) => wrap(sell_step(s, item)),
         Want::Tasks => tasks_candidates(s, pt, relaxed),
     }
+}
+
+/// Trabalho cujas unidades o live_loop conta localmente até a próxima leitura de progresso:
+/// usar/reciclar/comprar/vender e kill (Task 6: vitória contra o monstro da meta). Drop não (é
+/// aleatório) — o progresso da conta decide.
+fn counted_kind(k: &WorkKind) -> bool {
+    matches!(k, WorkKind::Use { .. } | WorkKind::Recycle { .. } | WorkKind::NpcBuy { .. } | WorkKind::NpcSell { .. } | WorkKind::Kill { .. })
+}
+
+/// Unidades que uma luta cumpre para a meta: 1 por vitória contra o monstro de uma meta de kill.
+pub fn fight_units(g: &Goal, monster: &str, won: Option<bool>) -> i32 {
+    match &g.kind {
+        WorkKind::Kill { monster: m } if g.prerequisite.is_none() && m == monster && won == Some(true) => 1,
+        _ => 0,
+    }
+}
+
+/// Trabalho contado localmente zerado (não pré-requisito)? O live_loop pede uma leitura de
+/// progresso já (Task 6): o plano seguinte, na geração nova, tira a meta cumprida.
+pub fn counted_work_done(s: &WorldState) -> bool {
+    s.achievement.is_some_and(|g| g.goal.prerequisite.is_none() && counted_kind(&g.goal.kind) && g.remaining <= 0)
 }
 
 /// A meta é um pré-requisito (nível/skill) cujo degrau já foi alcançado? O live_loop pede um
@@ -481,6 +501,34 @@ mod tests {
         // Drop num monstro = lutar nele.
         let s = sword_state(Some(goal(WorkKind::Drop { item: "feather".into(), monster: "chicken".into() }, None)));
         assert!(matches!(achieve_of(&s), Some(AchieveStep::Fight { monster, .. }) if monster == "chicken"));
+    }
+
+    #[test]
+    fn kill_goal_counted_locally_stops_at_zero_and_asks_for_progress() {
+        // Task 6 (ao vivo): in_every_color concluída às 21:57:59 e os dois Fighters seguiram matando
+        // blue_slime até a próxima leitura de progresso (~23 min). As vitórias contra o monstro da
+        // meta são contadas localmente; zerado → Satisfied (nem passo, nem travada) e o live_loop
+        // pede uma leitura de progresso já.
+        let g = goal(kill("chicken"), None);
+        let s = st("sword", pool(&[("sword", Source::Worn)]), Some(g), 0);
+        assert_eq!(achieve_of(&s), None);
+        assert!(!goal_stuck(&s));
+        assert!(counted_work_done(&s));
+        assert!(!prerequisite_reached(&s));
+        let s = st("sword", pool(&[("sword", Source::Worn)]), Some(g), 1);
+        assert!(matches!(achieve_of(&s), Some(AchieveStep::Fight { monster, .. }) if monster == "chicken"));
+        assert!(!counted_work_done(&s));
+        // Drop não é contado (o drop é aleatório): o progresso decide.
+        let d = goal(WorkKind::Drop { item: "feather".into(), monster: "chicken".into() }, None);
+        let s = st("sword", pool(&[("sword", Source::Worn)]), Some(d), 0);
+        assert!(achieve_of(&s).is_some());
+        assert!(!counted_work_done(&s));
+        assert!(!counted_work_done(&sword_state(None)));
+        // Unidades de uma luta: só a vitória conta, e só numa meta de kill daquele monstro.
+        assert_eq!(fight_units(g, "chicken", Some(true)), 1);
+        assert_eq!(fight_units(g, "chicken", Some(false)), 0);
+        assert_eq!(fight_units(g, "wolf", Some(true)), 0);
+        assert_eq!(fight_units(d, "chicken", Some(true)), 0);
     }
 
     #[test]

@@ -591,6 +591,9 @@ pub struct AccountState {
     progress_applied_at: Option<tokio::time::Instant>,
     // Metas puladas por personagem até um tick da conta (falha, travada, orçamento) — sempre por janela.
     goal_skips: Vec<(String, Goal, u64)>,
+    // Unidades cumpridas localmente por chave de meta (goal_key) desde a geração de progresso em
+    // vigor (Task 6): COMPARTILHADAS — dois Fighters na mesma meta de kill abatem os mesmos restantes.
+    goal_units: HashMap<String, (u64, i32)>,
     // --- gasto ---
     ledger: SpendLedger,
     in_flight: Vec<InFlight>,
@@ -921,6 +924,22 @@ impl AccountState {
     /// Pede um replanejamento sobre o progresso atual (degrau de pré-requisito alcançado, review
     /// final M2). Seguro com a geração por progresso (I1): a contagem local não zera.
     pub fn request_replan(&mut self) { self.plan_dirty = true; }
+
+    /// Pede a leitura de progresso no próximo tick, antes do período (Task 6: meta contada
+    /// localmente zerada). A leitura bem-sucedida sobe a geração e o plano é refeito.
+    pub fn request_progress_read(&mut self) { self.progress_read_at = None; }
+
+    /// Soma `n` unidades cumpridas da meta `key` na geração `generation` (outra geração zera).
+    pub fn add_goal_units(&mut self, key: &str, generation: u64, n: i32) {
+        let e = self.goal_units.entry(key.to_string()).or_insert((generation, 0));
+        if e.0 != generation { *e = (generation, 0); }
+        e.1 += n;
+    }
+
+    /// Unidades cumpridas localmente da meta `key` na geração `generation` (0 se outra).
+    pub fn goal_units(&self, key: &str, generation: u64) -> i32 {
+        self.goal_units.get(key).filter(|(g, _)| *g == generation).map_or(0, |(_, n)| *n)
+    }
 
     /// `who` desiste da meta `g` até `until` (falha, travada, orçamento): some já da vista dele e o
     /// próximo tick replaneja sem ela. Sempre por janela — o mundo muda, nada é permanente.
@@ -1818,6 +1837,34 @@ mod tests {
         mock.set_achievement_delay(std::time::Duration::ZERO);
         h.refresh_achievements(&mock, "a", PLAN_REFRESH_TICKS, "acc").await;
         assert_eq!(h.with(|a| a.progress.len()).await, 1);
+    }
+
+    #[tokio::test]
+    async fn early_progress_read_runs_before_the_period_once() {
+        // Task 6: meta contada localmente zerada → leitura de progresso já (o plano refaz na geração nova).
+        let h = AccountHandle::new();
+        let mock = achievement_mock();
+        h.refresh_achievements(&mock, "a", 0, "acc").await;
+        h.refresh_achievements(&mock, "a", 1, "acc").await;
+        assert_eq!(n_calls(&mock, PROGRESS_CALL), 1);
+        h.with(|a| a.request_progress_read()).await;
+        h.refresh_achievements(&mock, "a", 2, "acc").await;
+        assert_eq!(n_calls(&mock, PROGRESS_CALL), 2);
+        h.refresh_achievements(&mock, "a", 3, "acc").await;
+        assert_eq!(n_calls(&mock, PROGRESS_CALL), 2, "volta à cadência normal");
+    }
+
+    #[tokio::test]
+    async fn goal_units_are_shared_across_characters_per_generation() {
+        // Dois Fighters na mesma meta de kill: as vitórias de ambos abatem os MESMOS restantes.
+        let h = AccountHandle::new();
+        h.with(|a| { a.add_goal_units("ach:x:0", 3, 2); a.add_goal_units("ach:x:0", 3, 1); }).await;
+        assert_eq!(h.with(|a| a.goal_units("ach:x:0", 3)).await, 3);
+        assert_eq!(h.with(|a| a.goal_units("ach:y:0", 3)).await, 0);
+        // Progresso novo já inclui as unidades: a contagem zera.
+        assert_eq!(h.with(|a| a.goal_units("ach:x:0", 4)).await, 0);
+        h.with(|a| a.add_goal_units("ach:x:0", 4, 1)).await;
+        assert_eq!(h.with(|a| a.goal_units("ach:x:0", 4)).await, 1);
     }
 
     #[tokio::test]
