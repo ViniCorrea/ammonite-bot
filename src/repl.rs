@@ -320,6 +320,9 @@ enum StopReason {
     MaxTicks(usize),
     IdleExhausted,
     CircuitBreaker { last_error: String },
+    // Parada pedida de fora (SIGINT/SIGTERM): checada SÓ no limite do tick — o passo em voo
+    // termina e é contabilizado antes.
+    Shutdown,
 }
 
 impl StopReason {
@@ -330,6 +333,7 @@ impl StopReason {
                 "idle esgotado após {} tentativas — nada a fazer, esperar não muda o cenário",
                 IDLE_MAX_RETRIES
             ),
+            StopReason::Shutdown => "parada pedida (sinal) — passo em curso concluído".to_string(),
             StopReason::CircuitBreaker { last_error } => format!(
                 "circuit-breaker: {} falhas consecutivas — último erro: {}",
                 MAX_CONSECUTIVE_FAILURES, last_error
@@ -411,6 +415,29 @@ pub async fn live_loop_shared<C: ActionClient + DataClient>(
     live_loop_with_clock_shared(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account).await.end
 }
 
+// Versão de `main` (slice 5, Task 5): como `live_loop_shared`, com a flag de parada cooperativa
+// do processo. Ligada → o loop sai no PRÓXIMO limite de tick (o passo em curso, inclusive uma
+// compra/venda, completa e é lançado no livro), loga o resumo e devolve Finished.
+pub async fn live_loop_until<C: ActionClient + DataClient>(
+    client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
+    max_ticks: Option<usize>, account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
+) -> crate::supervisor::RunEnd {
+    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account, stop)).await.end
+}
+
+// Flag que nunca liga: REPL e testes antigos (sem parada externa).
+static NEVER_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn live_loop_with_clock_stop<C: ActionClient + DataClient>(
+    client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
+    max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
+    account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
+) -> LoopOutcome {
+    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, stop)).await
+}
+
 // Resultado do loop: como terminou + o gasto do dia ao sair (observabilidade dos testes; o
 // live_loop de produção o descarta — o resumo final já está no log).
 pub(crate) struct LoopOutcome {
@@ -436,13 +463,14 @@ pub(crate) async fn live_loop_with_clock_shared<C: ActionClient + DataClient>(
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
     account: &crate::brain::account::AccountHandle,
 ) -> LoopOutcome {
-    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account)).await
+    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, &NEVER_STOP)).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn live_loop_body<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
-    account: &crate::brain::account::AccountHandle,
+    account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
 ) -> LoopOutcome {
     let mut character = match crate::game::status(client, name).await {
         Ok(c) => c,
@@ -529,6 +557,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     let end;
 
     loop {
+        // Limite do tick = único ponto onde a parada externa é olhada: nada fica pela metade (o
+        // passo anterior já voltou da API e já foi lançado na economia/quadro).
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            log_summary(&StopReason::Shutdown, tick, &counts, &character, &economy.summary(clock()).await);
+            end = crate::supervisor::RunEnd::Finished;
+            break;
+        }
         if let Some(max) = max_ticks {
             if tick >= max {
                 log_summary(&StopReason::MaxTicks(max), tick, &counts, &character, &economy.summary(clock()).await);
@@ -754,7 +789,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 "live: idle ({}/{}) — reavaliando em {}s",
                 idle_attempts, IDLE_MAX_RETRIES, IDLE_RETRY_SECS
             ));
-            tokio::time::sleep(std::time::Duration::from_secs(IDLE_RETRY_SECS)).await;
+            // Espera de idle não é passo: a parada a interrompe (≤ 1 s) e sai no topo do laço.
+            crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(IDLE_RETRY_SECS), stop).await;
             continue;
         };
         idle_attempts = 0; // reseta: só conta tentativas de idle CONSECUTIVAS
@@ -1070,7 +1106,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     break;
                 }
                 let backoff = FAIL_BACKOFF_SECS * consecutive_failures as u64;
-                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                // Backoff de falha também não é passo: interrompível pela parada.
+                if crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(backoff), stop).await {
+                    continue;
+                }
                 // Relê o estado antes de tentar de novo — pode ter mudado por
                 // fora (ex.: cooldown real). Falha na releitura não é fatal
                 // aqui: mantém o `character` anterior e tenta de novo no
@@ -2693,6 +2732,46 @@ mod tests {
         assert_eq!(spent, 4, "gasto do dia = 2 × 2");
         // Book: tick 0 + releitura depois da compra (o book mudou) — nunca por tick.
         assert_eq!(n_calls(&mock.data_calls(), "get_ge_orders"), 2, "{:?}", mock.data_calls());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_flag_ends_live_loop_after_current_tick() {
+        // Mesmo cenário do teste acima (move → ge_buy → move → craft), com a compra levando 10 s
+        // (latência simulada). A parada chega aos 5 s, com o ge_buy EM VOO: o passo termina, o
+        // gasto é lançado no livro da conta, o loop sai no limite do tick (sem o move/craft
+        // seguintes), loga o resumo e devolve Finished (o supervisor não reinicia).
+        use std::sync::atomic::{AtomicBool, Ordering};
+        crate::live_log::take_captured();
+        let k = econ_world_for_repl();
+        let hero = trader(1_000, 0, 0);
+        let mock = MockGameClient::new(hero.clone());
+        bar_book(&mock);
+        let with_bars = Character { gold: 996, ..hero.clone() };
+        mock.push_move(Ok(moved(&hero, 5, 1)));
+        mock.push_move(Ok(moved(&with_bars, 1, 1)));
+        mock.set_action_delay(std::time::Duration::from_secs(10));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let account = crate::brain::account::AccountHandle::new();
+        let s = stop.clone();
+        let setter = async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            s.store(true, Ordering::SeqCst);
+        };
+        let p = prof();
+        let (out, ()) = tokio::join!(
+            live_loop_with_clock_stop(&mock, "hero", &k, &p, Some(4), &fixed_clock, &account, &stop),
+            setter,
+        );
+        let calls = mock.calls();
+        assert_eq!(n_calls(&calls, "ge_buy(hero,o1,2)"), 1, "a compra em voo terminou: {calls:?}");
+        assert_eq!(n_calls(&calls, "craft(hero)"), 0, "nada depois da parada: {calls:?}");
+        assert_eq!(n_calls(&calls, "move_character"), 1, "{calls:?}");
+        assert_eq!(out.spent, 4, "a compra foi lançada no livro");
+        assert_eq!(out.end, crate::supervisor::RunEnd::Finished);
+        let logs = crate::live_log::take_captured();
+        let summary: Vec<&String> = logs.iter().filter(|l| l.contains("live: parando") && l.contains("parada pedida")).collect();
+        assert_eq!(summary.len(), 1, "{logs:?}");
+        assert!(summary[0].contains("[hero]") && summary[0].contains("ge_buy=1"), "{}", summary[0]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -3,6 +3,8 @@
 // reinícios por hora. Genérico sobre `run_one` para ser testável com closures e tempo pausado.
 use crate::brain::profile::CharacterSpec;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +70,22 @@ where
     G: Fn(String) -> GFut + Send + Sync + Clone + 'static,
     GFut: Future<Output = ()> + Send + 'static,
 {
+    supervise_until(specs, run_one, policy, on_give_up, Arc::new(AtomicBool::new(false))).await
+}
+
+// Versão com parada cooperativa (sinal SIGINT/SIGTERM em `main`): com `stop` ligada, nenhum
+// personagem é reiniciado nem iniciado, e um backoff em curso acorda em ≤ 1 s. A execução em
+// andamento NÃO é abortada daqui — `run_one` recebe a mesma flag e termina no limite do tick
+// (o passo em voo, inclusive de mercado, completa e é lançado no livro).
+pub async fn supervise_until<F, Fut, G, GFut>(specs: Vec<CharacterSpec>, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>)
+where
+    F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = RunEnd> + Send + 'static,
+    G: Fn(String) -> GFut + Send + Sync + Clone + 'static,
+    GFut: Future<Output = ()> + Send + 'static,
+{
     let handles: Vec<_> = specs.into_iter()
-        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy, on_give_up.clone()))))
+        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy, on_give_up.clone(), stop.clone()))))
         .collect();
     for (name, h) in handles {
         // O laço por personagem não deveria falhar (o pânico da execução é pego dentro dele);
@@ -80,7 +96,20 @@ where
     }
 }
 
-async fn supervise_one<F, Fut, G, GFut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy, on_give_up: G)
+// Dorme `total`, acordando a cada ≤ 1 s para olhar a flag. Devolve true se a parada chegou.
+// PERF: até 600 timers de 1 s num backoff de 10 min — irrelevante (é um personagem parado). Um
+// `Notify` acordaria na hora, mas a flag fica um AtomicBool simples, lido também pelo live_loop.
+pub(crate) async fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) -> bool {
+    let deadline = tokio::time::Instant::now() + total;
+    loop {
+        if stop.load(Ordering::SeqCst) { return true; }
+        let now = tokio::time::Instant::now();
+        if now >= deadline { return false; }
+        tokio::time::sleep((deadline - now).min(Duration::from_secs(1))).await;
+    }
+}
+
+async fn supervise_one<F, Fut, G, GFut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>)
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = RunEnd> + Send + 'static,
@@ -93,15 +122,28 @@ where
     // PERF: Vec pequeno (≤ teto/h, 5) com `retain` por fim anormal — mais simples que um VecDeque.
     let mut restarts: Vec<tokio::time::Instant> = Vec::new();
     loop {
+        if stop.load(Ordering::SeqCst) {
+            crate::live_log::log_line_for(&name, "supervisor: parada pedida — não inicia");
+            return;
+        }
         let end = tokio::spawn(run_one(spec.clone())).await;
         let why = match end {
             Ok(RunEnd::Finished) => {
-                crate::live_log::log_line_for(&name, "supervisor: terminou normalmente — sem reinício");
+                let msg = if stop.load(Ordering::SeqCst) {
+                    "supervisor: parada pedida — personagem parou limpo, sem reinício"
+                } else {
+                    "supervisor: terminou normalmente — sem reinício"
+                };
+                crate::live_log::log_line_for(&name, msg);
                 return;
             }
             Ok(RunEnd::Stopped) => "parou (circuit-breaker / erro)".to_string(),
             Err(e) => join_error_text(e),
         };
+        if stop.load(Ordering::SeqCst) {
+            crate::live_log::log_line_for(&name, &format!("supervisor: {why}; parada pedida — sem reinício"));
+            return;
+        }
         let now = tokio::time::Instant::now();
         restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
         if restarts.len() as u32 >= policy.max_restarts_per_hour {
@@ -117,7 +159,10 @@ where
             "supervisor: {why}; reinício {}/{} da última hora em {wait}s",
             restarts.len() + 1, policy.max_restarts_per_hour
         ));
-        tokio::time::sleep(Duration::from_secs(wait)).await;
+        if sleep_unless_stopped(Duration::from_secs(wait), &stop).await {
+            crate::live_log::log_line_for(&name, "supervisor: parada pedida durante o backoff — sem reinício");
+            return;
+        }
         // Marca o reinício no instante em que ele acontece (depois do backoff).
         restarts.push(tokio::time::Instant::now());
     }
@@ -264,5 +309,44 @@ mod tests {
             RestartPolicy { max_restarts_per_hour: 2, base_backoff_secs: 1 }, hook).await;
         assert_eq!(*gave_up.lock().unwrap(), vec!["Flaky".to_string()]);
     }
-}
 
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_stops_restarting_when_stop_flag_set() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        crate::live_log::take_captured();
+        // Sempre Stopped (reiniciaria com backoff de 30 s). A parada chega aos 10 s, NO MEIO do
+        // backoff: o supervisor não reinicia e retorna já (não espera os 30 s).
+        let stop = Arc::new(AtomicBool::new(false));
+        let runs = Arc::new(Mutex::new(0u32));
+        let r = runs.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let r = r.clone();
+            async move { *r.lock().unwrap() += 1; RunEnd::Stopped }
+        };
+        let s = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            s.store(true, Ordering::SeqCst);
+        });
+        let t0 = tokio::time::Instant::now();
+        supervise_until(specs(&["Flaky", "Other"]), run_one, RestartPolicy::default(), |_: String| std::future::ready(()), stop.clone()).await;
+        assert_eq!(*runs.lock().unwrap(), 2, "1 execução por personagem, nenhum reinício");
+        assert!(t0.elapsed() <= Duration::from_secs(11), "acordou do backoff: {:?}", t0.elapsed());
+        let logs = crate::live_log::take_captured();
+        assert_eq!(logs.iter().filter(|l| l.contains("parada pedida")).count(), 2, "{logs:?}");
+
+        // Flag já ligada quando a execução termina com Stopped: também não reinicia (nem dorme).
+        let runs2 = Arc::new(Mutex::new(0u32));
+        let r2 = runs2.clone();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let s2 = stop2.clone();
+        let run_two = move |_spec: CharacterSpec| {
+            let (r2, s2) = (r2.clone(), s2.clone());
+            async move { *r2.lock().unwrap() += 1; s2.store(true, Ordering::SeqCst); RunEnd::Stopped }
+        };
+        let t1 = tokio::time::Instant::now();
+        supervise_until(specs(&["Flaky"]), run_two, RestartPolicy::default(), |_: String| std::future::ready(()), stop2).await;
+        assert_eq!(*runs2.lock().unwrap(), 1);
+        assert_eq!(t1.elapsed(), Duration::ZERO);
+    }
+}

@@ -6,6 +6,7 @@ use artifactsmmo_bot::world::loader;
 use artifactsmmo_bot::supervisor::{self, RestartPolicy};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const API_BASE_URL: &str = "https://api.artifactsmmo.com";
 
@@ -111,11 +112,17 @@ async fn main() {
             // teto/hora). O future do live_loop é Send com o cliente concreto (HttpGameClient):
             // as traits usam `async fn` sem bound de Send, mas o auto-trait é checado no tipo
             // concreto — então `tokio::spawn` no runtime multi-thread compila sem LocalSet.
+            // Parada limpa: SIGINT/SIGTERM ligam a flag; cada loop sai no próximo limite de tick
+            // (o passo em voo — inclusive compra/venda — completa e é lançado no livro), o
+            // supervisor para de reiniciar e `main` retorna (código 0).
+            let stop = Arc::new(AtomicBool::new(false));
+            tokio::spawn(watch_signals(stop.clone()));
             let account_for_give_up = account.clone();
+            let stop_for_loops = stop.clone();
             let run_one = move |spec: CharacterSpec| {
-                let (client, knowledge, account) = (client.clone(), knowledge.clone(), account.clone());
+                let (client, knowledge, account, stop) = (client.clone(), knowledge.clone(), account.clone(), stop_for_loops.clone());
                 let profile = profile_for(spec.role);
-                async move { repl::live_loop_shared(&*client, &spec.name, &knowledge, &profile, max_ticks, &account).await }
+                async move { repl::live_loop_until(&*client, &spec.name, &knowledge, &profile, max_ticks, &account, &stop).await }
             };
             // Desistiu de um personagem: o que ele deixou reservado em voo sai da riqueza
             // prometida da conta (o custo fica no teto) — sem ouro fantasma travando os outros.
@@ -128,13 +135,52 @@ async fn main() {
                     }
                 }
             };
-            supervisor::supervise_with_give_up(specs, run_one, RestartPolicy::default(), forget).await;
+            supervisor::supervise_until(specs, run_one, RestartPolicy::default(), forget, stop.clone()).await;
+            if stop.load(Ordering::SeqCst) {
+                live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
+            }
         }
         BootMode::Interactive => {
             let profile = profile_for(specs[0].role);
             repl::run(&*client, &character_name, &knowledge, &profile).await;
         }
     }
+}
+
+// Espera o próximo SIGINT (Ctrl-C) ou SIGTERM (`kill <pid>`). Devolve o nome do sinal. Sem
+// conseguir instalar o handler de SIGTERM (raro), fica só no Ctrl-C — e diz no log.
+async fn next_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = term.recv() => "SIGTERM",
+            },
+            Err(e) => {
+                live_log::log_line(&format!("live: sem handler de SIGTERM ({e}) — só Ctrl-C para a parada limpa"));
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl-C"
+    }
+}
+
+// 1º sinal: liga a flag (parada limpa). 2º sinal: o operador insiste — sai na hora (130), sabendo
+// que um passo em voo pode ficar sem lançamento no livro (mesmo efeito de um kill -9 de antes).
+async fn watch_signals(stop: Arc<AtomicBool>) {
+    let first = next_signal().await;
+    stop.store(true, Ordering::SeqCst);
+    live_log::log_line(&format!("live: {first} recebido — parada limpa: cada personagem termina o passo em curso; outro sinal força a saída"));
+    let second = next_signal().await;
+    live_log::log_line(&format!("live: {second} de novo — saída forçada sem esperar os passos em curso"));
+    std::process::exit(130);
 }
 
 // Resumo de uma linha do `GET /my/rates`. O formato exato não é contrato nosso: uma lista vira um
