@@ -867,6 +867,8 @@ pub(crate) struct SimWorld {
     // (personagem, chamada) na ordem em que aconteceram.
     pub(crate) calls: Vec<(String, String)>,
     pub(crate) withdraw_errors: std::collections::HashMap<String, u32>,
+    // Depósitos deste código respondem 462 (banco cheio).
+    pub(crate) bank_full_for: Option<String>,
 }
 
 pub(crate) struct SimClient {
@@ -878,11 +880,13 @@ impl SimClient {
     pub(crate) fn new(k: &'static crate::world::knowledge::Knowledge, chars: Vec<Character>, bank: Vec<ItemStack>) -> SimClient {
         SimClient { k, world: Mutex::new(SimWorld {
             chars: chars.into_iter().map(|c| (c.name.clone(), c)).collect(), bank, bank_gold: 0, calls: vec![],
-            withdraw_errors: Default::default(),
+            withdraw_errors: Default::default(), bank_full_for: None,
         }) }
     }
     // Os próximos `n` saques de `name` são recusados (404).
     pub(crate) fn refuse_withdraws(&self, name: &str, n: u32) { self.world.lock().unwrap().withdraw_errors.insert(name.into(), n); }
+    pub(crate) fn bank_full_for(&self, code: &str) { self.world.lock().unwrap().bank_full_for = Some(code.into()); }
+    pub(crate) fn set_inv_max(&self, name: &str, max: i32) { self.world.lock().unwrap().chars.get_mut(name).unwrap().inventory_max_items = max; }
     pub(crate) fn calls_of(&self, name: &str) -> Vec<String> {
         self.world.lock().unwrap().calls.iter().filter(|(n, _)| n == name).map(|(_, c)| c.clone()).collect()
     }
@@ -937,7 +941,9 @@ impl ActionClient for SimClient {
     async fn deposit_item(&self, name: &str, code: &str, quantity: i32) -> Result<DepositData, GameError> {
         sim_pause().await;
         let k = self.k;
+        let full = self.world.lock().unwrap().bank_full_for.as_deref() == Some(code);
         let (_, c) = self.with_char(name, format!("deposit({code},{quantity})"), |c, bank| {
+            if full { return Err(GameError::BankFull { message: "Your bank is full. (sim)".into() }); }
             if k.nearest_bank((c.x, c.y)) != Some((c.x, c.y)) { return Err(GameError::Api { code: 598, message: "fora do banco (sim)".into() }); }
             if c.quantity_of(code) < quantity { return Err(GameError::MissingItems { message: "sim".into() }); }
             take_from_inventory(c, code, quantity);
