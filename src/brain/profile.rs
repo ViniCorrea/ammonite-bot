@@ -53,6 +53,11 @@ impl Role {
         }
     }
 
+    // Quadro de pedidos (slice 5, Task 4): papéis de PROFISSÃO atendem pedidos de outros
+    // personagens (fabricam o item pedido e o deixam no banco). Fighter/Generalist nunca produzem
+    // (só pedem) — com 1 personagem (Generalist) o quadro fica inerte.
+    pub fn produces(self) -> bool { matches!(self, Role::Miner | Role::Woodcutter | Role::Crafter) }
+
     // Tipos de task aceitos por padrão, em ordem de preferência. Papéis de profissão só pegam
     // tasks de ITEM (usam a profissão): com tasks de monstros, um minerador novo (0 tasks_coin →
     // sem task de item) aceitaria uma de monstros e a luta da task (0.58) venceria a coleta do

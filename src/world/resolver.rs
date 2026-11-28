@@ -16,7 +16,10 @@ pub enum Need {
     Gather { resource: String, item: String, qty: i32 },
     Craft { item: String, qty: i32 },
     Withdraw { items: Vec<(String, i32)> },
-    Blocked { skill: String, level: i32 },
+    // Lacuna de skill: `skill` abaixo de `level`. `item`/`qty` = o NÓ bloqueado (slice 5, quadro de
+    // pedidos): na lacuna de CRAFT é o item cuja receita exige a skill (o que um produtor pode
+    // fabricar e deixar no banco) e `qty` o que falta dele; na lacuna de COLETA é o item cru.
+    Blocked { skill: String, level: i32, item: String, qty: i32 },
     // Comprar `qty` (exatamente o que falta depois do estoque) pela oferta `offer` do mercado.
     Buy { item: String, qty: i32, offer: BuyOffer },
     Unresolvable,
@@ -251,7 +254,7 @@ impl<'a, 's> Expander<'a, 's> {
             Kind::Covered => Need::Done,
             Kind::Unresolvable => Need::Unresolvable,
             Kind::Buy { offer } => Need::Buy { item: node.item.to_string(), qty: node.short, offer: offer.clone() },
-            Kind::RawBlocked { skill, level } => Need::Blocked { skill: skill.to_string(), level: *level },
+            Kind::RawBlocked { skill, level } => Need::Blocked { skill: skill.to_string(), level: *level, item: node.item.to_string(), qty: node.short },
             Kind::Raw { resource } => {
                 let total = self.gather_totals.get(node.item).copied().unwrap_or(node.short);
                 // Lote: só o que falta para o PRÓXIMO craft do pai (≥ 1), nunca acima do total.
@@ -263,7 +266,7 @@ impl<'a, 's> Expander<'a, 's> {
             }
             Kind::Craft { skill, level, gap, crafts, children } => {
                 // Subárvore de uma receita fora do alcance: nada de coletar/sacar para ela.
-                if *gap { return Need::Blocked { skill: skill.to_string(), level: *level }; }
+                if *gap { return Need::Blocked { skill: skill.to_string(), level: *level, item: node.item.to_string(), qty: node.short }; }
                 // Lote: ingredientes de 1 craft já NA MÃO (inventário real) → fabrica agora, antes
                 // de sacar/coletar o resto. Mantém o inventário pequeno (cadeias maiores que a
                 // capacidade terminam) ao custo de mais idas ao workshop.
@@ -525,7 +528,7 @@ mod tests {
     fn skill_gap_returns_blocked_and_lists_needs_skills() {
         let k = chain(1, 1, 5); // dagger exige weaponcrafting 5; tenho 1
         let r = resolve(&k, &skills1(), &Owned { inventory: &[], bank: &[] }, "copper_dagger", 1, None);
-        assert_eq!(r.next, Need::Blocked { skill: "weaponcrafting".to_string(), level: 5 });
+        assert_eq!(r.next, Need::Blocked { skill: "weaponcrafting".to_string(), level: 5, item: "copper_dagger".to_string(), qty: 1 });
         assert_eq!(r.needs_skills, vec![("weaponcrafting".to_string(), 5)]);
         assert_eq!(r.effort, 9.0); // calculado como se a skill estivesse satisfeita
         // lacuna num nó intermediário também bloqueia (a subárvore inteira)
@@ -627,7 +630,7 @@ mod tests {
     fn gathering_skill_gap_returns_blocked_with_needs_skills() {
         let k = gathering_world();
         let r = resolve(&k, &skills_mining(10), &Owned { inventory: &[], bank: &[] }, "mithril_bar", 1, None);
-        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20 }); // menor nível, não 30
+        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20, item: "mithril_ore".to_string(), qty: 3 }); // menor nível, não 30
         assert!(r.needs_skills.contains(&("mining".to_string(), 20)));
         assert!(r.effort.is_finite());
         assert_eq!(r.effort, 4.0); // 3 coletas (como se a lacuna fechasse) + 1 craft
@@ -653,7 +656,7 @@ mod tests {
         assert_eq!(r.needs_skills, vec![("mining".to_string(), 20)]);
         let i = inv(&[("copper_ore", 2)]);
         let r = resolve(&k, &s, &Owned { inventory: &i, bank: &[] }, "alloy", 1, None);
-        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20 });
+        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20, item: "mithril_ore".to_string(), qty: 1 });
     }
 
     #[test]
@@ -725,7 +728,7 @@ mod tests {
         assert_eq!(r.needs_skills, vec![("jewelrycrafting".to_string(), 5)]);
         let i = inv(&[("copper_bar", 1)]);
         let r = resolve(&k, &skills1(), &Owned { inventory: &i, bank: &[] }, "ring", 1, None);
-        assert_eq!(r.next, Need::Blocked { skill: "jewelrycrafting".to_string(), level: 5 });
+        assert_eq!(r.next, Need::Blocked { skill: "jewelrycrafting".to_string(), level: 5, item: "gem".to_string(), qty: 1 });
     }
 
     // --- Modo em lote por craft (resolve_batched, Task 5 da slice 3) ---
@@ -1019,7 +1022,7 @@ mod tests {
         // Empate (esforço da lacuna calculado como se fechasse: 3 + 1 vs 1 + 3 ouro) → fabrica.
         let k = gathering_world();
         let r = resolve(&k, &skills_mining(10), &none_owned(), "mithril_bar", 1, Some(&ctx(&m, RICH, 0)));
-        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20 });
+        assert_eq!(r.next, Need::Blocked { skill: "mining".to_string(), level: 20, item: "mithril_ore".to_string(), qty: 3 });
     }
 
     #[test]

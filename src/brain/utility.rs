@@ -11,6 +11,8 @@ use crate::world::models::GeOrder;
 use crate::brain::selling::{ingredient_codes, surplus_to_sell, SellPlan};
 use crate::world::resolver::{resolve_batched, MarketCtx, Need, Owned, MAX_DEPTH};
 use crate::world::skills::SkillXp;
+use crate::brain::account::{BoardView, Request, RequestId};
+use crate::brain::requests::{producer_effort, FULFILL_MAX_EFFORT_ACTIONS};
 
 pub struct WorldState<'a> {
     pub hp: i32,
@@ -65,6 +67,11 @@ pub struct WorldState<'a> {
     // lixo para a venda como o produto atual, exceto se o keep (meta/task/insumos) ou o pool os
     // protege. Vazio para Fighter/Generalist.
     pub role_junk: &'a [String],
+    // Quadro de pedidos (slice 5, Task 4): a vista DESTE personagem no tick (produtores, meus
+    // pedidos, cooldowns, o claim que eu seguro). None (REPL/testes antigos) ou vista vazia (1
+    // personagem) = comportamento da slice 4 exato. `bank_all`/`bank_items` já chegam SEM as
+    // reservas de outros personagens (o live_loop desconta).
+    pub board: Option<&'a BoardView>,
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -115,6 +122,22 @@ pub enum Candidate {
     // da meta de gear: o passo é a atividade de best_training (coleta/craft, tile do pos REAL), o
     // saque dos insumos do banco ou o staging para caber o saque.
     RoleTrain { skill: String, step: RoleTrainStep },
+    // ---- Quadro de pedidos (slice 5, Task 4) ----
+    // Produtor atendendo o pedido `request_id` (o claim que ele segura): o próximo passo da cadeia
+    // de `item` pelo resolvedor em lote com AS SKILLS DELE e o banco (coletar / fabricar / sacar /
+    // staging) e, com o produto na mão, depositá-lo no banco (o live_loop marca Ready).
+    FulfillRequest { request_id: RequestId, item: String, qty: i32, step: FulfillStep },
+}
+
+// Passo do atendimento de um pedido (mesma tradução do gear: GearGather/GearCraft/GearWithdraw/
+// GearStage), mais o depósito do PRODUTO.
+#[derive(Debug, PartialEq, Clone)]
+pub enum FulfillStep {
+    Gather { resource: String, tile: (i32, i32) },
+    Craft { item: String, tile: (i32, i32) },
+    Withdraw(Vec<(String, i32)>),
+    Stage(Vec<(String, i32)>),
+    Deposit,
 }
 
 // Passo do treino de papel. Act = a mesma atividade do Train da slice 3 (Move e Gather/Craft);
@@ -175,6 +198,7 @@ impl Candidate {
             Candidate::SellSurplus { .. } => 2,
             Candidate::CancelStaleOrder { .. } => 2,
             Candidate::RoleTrain { .. } => 1,
+            Candidate::FulfillRequest { .. } => 1,
         }
     }
 }
@@ -288,6 +312,11 @@ pub const ROLE_TRAIN_STEP: i32 = 1;
 // o treino de papel mora na faixa ociosa 0.505–0.508, então um teto maior só ocupa tempo que
 // seria de luta/coleta comum. O orçamento da meta é capado à parte (budget::ROLE_BUDGET_MAX_ACTIONS).
 pub const ROLE_MAX_EFFORT_ACTIONS: f64 = 500.0;
+// Quadro de pedidos (slice 5, Task 4): atender o pedido de OUTRO personagem fica logo ACIMA dos
+// scores de papel (o produtor prefere produzir o que alguém precisa a treinar/coletar à toa) e
+// ABAIXO da venda ativa (0.51), do gear, das tasks e das rampas urgentes:
+//   SellSurplus ativo 0.51 > FulfillRequest 0.509 > RoleTrain 0.508 > RoleGather 0.505 > Fight/Gather 0.5.
+pub const FULFILL_SCORE: f64 = 0.509;
 
 pub fn ramp_below(x: f64, t: f64) -> f64 {
     0.5 + 0.5 * ((t - x) / t).clamp(-1.0, 1.0)
@@ -582,7 +611,11 @@ fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
     let market = market_ctx(s);
     match resolve_batched(s.knowledge, &s.skills, &owned, &goal.item, 1, market.as_ref()).next {
         // O resolvedor para de responder Blocked quando a skill chega ao nível: o treino acaba sozinho.
-        Need::Blocked { skill, level } => train_candidate(s, goal, &skill, level),
+        // Lacuna de CRAFT que um produtor da conta cobre (quadro de pedidos): sem candidato — a meta
+        // espera o item aparecer no banco (vira Withdraw sozinha). Sem produtor / em cooldown /
+        // lacuna de coleta → o treino de sempre (slice 3).
+        Need::Blocked { item, qty, .. } if waits_for_request(s, &item, qty) => None,
+        Need::Blocked { skill, level, .. } => train_candidate(s, goal, &skill, level),
         Need::Gather { resource, .. } => nearest_tile(s.knowledge.resource_tiles(&resource), s.pos)
             .map(|tile| Candidate::GearGather { code: resource, tile }),
         Need::Craft { item, .. } => workshop_for(s, &item).map(|tile| Candidate::GearCraft { code: item, tile }),
@@ -675,6 +708,10 @@ fn economy_candidates(s: &WorldState, goal: Option<&GearGoal>, role: Option<&Rol
     for p in s.role_junk.iter().filter(|p| !needed.contains(*p) && !inputs.contains_key(*p)) {
         keep.remove(p);
     }
+    // Quadro de pedidos (slice 5): nunca vende um código reservado (de qualquer solicitante) nem a
+    // cadeia do pedido que este produtor atende (o produto vai para o banco, não para a venda).
+    if let Some(b) = s.board { keep.extend(b.reserved_codes.iter().cloned()); }
+    if let Some(r) = my_claim(s) { keep.extend(chain_per_craft(k, &r.item).into_keys()); }
     // PERF: clona o pool (≤ dezenas de entradas) só com produto de treino a descartar.
     let pool_for_sale = junk.map(|p| GearPool { items: s.gear_pool.items.iter().filter(|(c, _, _)| c != p).cloned().collect() });
     let pool = pool_for_sale.as_ref().unwrap_or(s.gear_pool);
@@ -790,6 +827,68 @@ fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> 
         Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
     }
 }
+
+// ---- Quadro de pedidos (slice 5, Task 4) ----
+
+// A meta de gear deste personagem está bloqueada no nó `item` (qty `qty`) e deve ESPERAR um
+// produtor em vez de treinar? Só se: há quadro; `item` tem receita (lacuna de skill de CRAFT, não
+// de coleta — essa o treino resolve); e (já existe pedido meu ativo para ele) OU (não está em
+// cooldown E algum OUTRO personagem produtor consegue fabricá-lo agora: resolvedor com as skills
+// dele + o banco, sem lacuna, esforço ≤ FULFILL_MAX_EFFORT_ACTIONS). Um personagem sozinho nunca
+// vê produtor → nunca espera (slice 4 exata).
+// PERF: ≤ 4 resolves (1 por produtor) só no tick em que a meta está bloqueada.
+fn waits_for_request(s: &WorldState, item: &str, qty: i32) -> bool {
+    let Some(b) = s.board else { return false };
+    if s.knowledge.recipe(item).is_none() { return false; }
+    if b.mine_for(item).is_some() { return true; }
+    !b.in_cooldown(item) && b.producers.iter()
+        .any(|(_, sk)| producer_effort(s.knowledge, sk, s.bank_all, item, qty, FULFILL_MAX_EFFORT_ACTIONS).is_some())
+}
+
+/// O que este personagem deve ter postado no quadro neste tick para a meta `goal`: o nó bloqueado
+/// (item, qty) quando a meta espera um produtor (waits_for_request). O live_loop posta (o quadro
+/// deduplica). Mesma regra do gear_candidate: a L1 nunca espera sem que o pedido exista/vá existir.
+pub fn requested_item(s: &WorldState, goal: Option<&GearGoal>) -> Option<(String, i32)> {
+    let goal = goal?;
+    s.board?;
+    let owned = Owned { inventory: s.inventory, bank: s.bank_all };
+    let market = market_ctx(s);
+    match resolve_batched(s.knowledge, &s.skills, &owned, &goal.item, 1, market.as_ref()).next {
+        Need::Blocked { item, qty, .. } if waits_for_request(s, &item, qty) => Some((item, qty)),
+        _ => None,
+    }
+}
+
+// Passo do produtor para o pedido `req` (o claim que ele segura): produto na mão (≥ o que falta) →
+// depositar; senão o resolvedor em lote com as skills DELE e o banco (sem mercado: pedido nunca
+// gasta ouro). Lacuna/inresolvível → sem candidato (o claim fica velho e volta a Open: CLAIM_TTL).
+// PERF: 1 resolve_batched por tick enquanto há claim; cold path.
+fn fulfill_candidate(s: &WorldState, req: &Request) -> Option<Candidate> {
+    if !s.profile.role().produces() { return None; }
+    let k = s.knowledge;
+    let remaining = (req.qty - req.delivered).max(1);
+    let wrap = |step| Some(Candidate::FulfillRequest { request_id: req.id, item: req.item.clone(), qty: remaining, step });
+    if qty_in(s.inventory, &req.item) >= remaining {
+        k.nearest_bank(s.pos)?;
+        return wrap(FulfillStep::Deposit);
+    }
+    let owned = Owned { inventory: s.inventory, bank: s.bank_all };
+    match resolve_batched(k, &s.skills, &owned, &req.item, remaining, None).next {
+        Need::Gather { resource, .. } => nearest_tile(k.resource_tiles(&resource), s.pos)
+            .and_then(|tile| wrap(FulfillStep::Gather { resource, tile })),
+        Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| wrap(FulfillStep::Craft { item, tile })),
+        Need::Withdraw { items } => {
+            k.nearest_bank(s.pos)?;
+            let items = cap_to_room(s, items);
+            if !items.is_empty() { return wrap(FulfillStep::Withdraw(items)); }
+            stage_keep(s, &chain_per_craft(k, &req.item)).and_then(|keep| wrap(FulfillStep::Stage(keep)))
+        }
+        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
+    }
+}
+
+// Pedido que este personagem segura como produtor (None sem quadro / sem claim).
+fn my_claim<'a>(s: &WorldState<'a>) -> Option<&'a Request> { s.board.and_then(|b| b.claim.as_ref()) }
 
 // ---- Papéis (slice 5) ----
 
@@ -967,6 +1066,15 @@ fn deposit_step(s: &WorldState) -> Step {
         let e = per.entry(code).or_insert(0);
         *e = (*e).max(q);
     }
+    // Pedido que este produtor atende (slice 5): os insumos ficam (o depósito não desfaz o
+    // progresso), o PRODUTO nunca fica — ele tem de ir ao banco (lá o live_loop marca Ready).
+    if let Some(r) = my_claim(s) {
+        for (code, q) in chain_per_craft(s.knowledge, &r.item) {
+            let e = per.entry(code).or_insert(0);
+            *e = (*e).max(q);
+        }
+        per.remove(&r.item);
+    }
     if per.is_empty() { return Step::Deposit; }
     let limit = DEPOSIT_FULL * s.inv_max as f64;
     let mut keep: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
@@ -1083,10 +1191,11 @@ fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<It
     let equip = equip_loadout_candidate(s, cache.pt.as_ref());
     let economy = economy_candidates(s, cache.goal.as_ref(), cache.role.as_ref());
     let role_train = cache.role.as_ref().and_then(|g| role_train_candidate(s, g));
+    let fulfill = my_claim(s).and_then(|r| fulfill_candidate(s, r));
 
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
         .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s)).chain(gear)
-        .chain(economy).chain(role_gather).chain(role_train)
+        .chain(economy).chain(role_gather).chain(role_train).chain(fulfill)
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -1198,6 +1307,28 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
             if s.pos != bank { return Step::Move { x: bank.0, y: bank.1 }; }
             if keep.is_empty() { Step::Deposit } else { Step::DepositExcept { keep: keep.clone() } }
         }
+        Candidate::FulfillRequest { step, item, .. } => fulfill_step(s, step, item),
+    }
+}
+
+// Passo concreto do atendimento: igual ao gear; o depósito leva SÓ o produto (DepositExcept com
+// todo o resto do inventário no keep) — o keep-set do Deposit normal nunca o segura.
+fn fulfill_step(s: &WorldState, step: &FulfillStep, product: &str) -> Step {
+    let at = |tile: &(i32, i32), then: Step| if s.pos == *tile { then } else { Step::Move { x: tile.0, y: tile.1 } };
+    let bank = || s.knowledge.nearest_bank(s.pos)
+        .expect("next_step(FulfillRequest) sem banco: fulfill_candidate não deveria ter emitido");
+    match step {
+        FulfillStep::Gather { tile, .. } => at(tile, Step::Gather),
+        FulfillStep::Craft { item, tile } => at(tile, Step::Craft { code: item.clone() }),
+        FulfillStep::Withdraw(items) => at(&bank(), Step::Withdraw { items: items.clone() }),
+        FulfillStep::Stage(keep) => at(&bank(), if keep.is_empty() { Step::Deposit } else { Step::DepositExcept { keep: keep.clone() } }),
+        FulfillStep::Deposit => {
+            let mut keep: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+            for x in s.inventory.iter().filter(|x| x.quantity > 0 && x.code != product) {
+                *keep.entry(x.code.clone()).or_default() += x.quantity;
+            }
+            at(&bank(), if keep.is_empty() { Step::Deposit } else { Step::DepositExcept { keep: keep.into_iter().collect() } })
+        }
     }
 }
 
@@ -1251,6 +1382,7 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
         Candidate::CancelStaleOrder { .. } => CANCEL_ORDER_SCORE,
         // Constante: a meta de papel não depende de ganho (só nasce dentro do teto de esforço).
         Candidate::RoleTrain { .. } => ROLE_TRAIN_SCORE,
+        Candidate::FulfillRequest { .. } => FULFILL_SCORE,
     }
 }
 
@@ -1319,7 +1451,7 @@ mod tests {
     fn no_pool() -> &'static GearPool { Box::leak(Box::new(GearPool::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[] }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -1328,7 +1460,7 @@ mod tests {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[],
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
         }
     }
 
@@ -1366,7 +1498,7 @@ mod tests {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: CombatStats::default(), knowledge: k, inventory, bank_items, bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[],
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
         }
     }
 
@@ -1455,7 +1587,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[] };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None };
         assert_eq!(decide(&s), None);
     }
 
@@ -1472,7 +1604,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[] };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -1695,7 +1827,7 @@ mod tests {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[],
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
         }
     }
 
@@ -1751,7 +1883,7 @@ mod tests {
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(),
             loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Default::default(),
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[],
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
         }
     }
 
@@ -2714,7 +2846,7 @@ mod tests {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
             knowledge: k, inventory: inv, bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[],
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
         }
     }
     fn items_task<'a>(code: &'a str, progress: i32, total: i32) -> Option<ActiveTask<'a>> {
@@ -3790,5 +3922,226 @@ mod tests {
         // No pool de gear continua protegido (só o produto ATUAL sai do pool).
         s.gear_pool = gpool(&[("copper_dagger", 5, Source::Inventory)]);
         assert!(!sells_dagger(&s));
+    }
+
+    // ---------------- Quadro de pedidos (slice 5, Task 4) ----------------
+
+    fn view(v: BoardView) -> &'static BoardView { Box::leak(Box::new(v)) }
+    fn smith_sk() -> Skills { Skills { mining: 1, weaponcrafting: 3, ..Default::default() } }
+    fn with_producer(extra: impl FnOnce(&mut BoardView)) -> &'static BoardView {
+        let mut v = BoardView { producers: vec![("smith".into(), smith_sk())], ..Default::default() };
+        extra(&mut v);
+        view(v)
+    }
+    fn req(id: u64, item: &str, qty: i32, requester: &str, state: crate::brain::account::RequestState) -> Request {
+        Request { id, item: item.into(), qty, requester: requester.into(), posted_tick: 0, state, touched_tick: 0, delivered: 0 }
+    }
+    fn is_train(c: &Option<Candidate>) -> bool { matches!(c, Some(Candidate::Train { .. })) }
+
+    #[test]
+    fn requester_posts_when_craft_skill_missing_and_producer_exists() {
+        // Espada exige weaponcrafting 3; o lutador tem 1. Sem quadro: treina (slice 3).
+        let k = deep_world(3, 2, 3);
+        let s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        let goal = current_gear_goal(&s);
+        assert!(is_train(&decide(&s)), "{:?}", decide(&s));
+        assert_eq!(requested_item(&s, goal.as_ref()), None);
+        // Com um produtor (smith, weaponcrafting 3) na conta: pede a ESPADA (o nó bloqueado) e não
+        // treina nem gasta a meta — o resto segue (luta/coleta).
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        s.board = Some(with_producer(|_| {}));
+        assert_eq!(requested_item(&s, goal.as_ref()), Some(("copper_sword".to_string(), 1)));
+        let d = decide(&s);
+        assert!(!is_train(&d) && !d.as_ref().is_some_and(is_gear_candidate), "{d:?}");
+        // Pedido meu já ativo (Open/Claimed/Ready sem o item visível ainda): continua esperando.
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        s.board = Some(view(BoardView { mine: vec![req(1, "copper_sword", 1, "me", crate::brain::account::RequestState::Open)], ..Default::default() }));
+        assert!(!is_train(&decide(&s)));
+        // Quando o item aparece no banco: o resolvedor sozinho dá o saque.
+        let bank = [ItemStack { code: "copper_sword".into(), quantity: 1 }];
+        let mut s = deep_state(&k, &[], &bank, (0, 0), 100, crafter(1));
+        s.board = Some(with_producer(|_| {}));
+        assert_eq!(requested_item(&s, goal.as_ref()), None);
+    }
+
+    #[test]
+    fn request_without_possible_producer_expires_and_goal_falls_back() {
+        let k = deep_world(3, 2, 3);
+        let goal = current_gear_goal(&deep_state(&k, &[], &[], (0, 0), 100, crafter(1)));
+        // Produtor que NÃO alcança a receita (weaponcrafting 1): ninguém pode → treina, não pede.
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        s.board = Some(view(BoardView { producers: vec![("smith".into(), crafter(1))], ..Default::default() }));
+        assert_eq!(requested_item(&s, goal.as_ref()), None);
+        assert!(is_train(&decide(&s)));
+        // O pedido expirou (cooldown de repostagem): volta ao comportamento antigo, mesmo com produtor.
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+        s.board = Some(with_producer(|v| v.cooldown = vec!["copper_sword".into()]));
+        assert_eq!(requested_item(&s, goal.as_ref()), None, "não reposta durante o cooldown");
+        assert!(is_train(&decide(&s)));
+        // Lacuna de COLETA (não de craft) nunca vira pedido: o treino a resolve.
+        assert!(!waits_for_request(&s, "copper_ore", 1));
+    }
+
+    #[test]
+    fn single_character_board_is_inert() {
+        // Vista vazia (1 personagem: nenhum outro produtor, nenhum pedido) == sem quadro.
+        let k = deep_world(3, 2, 3);
+        for (inv0, wc) in [(vec![], 1), (vec![("copper_ore", 3)], 3), (vec![("copper_bar", 2)], 3)] {
+            let i = slots(&bmap(&inv0));
+            let a = deep_state(&k, &i, &[], (0, 0), 100, crafter(wc));
+            let mut b = deep_state(&k, &i, &[], (0, 0), 100, crafter(wc));
+            b.board = Some(view(BoardView::default()));
+            assert_eq!(decide(&a), decide(&b));
+            assert_eq!(requested_item(&b, current_gear_goal(&b).as_ref()), None);
+        }
+    }
+
+    #[test]
+    fn producer_fulfills_claim_and_deposits_product() {
+        use crate::brain::account::RequestState;
+        use crate::brain::profile::Role;
+        let k = deep_world(3, 2, 3);
+        let claim = req(7, "copper_sword", 1, "fighter", RequestState::Claimed { by: "smith".into() });
+        let board = view(BoardView { claim: Some(claim.clone()), ..Default::default() });
+        // Inventário vazio: coleta o minério da cadeia (skills DELE). (A espada não é meta de gear
+        // dele aqui: skip — senão a meta própria, em preempção, viria antes.)
+        let no_self = Box::leak(Box::new(vec!["copper_sword".to_string()]));
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, smith_sk());
+        s.skip_gear = no_self;
+        s.profile = role_prof(Role::Crafter);
+        s.board = Some(board);
+        let d = decide(&s).unwrap();
+        assert!(matches!(&d, Candidate::FulfillRequest { request_id: 7, step: FulfillStep::Gather { .. }, .. }), "{d:?}");
+        assert!((score(&d, &s) - FULFILL_SCORE).abs() < 1e-12);
+        // Barras no banco: saca.
+        let bank = [ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let mut s = deep_state(&k, &[], &bank, (0, 0), 100, smith_sk());
+        s.profile = role_prof(Role::Crafter);
+        s.board = Some(board);
+        s.skip_gear = no_self;
+        assert!(matches!(decide(&s), Some(Candidate::FulfillRequest { step: FulfillStep::Withdraw(_), .. })), "{:?}", decide(&s));
+        // Fighter/Generalist nunca produzem (mesmo com um claim "fantasma").
+        let mut s = deep_state(&k, &[], &bank, (0, 0), 100, smith_sk());
+        s.board = Some(board);
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::FulfillRequest { .. })));
+    }
+
+    #[test]
+    fn deposit_of_product_not_blocked_by_keep_set() {
+        use crate::brain::account::RequestState;
+        use crate::brain::profile::Role;
+        let k = deep_world(3, 2, 3);
+        let claim = req(7, "copper_sword", 1, "fighter", RequestState::Claimed { by: "smith".into() });
+        let board = view(BoardView { claim: Some(claim), ..Default::default() });
+        // Produto na mão (+ 1 barra e 1 minério): o passo do pedido deposita SÓ o produto.
+        let i = inv(&[("copper_sword", 1), ("copper_bar", 1), ("copper_ore", 2)]);
+        let mut s = deep_state(&k, &i, &[], (5, 5), 100, smith_sk());
+        s.profile = role_prof(Role::Crafter);
+        s.board = Some(board);
+        let d = decide(&s).unwrap();
+        assert!(matches!(&d, Candidate::FulfillRequest { step: FulfillStep::Deposit, .. }), "{d:?}");
+        assert_eq!(next_step(&d, &s), Step::DepositExcept { keep: vec![("copper_bar".into(), 1), ("copper_ore".into(), 2)] });
+        // Longe do banco: vai até ele.
+        s.pos = (0, 0);
+        assert_eq!(next_step(&d, &s), Step::Move { x: 5, y: 5 });
+        // O Deposit comum (mochila cheia) poupa os insumos do pedido mas NUNCA o produto.
+        let mut full = deep_state(&k, &i, &[], (5, 5), 100, smith_sk());
+        full.profile = role_prof(Role::Crafter);
+        full.board = Some(board);
+        full.inv_count = 95;
+        match next_step(&Candidate::Deposit, &full) {
+            Step::DepositExcept { keep } => assert!(keep.iter().all(|(c, _)| c != "copper_sword"), "{keep:?}"),
+            Step::Deposit => {}
+            other => panic!("{other:?}"),
+        }
+        // A venda nunca leva a cadeia do pedido (produto incluso).
+        let m = mk_market(&[], &[npc_item("copper_sword", None, Some(500)), npc_item("copper_bar", None, Some(500))]);
+        let mut sell = deep_state(&k, &i, &[], (0, 0), 100, smith_sk());
+        sell.profile = role_prof(Role::Crafter);
+        sell.board = Some(board);
+        sell.market = Some(m);
+        sell.gold = 1_000;
+        sell.hand_gold = 1_000;
+        assert!(!econ_of(&sell).iter().any(|c| matches!(c, Candidate::SellSurplus { plan, .. } if plan.item == "copper_sword" || plan.item == "copper_bar")),
+            "{:?}", econ_of(&sell));
+    }
+
+    #[test]
+    fn reserved_items_never_sold_or_consumed_by_others() {
+        let k = deep_world(3, 2, 3);
+        let m = mk_market(&[], &[npc_item("feather", None, Some(50))]);
+        let i = inv(&[("feather", 5)]);
+        let base = |board: Option<&'static BoardView>| {
+            let mut s = deep_state(&k, &i, &[], (0, 0), 100, crafter(1));
+            s.market = Some(m);
+            s.gold = 1_000;
+            s.hand_gold = 1_000;
+            s.board = board;
+            econ_of(&s).into_iter().any(|c| matches!(c, Candidate::SellSurplus { plan, .. } if plan.item == "feather"))
+        };
+        assert!(base(None), "controle: feather é vendável");
+        assert!(!base(Some(view(BoardView { reserved_codes: vec!["feather".into()], ..Default::default() }))),
+            "código reservado nunca vai à venda");
+        // Consumo: 2 barras no banco reservadas para OUTRO; a vista do banco deste personagem (a
+        // que o live_loop monta) não as tem → o resolvedor coleta em vez de sacar.
+        let bank = [ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let mine = crate::brain::requests::bank_minus_reserved(&bank, &[("copper_bar".into(), 2)]);
+        let s = deep_state(&k, &[], &mine, (0, 0), 100, crafter(3));
+        assert_eq!(gear_cand(&s), Some(Candidate::GearGather { code: "copper_rocks".into(), tile: (2, 0) }));
+        let s = deep_state(&k, &[], &bank, (0, 0), 100, crafter(3));
+        assert!(matches!(decide(&s), Some(Candidate::GearWithdraw { .. })), "o solicitante (sem desconto) saca: {:?}", decide(&s));
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn fulfill_score_sits_between_role_and_sell_active() {
+        assert!(FULFILL_SCORE > ROLE_TRAIN_SCORE && FULFILL_SCORE > ROLE_GATHER_SCORE);
+        assert!(FULFILL_SCORE < SELL_SCORE_ACTIVE);
+        for d in [0.505, 0.508, 0.51] { assert!((FULFILL_SCORE - d).abs() > 1e-9, "distinto de {d}"); }
+        for above in [TRAIN_SCORE, GEAR_GATHER_SCORE, GEAR_CRAFT_SCORE, GEAR_BUY_SCORE, GEAR_WITHDRAW_SCORE,
+                      REST_TO_FIGHT_SCORE, TASK_FIGHT_SCORE, TASK_GATHER_SCORE, CRAFT_SCORE, EQUIP_LOADOUT_SCORE,
+                      PREEMPT_TRAIN, PREEMPT_WITHDRAW] {
+            assert!(FULFILL_SCORE < above);
+        }
+    }
+
+    #[test]
+    fn expired_ready_request_releases_reservation_and_item_becomes_sellable() {
+        use crate::brain::account::{RequestBoard, REQUEST_TTL};
+        let k = deep_world(3, 2, 3);
+        let m = mk_market(&[], &[npc_item("feather", None, Some(50))]);
+        let i = inv(&[("feather", 5)]);
+        let mut b = RequestBoard::default();
+        let id = b.post("feather", 5, "fighter", 0).unwrap();
+        b.mark_ready(id, 0);
+        let sells = |v: BoardView| {
+            let mut s = deep_state(&k, &i, &[], (0, 0), 100, crafter(1));
+            s.market = Some(m);
+            s.gold = 1_000;
+            s.hand_gold = 1_000;
+            s.board = Some(view(v));
+            econ_of(&s).into_iter().any(|c| matches!(c, Candidate::SellSurplus { plan, .. } if plan.item == "feather"))
+        };
+        assert!(!sells(b.view("miner", 1)), "reservado: ninguém vende");
+        b.expire(REQUEST_TTL);
+        assert!(sells(b.view("miner", REQUEST_TTL)), "expirou pronto: a reserva sai e o item volta a ser vendável");
+    }
+
+    #[test]
+    fn requester_does_not_repost_during_cooldown() {
+        use crate::brain::account::{RequestBoard, REPOST_COOLDOWN_TICKS, REQUEST_TTL};
+        let k = deep_world(3, 2, 3);
+        let mut b = RequestBoard::default();
+        b.register("smith", true, smith_sk());
+        b.post("copper_sword", 1, "me", 0).unwrap();
+        b.expire(REQUEST_TTL);
+        let goal = current_gear_goal(&deep_state(&k, &[], &[], (0, 0), 100, crafter(1)));
+        let at = |now: u64| {
+            let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(1));
+            s.board = Some(view(b.view("me", now)));
+            (requested_item(&s, goal.as_ref()), is_train(&decide(&s)))
+        };
+        assert_eq!(at(REQUEST_TTL + 1), (None, true), "cooldown: treina, não reposta");
+        assert_eq!(at(REQUEST_TTL + REPOST_COOLDOWN_TICKS), (Some(("copper_sword".into(), 1)), false), "depois do cooldown pede de novo");
     }
 }

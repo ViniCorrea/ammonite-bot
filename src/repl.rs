@@ -588,6 +588,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             hand_gold: character.gold,
             bought_cost: economy.bought_cost(),
             role_junk: &role_junk,
+            board: None,
             spent_today,
             own_orders: economy.own_orders(),
             stale_order: stale.as_deref(),
