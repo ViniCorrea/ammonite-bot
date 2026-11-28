@@ -402,6 +402,9 @@ impl RequestBoard {
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize { self.requests.len() }
+    // Quantos pedidos já foram criados (ids distintos) — prova de "sem repostagem".
+    #[cfg(test)]
+    pub(crate) fn posted_total(&self) -> u64 { self.next_id }
 }
 
 // Mudança local nas ordens próprias (criada / cancelada) feita DURANTE um refresh em voo de

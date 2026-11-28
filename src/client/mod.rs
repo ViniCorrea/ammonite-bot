@@ -109,4 +109,4 @@ pub trait DataClient {
 #[cfg(test)]
 mod mock;
 #[cfg(test)]
-pub(crate) use mock::{character_at, deposit_ok, gather_ok, move_ok, network_error, rest_ok, MockGameClient, MockDataClient};
+pub(crate) use mock::{character_at, deposit_ok, gather_ok, move_ok, network_error, rest_ok, MockGameClient, MockDataClient, SimClient};

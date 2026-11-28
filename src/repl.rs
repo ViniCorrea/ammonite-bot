@@ -493,6 +493,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // Produtos de treino de papel desta sessão (lixo para a venda; ver WorldState.role_junk).
     // PERF: Vec com busca linear — um punhado de códigos por sessão.
     let mut role_products: Vec<String> = Vec::new();
+    // Quadro de pedidos (slice 5, Task 4). Papel produtor (Crafter/Miner/Woodcutter) atende pedidos
+    // de outros; qualquer um pode pedir. Itens que ESTE produtor não deve mais pegar: sessão (recusa,
+    // orçamento estourado, claim que ficou velho) e janela (outro erro de estado).
+    let produces = profile.role().produces();
+    let mut skip_fulfill_session: Vec<String> = Vec::new();
+    let mut skip_fulfill_window: Vec<(String, usize)> = Vec::new();
+    // Pedidos MEUS já vistos prontos (forçam 1 releitura do banco: o item está lá).
+    let mut seen_ready: Vec<crate::brain::account::RequestId> = Vec::new();
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -504,6 +512,37 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 break;
             }
         }
+        // Quadro de pedidos: TTLs, registro deste personagem como produtor (ou não) e a vista dele
+        // neste tick — tudo numa closure síncrona (o lock nunca atravessa um .await). Unidade de
+        // tempo do quadro = tick da CONTA (ver brain::account). Com 1 personagem a vista é vazia.
+        let skills_now = character.skills();
+        let (mut board, board_events, acct_now, reserved) = account.with(|a| {
+            let now = a.observe_tick(name, tick) as u64;
+            let ev = a.requests.expire(now);
+            a.requests.register(name, produces, skills_now);
+            let reserved: Vec<(String, i32)> = a.requests.reserved_codes().into_iter()
+                .map(|c| { let q = a.requests.reserved_for_others(&c, name); (c, q) })
+                .filter(|(_, q)| *q > 0).collect();
+            (a.requests.view(name, now), ev, now, reserved)
+        }).await;
+        for ev in &board_events {
+            match ev {
+                crate::brain::account::BoardEvent::Expired { id, item, requester, was_ready } => crate::live_log::log_line(&format!(
+                    "[{}] quadro: pedido {} ({} de {}) expirou{}", tick + 1, id, item, requester,
+                    if *was_ready { " pronto e não sacado — reserva largada" } else { " sem ficar pronto" })),
+                crate::brain::account::BoardEvent::ClaimReleased { id, item, by } => {
+                    crate::live_log::log_line(&format!("[{}] quadro: claim de {} no pedido {} ({}) sem progresso — liberado", tick + 1, by, id, item));
+                    // Meu claim ficou velho: não o pego de novo nesta sessão (senão pegaria/largaria
+                    // em ciclo, travando o pedido para os outros produtores).
+                    if by == name && !skip_fulfill_session.contains(item) { skip_fulfill_session.push(item.clone()); }
+                }
+            }
+        }
+        if let Some(r) = board.mine.iter().find(|r| r.is_ready() && !seen_ready.contains(&r.id)) {
+            seen_ready.push(r.id);
+            bank_gear_read_at = None; // o item pedido chegou ao banco: relê já
+        }
+
         // Pré-checagem PURA (sem I/O): só busca bank_items se realmente falta
         // material — evita 1+ request de rede por tick na maioria dos ticks
         // (memória de projeto: rede é o custo real, CPU entre ações é de graça).
@@ -511,7 +550,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             .map(|r| crate::brain::utility::recipe_deficit(r, &character.inventory))
             .unwrap_or_default();
 
-        let bank_items: Vec<crate::models::ItemStack> = if deficit.is_empty() {
+        let bank_items_raw: Vec<crate::models::ItemStack> = if deficit.is_empty() {
             Vec::new()
         } else {
             let mut acc = Vec::new();
@@ -522,6 +561,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             }
             acc
         };
+        // Reservas de OUTROS personagens não existem para mim (nem no caminho legado do CRAFT_TARGET).
+        let bank_items = crate::brain::requests::bank_minus_reserved(&bank_items_raw, &reserved);
 
         // O mesmo cache alimenta a meta de gear e o resolvedor (WorldState.bank_all): uma meta
         // de gear só existe com monstro conhecido (best_gear_goal avalia contra monstros) e
@@ -537,10 +578,30 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let loadout = character.loadout();
         skip_withdraw.retain(|(_, t)| tick < t + BANK_GEAR_REFRESH_TICKS);
         // PERF: clona o cache do banco por tick (dezenas de ItemStack) só para filtrar; cold path.
-        let bank_for_pool: Vec<crate::models::ItemStack> = bank_gear.iter()
+        let bank_unreserved: Vec<crate::models::ItemStack> = bank_gear.iter()
             .filter(|b| !skip_withdraw.iter().any(|(c, _)| *c == b.code))
             .cloned().collect();
-        let gear_pool = crate::brain::loadout::build_pool(knowledge, &character, &bank_for_pool);
+        // Banco visto por este personagem: sem as reservas dos outros (resolvedor, pool de gear,
+        // treino e EquipLoadout nunca consomem um item reservado para outro).
+        let bank_for_pool = crate::brain::requests::bank_minus_reserved(&bank_unreserved, &reserved);
+        // Produtor sem claim: escolhe TENTATIVAMENTE um pedido (o claim só vale se a L1 decidir
+        // atendê-lo neste tick — reivindicar e não agir só travaria o pedido para os outros).
+        skip_fulfill_window.retain(|(_, t)| tick < t + BANK_GEAR_REFRESH_TICKS);
+        let mut tentative: Option<(crate::brain::account::RequestId, f64)> = None;
+        if produces && board.claim.is_none() {
+            let skip: Vec<String> = skip_fulfill_session.iter().cloned().chain(skip_fulfill_window.iter().map(|(c, _)| c.clone())).collect();
+            if let Some((id, e)) = crate::brain::requests::pick_request_with_effort(&board.open, name, &skills_now, &bank_for_pool,
+                knowledge, crate::brain::requests::FULFILL_MAX_EFFORT_ACTIONS, &skip)
+            {
+                board.claim = board.open.iter().find(|r| r.id == id).cloned();
+                tentative = Some((id, e));
+            }
+        }
+        let mut gear_pool = crate::brain::loadout::build_pool(knowledge, &character, &bank_for_pool);
+        // O produto do pedido que eu atendo não é MEU gear (senão o EquipLoadout o vestiria).
+        if let Some(r) = &board.claim {
+            gear_pool.items.retain(|(c, _, src)| *c != r.item || *src == crate::brain::loadout::Source::Worn);
+        }
         let base = character.base_stats(&|code| knowledge.item(code));
         skip_gear_window.retain(|(_, t)| tick < t + BANK_GEAR_REFRESH_TICKS);
         // PERF: junta as duas listas por tick (poucas Strings); cold path.
@@ -588,7 +649,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             hand_gold: character.gold,
             bought_cost: economy.bought_cost(),
             role_junk: &role_junk,
-            board: None,
+            board: Some(&board),
             spent_today,
             own_orders: economy.own_orders(),
             stale_order: stale.as_deref(),
@@ -608,6 +669,27 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let role_goal = crate::brain::utility::current_role_train(&state);
         track_role_train(&mut budget, &mut role_train_start, &mut role_products, &character.skills(), role_goal.as_ref(), tick);
         let goal_item = goal.as_ref().map(|g| g.item.clone());
+        // Solicitante: a meta bloqueou numa skill de craft que um produtor cobre → posta o nó
+        // bloqueado (o quadro deduplica; teto/cooldown recusam e a meta cai no treino de sempre).
+        // Meta trocou → pedidos Open da meta anterior saem (Claimed/Ready ficam: expiram sozinhos).
+        let wanted = crate::brain::utility::requested_item(&state, goal.as_ref());
+        if goal_item != prev_goal {
+            let keep = wanted.as_ref().map(|(i, _)| i.clone());
+            let gone = account.with(|a| a.requests.cancel_open_except(name, keep.as_deref())).await;
+            for r in gone { crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) cancelado — a meta mudou", tick + 1, r.id, r.item)); }
+        }
+        if let Some((item, qty)) = &wanted && board.mine_for(item).is_none() {
+            match account.with(|a| a.requests.post(item, *qty, name, acct_now)).await {
+                Some(id) => crate::live_log::log_line(&format!("[{}] quadro: pedido {} postado — {}× {} (falta a skill de craft; um produtor da conta faz)", tick + 1, id, qty, item)),
+                None => crate::live_log::log_line(&format!("[{}] quadro: pedido de {} recusado (teto/cooldown) — volta ao treino por {} ticks", tick + 1, item, crate::brain::account::REPOST_COOLDOWN_TICKS)),
+            }
+        }
+        // Produtor com claim de execução anterior (reinício): orçamento novo pelo esforço de agora.
+        if let Some(r) = &board.claim && tentative.is_none() {
+            let e = crate::brain::requests::producer_effort(knowledge, &skills_now, &bank_for_pool, &r.item, r.qty,
+                crate::brain::requests::FULFILL_MAX_EFFORT_ACTIONS).unwrap_or(crate::brain::requests::FULFILL_MAX_EFFORT_ACTIONS);
+            budget.observe(&crate::brain::requests::fulfill_key(r.id), e, tick);
+        }
         let goal_line = crate::brain::utility::describe_gear_goal(goal.as_ref());
         if goal_line != last_goal {
             crate::live_log::log_line(&format!("[{}] {}", tick + 1, goal_line));
@@ -628,6 +710,20 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             continue;
         };
         idle_attempts = 0; // reseta: só conta tentativas de idle CONSECUTIVAS
+        // Pedido escolhido tentativamente e a L1 decidiu atendê-lo: agora o claim vale (atômico; outro
+        // produtor pode ter pego antes — aí nada acontece neste tick e o próximo re-decide).
+        if let (crate::brain::utility::Candidate::FulfillRequest { request_id, item, .. }, Some((tid, e))) = (&candidate, tentative)
+            && *request_id == tid
+        {
+            if !account.with(|a| a.requests.claim(tid, name, acct_now)).await {
+                crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) já pego por outro produtor", tick + 1, tid, item));
+                continue;
+            }
+            budget.observe(&crate::brain::requests::fulfill_key(tid), e, tick);
+            crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) reivindicado (esforço {:.1})", tick + 1, tid, item, e));
+        }
+        let claim_now = board.claim.clone().filter(|r| tentative.is_none_or(|(tid, _)| tid != r.id || matches!(candidate, crate::brain::utility::Candidate::FulfillRequest { .. })));
+        let inv_before = character.inventory.clone();
 
         let step = crate::brain::utility::next_step(&candidate, &state);
         // `state` empresta o snapshot da economia: daqui em diante só a economia muda (on_*).
@@ -683,6 +779,34 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 }
                 if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. } | crate::brain::step::Step::Withdraw { .. }) {
                     bank_gear_read_at = None; // banco mudou: relê no próximo tick
+                }
+                // Quadro de pedidos: progresso/orçamento do produtor, depósito do produto (→ Ready) e
+                // saque do solicitante (→ reserva consumida, pedido completo).
+                let qty = |inv: &[crate::models::InventorySlot], code: &str| inv.iter().filter(|x| x.code == code).map(|x| x.quantity).sum::<i32>();
+                if let Some(r) = &claim_now {
+                    let key = crate::brain::requests::fulfill_key(r.id);
+                    let mine = matches!(candidate, crate::brain::utility::Candidate::FulfillRequest { .. });
+                    if mine { account.with(|a| a.requests.touch(r.id, name, acct_now)).await; }
+                    let delta = qty(&inv_before, &r.item) - c.quantity_of(&r.item);
+                    if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. }) && delta > 0 {
+                        if account.with(|a| a.requests.deliver(r.id, name, delta, acct_now)).await {
+                            crate::live_log::log_line(&format!("[{}] quadro: pedido {} pronto — {}× {} no banco, reservado para {}", tick + 1, r.id, r.qty, r.item, r.requester));
+                            budget.forget_owned(|k| k == key);
+                        }
+                    } else if let crate::brain::budget::BudgetVerdict::Exhausted { spent, budget: limit, .. } = budget.record(&key, mine) {
+                        crate::live_log::log_line(&format!("[{}] quadro: orçamento do pedido {} ({}) esgotado ({} de {} ações) — claim largado, item fora pela sessão", tick + 1, r.id, r.item, spent, limit));
+                        account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == r.id) { a.requests.release(r.id) }).await;
+                        if !skip_fulfill_session.contains(&r.item) { skip_fulfill_session.push(r.item.clone()); }
+                    }
+                }
+                if let crate::brain::step::Step::Withdraw { items } = &step {
+                    for (code, _) in items {
+                        let delta = c.quantity_of(code) - qty(&inv_before, code);
+                        if delta <= 0 { continue; }
+                        for id in account.with(|a| a.requests.on_withdrawn(name, code, delta)).await {
+                            crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) sacado — completo", tick + 1, id, code));
+                        }
+                    }
                 }
                 // Orçamento da meta: só passos de candidatos de gear (Move incluso: viagem é custo
                 // real da meta) contam. Estourou → meta fora pela sessão; a task volta no tick seguinte.
@@ -834,6 +958,24 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     }
                     if !e.is_transient_server() {
                         skip_gear_window.push((key, tick));
+                    }
+                }
+                // Passo de um pedido falhou: recusa → claim largado e item fora pela sessão (sem strike);
+                // outro erro de estado → largado e fora por uma janela; transitório → repete.
+                if let crate::brain::utility::Candidate::FulfillRequest { request_id, item, step: fstep, .. } = &candidate {
+                    if matches!(fstep, crate::brain::utility::FulfillStep::Withdraw(_) | crate::brain::utility::FulfillStep::Stage(_)) {
+                        bank_gear_read_at = None;
+                    }
+                    let id = *request_id;
+                    let refusal = e.is_gear_refusal();
+                    if refusal || !e.is_transient_server() {
+                        account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
+                        if refusal {
+                            if !skip_fulfill_session.contains(item) { skip_fulfill_session.push(item.clone()); }
+                            crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✗ recusado, pedido {} largado e {} fora pela sessão — {}", tick + 1, candidate, step, id, item, e));
+                            continue;
+                        }
+                        skip_fulfill_window.push((item.clone(), tick));
                     }
                 }
                 // Saque de gear falhou (cache do banco velho, inventário...): relê o banco no
@@ -3053,5 +3195,110 @@ mod tests {
             let first = got.lines().zip(want.lines()).position(|(a, b)| a != b);
             panic!("diverge da slice 4 na linha {first:?}:\n--- got\n{got}");
         }
+    }
+
+    // ---------------- Slice 5 (Task 4): quadro de pedidos entre personagens ----------------
+    // Mundo: copper_rocks (2,0) → copper_ore → copper_bar (mining 1, 3 ore, workshop (1,0)) →
+    // copper_sword (weaponcrafting 3, 2 barras, workshop (1,1)); wc_kit (weaponcrafting 1, 1 ore)
+    // para treinar; chicken (3,0) nível 1, wolf (7,7) nível 5; banco (5,5). iron_sword (sem receita)
+    // já vestida por quem não deve querer a copper_sword (o produtor e o minerador).
+    fn board_world() -> &'static Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, Effect, Item, Monster, RecipeItem, Resource};
+        let mon = |code: &str, level: i32, hp: i32| Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: code.into(), name: code.into(), level, hp, attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![] };
+        let it = |code: &str, ty: &str, atk: i32, craft: Option<CraftInfo>| Item { conditions: vec![], code: code.into(), name: code.into(),
+            level: 1, type_: ty.into(), subtype: String::new(), craft,
+            effects: if atk > 0 { vec![Effect { code: "attack_earth".into(), value: atk }] } else { vec![] } };
+        let rec = |skill: &str, level: i32, ing: &str, q: i32| Some(CraftInfo { skill: skill.into(), level, quantity: 1,
+            items: vec![RecipeItem { code: ing.into(), quantity: q }] });
+        Box::leak(Box::new(Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![mtile(3, 0, "monster", "chicken"), mtile(7, 7, "monster", "wolf"), mtile(5, 5, "bank", "bank"),
+                 mtile(2, 0, "resource", "copper_rocks"), mtile(1, 0, "workshop", "mining"), mtile(1, 1, "workshop", "weaponcrafting")],
+            vec![mon("chicken", 1, 30), mon("wolf", 5, 100)],
+            vec![it("wooden_stick", "weapon", 4, None), it("iron_sword", "weapon", 60, None), it("copper_ore", "resource", 0, None),
+                 it("copper_bar", "resource", 0, rec("mining", 1, "copper_ore", 3)),
+                 it("copper_sword", "weapon", 20, rec("weaponcrafting", 3, "copper_bar", 2)),
+                 it("wc_kit", "resource", 0, rec("weaponcrafting", 1, "copper_ore", 1))],
+        )))
+    }
+    fn board_char(name: &str, weapon: &str, atk: i32, mining: i32, wc: i32) -> crate::models::Character {
+        let mut c = crate::client::character_at(0, 0);
+        c.name = name.into();
+        c.weapon_slot = weapon.into();
+        c.attack_earth = atk;
+        c.mining_level = mining;
+        c.weaponcrafting_level = wc;
+        c.woodcutting_level = 1;
+        c.gearcrafting_level = 1;
+        c.jewelrycrafting_level = 1;
+        c.gold = 77;
+        c
+    }
+    // Lutador (weaponcrafting 1: não fabrica a copper_sword), artesão (weaponcrafting 3) e minerador.
+    async fn run_board_sim(ticks: usize, refuse_fighter_withdraws: u32) -> (crate::client::SimClient, crate::brain::account::AccountHandle) {
+        use crate::brain::profile::{CharacterProfile, Role};
+        let k = board_world();
+        let sim = crate::client::SimClient::new(k, vec![
+            board_char("Vang", "wooden_stick", 4, 1, 1),
+            board_char("Smith", "iron_sword", 60, 1, 3),
+            board_char("Miner", "iron_sword", 60, 1, 1),
+        ], vec![]);
+        sim.refuse_withdraws("Vang", refuse_fighter_withdraws);
+        let account = crate::brain::account::AccountHandle::new();
+        let (pf, pc, pm) = (CharacterProfile::for_role(Role::Fighter), CharacterProfile::for_role(Role::Crafter), CharacterProfile::for_role(Role::Miner));
+        tokio::join!(
+            live_loop_with_clock_shared(&sim, "Vang", k, &pf, Some(ticks), &fixed_clock, &account),
+            live_loop_with_clock_shared(&sim, "Smith", k, &pc, Some(ticks), &fixed_clock, &account),
+            live_loop_with_clock_shared(&sim, "Miner", k, &pm, Some(ticks), &fixed_clock, &account),
+        );
+        (sim, account)
+    }
+    fn count(calls: &[String], prefix: &str) -> usize { calls.iter().filter(|c| c.starts_with(prefix)).count() }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_character_request_flow_end_to_end() {
+        // O lutador quer a copper_sword (destrava o wolf) mas não tem weaponcrafting 3; o artesão
+        // tem. Pedido → o artesão coleta/fabrica/deposita → o lutador saca e equipa. Ouro intocado.
+        let (sim, account) = run_board_sim(80, 0).await;
+        let (v, sm, mi) = (sim.calls_of("Vang"), sim.calls_of("Smith"), sim.calls_of("Miner"));
+        assert_eq!(count(&sm, "craft(copper_sword"), 1, "o artesão fabrica a espada uma vez\nSmith: {sm:?}");
+        assert_eq!(count(&sm, "deposit(copper_sword"), 1, "{sm:?}");
+        assert_eq!(count(&v, "craft(wc_kit"), 0, "o lutador não treinou weaponcrafting à toa: {v:?}");
+        assert_eq!(count(&v, "withdraw(copper_sword"), 1, "{v:?}");
+        assert!(v.iter().any(|c| c.starts_with("equip(copper_sword")), "{v:?}");
+        assert_eq!(sim.character("Vang").weapon_slot, "copper_sword");
+        assert_eq!(count(&mi, "craft(copper_sword"), 0);
+        for n in ["Vang", "Smith", "Miner"] { assert_eq!(sim.character(n).gold, 77, "ouro de {n} intocado"); }
+        assert_eq!(sim.world.lock().unwrap().bank_gold, 0);
+        assert_eq!(account.with(|a| a.requests.len()).await, 0, "pedido completado e fora do quadro");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn producer_ping_pong_bounded() {
+        // Rodando bem mais que o necessário: o item é feito UMA vez, sacado UMA vez, o pedido some
+        // e nunca é repostado (o quadro postou exatamente 1 pedido); nada fica reservado.
+        let (sim, account) = run_board_sim(200, 0).await;
+        let (v, sm) = (sim.calls_of("Vang"), sim.calls_of("Smith"));
+        assert_eq!(count(&sm, "craft(copper_sword"), 1, "{sm:?}");
+        assert_eq!(count(&v, "withdraw(copper_sword"), 1, "{v:?}");
+        assert_eq!(account.with(|a| (a.requests.len(), a.requests.posted_total())).await, (0, 1));
+        assert_eq!(account.with(|a| a.requests.reserved_codes()).await, Vec::<String>::new());
+        assert_eq!(sim.bank_qty("copper_sword"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_withdraw_skips_no_loop() {
+        // Todo saque do lutador é recusado (404): nenhuma repetição em laço — os saques são poucos
+        // (skip-lists por janela/sessão), ninguém para por circuit-breaker e o artesão não refaz a
+        // espada (o pedido Ready expira; a reserva é largada).
+        let (sim, account) = run_board_sim(200, 1_000).await;
+        let (v, sm) = (sim.calls_of("Vang"), sim.calls_of("Smith"));
+        let tries = v.iter().filter(|c| c.starts_with("withdraw(copper_sword")).count();
+        assert!((1..=200 / 20 + 2).contains(&tries), "saques recusados: {tries}\n{v:?}");
+        assert_eq!(count(&sm, "craft(copper_sword"), 1, "{sm:?}");
+        assert!(account.with(|a| a.requests.posted_total()).await <= 2, "no máximo 1 repostagem depois do cooldown");
     }
 }

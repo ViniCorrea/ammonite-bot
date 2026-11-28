@@ -853,6 +853,204 @@ impl crate::client::DataClient for MockDataClient {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Simulador multi-personagem (slice 5, Task 4): UM mundo compartilhado — banco de itens da CONTA
+// e vários personagens — servido por um único cliente (o `name` de cada chamada escolhe o
+// personagem). Aplica o efeito real de mover/coletar/fabricar/depositar/sacar/equipar segundo o
+// `Knowledge` do teste e recusa como a API (493 skill, 478 itens, 404 banco sem o item, 497
+// inventário cheio). Mercado: nada (economia desligada nos testes que o usam — ouro intocado).
+// PERF: tudo sob um Mutex e clones de Character por chamada — dublê de teste.
+pub(crate) struct SimWorld {
+    pub(crate) chars: std::collections::HashMap<String, Character>,
+    pub(crate) bank: Vec<ItemStack>,
+    pub(crate) bank_gold: i32,
+    // (personagem, chamada) na ordem em que aconteceram.
+    pub(crate) calls: Vec<(String, String)>,
+    pub(crate) withdraw_errors: std::collections::HashMap<String, u32>,
+}
+
+pub(crate) struct SimClient {
+    pub(crate) world: Mutex<SimWorld>,
+    k: &'static crate::world::knowledge::Knowledge,
+}
+
+impl SimClient {
+    pub(crate) fn new(k: &'static crate::world::knowledge::Knowledge, chars: Vec<Character>, bank: Vec<ItemStack>) -> SimClient {
+        SimClient { k, world: Mutex::new(SimWorld {
+            chars: chars.into_iter().map(|c| (c.name.clone(), c)).collect(), bank, bank_gold: 0, calls: vec![],
+            withdraw_errors: Default::default(),
+        }) }
+    }
+    // Os próximos `n` saques de `name` são recusados (404).
+    pub(crate) fn refuse_withdraws(&self, name: &str, n: u32) { self.world.lock().unwrap().withdraw_errors.insert(name.into(), n); }
+    pub(crate) fn calls_of(&self, name: &str) -> Vec<String> {
+        self.world.lock().unwrap().calls.iter().filter(|(n, _)| n == name).map(|(_, c)| c.clone()).collect()
+    }
+    pub(crate) fn character(&self, name: &str) -> Character { self.world.lock().unwrap().chars[name].clone() }
+    pub(crate) fn bank_qty(&self, code: &str) -> i32 {
+        self.world.lock().unwrap().bank.iter().filter(|b| b.code == code).map(|b| b.quantity).sum()
+    }
+    fn with_char<R>(&self, name: &str, call: String, f: impl FnOnce(&mut Character, &mut Vec<ItemStack>) -> Result<R, GameError>) -> Result<(R, Character), GameError> {
+        let mut w = self.world.lock().unwrap();
+        w.calls.push((name.to_string(), call));
+        let SimWorld { chars, bank, .. } = &mut *w;
+        let c = chars.get_mut(name).expect("SimClient: personagem desconhecido");
+        let r = f(c, bank)?;
+        Ok((r, c.clone()))
+    }
+}
+
+// Cada ação leva 1 s de relógio do tokio (pausado nos testes): os personagens se intercalam.
+async fn sim_pause() { tokio::time::sleep(std::time::Duration::from_secs(1)).await; }
+
+fn sim_full(c: &Character, add: i32) -> bool { c.inv_count() as i32 + add > c.inventory_max_items }
+
+impl ActionClient for SimClient {
+    async fn get_character(&self, name: &str) -> Result<Character, GameError> {
+        Ok(self.world.lock().unwrap().chars.get(name).cloned().expect("SimClient: personagem desconhecido"))
+    }
+    async fn move_character(&self, name: &str, x: i32, y: i32) -> Result<MoveData, GameError> {
+        sim_pause().await;
+        let (_, c) = self.with_char(name, format!("move({x},{y})"), |c, _| {
+            if (c.x, c.y) == (x, y) { return Err(GameError::AlreadyAtDestination); }
+            c.x = x; c.y = y; Ok(())
+        })?;
+        Ok(MoveData { cooldown: past_cooldown("movement"), character: c, extra: Empty {} })
+    }
+    async fn gather(&self, name: &str) -> Result<GatherData, GameError> {
+        sim_pause().await;
+        let k = self.k;
+        let (_, c) = self.with_char(name, "gather".into(), |c, _| {
+            let res = k.resources().find(|r| k.resource_tiles(&r.code).contains(&(c.x, c.y)))
+                .ok_or(GameError::Api { code: 598, message: "sem recurso aqui (sim)".into() })?;
+            if sim_full(c, 1) { return Err(GameError::Api { code: 497, message: "inventário cheio (sim)".into() }); }
+            add_to_inventory(c, &res.drops[0].code, 1);
+            Ok(())
+        })?;
+        Ok(GatherData { cooldown: past_cooldown("gathering"), character: c, extra: SkillPayload { details: SkillInfo { xp: 0, items: vec![] } } })
+    }
+    async fn rest(&self, name: &str) -> Result<RestData, GameError> {
+        sim_pause().await;
+        let (_, c) = self.with_char(name, "rest".into(), |c, _| { c.hp = c.max_hp; Ok(()) })?;
+        Ok(RestData { cooldown: past_cooldown("rest"), character: c, extra: RestPayload { hp_restored: 0 } })
+    }
+    async fn deposit_item(&self, name: &str, code: &str, quantity: i32) -> Result<DepositData, GameError> {
+        sim_pause().await;
+        let k = self.k;
+        let (_, c) = self.with_char(name, format!("deposit({code},{quantity})"), |c, bank| {
+            if k.nearest_bank((c.x, c.y)) != Some((c.x, c.y)) { return Err(GameError::Api { code: 598, message: "fora do banco (sim)".into() }); }
+            if c.quantity_of(code) < quantity { return Err(GameError::MissingItems { message: "sim".into() }); }
+            take_from_inventory(c, code, quantity);
+            match bank.iter_mut().find(|b| b.code == code) {
+                Some(b) => b.quantity += quantity,
+                None => bank.push(ItemStack { code: code.into(), quantity }),
+            }
+            Ok(())
+        })?;
+        Ok(DepositData { cooldown: past_cooldown("deposit"), character: c, extra: Empty {} })
+    }
+    async fn fight(&self, name: &str) -> Result<FightData, GameError> {
+        sim_pause().await;
+        let (_, c) = self.with_char(name, "fight".into(), |_, _| Ok(()))?;
+        Ok(FightData { cooldown: past_cooldown("fight"),
+            fight: FightResult { result: "win".into(), turns: 1, opponent: "sim".into(), logs: vec![], characters: vec![] },
+            characters: vec![c] })
+    }
+    async fn craft(&self, name: &str, code: &str, quantity: i32) -> Result<CraftData, GameError> {
+        sim_pause().await;
+        let k = self.k;
+        let (_, c) = self.with_char(name, format!("craft({code},{quantity})"), |c, _| {
+            let r = k.recipe(code).ok_or(GameError::Api { code: 404, message: "sem receita (sim)".into() })?;
+            if !k.workshop_tiles(&r.skill).contains(&(c.x, c.y)) { return Err(GameError::Api { code: 598, message: "fora do workshop (sim)".into() }); }
+            if c.skills().level(&r.skill) < r.level { return Err(GameError::SkillLevelTooLow { message: "sim".into() }); }
+            if r.items.iter().any(|i| c.quantity_of(&i.code) < i.quantity * quantity) { return Err(GameError::MissingItems { message: "sim".into() }); }
+            for i in &r.items { take_from_inventory(c, &i.code, i.quantity * quantity); }
+            add_to_inventory(c, code, r.quantity * quantity);
+            Ok(())
+        })?;
+        Ok(CraftData { cooldown: past_cooldown("crafting"), character: c, extra: SkillPayload { details: SkillInfo { xp: 0, items: vec![] } } })
+    }
+    async fn withdraw(&self, name: &str, code: &str, quantity: i32) -> Result<WithdrawData, GameError> {
+        sim_pause().await;
+        let k = self.k;
+        {
+            let mut w = self.world.lock().unwrap();
+            if let Some(n) = w.withdraw_errors.get_mut(name) && *n > 0 {
+                *n -= 1;
+                w.calls.push((name.to_string(), format!("withdraw({code},{quantity}) RECUSADO")));
+                return Err(GameError::Api { code: 404, message: "item não está no banco (sim)".into() });
+            }
+        }
+        let (_, c) = self.with_char(name, format!("withdraw({code},{quantity})"), |c, bank| {
+            if k.nearest_bank((c.x, c.y)) != Some((c.x, c.y)) { return Err(GameError::Api { code: 598, message: "fora do banco (sim)".into() }); }
+            let b = bank.iter_mut().find(|b| b.code == code && b.quantity >= quantity)
+                .ok_or(GameError::Api { code: 404, message: "item não está no banco (sim)".into() })?;
+            if sim_full(c, quantity) { return Err(GameError::Api { code: 497, message: "inventário cheio (sim)".into() }); }
+            b.quantity -= quantity;
+            add_to_inventory(c, code, quantity);
+            Ok(())
+        })?;
+        self.world.lock().unwrap().bank.retain(|b| b.quantity > 0);
+        Ok(WithdrawData { cooldown: past_cooldown("withdraw"), character: c, extra: BankPayload { items: vec![], bank: vec![] } })
+    }
+    async fn recycle(&self, _name: &str, _code: &str, _quantity: i32) -> Result<RecycleData, GameError> { panic!("sim: recycle") }
+    async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
+        Ok(self.world.lock().unwrap().bank.iter().filter(|i| item_code.is_empty() || i.code == item_code).cloned().collect())
+    }
+    async fn equip(&self, name: &str, code: &str, slot: &str, quantity: i32) -> Result<EquipData, GameError> {
+        sim_pause().await;
+        let (_, c) = self.with_char(name, format!("equip({code},{slot})"), |c, _| {
+            if c.quantity_of(code) < quantity { return Err(GameError::MissingItems { message: "sim".into() }); }
+            let s = crate::gear::Slot::from_api(slot).ok_or(GameError::Api { code: 491, message: "slot".into() })?;
+            let (old, old_qty) = c.set_slot(s, code.to_string(), quantity);
+            take_from_inventory(c, code, quantity);
+            if !old.is_empty() { add_to_inventory(c, &old, old_qty); }
+            Ok(())
+        })?;
+        Ok(EquipData { cooldown: past_cooldown("equip"), character: c, extra: Empty {} })
+    }
+    async fn unequip(&self, name: &str, slot: &str, _quantity: i32) -> Result<UnequipData, GameError> {
+        sim_pause().await;
+        let (_, c) = self.with_char(name, format!("unequip({slot})"), |c, _| {
+            let s = crate::gear::Slot::from_api(slot).ok_or(GameError::Api { code: 491, message: "slot".into() })?;
+            let (old, old_qty) = c.set_slot(s, String::new(), 0);
+            if !old.is_empty() { add_to_inventory(c, &old, old_qty); }
+            Ok(())
+        })?;
+        Ok(UnequipData { cooldown: past_cooldown("unequip"), character: c, extra: Empty {} })
+    }
+    async fn task_new(&self, _n: &str) -> Result<TaskData, GameError> { panic!("sim: task_new") }
+    async fn task_complete(&self, _n: &str) -> Result<TaskCompleteData, GameError> { panic!("sim: task_complete") }
+    async fn task_trade(&self, _n: &str, _c: &str, _q: i32) -> Result<TaskTradeData, GameError> { panic!("sim: task_trade") }
+    async fn task_cancel(&self, _n: &str) -> Result<TaskCancelData, GameError> { panic!("sim: task_cancel") }
+    async fn ge_buy(&self, _n: &str, _i: &str, _q: i32) -> Result<GeTransactionData, GameError> { panic!("sim: ouro intocado (ge_buy)") }
+    async fn ge_create_sell_order(&self, _n: &str, _c: &str, _q: i32, _p: i32) -> Result<GeOrderCreatedData, GameError> { panic!("sim: ge_sell") }
+    async fn ge_create_buy_order(&self, _n: &str, _c: &str, _q: i32, _p: i32) -> Result<GeOrderCreatedData, GameError> { panic!("sim: ge_buy_order") }
+    async fn ge_cancel(&self, _n: &str, _i: &str) -> Result<GeTransactionData, GameError> { panic!("sim: ge_cancel") }
+    async fn ge_fill(&self, _n: &str, _i: &str, _q: i32) -> Result<GeTransactionData, GameError> { panic!("sim: ge_fill") }
+    async fn npc_buy(&self, _n: &str, _c: &str, _q: i32) -> Result<NpcTransactionData, GameError> { panic!("sim: npc_buy") }
+    async fn npc_sell(&self, _n: &str, _c: &str, _q: i32) -> Result<NpcTransactionData, GameError> { panic!("sim: npc_sell") }
+    async fn deposit_gold(&self, _n: &str, _q: i32) -> Result<BankGoldData, GameError> { panic!("sim: deposit_gold") }
+    async fn withdraw_gold(&self, _n: &str, _q: i32) -> Result<BankGoldData, GameError> { panic!("sim: withdraw_gold") }
+    async fn get_my_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> { Ok(vec![]) }
+    async fn get_bank_details(&self) -> Result<crate::models::BankDetails, GameError> {
+        Ok(crate::models::BankDetails { slots: 50, gold: self.world.lock().unwrap().bank_gold, ..Default::default() })
+    }
+}
+
+impl crate::client::DataClient for SimClient {
+    async fn get_resources(&self) -> Result<Vec<crate::world::models::Resource>, GameError> { Ok(Vec::new()) }
+    async fn get_maps(&self) -> Result<Vec<crate::world::models::MapTile>, GameError> { Ok(Vec::new()) }
+    async fn get_server_version(&self) -> Result<String, GameError> { Ok("sim".into()) }
+    async fn get_items(&self) -> Result<Vec<crate::world::models::Item>, GameError> { Ok(Vec::new()) }
+    async fn get_monsters(&self) -> Result<Vec<crate::world::models::Monster>, GameError> { Ok(Vec::new()) }
+    async fn get_npcs(&self) -> Result<Vec<crate::world::models::Npc>, GameError> { Ok(Vec::new()) }
+    async fn get_tasks(&self) -> Result<Vec<crate::world::models::Task>, GameError> { Ok(Vec::new()) }
+    async fn get_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> { Ok(Vec::new()) }
+    async fn get_ge_history(&self, _code: &str) -> Result<Vec<GeHistoryEntry>, GameError> { Ok(Vec::new()) }
+    async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> { Ok(Vec::new()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,3 +1219,4 @@ mod tests {
         assert_eq!(mock.calls(), vec!["get_bank_items(copper)".to_string()]);
     }
 }
+
