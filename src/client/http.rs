@@ -177,7 +177,13 @@ impl HttpGameClient {
             }
             // 429 real: zera o balde do endpoint — os próximos pedidos (de TODOS os personagens)
             // saem no ritmo da recarga, sem rajada, até a janela do servidor se recuperar.
-            if let Some((budget, bucket)) = bucket { budget.on_429(bucket); }
+            // Com Retry-After, o balde COMPARTILHADO fica parado por esse tempo (teto 60 s): não
+            // adianta outro personagem tentar no meio.
+            if let Some((budget, bucket)) = bucket {
+                let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok()).map(Duration::from_secs);
+                budget.on_429_retry_after(bucket, retry_after);
+            }
             attempt += 1;
             if attempt >= MAX_ATTEMPTS {
                 // Propaga a mensagem REAL do corpo do 429 (a API manda um ErrorBody
@@ -491,6 +497,8 @@ impl ActionClient for HttpGameClient {
 }
 
 impl DataClient for HttpGameClient {
+    fn rate_budget(&self) -> Option<Arc<RateBudget>> { self.limiter.clone() }
+
     async fn get_resources(&self) -> Result<Vec<Resource>, GameError> {
         self.get_all_pages("resources").await
     }
@@ -1249,4 +1257,26 @@ mod tests {
         // 2 tentativas = 2 fichas (a re-tentativa também é uma request).
         assert_eq!(budget.granted(Bucket::Data), 2);
     }
+
+    #[tokio::test]
+    async fn client_429_retry_after_blocks_the_shared_bucket() {
+        // Retry-After: 1 → o balde de Data inteiro (não só esta request) fica parado ~1 s.
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1")).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": hero_json(5) })))
+            .mount(&server).await;
+        let budget = std::sync::Arc::new(crate::client::RateBudget::new());
+        let client = HttpGameClient::new(server.uri(), "tok").with_limiter(budget.clone());
+        client.get_character("A").await.unwrap();
+        let t0 = std::time::Instant::now();
+        // Outra request de dados logo depois: espera o resto do bloqueio? Já passou (o retry dormiu
+        // 1 s), então sai na hora — mas o bloqueio existiu: drained e a espera medida no retry.
+        budget.acquire(crate::client::Bucket::Data).await;
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(budget.drained(crate::client::Bucket::Data), 1);
+        assert!(budget.blocked_until_for_test(crate::client::Bucket::Data).is_some());
+    }
 }
+

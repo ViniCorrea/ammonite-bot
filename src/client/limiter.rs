@@ -2,14 +2,13 @@
 // personagens juntos (ação 100/min e 5000/h; dados 200/min, 2000/h e 10/s; conta 10/s). Um único
 // `RateBudget` (via Arc) é dividido por todo o processo; cada request pega uma ficha antes de sair.
 //
-// Cada balde tem duas camadas:
-//   1. token bucket (a decisão do plano): Action 80 de capacidade, recarga 100/min; Data 160,
-//      200/min; Account 8, 10/s. Dá rajada curta e ritmo suave depois.
-//   2. guardas de janela deslizante ABAIXO do limite real (9/s, 90/min, 4500/h para ação;
-//      9/s, 180/min, 1800/h para dados; 9/s para conta). Motivo: um token bucket sozinho deixa
-//      passar capacidade + recarga numa mesma janela (80 + 100 = 180 num minuto); a guarda
-//      garante "nunca mais que N em QUALQUER intervalo da janela", o que nenhuma janela fixa do
-//      servidor consegue estourar.
+// Regra do plano: uso SUSTENTADO < 80% de cada limite. Por isso tudo fica em 79%:
+//   1. token bucket (rajada curta + ritmo suave): Action 79 de capacidade, recarga 79/min; Data
+//      158, 158/min; Account 7, 7/s.
+//   2. guardas de janela deslizante (o teto duro): Action 7/s, 79/min, 3950/h; Data 7/s, 158/min,
+//      1580/h; Account 7/s. Motivo: um token bucket sozinho deixa passar capacidade + recarga numa
+//      mesma janela; a guarda garante "nunca mais que N em QUALQUER intervalo da janela", o que
+//      nenhuma janela fixa do servidor consegue estourar.
 //
 // Justiça: cada balde tem uma fila FIFO (`tokio::sync::Mutex`, que é justa por construção) — quem
 // chegou antes é servido antes; um personagem não fura a fila de outro. O estado das fichas fica
@@ -17,10 +16,12 @@
 // segura quem espera NAQUELE balde: Data parado não trava Action.
 //
 // Ordem de locks fixa (primário → Account, nunca o inverso) em `acquire_request`: sem ciclo, sem
-// deadlock. Cancelar um future que espera (timeout do refresh) só larga a vez na fila — nenhuma
-// ficha é gasta.
+// deadlock. Cancelar um future que espera (timeout do refresh) só larga a vez na fila; uma ficha
+// já concedida a uma request que depois é cancelada fica gasta (conservador: conta a mais).
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -39,12 +40,17 @@ const EPS: f64 = 1e-6;
 // Espera acima disto vira uma linha de log (no máx. 1x/min por balde): observabilidade da folga.
 const WAIT_LOG_THRESHOLD: Duration = Duration::from_secs(5);
 const LOG_EVERY: Duration = Duration::from_secs(60);
+// Resumo de uso (última hora + maior espera): 1x a cada 10 min.
+const USAGE_LOG_EVERY: Duration = Duration::from_secs(10 * 60);
+// Teto do bloqueio por Retry-After de um 429 (valor vindo de fora: não confiar sem limite).
+const MAX_RETRY_AFTER_BLOCK: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
 
 // "No máximo `limit` concessões em qualquer intervalo de `span`."
 struct Window {
     limit: usize,
     span: Duration,
-    // PERF: VecDeque de Instants (8–16 bytes cada); a guarda de 1 h guarda até 4500 → ~70 KB no
+    // PERF: VecDeque de Instants (8–16 bytes cada); a guarda de 1 h guarda até 3950 → ~60 KB no
     // pior caso. Um contador por sub-janela (aproximado) caberia em bytes, mas a exatidão vale
     // mais que memória aqui (o bot é I/O-bound; ver ADR-0004).
     grants: VecDeque<Instant>,
@@ -52,11 +58,14 @@ struct Window {
 
 impl Window {
     fn new(limit: usize, span: Duration) -> Self { Window { limit, span, grants: VecDeque::new() } }
-    // Quanto falta até caber mais uma concessão (ZERO = cabe agora).
-    fn wait(&mut self, now: Instant) -> Duration {
+    fn prune(&mut self, now: Instant) {
         while self.grants.front().is_some_and(|t| now.duration_since(*t) >= self.span) {
             self.grants.pop_front();
         }
+    }
+    // Quanto falta até caber mais uma concessão (ZERO = cabe agora).
+    fn wait(&mut self, now: Instant) -> Duration {
+        self.prune(now);
         if self.grants.len() < self.limit { return Duration::ZERO; }
         // Cheia: a mais antiga sai em t+span.
         (self.grants[0] + self.span).saturating_duration_since(now)
@@ -69,28 +78,36 @@ struct Lane {
     tokens: f64,
     last: Instant,
     windows: Vec<Window>,
+    // Retry-After de um 429 real: ninguém usa este balde antes disto.
+    blocked_until: Option<Instant>,
     last_429_log: Option<Instant>,
     last_wait_log: Option<Instant>,
 }
 
 impl Lane {
     fn new(capacity: f64, per_sec: f64, windows: Vec<Window>) -> Self {
-        Lane { capacity, per_sec, tokens: capacity, last: Instant::now(), windows, last_429_log: None, last_wait_log: None }
+        Lane { capacity, per_sec, tokens: capacity, last: Instant::now(), windows, blocked_until: None, last_429_log: None, last_wait_log: None }
     }
     fn refill(&mut self, now: Instant) {
         let dt = now.duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + dt * self.per_sec).min(self.capacity);
         self.last = now;
     }
+    fn hourly(&mut self, now: Instant) -> Option<&mut Window> {
+        let w = self.windows.iter_mut().find(|w| w.span == HOUR)?;
+        w.prune(now);
+        Some(w)
+    }
     // Concede (e devolve None) ou diz quanto esperar. Tudo síncrono: o lock nunca dorme.
     fn try_take(&mut self, now: Instant) -> Option<Duration> {
         self.refill(now);
+        let blocked = self.blocked_until.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
         let token_wait = if self.tokens + EPS >= 1.0 {
             Duration::ZERO
         } else {
             Duration::from_secs_f64((1.0 - self.tokens) / self.per_sec)
         };
-        let wait = self.windows.iter_mut().map(|w| w.wait(now)).fold(token_wait, Duration::max);
+        let wait = self.windows.iter_mut().map(|w| w.wait(now)).fold(token_wait.max(blocked), Duration::max);
         if wait.is_zero() {
             self.tokens = (self.tokens - 1.0).max(0.0);
             for w in &mut self.windows { w.grants.push_back(now); }
@@ -108,10 +125,79 @@ struct Slot {
     lane: std::sync::Mutex<Lane>,
 }
 
+// Resumo periódico: quando foi o último e a maior espera desde então.
+#[derive(Default)]
+struct Usage {
+    last_log: Option<Instant>,
+    max_wait: Duration,
+}
+
+/// Mede quanto do tempo de um future foi FILA do limitador (não HTTP). Uma leitura por vez
+/// dentro do escopo (o refresh é sequencial): `since` marca a espera em curso.
+#[derive(Default)]
+pub struct WaitMeter {
+    total_ns: AtomicU64,
+    since: std::sync::Mutex<Option<Instant>>,
+}
+
+impl WaitMeter {
+    /// Espera acumulada até `now`, contando a que ainda está em curso.
+    pub fn waited(&self, now: Instant) -> Duration {
+        let done = Duration::from_nanos(self.total_ns.load(Ordering::Acquire));
+        let open = self.since.lock().expect("medidor envenenado").map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        done + open
+    }
+    fn start(&self, now: Instant) { *self.since.lock().expect("medidor envenenado") = Some(now); }
+    fn stop(&self, now: Instant) {
+        if let Some(t) = self.since.lock().expect("medidor envenenado").take() {
+            let ns = u64::try_from(now.saturating_duration_since(t).as_nanos()).unwrap_or(u64::MAX);
+            self.total_ns.fetch_add(ns, Ordering::AcqRel);
+        }
+    }
+}
+
+tokio::task_local! {
+    static METER: Arc<WaitMeter>;
+}
+
+// Fecha a medição mesmo se o future for cancelado no meio da espera.
+struct MeterGuard(Option<Arc<WaitMeter>>);
+impl Drop for MeterGuard {
+    fn drop(&mut self) { if let Some(m) = &self.0 { m.stop(Instant::now()); } }
+}
+
+/// Roda `fut` com `meter` medindo as esperas do limitador feitas dentro dele.
+pub async fn metered<F: Future>(meter: Arc<WaitMeter>, fut: F) -> F::Output {
+    METER.scope(meter, fut).await
+}
+
+/// Como `tokio::time::timeout`, mas o teto conta só o tempo FORA da fila do limitador: esperar
+/// a vez de ler não é uma leitura pendurada. HTTP parado de verdade ainda estoura em `limit`.
+/// Err(()) = estourou (o future é largado, como no timeout do tokio).
+pub async fn timeout_excluding_limiter<F: Future>(limit: Duration, fut: F) -> Result<F::Output, ()> {
+    let meter = Arc::new(WaitMeter::default());
+    let fut = metered(meter.clone(), fut);
+    tokio::pin!(fut);
+    let start = Instant::now();
+    loop {
+        let deadline = start + limit + meter.waited(Instant::now());
+        tokio::select! {
+            out = &mut fut => return Ok(out),
+            _ = tokio::time::sleep_until(deadline) => {
+                // A fila pode ter crescido enquanto dormíamos: só estoura se o prazo recalculado passou.
+                if Instant::now() >= start + limit + meter.waited(Instant::now()) {
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
 pub struct RateBudget {
     slots: [Slot; 3],
     granted: [AtomicU64; 3],
     drained: [AtomicU64; 3],
+    usage: std::sync::Mutex<Usage>,
 }
 
 impl Default for RateBudget {
@@ -122,43 +208,76 @@ impl RateBudget {
     pub fn new() -> Self {
         let sec = Duration::from_secs(1);
         let min = Duration::from_secs(60);
-        let hour = Duration::from_secs(3600);
         let slot = |lane: Lane| Slot { queue: tokio::sync::Mutex::new(()), lane: std::sync::Mutex::new(lane) };
         RateBudget {
             slots: [
-                slot(Lane::new(80.0, 100.0 / 60.0, vec![Window::new(9, sec), Window::new(90, min), Window::new(4500, hour)])),
-                slot(Lane::new(160.0, 200.0 / 60.0, vec![Window::new(9, sec), Window::new(180, min), Window::new(1800, hour)])),
-                slot(Lane::new(8.0, 10.0, vec![Window::new(9, sec)])),
+                slot(Lane::new(79.0, 79.0 / 60.0, vec![Window::new(7, sec), Window::new(79, min), Window::new(3950, HOUR)])),
+                slot(Lane::new(158.0, 158.0 / 60.0, vec![Window::new(7, sec), Window::new(158, min), Window::new(1580, HOUR)])),
+                slot(Lane::new(7.0, 7.0, vec![Window::new(7, sec)])),
             ],
             granted: Default::default(),
             drained: Default::default(),
+            usage: std::sync::Mutex::new(Usage::default()),
         }
+    }
+
+    fn lane(&self, bucket: Bucket) -> std::sync::MutexGuard<'_, Lane> {
+        self.slots[bucket.idx()].lane.lock().expect("lane do limitador envenenada")
     }
 
     /// Espera a vez (FIFO) e uma ficha do balde `bucket`.
     pub async fn acquire(&self, bucket: Bucket) {
         let slot = &self.slots[bucket.idx()];
+        let start = Instant::now();
+        let meter = METER.try_with(|m| m.clone()).ok();
+        if let Some(m) = &meter { m.start(start); }
+        let _measure = MeterGuard(meter);
         // A vez na fila: segurada através do sono DE PROPÓSITO — é ela que dá a ordem FIFO, e só
         // bloqueia quem espera neste mesmo balde.
         let _turn = slot.queue.lock().await;
-        let start = Instant::now();
         loop {
-            let wait = slot.lane.lock().expect("lane do limitador envenenada").try_take(Instant::now());
+            let wait = self.lane(bucket).try_take(Instant::now());
             match wait {
                 None => break,
                 Some(d) => tokio::time::sleep(d).await,
             }
         }
+        drop(_measure);
         self.granted[bucket.idx()].fetch_add(1, Ordering::Relaxed);
-        let waited = start.elapsed();
+        let now = Instant::now();
+        let waited = now.duration_since(start);
         if waited >= WAIT_LOG_THRESHOLD {
-            let now = Instant::now();
-            let mut lane = slot.lane.lock().expect("lane do limitador envenenada");
+            let mut lane = self.lane(bucket);
             if lane.last_wait_log.is_none_or(|t| now.duration_since(t) >= LOG_EVERY) {
                 lane.last_wait_log = Some(now);
                 drop(lane);
                 crate::live_log::log_line(&format!("limitador: balde de {} esperou {:.1}s por uma ficha", bucket.label(), waited.as_secs_f64()));
             }
+        }
+        self.note_usage(now, waited);
+    }
+
+    // Resumo de 10 em 10 min: concessões na última hora (ação/dados, contra a guarda) e a maior
+    // espera do período. O 1º acquire só arma o relógio.
+    fn note_usage(&self, now: Instant, waited: Duration) {
+        let due = {
+            let mut u = self.usage.lock().expect("uso do limitador envenenado");
+            u.max_wait = u.max_wait.max(waited);
+            match u.last_log {
+                None => { u.last_log = Some(now); None }
+                Some(t) if now.duration_since(t) >= USAGE_LOG_EVERY => {
+                    u.last_log = Some(now);
+                    Some(std::mem::take(&mut u.max_wait))
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(max_wait) = due {
+            let (a_used, a_lim) = self.hourly_used(Bucket::Action).unwrap_or((0, 0));
+            let (d_used, d_lim) = self.hourly_used(Bucket::Data).unwrap_or((0, 0));
+            crate::live_log::log_line(&format!(
+                "limitador: última hora — dados {d_used}/{d_lim}, ação {a_used}/{a_lim}; maior espera {:.1}s nos últimos 10 min",
+                max_wait.as_secs_f64()));
         }
     }
 
@@ -171,27 +290,66 @@ impl RateBudget {
         }
     }
 
-    /// Um 429 real: zera o balde (sem rajada até recarregar) e loga no máx. 1x/min por balde.
-    pub fn on_429(&self, bucket: Bucket) {
+    /// Um 429 real sem Retry-After: zera o balde (sem rajada até recarregar).
+    pub fn on_429(&self, bucket: Bucket) { self.on_429_retry_after(bucket, None) }
+
+    /// Um 429 real: zera o balde e, com Retry-After, BLOQUEIA o balde compartilhado (todos os
+    /// personagens) por esse tempo, com teto de 60 s. Loga no máx. 1x/min por balde.
+    pub fn on_429_retry_after(&self, bucket: Bucket, retry_after: Option<Duration>) {
         self.drained[bucket.idx()].fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let log = {
-            let mut lane = self.slots[bucket.idx()].lane.lock().expect("lane do limitador envenenada");
+            let mut lane = self.lane(bucket);
             lane.refill(now);
             lane.tokens = 0.0;
+            if let Some(d) = retry_after {
+                let until = now + d.min(MAX_RETRY_AFTER_BLOCK);
+                lane.blocked_until = Some(lane.blocked_until.map_or(until, |t| t.max(until)));
+            }
             let log = lane.last_429_log.is_none_or(|t| now.duration_since(t) >= LOG_EVERY);
             if log { lane.last_429_log = Some(now); }
             log
         };
         if log {
-            crate::live_log::log_line(&format!("limitador: 429 no balde de {} — balde zerado, ritmo reduzido até recarregar", bucket.label()));
+            let block = retry_after.map_or(String::new(), |d| format!(", bloqueado {}s (Retry-After)", d.min(MAX_RETRY_AFTER_BLOCK).as_secs()));
+            crate::live_log::log_line(&format!("limitador: 429 no balde de {} — balde zerado{block}, ritmo reduzido até recarregar", bucket.label()));
         }
+    }
+
+    // (usadas, guarda) da janela de 1 h do balde; None se o balde não tem janela horária.
+    fn hourly_used(&self, bucket: Bucket) -> Option<(usize, usize)> {
+        let mut lane = self.lane(bucket);
+        let w = lane.hourly(Instant::now())?;
+        Some((w.grants.len(), w.limit))
+    }
+
+    /// Menos de 10% da guarda horária sobrando: leituras OPCIONAIS (refresh do mercado) pulam
+    /// a rodada para o essencial (estado, banco) não ficar sem ficha.
+    pub fn nearly_exhausted(&self, bucket: Bucket) -> bool {
+        self.hourly_used(bucket).is_some_and(|(used, limit)| (limit - used.min(limit)) * 10 < limit)
+    }
+
+    /// Parâmetros do balde: (capacidade, recarga por minuto, guardas (limite, janela)).
+    pub fn caps(&self, bucket: Bucket) -> (f64, f64, Vec<(usize, Duration)>) {
+        let lane = self.lane(bucket);
+        (lane.capacity, lane.per_sec * 60.0, lane.windows.iter().map(|w| (w.limit, w.span)).collect())
     }
 
     /// Fichas concedidas até agora (observabilidade e testes).
     pub fn granted(&self, bucket: Bucket) -> u64 { self.granted[bucket.idx()].load(Ordering::Relaxed) }
     /// Quantos 429 zeraram este balde.
     pub fn drained(&self, bucket: Bucket) -> u64 { self.drained[bucket.idx()].load(Ordering::Relaxed) }
+
+    /// Testes: `n` concessões "agora" só na janela de 1 h (simula uma hora de uso sem esperar).
+    #[cfg(test)]
+    pub(crate) fn record_hourly_for_test(&self, bucket: Bucket, n: usize) {
+        let now = Instant::now();
+        let mut lane = self.lane(bucket);
+        if let Some(w) = lane.hourly(now) { w.grants.extend(std::iter::repeat_n(now, n)); }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocked_until_for_test(&self, bucket: Bucket) -> Option<Instant> { self.lane(bucket).blocked_until }
 }
 
 #[cfg(test)]
@@ -233,11 +391,11 @@ mod tests {
         for h in hs { h.await.unwrap(); }
         let g = grants.lock().unwrap().clone();
         let times: Vec<Instant> = g.iter().map(|(_, t)| *t).collect();
-        // Limite real da API: 100/min e (documentado) 10/s; a guarda fica abaixo (90/min, 9/s).
-        assert!(max_in_window(&times, Duration::from_secs(60)) <= 90, "por minuto: {}", max_in_window(&times, Duration::from_secs(60)));
-        assert!(max_in_window(&times, Duration::from_secs(1)) <= 9, "por segundo: {}", max_in_window(&times, Duration::from_secs(1)));
-        // Ainda assim usa a janela (não é um limitador travado): ≥ 80/min em média.
-        assert!(times.len() >= 5 * 80, "concedidas em 5 min: {}", times.len());
+        // Limite real da API: 100/min e (documentado) 10/s; a guarda fica em 79% (79/min, 7/s).
+        assert!(max_in_window(&times, Duration::from_secs(60)) <= 79, "por minuto: {}", max_in_window(&times, Duration::from_secs(60)));
+        assert!(max_in_window(&times, Duration::from_secs(1)) <= 7, "por segundo: {}", max_in_window(&times, Duration::from_secs(1)));
+        // Ainda assim usa a janela (não é um limitador travado): ≥ 75/min em média.
+        assert!(times.len() >= 5 * 75, "concedidas em 5 min: {}", times.len());
         // Justo: a fila FIFO reparte por igual (folga de 2 pela borda de cada janela de 1 s).
         let per: Vec<usize> = (0..5).map(|w| g.iter().filter(|(x, _)| *x == w).count()).collect();
         assert!(per.iter().max().unwrap() - per.iter().min().unwrap() <= 2, "{per:?}");
@@ -271,8 +429,8 @@ mod tests {
         budget.on_429(Bucket::Action);
         let t0 = Instant::now();
         budget.acquire(Bucket::Action).await;
-        // 100/min = 1 ficha a cada 600 ms; o balde cheio (80) sumiu.
-        assert!(t0.elapsed() >= Duration::from_millis(600), "{:?}", t0.elapsed());
+        // 79/min = 1 ficha a cada ~760 ms; o balde cheio sumiu.
+        assert!(t0.elapsed() >= Duration::from_millis(750), "{:?}", t0.elapsed());
         for _ in 0..4 { budget.acquire(Bucket::Action).await; }
         assert!(t0.elapsed() >= Duration::from_millis(3000), "sem rajada depois do 429: {:?}", t0.elapsed());
         // Outro balde intacto.
@@ -316,27 +474,27 @@ mod tests {
             budget.acquire(Bucket::Action).await;
             times.push(Instant::now());
         }
-        // Rajada: as 80 fichas saem no ritmo da guarda por segundo (9/s) — ~9 s, não 48 s.
-        assert!(times[79] - t0 <= Duration::from_secs(9), "{:?}", times[79] - t0);
-        // Depois da rajada vem o ritmo: a guarda de 90/min segura a 91ª até a 1ª sair da janela
+        // Rajada: as 79 fichas saem no ritmo da guarda por segundo (7/s) — ~11 s, não 60 s.
+        assert!(times[78] - t0 <= Duration::from_secs(12), "{:?}", times[78] - t0);
+        // Depois da rajada vem o ritmo: a guarda de 79/min segura a 80ª até a 1ª sair da janela
         // (t ≥ 60 s), e daí em diante nenhuma janela de 1 s / 60 s passa da guarda.
-        assert!(times[90] - t0 >= Duration::from_secs(60), "{:?}", times[90] - t0);
-        assert!(max_in_window(&times, Duration::from_secs(60)) <= 90);
-        assert!(max_in_window(&times, Duration::from_secs(1)) <= 9);
+        assert!(times[79] - t0 >= Duration::from_secs(60), "{:?}", times[79] - t0);
+        assert!(max_in_window(&times, Duration::from_secs(60)) <= 79);
+        assert!(max_in_window(&times, Duration::from_secs(1)) <= 7);
         // Nem com espera longa a rajada volta acima da capacidade: depois de 10 min parado, no
-        // máximo 80 (fichas) — e a guarda de 1 s ainda espaça.
+        // máximo 79 (fichas) — e a guarda de 1 s ainda espaça.
         tokio::time::sleep(Duration::from_secs(600)).await;
         let t2 = Instant::now();
-        for _ in 0..9 { budget.acquire(Bucket::Action).await; }
-        assert_eq!(t2.elapsed(), Duration::ZERO, "9 na hora após o descanso");
-        assert_eq!(budget.granted(Bucket::Action), 149);
-        // Account (8, 10/s): 8 na hora, a 9ª espera.
+        for _ in 0..7 { budget.acquire(Bucket::Action).await; }
+        assert_eq!(t2.elapsed(), Duration::ZERO, "7 na hora após o descanso");
+        assert_eq!(budget.granted(Bucket::Action), 147);
+        // Account (7, 7/s; guarda 7/s): 7 na hora, a 8ª espera a 1ª sair da janela de 1 s.
         let a = RateBudget::new();
         let t1 = Instant::now();
-        for _ in 0..8 { a.acquire(Bucket::Account).await; }
+        for _ in 0..7 { a.acquire(Bucket::Account).await; }
         assert_eq!(t1.elapsed(), Duration::ZERO);
         a.acquire(Bucket::Account).await;
-        assert!(t1.elapsed() >= Duration::from_millis(100), "{:?}", t1.elapsed());
+        assert!(t1.elapsed() >= Duration::from_secs(1), "{:?}", t1.elapsed());
     }
 
     #[tokio::test(start_paused = true)]
@@ -359,5 +517,99 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3600), all).await.expect("deadlock: os 5 não terminaram");
         // Toda request leva 1 ficha de Account (as de Account puro, só essa).
         assert_eq!(budget.granted(Bucket::Account), 200);
+    }
+
+    #[test]
+    fn limiter_caps_are_79_percent_of_api_limits() {
+        let b = RateBudget::new();
+        let (s, m, h) = (Duration::from_secs(1), Duration::from_secs(60), Duration::from_secs(3600));
+        // (capacidade, recarga por minuto, guardas). Sustentado < 80% de cada limite por IP.
+        assert_eq!(b.caps(Bucket::Action), (79.0, 79.0, vec![(7, s), (79, m), (3950, h)]));
+        assert_eq!(b.caps(Bucket::Data), (158.0, 158.0, vec![(7, s), (158, m), (1580, h)]));
+        assert_eq!(b.caps(Bucket::Account), (7.0, 7.0 * 60.0, vec![(7, s)]));
+        // Recarga nunca acima da guarda por minuto (sustentado ≤ 79%).
+        for bucket in [Bucket::Action, Bucket::Data] {
+            let (_, per_min, w) = b.caps(bucket);
+            assert!(per_min <= w[1].0 as f64);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_blocks_the_shared_bucket_capped_at_60s() {
+        let b = RateBudget::new();
+        b.on_429_retry_after(Bucket::Data, Some(Duration::from_secs(30)));
+        let t0 = Instant::now();
+        b.acquire(Bucket::Data).await;
+        assert!(t0.elapsed() >= Duration::from_secs(30), "{:?}", t0.elapsed());
+        // Retry-After absurdo: teto de 60 s.
+        b.on_429_retry_after(Bucket::Data, Some(Duration::from_secs(3600)));
+        let t1 = Instant::now();
+        b.acquire(Bucket::Data).await;
+        assert!(t1.elapsed() >= Duration::from_secs(60) && t1.elapsed() < Duration::from_secs(61), "{:?}", t1.elapsed());
+        // Outro balde não é bloqueado.
+        let t2 = Instant::now();
+        b.on_429_retry_after(Bucket::Data, Some(Duration::from_secs(30)));
+        b.acquire(Bucket::Action).await;
+        assert_eq!(t2.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn usage_logged_every_ten_minutes_with_hourly_counts_and_longest_wait() {
+        crate::live_log::take_captured();
+        let b = RateBudget::new();
+        for _ in 0..3 { b.acquire_request(Bucket::Data).await; }
+        b.on_429_retry_after(Bucket::Action, Some(Duration::from_secs(20)));
+        b.acquire(Bucket::Action).await; // espera ~20 s
+        let usage = |l: &[String]| l.iter().filter(|x| x.contains("limitador: última hora")).cloned().collect::<Vec<_>>();
+        assert!(usage(&crate::live_log::take_captured()).is_empty(), "antes de 10 min, nada");
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        b.acquire(Bucket::Data).await;
+        let lines = usage(&crate::live_log::take_captured());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("dados 4/1580") && lines[0].contains("ação 1/3950"), "{}", lines[0]);
+        assert!(lines[0].contains("maior espera 20."), "{}", lines[0]);
+        b.acquire(Bucket::Data).await;
+        assert!(usage(&crate::live_log::take_captured()).is_empty(), "1x a cada 10 min");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_meter_counts_limiter_waits_inside_its_scope() {
+        let b = RateBudget::new();
+        b.on_429_retry_after(Bucket::Data, Some(Duration::from_secs(30)));
+        let meter = Arc::new(WaitMeter::default());
+        metered(meter.clone(), async {
+            b.acquire_request(Bucket::Data).await;
+            tokio::time::sleep(Duration::from_secs(5)).await; // "HTTP": não conta
+        }).await;
+        let w = meter.waited(Instant::now());
+        assert!(w >= Duration::from_secs(30) && w < Duration::from_secs(31), "{w:?}");
+        // Fora do escopo: nada é medido.
+        b.on_429_retry_after(Bucket::Data, Some(Duration::from_secs(10)));
+        b.acquire(Bucket::Data).await;
+        assert!(meter.waited(Instant::now()) < Duration::from_secs(31));
+        // Deadline que desconta a espera do limitador: 30 s de fila + 50 s de "HTTP" cabem em 60 s.
+        b.on_429_retry_after(Bucket::Data, Some(Duration::from_secs(30)));
+        let r = timeout_excluding_limiter(Duration::from_secs(60), async {
+            b.acquire(Bucket::Data).await;
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            7
+        }).await;
+        assert_eq!(r, Ok(7));
+        // Mas HTTP pendurado ainda estoura no teto.
+        let r = timeout_excluding_limiter(Duration::from_secs(60), tokio::time::sleep(Duration::from_secs(1000))).await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hourly_data_budget_nearly_exhausted_below_ten_percent() {
+        let b = RateBudget::new();
+        assert!(!b.nearly_exhausted(Bucket::Data));
+        b.record_hourly_for_test(Bucket::Data, 1580 - 158);
+        assert!(!b.nearly_exhausted(Bucket::Data), "exatamente 10% restante ainda não");
+        b.record_hourly_for_test(Bucket::Data, 1);
+        assert!(b.nearly_exhausted(Bucket::Data));
+        assert!(!b.nearly_exhausted(Bucket::Action));
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        assert!(!b.nearly_exhausted(Bucket::Data), "janela andou");
     }
 }

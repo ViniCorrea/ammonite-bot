@@ -5,7 +5,7 @@ mod limiter;
 
 pub use error::GameError;
 pub use http::HttpGameClient;
-pub use limiter::{Bucket, RateBudget};
+pub use limiter::{metered, timeout_excluding_limiter, Bucket, RateBudget, WaitMeter};
 
 use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
     GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, BankDetails};
@@ -88,6 +88,11 @@ use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task, GeOrder,
 // genéricos/dispatch estático — HttpGameClient implementa as duas traits.
 #[allow(async_fn_in_trait)]
 pub trait DataClient {
+    // Orçamento de taxa do processo, se o cliente tiver um (slice 5): o refresh do mercado olha a
+    // folga da janela de 1 h antes de ler. Padrão: sem limitador.
+    // PERF: devolve o Arc clonado (1 incremento atômico por refresh) em vez de uma referência —
+    // o dublê de teste guarda o seu atrás de um Mutex.
+    fn rate_budget(&self) -> Option<std::sync::Arc<RateBudget>> { None }
     async fn get_resources(&self) -> Result<Vec<Resource>, GameError>;
     async fn get_maps(&self) -> Result<Vec<MapTile>, GameError>;
     async fn get_server_version(&self) -> Result<String, GameError>;
