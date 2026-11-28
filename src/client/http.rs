@@ -1,6 +1,8 @@
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use crate::client::limiter::{Bucket, RateBudget};
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
 use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
@@ -19,6 +21,9 @@ pub struct HttpGameClient {
     token: String,
     // Slice 1: se definido, toda resposta de AÇÃO (/action/) é anexada a este JSONL.
     capture_path: Option<PathBuf>,
+    // Slice 5: orçamento de taxa do PROCESSO (por IP, dividido por todos os personagens). None =
+    // sem limitador (testes e REPL antigo): comportamento idêntico ao de antes.
+    limiter: Option<Arc<RateBudget>>,
 }
 
 /// Teto para abrir a conexão (TCP+TLS).
@@ -61,8 +66,18 @@ impl HttpGameClient {
             base_url: base_url.into(),
             token: token.into(),
             capture_path: None,
+            limiter: None,
         }
     }
+
+    /// Liga o limitador de taxa compartilhado: toda request (inclusive cada re-tentativa de 429 e
+    /// cada página) pega uma ficha do balde do endpoint + uma de Account antes de sair.
+    pub fn with_limiter(mut self, budget: Arc<RateBudget>) -> Self {
+        self.limiter = Some(budget);
+        self
+    }
+
+    pub fn limiter(&self) -> Option<&Arc<RateBudget>> { self.limiter.as_ref() }
 
     // Liga a captura crua das respostas de ação (ver client/capture.rs).
     pub fn with_capture(mut self, path: impl Into<PathBuf>) -> Self {
@@ -144,10 +159,25 @@ impl HttpGameClient {
     ) -> Result<reqwest::Response, GameError> {
         let mut attempt: u32 = 0;
         loop {
-            let resp = build().send().await?;
+            // Sem limitador: exatamente o caminho de antes. Com: monta a Request para saber método
+            // e rota, pega as fichas e só então envia (build_split devolve o MESMO Client do
+            // builder, então pool e tetos de tempo continuam os de `self.http`).
+            let (resp, bucket) = match &self.limiter {
+                None => (build().send().await?, None),
+                Some(budget) => {
+                    let (client, req) = build().build_split();
+                    let req = req?;
+                    let bucket = bucket_for(req.method(), req.url().path());
+                    budget.acquire_request(bucket).await;
+                    (client.execute(req).await?, Some((budget, bucket)))
+                }
+            };
             if resp.status().as_u16() != 429 {
                 return Ok(resp); // sucesso OU erro não-429 → deixa `handle` tratar
             }
+            // 429 real: zera o balde do endpoint — os próximos pedidos (de TODOS os personagens)
+            // saem no ritmo da recarga, sem rajada, até a janela do servidor se recuperar.
+            if let Some((budget, bucket)) = bucket { budget.on_429(bucket); }
             attempt += 1;
             if attempt >= MAX_ATTEMPTS {
                 // Propaga a mensagem REAL do corpo do 429 (a API manda um ErrorBody
@@ -170,6 +200,24 @@ impl HttpGameClient {
             );
             tokio::time::sleep(backoff).await;
         }
+    }
+}
+
+// Balde de taxa de uma request pela rota (o path da URL, sem base). Ações (`POST /my/{nome}/action/…`)
+// → Action; chamadas de CONTA (detalhes/taxas da conta, criar/apagar personagem — o bot nunca
+// cria nem apaga, mas a regra fica completa) → Account; o resto (catálogos públicos, `GET /my/…`,
+// `/characters/{nome}`) → Data. Função livre: testável sem servidor.
+// PERF: só comparações de prefixo/sufixo no &str do path, sem alocar.
+fn bucket_for(method: &reqwest::Method, path: &str) -> Bucket {
+    let account = path == "/my/details" || path == "/my/rates" || path.starts_with("/my/change_password")
+        || path.starts_with("/accounts") || path == "/characters/create" || path == "/characters/delete"
+        || path == "/token";
+    if account {
+        Bucket::Account
+    } else if *method == reqwest::Method::POST && path.starts_with("/my/") && path.contains("/action/") {
+        Bucket::Action
+    } else {
+        Bucket::Data
     }
 }
 
@@ -1113,5 +1161,92 @@ mod tests {
         let client = HttpGameClient::new(server.uri(), "tok");
         let items = client.get_bank_items("").await.unwrap();
         assert_eq!(items.len(), 2);
+    }
+
+    // ---- Limitador de taxa (slice 5, Task 5) ----
+
+    fn move_body() -> serde_json::Value {
+        serde_json::json!({ "data": { "cooldown": cd_json("movement"), "character": hero_json(0) } })
+    }
+
+    #[tokio::test]
+    async fn client_without_limiter_unchanged() {
+        // Sem limitador: nada de fichas, a request sai na hora (os testes antigos todos passam
+        // por aqui sem mudança).
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": hero_json(5) })))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        assert!(client.limiter().is_none());
+        assert_eq!(client.get_character("A").await.unwrap().gold, 5);
+    }
+
+    #[tokio::test]
+    async fn client_acquires_action_for_action_urls_and_data_for_gets() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/my/A/action/move"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(move_body())).mount(&server).await;
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": hero_json(5) })))
+            .mount(&server).await;
+        let p1 = serde_json::json!({ "data": [ { "code": "copper_ore", "quantity": 1 } ], "total":2,"page":1,"size":1,"pages":2 });
+        let p2 = serde_json::json!({ "data": [ { "code": "iron_ore", "quantity": 1 } ], "total":2,"page":2,"size":1,"pages":2 });
+        Mock::given(method("GET")).and(path("/my/bank/items")).and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(p1)).mount(&server).await;
+        Mock::given(method("GET")).and(path("/my/bank/items")).and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(p2)).mount(&server).await;
+        Mock::given(method("GET")).and(path("/my/details"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": {} }))).mount(&server).await;
+
+        let budget = std::sync::Arc::new(crate::client::RateBudget::new());
+        let client = HttpGameClient::new(server.uri(), "tok").with_limiter(budget.clone());
+        use crate::client::Bucket;
+        client.move_character("A", 1, 1).await.unwrap();
+        assert_eq!((budget.granted(Bucket::Action), budget.granted(Bucket::Data), budget.granted(Bucket::Account)), (1, 0, 1));
+        client.get_character("A").await.unwrap();
+        assert_eq!((budget.granted(Bucket::Action), budget.granted(Bucket::Data), budget.granted(Bucket::Account)), (1, 1, 2));
+        // GET /my/... paginado: 1 ficha de Data POR PÁGINA (cada página é uma request).
+        assert_eq!(client.get_bank_items("").await.unwrap().len(), 2);
+        assert_eq!((budget.granted(Bucket::Action), budget.granted(Bucket::Data), budget.granted(Bucket::Account)), (1, 3, 4));
+        // Chamada de CONTA: só a ficha de Account.
+        client.get_raw_data("my/details").await.unwrap();
+        assert_eq!((budget.granted(Bucket::Action), budget.granted(Bucket::Data), budget.granted(Bucket::Account)), (1, 3, 5));
+    }
+
+    #[test]
+    fn bucket_classification_by_method_and_path() {
+        use crate::client::Bucket;
+        use reqwest::Method;
+        assert_eq!(bucket_for(&Method::POST, "/my/A/action/fight"), Bucket::Action);
+        assert_eq!(bucket_for(&Method::POST, "/my/A/action/grandexchange/buy"), Bucket::Action);
+        assert_eq!(bucket_for(&Method::GET, "/characters/A"), Bucket::Data);
+        assert_eq!(bucket_for(&Method::GET, "/my/bank/items"), Bucket::Data);
+        assert_eq!(bucket_for(&Method::GET, "/my/grandexchange/orders"), Bucket::Data);
+        assert_eq!(bucket_for(&Method::GET, "/items"), Bucket::Data);
+        assert_eq!(bucket_for(&Method::GET, "/"), Bucket::Data);
+        assert_eq!(bucket_for(&Method::GET, "/my/details"), Bucket::Account);
+        assert_eq!(bucket_for(&Method::GET, "/my/rates"), Bucket::Account);
+        assert_eq!(bucket_for(&Method::POST, "/characters/create"), Bucket::Account);
+        assert_eq!(bucket_for(&Method::POST, "/characters/delete"), Bucket::Account);
+        assert_eq!(bucket_for(&Method::GET, "/accounts/x"), Bucket::Account);
+    }
+
+    #[tokio::test]
+    async fn client_429_drains_the_request_bucket() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(429)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/characters/A"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": hero_json(5) })))
+            .mount(&server).await;
+        let budget = std::sync::Arc::new(crate::client::RateBudget::new());
+        let client = HttpGameClient::new(server.uri(), "tok").with_limiter(budget.clone());
+        use crate::client::Bucket;
+        assert_eq!(client.get_character("A").await.unwrap().gold, 5);
+        assert_eq!(budget.drained(Bucket::Data), 1);
+        assert_eq!(budget.drained(Bucket::Action), 0);
+        // 2 tentativas = 2 fichas (a re-tentativa também é uma request).
+        assert_eq!(budget.granted(Bucket::Data), 2);
     }
 }

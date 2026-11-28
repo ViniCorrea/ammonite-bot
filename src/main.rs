@@ -1,5 +1,5 @@
 use artifactsmmo_bot::brain::profile::{parse_characters, CharacterProfile, CharacterSpec, Role};
-use artifactsmmo_bot::client::HttpGameClient;
+use artifactsmmo_bot::client::{HttpGameClient, RateBudget};
 use artifactsmmo_bot::live_log;
 use artifactsmmo_bot::repl;
 use artifactsmmo_bot::world::loader;
@@ -76,7 +76,10 @@ async fn main() {
     // 1x por processo, FORA da closure reiniciável do supervisor — um reinício continua o mesmo
     // teto, e todos os personagens dividem o mesmo estado (ver brain::account).
     let account = artifactsmmo_bot::brain::account::AccountHandle::new();
-    let client = Arc::new(HttpGameClient::new(API_BASE_URL, token).with_capture("logs/api-capture.jsonl"));
+    // Orçamento de taxa do PROCESSO: os limites da API são por IP, então UM RateBudget para todos
+    // os personagens (e para o boot/refresh do mercado), preso ao cliente compartilhado.
+    let budget = Arc::new(RateBudget::new());
+    let client = Arc::new(HttpGameClient::new(API_BASE_URL, token).with_capture("logs/api-capture.jsonl").with_limiter(budget));
 
     // `verify`: checagem de contrato somente-leitura (Slice 1). Roda ANTES de carregar o
     // Knowledge — não depende do cache e não envia nenhuma ação.
@@ -99,6 +102,11 @@ async fn main() {
 
     match boot_mode {
         BootMode::Live { max_ticks } => {
+            // Folga de taxa no início (best-effort): só observabilidade — falha vira 1 linha de log.
+            match client.get_raw_data("my/rates").await {
+                Ok(v) => live_log::log_line(&format!("live: taxas da API (GET /my/rates): {}", rates_summary(&v))),
+                Err(e) => live_log::log_line(&format!("live: GET /my/rates falhou (segue sem) — {}", e)),
+            }
             // Uma task por personagem sob o supervisor (reinício com backoff, desiste após o
             // teto/hora). O future do live_loop é Send com o cliente concreto (HttpGameClient):
             // as traits usam `async fn` sem bound de Send, mas o auto-trait é checado no tipo
@@ -127,6 +135,18 @@ async fn main() {
             repl::run(&*client, &character_name, &knowledge, &profile).await;
         }
     }
+}
+
+// Resumo de uma linha do `GET /my/rates`. O formato exato não é contrato nosso: uma lista vira um
+// item compacto por janela (separados por " | "), qualquer outra coisa o JSON compacto. Teto de
+// 1000 caracteres para uma resposta inesperada não inundar o log.
+// PERF: serializa o Value de novo só para logar — 1x por boot.
+fn rates_summary(v: &serde_json::Value) -> String {
+    let s = match v {
+        serde_json::Value::Array(items) => items.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" | "),
+        other => other.to_string(),
+    };
+    if s.chars().count() > 1000 { format!("{}…", s.chars().take(1000).collect::<String>()) } else { s }
 }
 
 // Lista de personagens do boot: ARTIFACTSMMO_CHARACTERS (CSV) tem precedência; senão o
@@ -266,6 +286,17 @@ mod tests {
         assert_eq!(notice, None);
         assert!(task_types_override(false, Some("bogus")).unwrap_err().contains("ARTIFACTSMMO_TASK_TYPES"));
         assert_eq!(task_types_override(false, None).unwrap(), (None, None));
+    }
+
+    #[test]
+    fn rates_summary_is_one_line_and_bounded() {
+        let v = serde_json::json!([{ "type": "action", "remaining": 99 }, { "type": "data", "remaining": 190 }]);
+        let s = rates_summary(&v);
+        assert!(s.contains("action") && s.contains("data") && s.contains(" | "), "{s}");
+        assert!(!s.contains('\n'));
+        assert_eq!(rates_summary(&serde_json::json!({ "a": 1 })), r#"{"a":1}"#);
+        let big = serde_json::Value::String("x".repeat(5000));
+        assert!(rates_summary(&big).chars().count() <= 1001);
     }
 
     #[test]

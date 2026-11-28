@@ -1,9 +1,11 @@
 mod capture;
 mod error;
 mod http;
+mod limiter;
 
 pub use error::GameError;
 pub use http::HttpGameClient;
+pub use limiter::{Bucket, RateBudget};
 
 use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
     GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, BankDetails};
