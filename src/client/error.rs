@@ -143,6 +143,14 @@ impl GameError {
         }
     }
 
+    // Num SAQUE do banco, 478 (quantidade) ou 404 "Item not found." (o código sumiu do banco —
+    // o que a API real devolve quando outro personagem levou a última unidade; visto ao vivo na
+    // Task 6) = vista velha do banco, não recusa de regra.
+    // PERF: teste de discriminante; zero alocação.
+    pub fn is_withdraw_race(&self) -> bool {
+        matches!(self, GameError::MissingItems { .. } | GameError::Api { code: 404, .. })
+    }
+
     // Falha TRANSITÓRIA do servidor/transporte: rede, HTTP 5xx com envelope de erro, rate limit
     // ou cooldown (estes dois já foram retentados no executor; chegar aqui = orçamento esgotado).
     // Nada no pedido está errado: repetir o MESMO passo depois é o certo (não é motivo para

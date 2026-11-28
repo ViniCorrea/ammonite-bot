@@ -1127,11 +1127,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     crate::supervisor::sleep_unless_stopped(INVENTORY_FULL_IDLE, stop).await;
                     continue;
                 }
-                // Corrida de saque (review final, I2): 478 num SAQUE = outro personagem levou o estoque
+                // Corrida de saque (review final, I2): 478 ou 404 (API real, Task 6) num SAQUE = outro personagem levou o estoque
                 // depois da nossa vista do banco. Não é recusa de regra: relê o banco (para todos), tira
                 // a meta/skill/pedido só por uma JANELA (BANK_GEAR_REFRESH_TICKS) e não conta strike.
                 if let crate::brain::step::Step::Withdraw { items } = &step
-                    && matches!(e, crate::client::GameError::MissingItems { .. })
+                    && e.is_withdraw_race()
                 {
                     account.with(|a| a.invalidate_bank_items()).await;
                     // Saque em vários itens pode ter trazido os primeiros antes do 478: relê o
@@ -3785,6 +3785,23 @@ mod tests {
         let v = sim.calls_of("Vang");
         assert!(matches!(out.end, crate::supervisor::RunEnd::Finished));
         assert_eq!(count(&v, "withdraw(copper_bar"), 2, "1 recusa + 1 sucesso depois da janela: {v:?}");
+        assert_eq!(count(&v, "craft(copper_sword"), 1, "a meta voltou: {v:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdraw_race_404_is_window_skip_not_session() {
+        // Ao vivo (Task 6): a API real responde 404 "Item not found." (não 478) quando outro
+        // personagem levou a última unidade do código. Mesma corrida → mesma política do 478.
+        let k = board_world();
+        let bank = vec![crate::models::ItemStack { code: "copper_bar".into(), quantity: 2 }];
+        let sim = crate::client::SimClient::new(k, vec![board_char("Vang", "wooden_stick", 4, 1, 3)], bank);
+        sim.race_withdraws_404("Vang", 1);
+        let account = crate::brain::account::AccountHandle::new();
+        let p = crate::brain::profile::CharacterProfile::for_role(crate::brain::profile::Role::Fighter);
+        let out = live_loop_with_clock_shared(&sim, "Vang", k, &p, Some(60), &fixed_clock, &account).await;
+        let v = sim.calls_of("Vang");
+        assert!(matches!(out.end, crate::supervisor::RunEnd::Finished));
+        assert_eq!(count(&v, "withdraw(copper_bar"), 2, "1 corrida 404 + 1 sucesso depois da janela: {v:?}");
         assert_eq!(count(&v, "craft(copper_sword"), 1, "a meta voltou: {v:?}");
     }
 
