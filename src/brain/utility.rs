@@ -72,6 +72,9 @@ pub struct WorldState<'a> {
     // personagem) = comportamento da slice 4 exato. `bank_all`/`bank_items` já chegam SEM as
     // reservas de outros personagens (o live_loop desconta).
     pub board: Option<&'a BoardView>,
+    // Códigos que o banco recusou por estar cheio (462) há pouco (janela do live_loop): o Deposit não
+    // tenta de novo esses e não pontua se só eles sobram; a venda volta a valer com a mochila cheia.
+    pub bank_full_codes: &'a [String],
 }
 
 // O objetivo escolhido pela L1. Gather carrega o recurso JÁ resolvido (code+tile).
@@ -681,7 +684,9 @@ fn buy_candidate(s: &WorldState, goal: &GearGoal, item: String, qty: i32, offer:
 // tick com mercado — CPU entre cooldowns (ADR-0004); cachear por nível seria o próximo passo.
 fn economy_candidates(s: &WorldState, goal: Option<&GearGoal>, role: Option<&RoleTrainGoal>) -> Vec<Candidate> {
     let Some(m) = s.market else { return Vec::new() };
-    if hp_urgent(s) || fullness(s) >= DEPOSIT_FULL {
+    // Mochila cheia: o Deposit cuida — salvo com o banco cheio para o que sobrou (C1): aí vender é
+    // a única saída (a política de venda ainda protege meta/task/vestido/pool/reservas).
+    if hp_urgent(s) || (fullness(s) >= DEPOSIT_FULL && deposit_can_progress(s)) {
         return Vec::new();
     }
     let k = s.knowledge;
@@ -1059,7 +1064,32 @@ pub(crate) fn needed_codes(k: &Knowledge, goal_item: Option<&str>, item_task: Op
 // PERF: TickCache::new extra (potencial + meta de gear: Monte Carlo + best_loadout) porque
 // next_step não recebe o cache do decide(); só no tick em que deposita no banco, raro frente
 // ao cooldown. Passar a meta no Candidate::Deposit evitaria o recálculo (muda a assinatura).
+// Banco cheio (C1): os códigos que não couberam há pouco ficam INTEIROS na mochila (não adianta
+// tentar de novo dentro da janela) — o resto segue a política de sempre.
 fn deposit_step(s: &WorldState) -> Step {
+    let step = deposit_step_inner(s);
+    if s.bank_full_codes.is_empty() { return step; }
+    let mut keep: std::collections::BTreeMap<String, i32> = match step {
+        Step::DepositExcept { keep } => keep.into_iter().collect(),
+        _ => Default::default(),
+    };
+    for x in s.inventory.iter().filter(|x| x.quantity > 0 && s.bank_full_codes.contains(&x.code)) {
+        let e = keep.entry(x.code.clone()).or_default();
+        *e = (*e).max(qty_in(s.inventory, &x.code));
+    }
+    if keep.is_empty() { Step::Deposit } else { Step::DepositExcept { keep: keep.into_iter().collect() } }
+}
+
+/// O Deposit ainda move algo para o banco? Falso só quando TUDO que sobraria para depositar é de
+/// código que o banco recusou por estar cheio (janela de bank_full_codes) — aí ir ao banco seria um
+/// laço sem progresso. Sem códigos bloqueados: sempre verdade (slice 4 exata).
+pub fn deposit_can_progress(s: &WorldState) -> bool {
+    s.bank_full_codes.is_empty() || s.inventory.iter().any(|x| x.quantity > 0 && !x.code.is_empty()
+        && !s.bank_full_codes.contains(&x.code)
+        && (x.code != TASKS_COIN || x.quantity > crate::models::TASKS_COIN_RESERVE))
+}
+
+fn deposit_step_inner(s: &WorldState) -> Step {
     let mut per = item_task_per_craft(s);
     let cache = TickCache::new(s);
     if let Some(goal) = &cache.goal {
@@ -1361,7 +1391,7 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
             let urgency = ramp_below(hp_frac(s), REST_HP);
             if fight_blocked_by_hp(s) { urgency.max(REST_TO_FIGHT_SCORE) } else { urgency }
         }
-        Candidate::Deposit => ramp_above(fullness(s), DEPOSIT_FULL),
+        Candidate::Deposit => if deposit_can_progress(s) { ramp_above(fullness(s), DEPOSIT_FULL) } else { 0.0 },
         Candidate::Fight { code, .. } => {
             // Luta que avança a task ativa vale mais que uma luta comum.
             if active_task_monster(s) == Some(code.as_str()) { TASK_FIGHT_SCORE } else { FIGHT_SCORE }
@@ -1459,7 +1489,7 @@ mod tests {
     fn no_pool() -> &'static GearPool { Box::leak(Box::new(GearPool::default())) }
 
     fn state<'a>(k: &'a Knowledge, hp: i32, inv_count: u32, pos: (i32, i32)) -> WorldState<'a> {
-        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None }
+        WorldState { hp, max_hp: 100, level: 1, pos, inv_count, inv_max: 100, stats: CombatStats::default(), knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[] }
     }
 
     // Helper que arma o personagem com stats vencedores (50 fogo, 100 HP).
@@ -1468,7 +1498,7 @@ mod tests {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[],
         }
     }
 
@@ -1506,7 +1536,7 @@ mod tests {
         WorldState {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: CombatStats::default(), knowledge: k, inventory, bank_items, bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[],
         }
     }
 
@@ -1595,7 +1625,7 @@ mod tests {
     #[test]
     fn decide_none_when_idle() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[] };
         assert_eq!(decide(&s), None);
     }
 
@@ -1612,7 +1642,7 @@ mod tests {
     #[test]
     fn candidates_omits_gather_when_level_too_low() {
         let k = world();
-        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None };
+        let s = WorldState { hp: 100, max_hp: 100, level: 0, pos: (0, 0), inv_count: 0, inv_max: 100, stats: CombatStats::default(), knowledge: &k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(), market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[] };
         let cs: Vec<_> = candidates(&s).collect();
         assert!(!cs.iter().any(|c| matches!(c, Candidate::Gather { .. })));
     }
@@ -1835,7 +1865,7 @@ mod tests {
             hp, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100,
             stats: crate::models::CombatStats { attack: [50, 0, 0, 0], res: [0; 4], hp, ..Default::default() },
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[],
         }
     }
 
@@ -1891,7 +1921,7 @@ mod tests {
             knowledge: k, inventory: &[], bank_items: &[], bank_all: &[], task: None, profile: prof(),
             loadout, gear_pool: pool, base: GearStats { hp: 100, ..Default::default() }, skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Default::default(),
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[],
         }
     }
 
@@ -2854,7 +2884,7 @@ mod tests {
             hp: 100, max_hp: 100, level: 1, pos, inv_count: 0, inv_max: 100, stats: CombatStats::default(),
             knowledge: k, inventory: inv, bank_items: &[], bank_all: &[], task, profile, loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(),
             skills: Skills { mining: 1, alchemy: 1, ..Default::default() },
-            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None,
+            market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[],
         }
     }
     fn items_task<'a>(code: &'a str, progress: i32, total: i32) -> Option<ActiveTask<'a>> {
@@ -4198,5 +4228,49 @@ mod tests {
         }
         s.board = Some(view(BoardView { claim: Some(claim), ..Default::default() }));
         assert!(fulfill_possible(&s));
+    }
+
+    // ---------------- review final da slice 5: banco cheio (C1) ----------------
+
+    #[test]
+    fn no_deposit_loop_when_only_blocked_codes_remain() {
+        let k = deep_world(3, 2, 3);
+        let full = inv(&[("feather", 90)]);
+        let blocked = Box::leak(Box::new(vec!["feather".to_string()]));
+        let mut s = deep_state(&k, &full, &[], (5, 5), 100, crafter(1));
+        assert_eq!(decide(&s), Some(Candidate::Deposit), "controle: mochila cheia deposita");
+        s.bank_full_codes = blocked;
+        assert_eq!(score(&Candidate::Deposit, &s), 0.0, "só códigos que não cabem: o Deposit não pontua");
+        assert_ne!(decide(&s), Some(Candidate::Deposit));
+        // Com outro código depositável: deposita, mas sem tentar o que não cabe.
+        let mixed = inv(&[("feather", 80), ("copper_ore", 10)]);
+        let mut s = deep_state(&k, &mixed, &[], (5, 5), 100, crafter(1));
+        s.bank_full_codes = blocked;
+        assert!(score(&Candidate::Deposit, &s) > 0.5);
+        match next_step(&Candidate::Deposit, &s) {
+            Step::DepositExcept { keep } => assert!(keep.contains(&("feather".to_string(), 80)), "{keep:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn sell_allowed_when_full_and_bank_full() {
+        let k = deep_world(3, 2, 3);
+        let m = mk_market(&[], &[npc_item("feather", None, Some(5))]);
+        let full = inv(&[("feather", 90)]);
+        let mk = |blocked: &'static [String]| {
+            let mut s = deep_state(&k, &full, &[], (0, 0), 100, crafter(1));
+            s.market = Some(m);
+            s.gold = 1_000;
+            s.hand_gold = 1_000;
+            s.bank_full_codes = blocked;
+            s.skip_gear = Box::leak(Box::new(vec!["copper_sword".to_string()])); // sem meta de gear em preempção
+            s
+        };
+        assert!(econ_of(&mk(&[])).is_empty(), "controle (slice 4): mochila cheia → o Deposit cuida, sem venda");
+        let blocked: &'static [String] = Box::leak(Box::new(vec!["feather".to_string()]));
+        let s = mk(blocked);
+        assert!(econ_of(&s).iter().any(|c| matches!(c, Candidate::SellSurplus { plan, .. } if plan.item == "feather")), "{:?}", econ_of(&s));
+        assert!(matches!(decide(&s), Some(Candidate::SellSurplus { .. })), "{:?}", decide(&s));
     }
 }

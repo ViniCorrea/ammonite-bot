@@ -115,6 +115,11 @@ struct InFlight {
 
 pub type RequestId = u64;
 
+/// Slots do banco de uma conta sem expansões (a API: 50; cada expansão +20, custa ouro). Só para o log.
+pub const BANK_BASE_SLOTS: usize = 50;
+/// Intervalo mínimo entre linhas "banco cheio" da conta.
+pub const BANK_FULL_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Vida de um pedido Open (desde o post) e de um Ready (desde que ficou pronto), em ticks da conta.
 pub const REQUEST_TTL: u64 = 200;
 /// Claim sem progresso (nenhum passo do produtor) por isto → volta a Open para outro produtor.
@@ -515,6 +520,8 @@ pub struct AccountState {
     pub(crate) sales_income: i32,
     // --- quadro de pedidos entre personagens (Task 4) ---
     pub requests: RequestBoard,
+    // Última linha "banco cheio" da conta (ver note_bank_full).
+    bank_full_logged_at: Option<tokio::time::Instant>,
 }
 
 /// Handle do estado de conta: um por PROCESSO (criado em `main`, fora da closure reiniciável do
@@ -592,6 +599,18 @@ impl AccountState {
         // O custo planejado já está no teto (lançado na reserva): fechar = só largar a promessa.
         self.in_flight.retain(|f| f.owner != who);
         lost
+    }
+
+    /// Um personagem bateu em banco cheio (462). Devolve Some(códigos distintos no snapshot do banco)
+    /// se a linha da CONTA deve ser logada agora: no máximo 1 a cada BANK_FULL_LOG_EVERY (o banco é
+    /// um só; 5 personagens não precisam repetir a mesma notícia).
+    pub fn note_bank_full(&mut self, now: tokio::time::Instant) -> Option<usize> {
+        if self.bank_full_logged_at.is_some_and(|t| now < t + BANK_FULL_LOG_EVERY) { return None; }
+        self.bank_full_logged_at = Some(now);
+        let mut codes: Vec<&str> = self.bank_items.iter().filter(|b| b.quantity > 0).map(|b| b.code.as_str()).collect();
+        codes.sort();
+        codes.dedup();
+        Some(codes.len())
     }
 
     /// Tick da conta atual (unidade do quadro de pedidos).
@@ -1361,5 +1380,13 @@ mod tests {
         assert_eq!(a.bank_items().len(), 1, "aplica o que leu (melhor que nada)");
         assert!(a.begin_bank_read(0).is_some(), "mas continua sujo: relê já");
     }
-}
 
+    #[tokio::test(start_paused = true)]
+    async fn bank_full_logged_once_per_ten_minutes_account_wide() {
+        let mut a = AccountState::default();
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(a.note_bank_full(t0), Some(0));
+        assert_eq!(a.note_bank_full(t0 + std::time::Duration::from_secs(599)), None, "outro personagem, mesma janela");
+        assert!(a.note_bank_full(t0 + BANK_FULL_LOG_EVERY).is_some());
+    }
+}

@@ -229,6 +229,9 @@ const BANK_GEAR_REFRESH_TICKS: usize = 20;
 // Quadro de pedidos (review da Task 4): depósitos do produto recusados por banco cheio (462) antes
 // de largar o claim, e ticks seguidos de claim sem passo possível antes de largá-lo.
 const DEPOSIT_FULL_MAX_FAILS: u32 = 3;
+// Banco cheio (C1): ticks em que um código recusado (462) fica fora do Deposit. 50 ≈ algumas dezenas
+// de minutos: dá tempo de vender/abrir espaço sem martelar o banco com o mesmo código.
+const BANK_FULL_WINDOW_TICKS: usize = 50;
 const STUCK_CLAIM_TICKS: u32 = 3;
 
 // O claim que eu segurava (`last`) sumiu da vista deste tick (`now`) sem eu tê-lo entregue/largado
@@ -553,6 +556,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     let mut deposit_block_until: Option<usize> = None;
     // Ticks seguidos com claim sem passo possível e nada entregue (minor 6).
     let mut stuck_ticks: u32 = 0;
+    // Banco cheio (C1): códigos que o banco recusou (462) e o tick — fora do Deposit por uma janela.
+    let mut bank_full_window: Vec<(String, usize)> = Vec::new();
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -674,6 +679,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let recent = economy.recently_bought(tick);
         let blocked = economy.buy_blocked(&character.inventory, tick);
 
+        bank_full_window.retain(|(_, t)| tick < t + BANK_FULL_WINDOW_TICKS);
+        // PERF: poucos códigos por janela; clone por tick.
+        let bank_full_codes: Vec<String> = bank_full_window.iter().map(|(c, _)| c.clone()).collect();
         // Cópia do tick dos produtos de treino (o `state` empresta; track_role_train abaixo anota).
         // PERF: clona um punhado de Strings por tick; cold path.
         let role_junk = role_products.clone();
@@ -708,6 +716,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             bought_cost: economy.bought_cost(),
             role_junk: &role_junk,
             board: Some(&board),
+            bank_full_codes: &bank_full_codes,
             spent_today,
             own_orders: economy.own_orders(),
             stale_order: stale.as_deref(),
@@ -858,6 +867,37 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 }
                 if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. } | crate::brain::step::Step::Withdraw { .. }) {
                     account.with(|a| a.invalidate_bank_items()).await; // banco mudou (para TODOS): relê no próximo tick
+                }
+                // Banco cheio (C1): o depósito pulou os códigos que não couberam — sucesso (sem strike),
+                // os códigos ficam fora do Deposit pela janela e a conta loga UMA linha a cada 10 min.
+                if !outcome.bank_full.is_empty() {
+                    for code in &outcome.bank_full {
+                        if !bank_full_window.iter().any(|(c, _)| c == code) { bank_full_window.push((code.clone(), tick)); }
+                    }
+                    crate::live_log::log_line(&format!("[{}] banco cheio: {:?} não couberam — ficam na mochila por {} ticks", tick + 1, outcome.bank_full, BANK_FULL_WINDOW_TICKS));
+                    if let Some(used) = account.with(|a| a.note_bank_full(tokio::time::Instant::now())).await {
+                        crate::live_log::log_line(&format!("conta: banco cheio ({}/{}) — códigos novos não cabem; vender/limpar o banco", used, crate::brain::account::BANK_BASE_SLOTS));
+                    }
+                }
+                // Produto do pedido recusado por banco cheio: não larga nem conta strike — o produto
+                // fica protegido na mão e o depósito volta depois de uma janela; na 3ª seguida larga o
+                // claim, o item vai ao skip da sessão e o produto vira excedente comum.
+                if let crate::brain::utility::Candidate::FulfillRequest { request_id, item, step: crate::brain::utility::FulfillStep::Deposit, .. } = &candidate
+                    && outcome.bank_full.contains(item)
+                {
+                    let id = *request_id;
+                    deposit_full_fails += 1;
+                    if deposit_full_fails >= DEPOSIT_FULL_MAX_FAILS {
+                        account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
+                        if !skip_fulfill_session.contains(item) { skip_fulfill_session.push(item.clone()); }
+                        last_claim = None;
+                        deposit_full_fails = 0;
+                        deposit_block_until = None;
+                        crate::live_log::log_line(&format!("[{}] quadro: banco cheio {}× no depósito de {} — pedido {} largado, fora pela sessão", tick + 1, DEPOSIT_FULL_MAX_FAILS, item, id));
+                    } else {
+                        deposit_block_until = Some(tick + BANK_GEAR_REFRESH_TICKS);
+                        crate::live_log::log_line(&format!("[{}] quadro: banco cheio no depósito de {} ({}/{}) — tenta de novo em {} ticks", tick + 1, item, deposit_full_fails, DEPOSIT_FULL_MAX_FAILS, BANK_GEAR_REFRESH_TICKS));
+                    }
                 }
                 // Quadro de pedidos: progresso/orçamento do produtor, depósito do produto (→ Ready) e
                 // saque do solicitante (→ reserva consumida, pedido completo).
@@ -1049,24 +1089,6 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         account.with(|a| a.invalidate_bank_items()).await;
                     }
                     let id = *request_id;
-                    // Banco cheio (462) no depósito do PRODUTO: não larga nem conta strike — o produto
-                    // fica protegido na mão e o depósito volta depois de uma janela; na 3ª seguida
-                    // larga o claim, o item vai ao skip da sessão e o produto vira excedente comum.
-                    if matches!(fstep, crate::brain::utility::FulfillStep::Deposit) && matches!(e, crate::client::GameError::BankFull { .. }) {
-                        deposit_full_fails += 1;
-                        if deposit_full_fails >= DEPOSIT_FULL_MAX_FAILS {
-                            account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
-                            if !skip_fulfill_session.contains(item) { skip_fulfill_session.push(item.clone()); }
-                            last_claim = None;
-                            deposit_full_fails = 0;
-                            deposit_block_until = None;
-                            crate::live_log::log_line(&format!("[{}] quadro: banco cheio {}× no depósito de {} — pedido {} largado, fora pela sessão", tick + 1, DEPOSIT_FULL_MAX_FAILS, item, id));
-                        } else {
-                            deposit_block_until = Some(tick + BANK_GEAR_REFRESH_TICKS);
-                            crate::live_log::log_line(&format!("[{}] quadro: banco cheio no depósito de {} ({}/{}) — tenta de novo em {} ticks", tick + 1, item, deposit_full_fails, DEPOSIT_FULL_MAX_FAILS, BANK_GEAR_REFRESH_TICKS));
-                        }
-                        continue;
-                    }
                     let refusal = e.is_gear_refusal();
                     if refusal || !e.is_transient_server() {
                         account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
@@ -3568,5 +3590,48 @@ mod tests {
         assert_eq!(claim_lost(Some(&last), None, Some(&r(1, RequestState::Ready))), None, "entregue");
         assert_eq!(claim_lost(Some(&last), None, None), None, "completado (sacado)");
         assert_eq!(claim_lost(None, None, None), None);
+    }
+
+    // ---------------- review final da slice 5: banco cheio (C1) ----------------
+
+    // Generalista de mochila cheia (10/10) com códigos que o banco não aceita (banco cheio).
+    async fn run_bank_full(ticks: usize, blocked: &[&str]) -> (crate::client::SimClient, LoopOutcome) {
+        let k = board_world();
+        let mut c = board_char("Solo", "iron_sword", 60, 1, 1);
+        c.inventory_max_items = 10;
+        c.inventory = vec![
+            crate::models::InventorySlot { slot: 1, code: "copper_ore".into(), quantity: 9 },
+            crate::models::InventorySlot { slot: 2, code: "copper_bar".into(), quantity: 1 },
+        ];
+        let sim = crate::client::SimClient::new(k, vec![c], vec![]);
+        for b in blocked { sim.bank_full_for(b); }
+        let account = crate::brain::account::AccountHandle::new();
+        let out = live_loop_with_clock_shared(&sim, "Solo", k, &prof(), Some(ticks), &fixed_clock, &account).await;
+        (sim, out)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bank_full_does_not_trip_circuit_breaker() {
+        // Banco cheio para TUDO o que está na mochila: o depósito pula os códigos (sucesso, sem
+        // strike) e o personagem segue jogando até o fim — antes, o 462 abortava o Deposit, que
+        // repetia até o circuit-breaker (e o supervisor desistia do personagem).
+        let (sim, out) = run_bank_full(30, &["copper_ore", "copper_bar"]).await;
+        let calls = sim.calls_of("Solo");
+        assert!(matches!(out.end, crate::supervisor::RunEnd::Finished), "{calls:?}");
+        assert!(count(&calls, "fight") >= 20, "seguiu lutando: {calls:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_deposit_loop_when_only_blocked_codes_remain_in_the_loop() {
+        // Só os códigos recusados sobraram: 1 varredura de depósito, depois nada de ir ao banco de
+        // novo dentro da janela (sem laço andar-até-o-banco).
+        let (sim, _) = run_bank_full(40, &["copper_ore", "copper_bar"]).await;
+        let calls = sim.calls_of("Solo");
+        assert_eq!(count(&calls, "deposit(copper_ore"), 1, "{calls:?}");
+        assert_eq!(count(&calls, "move(5,5)"), 1, "{calls:?}");
+        // Banco cheio só para um código: o outro entra normalmente.
+        let (sim, _) = run_bank_full(10, &["copper_ore"]).await;
+        assert_eq!(sim.bank_qty("copper_bar"), 1);
+        assert_eq!(sim.character("Solo").quantity_of("copper_ore"), 9);
     }
 }

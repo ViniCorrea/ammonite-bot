@@ -31,6 +31,8 @@ pub(crate) struct MockGameClient {
     withdraws: Mutex<VecDeque<Result<WithdrawData, GameError>>>,
     crafts: Mutex<VecDeque<Result<CraftData, GameError>>>,
     bank_items: Mutex<Vec<ItemStack>>,
+    // Códigos que o banco recusa com 462 (banco cheio: código NOVO sem slot livre).
+    bank_full_codes: Mutex<Vec<String>>,
     // ---- Mercado (slice 4) ----
     // Livro do GE visto pelas ações (ordens de OUTRAS contas: ge_buy/ge_fill consultam aqui),
     // ordens próprias (get_my_ge_orders; create_*/cancel mantêm coerente), tabela de preços
@@ -88,6 +90,7 @@ impl MockGameClient {
             withdraws: Mutex::new(VecDeque::new()),
             crafts: Mutex::new(VecDeque::new()),
             bank_items: Mutex::new(Vec::new()),
+            bank_full_codes: Mutex::new(Vec::new()),
             ge_book: Mutex::new(Vec::new()),
             my_ge_orders: Mutex::new(Vec::new()),
             npc_items: Mutex::new(Vec::new()),
@@ -212,6 +215,10 @@ impl MockGameClient {
         self.crafts.lock().unwrap().push_back(r);
     }
 
+    pub(crate) fn set_bank_full_codes(&self, codes: &[&str]) {
+        *self.bank_full_codes.lock().unwrap() = codes.iter().map(|c| c.to_string()).collect();
+    }
+
     pub(crate) fn set_bank_items(&self, items: Vec<ItemStack>) {
         *self.bank_items.lock().unwrap() = items;
     }
@@ -279,6 +286,9 @@ impl ActionClient for MockGameClient {
 
     async fn deposit_item(&self, _name: &str, code: &str, quantity: i32) -> Result<DepositData, GameError> {
         self.calls.lock().unwrap().push(format!("deposit_item({code},{quantity})"));
+        if self.bank_full_codes.lock().unwrap().iter().any(|c| c == code) {
+            return Err(GameError::BankFull { message: "Your bank is full. (mock)".into() });
+        }
         let r = self.deposits.lock().unwrap().pop_front()
             .expect("MockGameClient: nenhuma resposta de deposit enfileirada");
         // Mantém o "estado" do personagem coerente: um deposit bem-sucedido esvazia o slot.
@@ -875,7 +885,7 @@ pub(crate) struct SimWorld {
     pub(crate) calls: Vec<(String, String)>,
     pub(crate) withdraw_errors: std::collections::HashMap<String, u32>,
     // Depósitos deste código respondem 462 (banco cheio).
-    pub(crate) bank_full_for: Option<String>,
+    pub(crate) bank_full_for: Vec<String>,
 }
 
 pub(crate) struct SimClient {
@@ -887,12 +897,12 @@ impl SimClient {
     pub(crate) fn new(k: &'static crate::world::knowledge::Knowledge, chars: Vec<Character>, bank: Vec<ItemStack>) -> SimClient {
         SimClient { k, world: Mutex::new(SimWorld {
             chars: chars.into_iter().map(|c| (c.name.clone(), c)).collect(), bank, bank_gold: 0, calls: vec![],
-            withdraw_errors: Default::default(), bank_full_for: None,
+            withdraw_errors: Default::default(), bank_full_for: Vec::new(),
         }) }
     }
     // Os próximos `n` saques de `name` são recusados (404).
     pub(crate) fn refuse_withdraws(&self, name: &str, n: u32) { self.world.lock().unwrap().withdraw_errors.insert(name.into(), n); }
-    pub(crate) fn bank_full_for(&self, code: &str) { self.world.lock().unwrap().bank_full_for = Some(code.into()); }
+    pub(crate) fn bank_full_for(&self, code: &str) { self.world.lock().unwrap().bank_full_for.push(code.into()); }
     pub(crate) fn set_inv_max(&self, name: &str, max: i32) { self.world.lock().unwrap().chars.get_mut(name).unwrap().inventory_max_items = max; }
     pub(crate) fn calls_of(&self, name: &str) -> Vec<String> {
         self.world.lock().unwrap().calls.iter().filter(|(n, _)| n == name).map(|(_, c)| c.clone()).collect()
@@ -948,7 +958,7 @@ impl ActionClient for SimClient {
     async fn deposit_item(&self, name: &str, code: &str, quantity: i32) -> Result<DepositData, GameError> {
         sim_pause().await;
         let k = self.k;
-        let full = self.world.lock().unwrap().bank_full_for.as_deref() == Some(code);
+        let full = self.world.lock().unwrap().bank_full_for.iter().any(|c| c == code);
         let (_, c) = self.with_char(name, format!("deposit({code},{quantity})"), |c, bank| {
             if full { return Err(GameError::BankFull { message: "Your bank is full. (sim)".into() }); }
             if k.nearest_bank((c.x, c.y)) != Some((c.x, c.y)) { return Err(GameError::Api { code: 598, message: "fora do banco (sim)".into() }); }
