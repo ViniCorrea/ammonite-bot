@@ -190,7 +190,16 @@ Formato (até 5 personagens; papel sem distinção de maiúsculas; sem papel = `
 ARTIFACTSMMO_CHARACTERS=Vangorime:fighter,Vang_Miner:miner,Vang_Wood:woodcutter,Vang_Smith:crafter,Vang_Blade:fighter
 ```
 
-No `live`, cada personagem roda com `CharacterProfile::for_role(papel)` sob o supervisor. REPL e `verify` usam só o primeiro. **Provisório:** até a Task 6 o `live` com mais de um personagem recusa o boot, a menos que `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1`.
+No `live`, cada personagem roda com `CharacterProfile::for_role(papel)` sob o supervisor; REPL e `verify` usam só o primeiro. Não há mais trava para vários personagens (a antiga `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI` saiu): o estado de conta é compartilhado (teto/reserva de ouro, banco, ordens, quadro de pedidos).
+
+Para os 5 personagens, compile em modo release — o modo debug do resolvedor/estimador por tick pesa com 5 laços e o limitador de taxa:
+
+```
+cargo build --release
+ARTIFACTSMMO_CHARACTERS=Vangorime:fighter,Vang_Miner:miner,Vang_Wood:woodcutter,Vang_Smith:crafter,Vang_Blade:fighter ./target/release/artifactsmmo-bot live
+```
+
+O supervisor nunca desiste de vez de um personagem: depois de 5 reinícios numa hora ele dorme 30 min e tenta de novo; idle esgotado reinicia depois de 10 min; só um personagem que não existe na conta (498) para de vez. A cada 30 min o log traz uma linha `frota:` com o estado e o último tick de cada um.
 
 **Ainda não verificado ao vivo:** nada dos papéis rodou contra a API real.
 

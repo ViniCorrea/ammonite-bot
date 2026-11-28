@@ -41,14 +41,12 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let boot_mode = parse_boot_mode(&args);
     let is_verify = args.get(1).map(String::as_str) == Some("verify");
-    if matches!(boot_mode, BootMode::Live { .. }) {
-        // Trava provisória (até a revisão da Task 6): checada ANTES de qualquer rede.
-        let allow_unsafe = std::env::var("ARTIFACTSMMO_ALLOW_UNSAFE_MULTI").as_deref() == Ok("1");
-        if let Err(e) = check_multi_allowed(&specs, allow_unsafe) {
-            live_log::log_line(&format!("live: erro de boot — {}", e));
-            std::process::exit(1);
-        }
-    } else if let Some(n) = ignored_extra_notice(&specs, if is_verify { "verify" } else { "REPL" }) {
+    // `live` roda TODOS os personagens (estado de conta compartilhado e revisado — a trava
+    // provisória ARTIFACTSMMO_ALLOW_UNSAFE_MULTI saiu na review final da slice 5); REPL e verify
+    // avisam que usam só o primeiro.
+    if !matches!(boot_mode, BootMode::Live { .. })
+        && let Some(n) = ignored_extra_notice(&specs, if is_verify { "verify" } else { "REPL" })
+    {
         live_log::log_line(&n);
     }
     // REPL e verify usam o PRIMEIRO (ou único) personagem.
@@ -217,18 +215,6 @@ fn character_specs(multi: Option<&str>, single: Option<&str>) -> Result<Vec<Char
     }
 }
 
-// Trava PROVISÓRIA do modo live com mais de 1 personagem. Desde a Task 2 o estado de conta é
-// compartilhado (teto e reserva atômicos, banco único), mas a trava só sai na Task 6, depois da
-// revisão e da subida ao vivo controlada. `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1` libera — SÓ para
-// teste manual consciente (os testes do supervisor não passam por aqui). A mensagem cita a
-// Task 2 (o teste de boot a confere); o motivo hoje é a revisão pendente.
-fn check_multi_allowed(specs: &[CharacterSpec], allow_unsafe: bool) -> Result<(), String> {
-    if specs.len() > 1 && !allow_unsafe {
-        return Err("multi-personagem desligado até o estado de conta compartilhado (Task 2): configure apenas 1 personagem".to_string());
-    }
-    Ok(())
-}
-
 // Modo multi-personagem = ARTIFACTSMMO_CHARACTERS definida e não vazia (mesma regra de
 // character_specs: vazia/só espaços cai no ARTIFACTSMMO_CHARACTER único).
 fn is_multi_mode(multi: Option<&str>) -> bool {
@@ -295,15 +281,6 @@ mod tests {
     }
 
     fn specs(csv: &str) -> Vec<CharacterSpec> { parse_characters(csv).unwrap() }
-
-    #[test]
-    fn multi_character_live_is_refused_without_the_unsafe_flag() {
-        assert!(check_multi_allowed(&specs("Solo"), false).is_ok());
-        let err = check_multi_allowed(&specs("Aaa,Bbb"), false).unwrap_err();
-        assert!(err.contains("multi-personagem desligado"), "{err}");
-        assert!(err.contains("Task 2"), "{err}");
-        assert!(check_multi_allowed(&specs("Aaa,Bbb"), true).is_ok(), "ARTIFACTSMMO_ALLOW_UNSAFE_MULTI=1 libera");
-    }
 
     #[test]
     fn blank_characters_env_falls_back_to_single_character() {
