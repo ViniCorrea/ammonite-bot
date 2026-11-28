@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::models::{Character, ItemStack};
-use crate::planner::cost::{estimate_objective_cached, CharView, Estimate, RateTable, TrainCache};
+use crate::planner::cost::{estimate_objective_cached, CharView, Estimate, Prereq, RateTable, TrainCache};
 use crate::planner::rank::{assign, rank, Goal, PrereqKey, Ranked, RankedObjective};
 use crate::world::knowledge::Knowledge;
 use crate::world::market::Market;
@@ -44,8 +44,18 @@ pub struct Plan {
 }
 
 /// Chave da meta no GoalBudget e nos logs: `ach:<conquista>:<objetivo>` (o prefixo nunca colide
-/// com um código de item nem com `role-train:`).
-pub fn goal_key(g: &Goal) -> String { format!("ach:{}:{}", g.achievement, g.objective) }
+/// com um código de item nem com `role-train:`). Pré-requisito: + o ALVO do passo
+/// (`:lvl<n>`, `:<skill><n>`, `:gear:<monstro>`) — review final, M3: cada nível alcançado é uma
+/// chave nova, então o orçamento (e a contagem local) renova a cada degrau em vez de o nível 7
+/// herdar o gasto dos níveis 5 e 6. A histerese (same_goal) continua ignorando o nível.
+pub fn goal_key(g: &Goal) -> String {
+    match &g.prerequisite {
+        None => format!("ach:{}:{}", g.achievement, g.objective),
+        Some(Prereq::LevelCharacter { level, .. }) => format!("ach:{}:{}:lvl{}", g.achievement, g.objective, level),
+        Some(Prereq::TrainSkill { skill, level, .. }) => format!("ach:{}:{}:{}{}", g.achievement, g.objective, skill, level),
+        Some(Prereq::GetGear { monster, .. }) => format!("ach:{}:{}:gear:{}", g.achievement, g.objective, monster),
+    }
+}
 
 /// Meta de um personagem como o live_loop a lê: a meta, os restantes do objetivo e os segundos
 /// estimados no último ranking, e a geração do PROGRESSO sobre a qual o plano foi feito (contadores
@@ -281,6 +291,21 @@ mod tests {
         assert!(!line.contains("calib"), "sem medição não há calib: {line}");
         rates.set("gathering", 1.3);
         assert!(summary_line(&out, &["Ana"], &rates).contains("calib gathering=1.30"));
+    }
+
+    #[test]
+    fn prerequisite_goal_key_changes_with_the_target_level() {
+        // Review final, M3: o orçamento é por chave; subir um nível/skill tem que renovar o orçamento
+        // do pré-requisito (a chave inclui o alvo), senão os níveis seguintes herdam o gasto.
+        let g = |p: cost::Prereq| Goal { achievement: "a".into(), objective: 1, kind: WorkKind::Unblock, prerequisite: Some(p), value: 0.0, since: 0 };
+        let lvl = |l| g(cost::Prereq::LevelCharacter { name: "Ana".into(), level: l });
+        let train = |l| g(cost::Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: l });
+        assert_ne!(goal_key(&lvl(5)), goal_key(&lvl(6)));
+        assert_ne!(goal_key(&train(5)), goal_key(&train(6)));
+        assert_ne!(goal_key(&lvl(5)), goal_key(&train(5)));
+        assert!(goal_key(&lvl(5)).starts_with("ach:a:1"), "{}", goal_key(&lvl(5)));
+        // Mesma meta para a histerese (o nível exato fica de fora dela).
+        assert!(same_goal(&lvl(5), &lvl(6)));
     }
 
     // Review final, I2: destravar por nível não pode valer muito mais que uma moagem real. Antes, o
