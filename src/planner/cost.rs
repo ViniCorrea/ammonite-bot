@@ -237,7 +237,7 @@ pub enum Estimate {
     /// menor custo total aparece (o treino é dele).
     Work { seconds: f64, executors: Vec<String>, kind: WorkKind },
     /// `prerequisite_seconds` = custo estimado do pré-requisito (treino: caminho INTEIRO até o nível
-    /// que o objetivo exige, embora o passo peça só o seguinte; subir o nível por luta; GetGear = subir 1 nível); None quando ele próprio não tem limite.
+    /// que o objetivo exige, embora o passo peça só o seguinte; subir o nível por luta); None quando ele próprio não tem limite ou não tem preço (GetGear).
     Blocked { reason: BlockReason, prerequisite: Option<Prereq>, prerequisite_seconds: Option<f64> },
 }
 
@@ -628,17 +628,15 @@ impl Cx<'_> {
     // skill_blk). Nível: level_seconds até o nível pedido — o exigido pela condição do item quando
     // conhecido (LevelTooLow); para monstro forte demais (monster_blk) NÃO se sabe em que nível o
     // simulador passa a aceitar a luta, então fica o passo de 1 nível (v1, otimista quando faltam
-    // vários). Gear (v1): o preço de subir 1 nível — subir libera gear
-    // melhor e o próprio nível ajuda na luta; sem isso a conquista ficava bloqueada para sempre.
+    // vários). Gear: SEM preço (review final, I3) — o esforço de gear (craft/compra do item que vence
+    // a luta) não está ligado aqui; fingir que é "subir 1 nível" fazia a L1 moer XP sem destravar
+    // nada. O objetivo fica bloqueado de vez até isso existir.
     fn prereq_seconds(&self, chars: &[CharView], p: &Prereq) -> Option<f64> {
         let find = |name: &str| chars.iter().find(|c| c.name == name);
         let s = match p {
             Prereq::TrainSkill { .. } => return None, // precificado em skill_blk
             Prereq::LevelCharacter { name, level } => self.level_seconds(find(name)?, *level).ok()?,
-            Prereq::GetGear { name, .. } => {
-                let c = find(name)?;
-                self.level_seconds(c, c.level + 1).ok()?
-            }
+            Prereq::GetGear { .. } => return None,
         };
         s.is_finite().then_some(s)
     }
@@ -1232,11 +1230,11 @@ mod tests {
         // O custo do pré-requisito vem junto: subir o Vang ao 6 (finito).
         let e = est(&k, &chars, &obj("combat_kill", Some("dragon"), 10), 10);
         assert!(prereq_seconds(&e).is_some_and(|s| s.is_finite() && s > 0.0));
-        // Gear tem o preço de subir 1 nível (v1): o mesmo que LevelCharacter{nível + 1}.
+        // Gear SEM preço (review final, I3): o esforço de gear não está ligado ao planejador, então
+        // o objetivo fica bloqueado de vez em vez de se passar por "subir 1 nível".
         let cx = Cx { k: &k, market: None, npc_items: &[], cache: &TrainCache::default() };
-        let gear = cx.prereq_seconds(&chars, &Prereq::GetGear { name: "Vang".into(), monster: "chicken".into() });
-        assert!(gear.is_some_and(|s| s.is_finite() && s > 0.0), "{gear:?}");
-        assert_eq!(gear, cx.prereq_seconds(&chars, &Prereq::LevelCharacter { name: "Vang".into(), level: 6 }));
+        assert_eq!(cx.prereq_seconds(&chars, &Prereq::GetGear { name: "Vang".into(), monster: "chicken".into() }), None);
+        assert!(cx.prereq_seconds(&chars, &Prereq::LevelCharacter { name: "Vang".into(), level: 6 }).is_some_and(|s| s.is_finite() && s > 0.0));
         // Quem não vence monstro nenhum não sobe de nível: sem preço (continua bloqueado de vez).
         assert_eq!(prereq_seconds(&est(&k, &[view(&k, &plain("Ana", 5))], &obj("combat_kill", Some("chicken"), 10), 10)), None);
     }

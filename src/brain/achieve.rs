@@ -7,7 +7,9 @@
 //   Gather{r}           → coletar `r` (skill ≥ nível do recurso);
 //   Craft{i}            → próximo passo da cadeia de `i` pelo resolvedor (coletar/fabricar/sacar/treinar),
 //                         com o produto FORA do estoque (a conquista conta crafts, não posse);
-//   LevelUp, LevelCharacter, GetGear (v1: subir de nível) → lutar no monstro seguro de maior nível (XP);
+//   LevelUp, LevelCharacter → lutar no monstro seguro de maior nível (XP);
+//   GetGear             → nada (travada): o esforço de gear ainda não está ligado ao planejador, que
+//                         também não o precifica (review final, I3) — nunca vira luta de XP;
 //   TrainSkill          → a atividade de best_training;
 //   Use{i} / Recycle{i} → obter o item (cadeia) e então Step::Use / Step::Recycle;
 //   NpcBuy / NpcSell    → comprar/vender no NPC (só ouro, só com mercado; mesmas guardas de gasto);
@@ -112,8 +114,8 @@ fn want<'a>(s: &WorldState<'a>) -> Option<Want<'a>> {
     if let Some(p) = &g.prerequisite {
         return Some(match p {
             Prereq::LevelCharacter { level, .. } => if s.level >= *level { Want::Satisfied } else { Want::Fight(None) },
-            // v1: gear vem com nível (o custo da Task 2 também é "subir 1 nível").
-            Prereq::GetGear { .. } => Want::Fight(None),
+            // Sem esforço de gear ligado: sem passo (o planejador também não oferece, pois não tem preço).
+            Prereq::GetGear { .. } => Want::Nothing,
             Prereq::TrainSkill { skill, level, .. } => {
                 if s.skills.level(skill) >= *level { Want::Satisfied } else { Want::Train(skill, *level) }
             }
@@ -557,10 +559,13 @@ mod tests {
         let s = sword_state(Some(g));
         assert!(matches!(achieve_of(&s), Some(AchieveStep::Fight { monster, .. }) if monster == "wolf"));
         assert!(matches!(decide(&s), Some(Candidate::Achieve { .. })));
-        // LevelUp (combat_level) e GetGear (v1: como subir de nível) também lutam pelo XP.
-        for g in [goal(WorkKind::LevelUp, None), goal(WorkKind::Unblock, Some(Prereq::GetGear { name: "hero".into(), monster: "x".into() }))] {
-            assert!(matches!(achieve_of(&sword_state(Some(g))), Some(AchieveStep::Fight { monster, .. }) if monster == "wolf"));
-        }
+        // LevelUp (combat_level) também luta pelo XP.
+        assert!(matches!(achieve_of(&sword_state(Some(goal(WorkKind::LevelUp, None)))), Some(AchieveStep::Fight { monster, .. }) if monster == "wolf"));
+        // GetGear não é executado como subir de nível (review final, I3): sem esforço de gear
+        // ligado, a meta não tem passo — travada (o live_loop a pula), nunca uma luta de XP.
+        let gear = sword_state(Some(goal(WorkKind::Unblock, Some(Prereq::GetGear { name: "hero".into(), monster: "x".into() }))));
+        assert_eq!(achieve_of(&gear), None);
+        assert!(goal_stuck(&gear));
         // Já no nível: cumprido — sem candidato e sem contar como travada.
         let mut s = sword_state(Some(g));
         s.level = 5;
