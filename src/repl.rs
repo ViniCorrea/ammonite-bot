@@ -780,7 +780,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             max_hp: character.max_hp,
             level: character.level,
             pos: (character.x, character.y),
-            inv_count: character.inv_count(),
+            // Slots esgotados contam como mochila cheia (Task 6, slice 6: 497 em saque/compra).
+            inv_count: character.room_count(),
             inv_max: character.inventory_max_items.max(0) as u32,
             stats: character.combat_stats(),
             knowledge,

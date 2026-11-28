@@ -146,6 +146,8 @@ impl Skills {
 
 // Código do item-moeda das tasks (reserva exigida p/ aceitar tasks de item, custo do cancel).
 pub const TASKS_COIN: &str = "tasks_coin";
+/// Slots (códigos distintos) da mochila de todo personagem; o total de itens é à parte.
+pub const INVENTORY_SLOTS: usize = 20;
 
 // Reserva de tasks_coin mantida no inventário pelo depósito: o bastante para cancelar uma task
 // (custa 1) e ainda manter o 1 coin que a aceitação de task de item exige. O excedente vai ao banco.
@@ -226,6 +228,17 @@ impl Character {
     // em JS `inventory.reduce((a,s)=>a+s.quantity,0)`.
     pub fn inv_count(&self) -> u32 {
         self.inventory.iter().map(|s| s.quantity.max(0) as u32).sum()
+    }
+
+    // Contagem para decisões de espaço: a API limita a mochila a INVENTORY_SLOTS códigos distintos
+    // além do total de itens. Com todos os slots ocupados um código novo dá 497 (saque, compra,
+    // drop novo) mesmo abaixo do total → conta como cheia (inv_max), e o Deposit vence.
+    // Inventários compactos dos mocks (sem slots vazios, < 20 entradas) caem na soma simples.
+    // PERF: 1 passada extra sobre ~20 slots por tick; cold path (I/O-bound pelo cooldown).
+    pub fn room_count(&self) -> u32 {
+        let sum = self.inv_count();
+        let occupied = self.inventory.iter().filter(|s| !s.code.is_empty() && s.quantity > 0).count();
+        if occupied >= INVENTORY_SLOTS { sum.max(self.inventory_max_items.max(0) as u32) } else { sum }
     }
 
     // Espelha inv_count(): soma um único code em vez de todos.
@@ -802,6 +815,33 @@ mod tests {
         assert_eq!(c.inventory_max_items, 100);
         assert_eq!(c.inventory.len(), 3);
         assert_eq!(c.inv_count(), 20); // 12 + 0 + 8
+    }
+
+    fn inv_of(occupied: usize, empty: usize, each: i32, max: i32) -> Character {
+        let mut slots: Vec<String> = (0..occupied)
+            .map(|i| format!(r#"{{ "slot": {}, "code": "item{}", "quantity": {} }}"#, i + 1, i, each))
+            .collect();
+        slots.extend((0..empty).map(|i| format!(r#"{{ "slot": {}, "code": "", "quantity": 0 }}"#, occupied + i + 1)));
+        let json = format!(
+            r#"{{ "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0, "inventory_max_items": {}, "inventory": [{}] }}"#,
+            max, slots.join(",")
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn all_twenty_slots_taken_counts_as_full_for_room() {
+        // Real API (Task 6 of slice 6): 20 distinct codes with 74/110 items → 497 on withdraw/GE
+        // buy of a new code. For room decisions the inventory is full.
+        let c = inv_of(20, 0, 3, 110);
+        assert_eq!(c.inv_count(), 60);
+        assert_eq!(c.room_count(), 110);
+        // A free slot left: the count is the plain item sum.
+        let c = inv_of(19, 1, 3, 110);
+        assert_eq!(c.room_count(), 57);
+        // Compact mock inventories (no empty entries, fewer than 20): plain sum.
+        let c = inv_of(5, 0, 3, 110);
+        assert_eq!(c.room_count(), 15);
     }
 
     #[test]
