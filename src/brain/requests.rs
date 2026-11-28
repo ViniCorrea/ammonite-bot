@@ -21,8 +21,11 @@ pub fn fulfill_key(id: RequestId) -> String { format!("fulfill:{id}") }
 /// skill na cadeia (nem de coleta). None = não consegue agora / inresolvível / acima de `cap`.
 /// A escolha ignora o inventário e a posição: é estável entre ticks (invariante de slice 2/3).
 // PERF: 1 resolve (O(nós × recursos)) por pedido aberto por tick; ≤ 30 pedidos, cold path.
+// O PRODUTO no banco não conta: "atender" sacando o próprio item só o mudaria de lugar (e, com o
+// cache do banco velho, viraria um saque recusado) — a unidade livre no banco o solicitante já vê.
 pub fn producer_effort(k: &Knowledge, skills: &Skills, bank: &[ItemStack], item: &str, qty: i32, cap: f64) -> Option<f64> {
-    let r = resolve(k, skills, &Owned { inventory: &[], bank }, item, qty, None);
+    let bank = without(bank, item);
+    let r = resolve(k, skills, &Owned { inventory: &[], bank: &bank }, item, qty, None);
     let ok = r.effort.is_finite() && r.effort <= cap && r.needs_skills.is_empty()
         && !matches!(r.next, Need::Unresolvable | Need::Blocked { .. } | Need::Buy { .. });
     ok.then_some(r.effort)
@@ -43,6 +46,18 @@ pub fn pick_request_with_effort(open: &[Request], producer: &str, skills: &Skill
 pub fn pick_request(open: &[Request], producer: &str, skills: &Skills, bank: &[ItemStack], k: &Knowledge,
     cap: f64, skip: &[String]) -> Option<RequestId> {
     pick_request_with_effort(open, producer, skills, bank, k, cap, skip).map(|(id, _)| id)
+}
+
+/// `bank` sem as pilhas de `item`.
+// PERF: clona o banco (dezenas de pilhas); só no caminho do quadro.
+pub fn without(bank: &[ItemStack], item: &str) -> Vec<ItemStack> { bank.iter().filter(|b| b.code != item).cloned().collect() }
+
+/// Orçamento de ações de um pedido: 3× o esforço (piso 40, teto 600). Mais folga que a meta de gear
+/// (2×): a produção em lote anda entre recurso, workshops e banco a cada unidade, e esses Move
+/// (que contam no orçamento) chegam a igualar o próprio trabalho.
+pub fn fulfill_budget_for(effort: f64) -> u32 {
+    let e = if effort.is_finite() && effort > 0.0 { effort } else { 0.0 };
+    ((3.0 * e).ceil() as u32).clamp(crate::brain::budget::GEAR_BUDGET_MIN_ACTIONS, 600)
 }
 
 /// Banco visto por um personagem: o cache do banco menos o que está reservado para OUTROS
@@ -154,5 +169,24 @@ mod tests {
         assert_eq!(t(bank_minus_reserved(&bank, &[("bar".into(), 3)])), vec![("bar".to_string(), 2), ("ore".to_string(), 2)]);
         assert_eq!(t(bank_minus_reserved(&bank, &[("bar".into(), 9)])), vec![("ore".to_string(), 2)], "cache velho: satura em 0");
         assert_eq!(t(bank_minus_reserved(&bank, &[])), t(bank.clone()));
+    }
+
+    #[test]
+    fn product_in_bank_is_not_production() {
+        // Sem weaponcrafting 5 mas com a espada no banco: "atender" seria só sacá-la — não pega.
+        let k = world();
+        let weak = Skills { mining: 1, weaponcrafting: 1, ..Default::default() };
+        let bank = vec![ItemStack { code: "sword".into(), quantity: 1 }];
+        assert_eq!(producer_effort(&k, &weak, &bank, "sword", 1, FULFILL_MAX_EFFORT_ACTIONS), None);
+        // Quem faz, faz do zero (a unidade no banco não é insumo).
+        assert_eq!(producer_effort(&k, &smith(), &bank, "sword", 1, FULFILL_MAX_EFFORT_ACTIONS), Some(9.0));
+    }
+
+    #[test]
+    fn fulfill_budget_is_three_times_effort() {
+        assert_eq!(fulfill_budget_for(30.0), 90);
+        assert_eq!(fulfill_budget_for(1.0), crate::brain::budget::GEAR_BUDGET_MIN_ACTIONS);
+        assert_eq!(fulfill_budget_for(FULFILL_MAX_EFFORT_ACTIONS), 600);
+        assert_eq!(fulfill_budget_for(f64::INFINITY), crate::brain::budget::GEAR_BUDGET_MIN_ACTIONS);
     }
 }

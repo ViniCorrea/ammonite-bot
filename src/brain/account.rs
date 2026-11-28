@@ -103,6 +103,8 @@ struct InFlight {
 // Anti-loop / limites (spec: anti-goals de ping-pong e crescimento sem limite):
 //   - dedupe por (item, solicitante): repostar devolve o MESMO id, não estende nada;
 //   - teto por solicitante (MAX_OPEN_REQUESTS_PER_REQUESTER) e global (MAX_REQUESTS_GLOBAL);
+//   - reserva NA ENTREGA: cada unidade que o produtor deposita já fica reservada para o solicitante
+//     (Claimed: `delivered`; Ready: tudo) — ninguém mais a vê, nem o próprio produtor;
 //   - Open expira em REQUEST_TTL desde o post; Ready expira em REQUEST_TTL desde que ficou pronto
 //     (a reserva é largada e o item vira estoque comum); Claimed sem progresso por CLAIM_TTL volta a
 //     Open (claim velho); expirar sem ficar pronto põe o item em cooldown de repostagem
@@ -156,6 +158,16 @@ impl Request {
     pub fn claimed_by(&self) -> Option<&str> {
         match &self.state { RequestState::Claimed { by } => Some(by.as_str()), _ => None }
     }
+    /// Unidades reservadas para o solicitante: Ready → tudo o que resta; Claimed → o que o
+    /// produtor JÁ depositou (reserva na entrega: unidade parcial no banco nunca fica solta — nem o
+    /// próprio produtor a vê, senão a sacaria de volta e a contaria duas vezes); Open → 0.
+    pub fn reserved_qty(&self) -> i32 {
+        match self.state {
+            RequestState::Ready => self.qty.max(0),
+            RequestState::Claimed { .. } => self.delivered.clamp(0, self.qty.max(0)),
+            RequestState::Open => 0,
+        }
+    }
 }
 
 /// O que aconteceu num `expire` (para log).
@@ -182,6 +194,9 @@ pub struct BoardView {
     pub claim: Option<Request>,
     // Códigos com alguma reserva (qualquer solicitante): nunca vendidos.
     pub reserved_codes: Vec<String>,
+    // LOCAL (o live_loop preenche, o quadro nunca): o depósito do produto foi recusado por banco
+    // cheio (462) há pouco — o passo de depósito do pedido fica suspenso pela janela.
+    pub deposit_blocked: bool,
 }
 
 impl BoardView {
@@ -258,7 +273,8 @@ impl RequestBoard {
     /// true se o pedido ficou pronto agora.
     pub fn deliver(&mut self, id: RequestId, producer: &str, qty: i32, now: u64) -> bool {
         let Some(r) = self.requests.iter_mut().find(|r| r.id == id && r.claimed_by() == Some(producer)) else { return false };
-        r.delivered += qty.max(0);
+        // Nunca passa do pedido: a sobra depositada é estoque comum (não reservado).
+        r.delivered = (r.delivered + qty.max(0)).min(r.qty);
         r.touched_tick = now;
         if r.delivered >= r.qty {
             r.state = RequestState::Ready;
@@ -332,10 +348,19 @@ impl RequestBoard {
     pub fn on_withdrawn(&mut self, who: &str, item: &str, qty: i32) -> Vec<RequestId> {
         let mut left = qty.max(0);
         let mut done = Vec::new();
-        for r in self.requests.iter_mut().filter(|r| r.requester == who && r.item == item && r.is_ready()) {
+        // Ready primeiro (o que está todo no banco), depois as entregas parciais de um Claimed: o
+        // saque do solicitante desconta da reserva E do pedido (a reserva nunca passa do estoque).
+        let ready_first = |r: &Request| if r.is_ready() { 0 } else { 1 };
+        let mut idx: Vec<usize> = (0..self.requests.len())
+            .filter(|i| { let r = &self.requests[*i]; r.requester == who && r.item == item && r.reserved_qty() > 0 })
+            .collect();
+        idx.sort_by_key(|i| (ready_first(&self.requests[*i]), self.requests[*i].id));
+        for i in idx {
             if left <= 0 { break; }
-            let take = left.min(r.qty);
+            let r = &mut self.requests[i];
+            let take = left.min(r.reserved_qty());
             r.qty -= take;
+            if !r.is_ready() { r.delivered -= take; }
             left -= take;
             if r.qty <= 0 { done.push(r.id); }
         }
@@ -357,12 +382,21 @@ impl RequestBoard {
     /// Quantidade de `item` reservada para OUTROS que não `who` (a reserva do próprio solicitante
     /// não conta contra ele: ele vê o estoque).
     pub fn reserved_for_others(&self, item: &str, who: &str) -> i32 {
-        self.requests.iter().filter(|r| r.is_ready() && r.item == item && r.requester != who).map(|r| r.qty.max(0)).sum()
+        self.requests.iter().filter(|r| r.item == item && r.requester != who).map(|r| r.reserved_qty()).sum()
+    }
+
+    /// (código, quantidade reservada para OUTROS que não `who`) de todo código com reserva — o que o
+    /// live_loop tira da vista do banco de `who` (inclui as entregas parciais de um Claimed: para o
+    /// produtor, o solicitante é "outro").
+    pub fn reservations_against(&self, who: &str) -> Vec<(String, i32)> {
+        self.reserved_codes().into_iter()
+            .map(|c| { let q = self.reserved_for_others(&c, who); (c, q) })
+            .filter(|(_, q)| *q > 0).collect()
     }
 
     /// Códigos com alguma reserva (qualquer solicitante).
     pub fn reserved_codes(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.requests.iter().filter(|r| r.is_ready()).map(|r| r.item.clone()).collect();
+        let mut v: Vec<String> = self.requests.iter().filter(|r| r.reserved_qty() > 0).map(|r| r.item.clone()).collect();
         v.sort();
         v.dedup();
         v
@@ -397,6 +431,7 @@ impl RequestBoard {
             open: self.open_for(who),
             claim: self.claim_of(who).cloned(),
             reserved_codes: self.reserved_codes(),
+            deposit_blocked: false,
         }
     }
 
@@ -689,6 +724,7 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use crate::world::market::{DAILY_SPEND_CAP, GOLD_RESERVE};
+    use crate::models::ItemStack;
 
     fn now() -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap() }
 
@@ -1135,5 +1171,75 @@ mod tests {
         assert_eq!(b.view("fighter", 0).producers.iter().find(|(n, _)| n == "smith").unwrap().1.weaponcrafting, 9);
         b.register("smith", false, sk(9));
         assert!(b.view("fighter", 0).producers.iter().all(|(n, _)| n != "smith"));
+    }
+
+    // ---------------- fix da review: reserva na entrega ----------------
+
+    #[test]
+    fn partial_delivery_reserved_immediately() {
+        let mut b = RequestBoard::default();
+        let id = b.post("plate", 10, "fighter", 0).unwrap();
+        assert!(b.claim(id, "smith", 0));
+        assert!(!b.deliver(id, "smith", 4, 1));
+        assert_eq!(b.reserved_for_others("plate", "miner"), 4, "entregue parcial já reservado");
+        assert_eq!(b.reserved_for_others("plate", "smith"), 4, "nem o produtor vê as próprias unidades entregues");
+        assert_eq!(b.reserved_for_others("plate", "fighter"), 0);
+        assert_eq!(b.reserved_codes(), vec!["plate".to_string()]);
+        // Nunca passa do pedido: entrega a mais não é reservada.
+        assert!(b.deliver(id, "smith", 9, 2));
+        assert_eq!(b.reserved_for_others("plate", "miner"), 10);
+        assert_eq!(b.get(id).unwrap().delivered, 10);
+    }
+
+    #[test]
+    fn other_character_cannot_take_partially_delivered_units() {
+        let mut b = RequestBoard::default();
+        let id = b.post("plate", 10, "fighter", 0).unwrap();
+        b.claim(id, "smith", 0);
+        b.deliver(id, "smith", 3, 1);
+        let bank = vec![ItemStack { code: "plate".into(), quantity: 3 }];
+        let others = |who: &str| crate::brain::requests::bank_minus_reserved(&bank, &[("plate".into(), b.reserved_for_others("plate", who))]);
+        assert!(others("miner").is_empty());
+        assert!(others("smith").is_empty());
+        assert_eq!(others("fighter").len(), 1, "o solicitante vê o estoque");
+        // O solicitante saca parcial: desconta da entrega e do pedido (reserva nunca > estoque).
+        assert!(b.on_withdrawn("fighter", "plate", 3).is_empty());
+        let r = b.get(id).unwrap();
+        assert_eq!((r.qty, r.delivered), (7, 0));
+        assert_eq!(b.reserved_for_others("plate", "miner"), 0);
+        // Saque de outro personagem não mexe.
+        b.deliver(id, "smith", 2, 2);
+        assert!(b.on_withdrawn("miner", "plate", 2).is_empty());
+        assert_eq!(b.get(id).unwrap().delivered, 2);
+    }
+
+    #[test]
+    fn partial_reservation_released_on_expiry() {
+        // Claim velho: volta a Open e larga a reserva parcial (as unidades viram estoque comum).
+        let mut b = RequestBoard::default();
+        let id = b.post("plate", 10, "fighter", 0).unwrap();
+        b.claim(id, "smith", 0);
+        b.deliver(id, "smith", 4, 0);
+        b.expire(CLAIM_TTL);
+        assert!(b.get(id).unwrap().is_open());
+        assert_eq!(b.get(id).unwrap().delivered, 0);
+        assert_eq!(b.reserved_for_others("plate", "miner"), 0);
+        // Release explícito.
+        b.claim(id, "smith", CLAIM_TTL);
+        b.deliver(id, "smith", 4, CLAIM_TTL);
+        b.release(id);
+        assert_eq!(b.reserved_for_others("plate", "miner"), 0);
+        // Produtor desistido.
+        b.claim(id, "smith", CLAIM_TTL);
+        b.deliver(id, "smith", 4, CLAIM_TTL);
+        b.forget_character("smith");
+        assert!(b.get(id).unwrap().is_open());
+        assert_eq!(b.reserved_for_others("plate", "miner"), 0);
+        // Ready expirado larga tudo.
+        b.claim(id, "smith2", CLAIM_TTL);
+        b.deliver(id, "smith2", 10, CLAIM_TTL);
+        b.expire(CLAIM_TTL + REQUEST_TTL);
+        assert!(b.get(id).is_none());
+        assert_eq!(b.reserved_for_others("plate", "miner"), 0);
     }
 }

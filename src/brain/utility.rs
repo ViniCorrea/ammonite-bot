@@ -869,10 +869,14 @@ fn fulfill_candidate(s: &WorldState, req: &Request) -> Option<Candidate> {
     let remaining = (req.qty - req.delivered).max(1);
     let wrap = |step| Some(Candidate::FulfillRequest { request_id: req.id, item: req.item.clone(), qty: remaining, step });
     if qty_in(s.inventory, &req.item) >= remaining {
+        // Banco cheio há pouco (462): espera a janela do live_loop, o produto fica na mão.
+        if s.board.is_some_and(|b| b.deposit_blocked) { return None; }
         k.nearest_bank(s.pos)?;
         return wrap(FulfillStep::Deposit);
     }
-    let owned = Owned { inventory: s.inventory, bank: s.bank_all };
+    // O produto no banco não é insumo: nunca saca o próprio item para "entregá-lo" de novo.
+    let bank = crate::brain::requests::without(s.bank_all, &req.item);
+    let owned = Owned { inventory: s.inventory, bank: &bank };
     match resolve_batched(k, &s.skills, &owned, &req.item, remaining, None).next {
         Need::Gather { resource, .. } => nearest_tile(k.resource_tiles(&resource), s.pos)
             .and_then(|tile| wrap(FulfillStep::Gather { resource, tile })),
@@ -886,6 +890,9 @@ fn fulfill_candidate(s: &WorldState, req: &Request) -> Option<Candidate> {
         Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
     }
 }
+
+/// O claim deste produtor tem passo possível agora? (o live_loop larga cedo um claim travado).
+pub fn fulfill_possible(s: &WorldState) -> bool { my_claim(s).and_then(|r| fulfill_candidate(s, r)).is_some() }
 
 // Pedido que este personagem segura como produtor (None sem quadro / sem claim).
 fn my_claim<'a>(s: &WorldState<'a>) -> Option<&'a Request> { s.board.and_then(|b| b.claim.as_ref()) }
@@ -1073,7 +1080,8 @@ fn deposit_step(s: &WorldState) -> Step {
             let e = per.entry(code).or_insert(0);
             *e = (*e).max(q);
         }
-        per.remove(&r.item);
+        // Com o banco cheio (462) o produto fica protegido na mão até a janela passar.
+        if !s.board.is_some_and(|b| b.deposit_blocked) { per.remove(&r.item); }
     }
     if per.is_empty() { return Step::Deposit; }
     let limit = DEPOSIT_FULL * s.inv_max as f64;
@@ -4143,5 +4151,52 @@ mod tests {
         };
         assert_eq!(at(REQUEST_TTL + 1), (None, true), "cooldown: treina, não reposta");
         assert_eq!(at(REQUEST_TTL + REPOST_COOLDOWN_TICKS), (Some(("copper_sword".into(), 1)), false), "depois do cooldown pede de novo");
+    }
+
+    // ---------------- fix da review: entrega parcial ----------------
+
+    #[test]
+    fn producer_does_not_see_or_withdraw_its_own_delivered_units() {
+        use crate::brain::account::RequestBoard;
+        use crate::brain::profile::Role;
+        let k = deep_world(3, 2, 3);
+        // Pedido de 10 barras; o produtor já depositou 4 (estão no banco).
+        let mut b = RequestBoard::default();
+        let id = b.post("copper_bar", 10, "fighter", 0).unwrap();
+        b.claim(id, "smith", 0);
+        b.deliver(id, "smith", 4, 1);
+        let bank = [ItemStack { code: "copper_bar".into(), quantity: 4 }];
+        // A vista do banco do produtor (a do live_loop) não tem as próprias unidades entregues.
+        let mine = crate::brain::requests::bank_minus_reserved(&bank, &b.reservations_against("smith"));
+        assert!(mine.is_empty(), "{:?}", mine.iter().map(|x| (&x.code, x.quantity)).collect::<Vec<_>>());
+        let v = b.view("smith", 1);
+        let mut s = deep_state(&k, &[], &mine, (0, 0), 100, smith_sk());
+        s.profile = role_prof(Role::Crafter);
+        s.skip_gear = Box::leak(Box::new(vec!["copper_sword".to_string()]));
+        s.board = Some(view(v));
+        let d = decide(&s).unwrap();
+        assert!(matches!(&d, Candidate::FulfillRequest { qty: 6, step: FulfillStep::Gather { .. }, .. }), "faz só as 6 que faltam, sem sacar as suas: {d:?}");
+        // O solicitante vê as 4.
+        assert_eq!(crate::brain::requests::bank_minus_reserved(&bank, &b.reservations_against("fighter")).len(), 1);
+    }
+
+    #[test]
+    fn product_deposit_waits_while_bank_full() {
+        use crate::brain::account::RequestState;
+        use crate::brain::profile::Role;
+        let k = deep_world(3, 2, 3);
+        let claim = req(7, "copper_sword", 1, "fighter", RequestState::Claimed { by: "smith".into() });
+        let i = inv(&[("copper_sword", 1), ("copper_ore", 2), ("feather", 80)]);
+        let mut s = deep_state(&k, &i, &[], (5, 5), 100, smith_sk());
+        s.profile = role_prof(Role::Crafter);
+        s.board = Some(view(BoardView { claim: Some(claim.clone()), deposit_blocked: true, ..Default::default() }));
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::FulfillRequest { .. })));
+        assert!(!fulfill_possible(&s));
+        match next_step(&Candidate::Deposit, &s) {
+            Step::DepositExcept { keep } => assert!(keep.iter().any(|(c, _)| c == "copper_sword"), "produto protegido na mão: {keep:?}"),
+            other => panic!("{other:?}"),
+        }
+        s.board = Some(view(BoardView { claim: Some(claim), ..Default::default() }));
+        assert!(fulfill_possible(&s));
     }
 }
