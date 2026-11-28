@@ -19,6 +19,8 @@ async fn main() {
     // lugar que o operador vai olhar ao voltar depois. Um `.expect()` cru
     // panicaria pro stderr, que pode nem estar redirecionado. Mesmo espírito do
     // tratamento de erro já usado no início do `live_loop` (ver src/repl.rs).
+    let args: Vec<String> = std::env::args().collect();
+    let boot_mode = parse_boot_mode(&args);
     let token = match std::env::var("ARTIFACTSMMO_TOKEN") {
         Ok(t) => t,
         Err(_) => {
@@ -26,6 +28,16 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // `plan`: relatório somente-leitura (só GETs) — antes da lista de personagens (usa todos os
+    // da conta) e sem escrever em logs/. Limitador próprio: o IP é dividido com o bot rodando.
+    if boot_mode == BootMode::Plan {
+        let client = HttpGameClient::new(API_BASE_URL, token).with_limiter(Arc::new(RateBudget::new()));
+        if let Err(e) = run_plan(&client).await {
+            eprintln!("plan: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Multi-personagem (slice 5): ARTIFACTSMMO_CHARACTERS="Nome:papel,..." tem precedência;
     // sem ela, o ARTIFACTSMMO_CHARACTER único de sempre (papel generalist).
     let specs = match character_specs(
@@ -38,8 +50,6 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let args: Vec<String> = std::env::args().collect();
-    let boot_mode = parse_boot_mode(&args);
     let is_verify = args.get(1).map(String::as_str) == Some("verify");
     // `live` roda TODOS os personagens (estado de conta compartilhado e revisado — a trava
     // provisória ARTIFACTSMMO_ALLOW_UNSAFE_MULTI saiu na review final da slice 5); REPL e verify
@@ -149,11 +159,19 @@ async fn main() {
                 live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
             }
         }
+        BootMode::Plan => unreachable!("tratado antes do boot dos personagens"),
         BootMode::Interactive => {
             let profile = profile_for(specs[0].role);
             repl::run(&*client, &character_name, &knowledge, &profile).await;
         }
     }
+}
+
+// Carrega o mundo (cache de disco, mesma regra do boot normal) e imprime o relatório.
+async fn run_plan(client: &HttpGameClient) -> Result<(), artifactsmmo_bot::client::GameError> {
+    let knowledge = loader::load(client, Path::new("cache/world.json")).await?;
+    print!("{}", artifactsmmo_bot::plan_report::run(client, &knowledge).await?);
+    Ok(())
 }
 
 // Espera o próximo SIGINT (Ctrl-C) ou SIGTERM (`kill <pid>`). Devolve o nome do sinal. Sem
@@ -250,10 +268,13 @@ fn ignored_extra_notice(specs: &[CharacterSpec], mode: &str) -> Option<String> {
 enum BootMode {
     Interactive,
     Live { max_ticks: Option<usize> },
+    /// Relatório somente-leitura do planejador de conquistas.
+    Plan,
 }
 
 fn parse_boot_mode(args: &[String]) -> BootMode {
     match args.get(1).map(String::as_str) {
+        Some("plan") => BootMode::Plan,
         Some("live") => {
             let max_ticks = args.get(2).and_then(|s| s.parse::<usize>().ok());
             BootMode::Live { max_ticks }
@@ -344,6 +365,11 @@ mod tests {
             parse_boot_mode(&["prog".to_string(), "bogus".to_string()]),
             BootMode::Interactive
         );
+    }
+
+    #[test]
+    fn plan_is_a_boot_mode() {
+        assert_eq!(parse_boot_mode(&["prog".to_string(), "plan".to_string()]), BootMode::Plan);
     }
 
     #[test]

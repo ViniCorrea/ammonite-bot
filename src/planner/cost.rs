@@ -82,7 +82,7 @@ pub const KILLS_PER_BANK_TRIP: f64 = 50.0;
 /// Coletas entre idas ao banco (inventário ~100 itens, folga para outras coisas).
 pub const GATHERS_PER_BANK_TRIP: f64 = 80.0;
 /// Treino de skill aceito como parte de um objetivo: abaixo de 12 h o treino é somado ao preço;
-/// acima, o objetivo fica Blocked com Prereq::TrainSkill (vira meta própria na Task 3/4).
+/// acima, o objetivo fica Blocked com Prereq::TrainSkill de UM nível (vira meta própria).
 pub const TRAINING_BOUND_SECONDS: f64 = 12.0 * 3600.0;
 /// Lutas por task de monstro. Captura real (tasks de monstro recebidas): chicken 237, cow 120,
 /// sheep 287 → média ~215; 200 é o valor redondo v1 (a Task 5 calibra pelo progresso medido).
@@ -253,6 +253,11 @@ impl RateTable {
 
     pub fn set(&mut self, type_: &str, multiplier: f64) {
         self.by_type.insert(type_.to_string(), multiplier);
+    }
+
+    /// (tipo, multiplicador efetivo) em ordem de tipo — só os que foram definidos.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.by_type.keys().map(|t| (t.as_str(), self.multiplier(t)))
     }
 
     pub fn multiplier(&self, type_: &str) -> f64 {
@@ -530,11 +535,14 @@ impl Cx<'_> {
     }
 
     // Treino TOTAL das lacunas. O teto TRAINING_BOUND_SECONDS vale para a SOMA (duas lacunas de 9 h
-    // não cabem em 12 h). Estourou, ou alguma lacuna sem limite → Blk SkillTooLow com a lacuna
-    // mais barata como pré-requisito (o passo incremental; empate → skill). Dica: a soma, ou
-    // 1e15 − nível da skill quando infinita (prefere quem tem a skill mais alta).
+    // não cabem em 12 h). Estourou, ou alguma lacuna sem limite → Blk SkillTooLow com UM passo de
+    // treino como pré-requisito (skill atual + 1, como o "subir 1 nível" do combate), na lacuna de
+    // passo mais barato (empate → skill): o preço de um nível a torna candidata a destravamento, e
+    // o próximo refresh pede o nível seguinte. Dica: a soma, ou 1e15 − nível da skill quando
+    // infinita (prefere quem tem a skill mais alta).
+    // PERF: no caminho bloqueado, 1 best_training a mais por lacuna (o passo); cold path.
     fn training(&self, c: &CharView, gaps: &Gaps) -> Result<f64, Blk> {
-        let mut costs: Vec<(f64, &str, i32)> = gaps.iter()
+        let costs: Vec<(f64, &str, i32)> = gaps.iter()
             .map(|(s, l)| (self.train_raw(c, s, *l), s.as_str(), *l))
             .filter(|(t, _, _)| *t != 0.0)
             .collect();
@@ -542,8 +550,10 @@ impl Cx<'_> {
         if total.is_finite() && total < TRAINING_BOUND_SECONDS {
             return Ok(total);
         }
-        costs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-        let (_, skill, level) = costs[0];
+        let (_, skill, level) = costs.iter()
+            .map(|(_, s, _)| { let next = c.skills.level(s) + 1; (self.train_raw(c, s, next), *s, next) })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+            .expect("estourar o teto exige ao menos uma lacuna");
         let hint = if total.is_finite() { total } else { 1e15 - c.skills.level(skill) as f64 };
         Err(Blk { reason: BlockReason::SkillTooLow,
             prereq: Some(Prereq::TrainSkill { name: c.name.clone(), skill: skill.to_string(), level }), hint })
@@ -1237,22 +1247,34 @@ mod tests {
         let k = world();
         let (r, p) = blocked(&est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("gold_ore"), 10), 10));
         assert_eq!(r, BlockReason::SkillTooLow);
-        assert_eq!(p, Some(Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 20 }));
+        assert_eq!(p, Some(Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 2 }));
         // Treino sem limite para todos: o pré-requisito vai para quem tem a skill mais alta
         // (não para o primeiro nome).
         let mut miner = plain("Zeca", 1);
         miner.mining_level = 8;
         let chars = [view(&k, &plain("Ana", 1)), view(&k, &miner)];
         let (_, p) = blocked(&est(&k, &chars, &obj("gathering", Some("gold_ore"), 10), 10));
-        assert_eq!(p, Some(Prereq::TrainSkill { name: "Zeca".into(), skill: "mining".into(), level: 20 }));
+        assert_eq!(p, Some(Prereq::TrainSkill { name: "Zeca".into(), skill: "mining".into(), level: 9 }));
         // Item sem recurso algum.
         assert_eq!(blocked(&est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("feather"), 10), 10)).0,
             BlockReason::NoSource);
         // Drop de recurso com taxa 0: mesma guarda dos drops de monstro.
         assert_eq!(blocked(&est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("fake_ore"), 10), 10)).0,
             BlockReason::NoSource);
-        // Treino sem limite: sem custo de pré-requisito finito.
-        assert_eq!(prereq_seconds(&est(&k, &[view(&k, &plain("Ana", 1))], &obj("gathering", Some("gold_ore"), 10), 10)), None);
+    }
+
+    #[test]
+    fn training_beyond_the_bound_prices_one_level_step() {
+        // Total até mining 20 estoura as 12 h: o pré-requisito é UM nível, com o preço de um nível
+        // (vira candidato a destravamento em vez de bloqueio sem preço).
+        let k = world();
+        let a = [view(&k, &plain("Ana", 1))];
+        let e = est(&k, &a, &obj("gathering", Some("gold_ore"), 10), 10);
+        assert_eq!(blocked(&e).1, Some(Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 2 }));
+        let step = prereq_seconds(&e).expect("passo de treino com preço");
+        assert!(step > 0.0 && step < TRAINING_BOUND_SECONDS, "um nível só: {step}");
+        let cx = Cx { k: &k, market: None, npc_items: &[] };
+        assert_eq!(step, cx.train_raw(&a[0], "mining", 2));
     }
 
     // ---- craft ----
@@ -1285,8 +1307,8 @@ mod tests {
         let e = est(&k, &a, &obj("crafting", Some("alloy_bar"), 1), 1);
         let (r, p) = blocked(&e);
         assert_eq!(r, BlockReason::SkillTooLow);
-        assert!(matches!(p, Some(Prereq::TrainSkill { ref skill, level: 10, .. }) if skill == "mining" || skill == "woodcutting"));
-        assert!(prereq_seconds(&e).is_some_and(|s| s > 3600.0 && s < 12.0 * 3600.0));
+        assert!(matches!(p, Some(Prereq::TrainSkill { ref skill, level: 2, .. }) if skill == "mining" || skill == "woodcutting"));
+        assert!(prereq_seconds(&e).is_some_and(|s| s > 0.0 && s < 3600.0), "um nível, não a lacuna inteira");
         assert_eq!(blocked(&est(&k, &a, &obj("crafting", Some("nope"), 1), 1)).0, BlockReason::NoData);
     }
 

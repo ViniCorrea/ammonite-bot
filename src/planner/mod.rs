@@ -4,6 +4,8 @@
 pub mod cost;
 // - `rank`: pontos por hora de cada conquista e a distribuição de metas entre os personagens.
 pub mod rank;
+// - `feedback`: calibra o custo pelo progresso medido entre duas leituras.
+pub mod feedback;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -71,6 +73,26 @@ pub fn describe_goal(g: &Goal) -> String {
         Some(p) => format!("{} #{} destravar {:?}", g.achievement, g.objective, p),
         None => format!("{} #{} {:?}", g.achievement, g.objective, g.kind),
     }
+}
+
+/// Linha compacta do refresh: as 3 melhores conquistas (pt/h), a meta de cada personagem de
+/// `names` ("-" sem meta) e os multiplicadores já calibrados.
+pub fn summary_line(plan: &Plan, names: &[&str], rates: &RateTable) -> String {
+    // PERF: aloca algumas Strings 1x por refresh; cold path.
+    let top: Vec<String> = plan.ranked.iter().filter(|r| r.points_per_hour > 0.0).take(3)
+        .map(|r| format!("{} {:.2}pt/h", r.code, r.points_per_hour)).collect();
+    let mut names = names.to_vec();
+    names.sort_unstable();
+    let goals: Vec<String> = names.iter().map(|n| match plan.goals.get(*n) {
+        Some(g) => format!("{n}={}#{}{}", g.achievement, g.objective, if g.prerequisite.is_some() { "(destrava)" } else { "" }),
+        None => format!("{n}=-"),
+    }).collect();
+    let mut line = format!("plano top3: {} | metas: {}", top.join(", "), goals.join(", "));
+    let calib: Vec<String> = rates.entries().map(|(t, m)| format!("{t}={m:.2}")).collect();
+    if !calib.is_empty() {
+        line.push_str(&format!(" | calib {}", calib.join(" ")));
+    }
+    line
 }
 
 /// Objetivo ranqueado da meta (restantes e estimativa), se ainda existir no ranking.
@@ -234,6 +256,29 @@ mod tests {
         let again = plan(&inputs(&k, &chars, &achs, &progress, &first.goals, &skips, &rates));
         assert_ne!(goal_key(&again.goals["Ana"]), goal_key(&ana), "a meta pulada sai das opções de Ana");
         assert_eq!(goal_key(&again.goals["Bia"]), goal_key(&first.goals["Bia"]), "Bia não é afetada");
+    }
+
+    #[test]
+    fn summary_line_shows_top3_goals_and_calibration() {
+        let k = world();
+        let chars = [hero("Ana"), hero("Bia")];
+        let achs: Vec<Achievement> = ["a1", "a2", "a3", "a4"].iter().enumerate()
+            .map(|(i, c)| ach(c, 4 - i as i32, vec![obj("combat_kill", "chicken", 20)])).collect();
+        let progress: Vec<AccountAchievement> = achs.iter().map(|a| prog(a, &[0])).collect();
+        let (cur, mut rates) = (HashMap::new(), RateTable::default());
+        let mut out = plan(&inputs(&k, &chars, &achs, &progress, &cur, &[], &rates));
+        out.goals.remove("Bia");
+        let line = summary_line(&out, &["Bia", "Ana"], &rates);
+        assert!(!line.contains('\n'), "{line}");
+        for r in &out.ranked[..3] {
+            assert!(line.contains(&format!("{} {:.2}pt/h", r.code, r.points_per_hour)), "{line}");
+        }
+        assert!(!line.contains(&out.ranked[3].code) || out.goals.values().any(|g| g.achievement == out.ranked[3].code), "{line}");
+        assert!(line.contains(&format!("Ana={}#0", out.goals["Ana"].achievement)), "{line}");
+        assert!(line.contains("Bia=-"), "{line}");
+        assert!(!line.contains("calib"), "sem medição não há calib: {line}");
+        rates.set("gathering", 1.3);
+        assert!(summary_line(&out, &["Ana"], &rates).contains("calib gathering=1.30"));
     }
 
     #[test]

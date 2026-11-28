@@ -494,6 +494,7 @@ struct PlanJob {
     current: HashMap<String, Goal>,
     skips: Vec<(String, Goal)>,
     now: u64,
+    rates: crate::planner::cost::RateTable,
 }
 
 #[derive(Debug, Default)]
@@ -567,6 +568,11 @@ pub struct AccountState {
     plan_dirty: bool,
     planning: Arc<AtomicBool>,
     plans_run: u64,
+    // Calibração (planner::feedback): multiplicadores atuais, os usados no `ranked` em vigor e o
+    // instante da última leitura de progresso aplicada.
+    rates: crate::planner::cost::RateTable,
+    ranked_rates: crate::planner::cost::RateTable,
+    progress_applied_at: Option<tokio::time::Instant>,
     // Metas puladas por personagem até um tick da conta (falha, travada, orçamento) — sempre por janela.
     goal_skips: Vec<(String, Goal, u64)>,
     // --- gasto ---
@@ -660,14 +666,14 @@ impl AccountHandle {
         }).await;
         let Some((claim, job)) = job else { return };
         let started = std::time::Instant::now();
-        let rates = crate::planner::cost::RateTable::default();
+        let rates = job.rates;
         let out = crate::planner::plan(&crate::planner::PlanInputs {
             knowledge: k, market: job.market.as_deref(), npc_items: job.npc_items.as_deref().unwrap_or(&[]),
             chars: &job.chars, bank: job.bank, achievements: &job.achievements, progress: &job.progress,
             current: &job.current, skips: &job.skips, now_tick: job.now, rates: &rates,
         });
         let ms = started.elapsed().as_millis();
-        let lines = self.with(|a| a.apply_plan(out, ms)).await;
+        let lines = self.with(|a| a.apply_plan(out, ms, rates)).await;
         drop(claim);
         for l in lines { crate::live_log::log_line(&l); }
     }
@@ -774,7 +780,11 @@ impl AccountState {
             None => {}
         }
         match progress {
-            Some(Ok(p)) => { self.progress = Arc::new(p); self.progress_gen += 1; }
+            Some(Ok(p)) => {
+                self.calibrate(&p);
+                self.progress = Arc::new(p);
+                self.progress_gen += 1;
+            }
             Some(Err(e)) => error = Some(format!("progresso: {e}")),
             None => {}
         }
@@ -785,10 +795,25 @@ impl AccountState {
 
     // --- planejador (slice 6, Task 4) ---
 
+    // Mede o avanço desde a leitura anterior com as metas/ranking que valeram nesse intervalo
+    // (chamado ANTES de trocar o progresso; o replanejamento vem depois).
+    fn calibrate(&mut self, new: &[AccountAchievement]) {
+        let now = tokio::time::Instant::now();
+        if let Some(since) = self.progress_applied_at.replace(now) {
+            crate::planner::feedback::observe(&mut self.rates, &crate::planner::feedback::Window {
+                achievements: &self.achievements, before: &self.progress, after: new, goals: &self.goals,
+                ranked: &self.ranked, used: &self.ranked_rates, elapsed_seconds: (now - since).as_secs_f64(),
+            });
+        }
+    }
+
     /// Último estado do personagem (o live_loop chama 1x por tick, na closure do topo do tick).
     pub fn publish_character(&mut self, c: &crate::models::Character) {
         self.chars_seen.insert(c.name.clone(), c.clone());
     }
+
+    /// Multiplicadores calibrados pelo progresso medido (planner::feedback).
+    pub fn rates(&self) -> &crate::planner::cost::RateTable { &self.rates }
 
     /// Quantos planos foram calculados neste processo (testes e log).
     pub fn plans_run(&self) -> u64 { self.plans_run }
@@ -815,12 +840,13 @@ impl AccountState {
             current: self.goals.clone(),
             skips: self.goal_skips.iter().map(|(w, g, _)| (w.clone(), g.clone())).collect(),
             now,
+            rates: self.rates.clone(),
         };
         Some((RefreshClaim(self.planning.clone()), job))
     }
 
     /// Troca as metas; devolve as linhas de log (uma por personagem cuja meta mudou + o resumo).
-    fn apply_plan(&mut self, out: crate::planner::Plan, ms: u128) -> Vec<String> {
+    fn apply_plan(&mut self, out: crate::planner::Plan, ms: u128, rates: crate::planner::cost::RateTable) -> Vec<String> {
         let mut lines = Vec::new();
         let mut names: Vec<&String> = out.goals.keys().chain(self.goals.keys()).collect();
         names.sort();
@@ -840,6 +866,9 @@ impl AccountState {
             }
         }
         lines.push(format!("plano: {} conquistas ranqueadas, {} metas, {} ms", out.ranked.len(), out.goals.len(), ms));
+        let chars: Vec<&str> = self.chars_seen.keys().map(String::as_str).collect();
+        lines.push(crate::planner::summary_line(&out, &chars, &rates));
+        self.ranked_rates = rates;
         self.goals = out.goals;
         self.ranked = Arc::new(out.ranked);
         self.plans_run += 1;
@@ -1841,6 +1870,27 @@ mod tests {
         }
         assert_eq!(h.with(|a| a.plans_run()).await, 0);
         assert!(h.with(|a| a.goal_for("a", 4)).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn measured_progress_between_reads_calibrates_the_rates() {
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        for t in 0..3 { plan_tick(&h, &mock, &k, "a", t).await; }
+        assert_eq!(h.with(|a| a.rates().clone()).await, crate::planner::cost::RateTable::default());
+        let kind = h.with(|a| a.goal_for("a", 2)).await.unwrap().goal;
+        assert_eq!(kind.achievement, "chickens");
+        // 1 chicken em 1 h: muito mais lento que o estimado → multiplicador de combat_kill sobe.
+        tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+        mock.set_account_achievements(plan_progress(1));
+        h.refresh_achievements(&mock, "a", PLAN_REFRESH_TICKS, "acc").await;
+        let m = h.with(|a| a.rates().multiplier("combat_kill")).await;
+        assert!((m - 1.9).abs() < 1e-9, "1 × 0.7 + 4 (teto) × 0.3 = {m}");
+        // O plano seguinte usa o multiplicador: o objetivo restante custa mais por unidade.
+        let before = h.with(|a| a.goal_for("a", PLAN_REFRESH_TICKS as u64)).await.unwrap();
+        h.refresh_plan(&k, "a", PLAN_REFRESH_TICKS).await;
+        let after = h.with(|a| a.goal_for("a", PLAN_REFRESH_TICKS as u64)).await.unwrap();
+        assert!(after.seconds / after.remaining as f64 > 1.5 * before.seconds / before.remaining as f64,
+            "{after:?} vs {before:?}");
     }
 
     #[tokio::test]

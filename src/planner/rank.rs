@@ -186,7 +186,7 @@ pub fn rank(
 }
 
 // Progresso do objetivo `i`: o da mesma posição se (tipo, alvo) bate, senão o 1º que bate.
-fn progress_of(p: &AccountAchievement, i: usize, type_: &str, target: Option<&str>) -> i32 {
+pub(crate) fn progress_of(p: &AccountAchievement, i: usize, type_: &str, target: Option<&str>) -> i32 {
     let same = |o: &&AccountObjective| o.type_ == type_ && o.target.as_deref() == target;
     p.objectives.get(i).filter(same).or_else(|| p.objectives.iter().find(same)).map_or(0, |o| o.progress)
 }

@@ -9,3 +9,4 @@ pub mod verify;
 pub mod gear;
 pub mod supervisor;
 pub mod planner;
+pub mod plan_report;
