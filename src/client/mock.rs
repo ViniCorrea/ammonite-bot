@@ -7,9 +7,9 @@ use crate::models::{
     FightData, FightResult, CraftData, WithdrawData, RecycleData, TaskData, TaskCompleteData, TaskInfo, TaskPayload, EquipData, TaskTradeData, TaskCancelData, UnequipData,
     SkillPayload, SkillInfo, BankPayload, RecyclePayload, RecyclingItems, ItemStack,
     GeTransactionData, GeTransactionPayload, GeTransaction, GeOrderCreatedData, GeOrderCreatedPayload,
-    GeOrderCreated, NpcTransactionData, NpcTransactionPayload, NpcTransaction, BankGoldData, BankGoldPayload, GoldAmount,
+    GeOrderCreated, NpcTransactionData, NpcTransactionPayload, NpcTransaction, BankGoldData, BankGoldPayload, GoldAmount, UseData,
 };
-use crate::world::models::{GeOrder, GeHistoryEntry, NpcItem};
+use crate::world::models::{GeOrder, GeHistoryEntry, NpcItem, Achievement, AccountAchievement};
 
 // Respostas são consumidas da frente de uma fila (VecDeque = Queue<T> do C# /
 // collections.deque do Python). Guardamos por VALOR e damos pop_front (move de
@@ -60,6 +60,12 @@ pub(crate) struct MockGameClient {
     // uma chave para simular falha de leitura do mercado.
     ge_history: Mutex<std::collections::HashMap<String, Vec<GeHistoryEntry>>>,
     data_calls: Mutex<Vec<String>>,
+    // Conquistas (slice 6): log PRÓPRIO — `data_calls` é comparado pelos oráculos antigos.
+    achievements: Mutex<Vec<Achievement>>,
+    account_achievements: Mutex<Vec<AccountAchievement>>,
+    achievement_calls: Mutex<Vec<String>>,
+    fail_achievement_reads: Mutex<bool>,
+    achievement_delay: Mutex<std::time::Duration>,
     fail_market_reads: Mutex<bool>,
     // Oráculo de venda (slice 5): move sem resposta enfileirada só move o personagem atual, e
     // leituras do banco seguem um roteiro (venda creditada no meio da execução).
@@ -107,6 +113,11 @@ impl MockGameClient {
             calls: Mutex::new(Vec::new()),
             ge_history: Mutex::new(std::collections::HashMap::new()),
             data_calls: Mutex::new(Vec::new()),
+            achievements: Mutex::new(Vec::new()),
+            account_achievements: Mutex::new(Vec::new()),
+            achievement_calls: Mutex::new(Vec::new()),
+            fail_achievement_reads: Mutex::new(false),
+            achievement_delay: Mutex::new(std::time::Duration::ZERO),
             fail_market_reads: Mutex::new(false),
             auto_moves: Mutex::new(false),
             bank_reads: Mutex::new(VecDeque::new()),
@@ -121,6 +132,18 @@ impl MockGameClient {
     // DataClient do dublê (slice 4, Task 5).
     pub(crate) fn set_ge_history(&self, code: &str, h: Vec<GeHistoryEntry>) { self.ge_history.lock().unwrap().insert(code.to_string(), h); }
     pub(crate) fn data_calls(&self) -> Vec<String> { self.data_calls.lock().unwrap().clone() }
+    pub(crate) fn set_achievements(&self, a: Vec<Achievement>) { *self.achievements.lock().unwrap() = a; }
+    pub(crate) fn set_account_achievements(&self, a: Vec<AccountAchievement>) { *self.account_achievements.lock().unwrap() = a; }
+    pub(crate) fn achievement_calls(&self) -> Vec<String> { self.achievement_calls.lock().unwrap().clone() }
+    pub(crate) fn fail_achievement_reads(&self, fail: bool) { *self.fail_achievement_reads.lock().unwrap() = fail; }
+    pub(crate) fn set_achievement_delay(&self, d: std::time::Duration) { *self.achievement_delay.lock().unwrap() = d; }
+    async fn achievement_read(&self, call: String) -> Result<(), GameError> {
+        self.achievement_calls.lock().unwrap().push(call);
+        let d = *self.achievement_delay.lock().unwrap();
+        if !d.is_zero() { tokio::time::sleep(d).await; }
+        if *self.fail_achievement_reads.lock().unwrap() { return Err(network_error()); }
+        Ok(())
+    }
     pub(crate) fn fail_market_reads(&self, fail: bool) { *self.fail_market_reads.lock().unwrap() = fail; }
     pub(crate) fn set_read_delay(&self, d: std::time::Duration) { *self.read_delay.lock().unwrap() = Some(d); }
     pub(crate) fn set_action_delay(&self, d: std::time::Duration) { *self.action_delay.lock().unwrap() = Some(d); }
@@ -354,6 +377,14 @@ impl ActionClient for MockGameClient {
             character: self.character.lock().unwrap().clone(),
             extra: RecyclePayload { details: RecyclingItems { items: vec![], enhanced: false, gold: 0 } },
         })
+    }
+
+    // use: tira as unidades consumidas do inventário do dublê.
+    async fn use_item(&self, name: &str, code: &str, quantity: i32) -> Result<UseData, GameError> {
+        self.calls.lock().unwrap().push(format!("use({name},{code},{quantity})"));
+        let mut c = self.character.lock().unwrap();
+        take_from_inventory(&mut c, code, quantity);
+        Ok(UseData { cooldown: past_cooldown("use"), character: c.clone(), extra: Empty {} })
     }
 
     // task_trade: remove `quantity` de `code` do inventário e soma ao task_progress (estado coerente).
@@ -675,6 +706,14 @@ impl crate::client::DataClient for MockGameClient {
         self.read_pause().await;
         Ok(items)
     }
+    async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError> {
+        self.achievement_read("get_achievements".into()).await?;
+        Ok(self.achievements.lock().unwrap().clone())
+    }
+    async fn get_account_achievements(&self, account: &str) -> Result<Vec<AccountAchievement>, GameError> {
+        self.achievement_read(format!("get_account_achievements({account})")).await?;
+        Ok(self.account_achievements.lock().unwrap().clone())
+    }
 }
 
 // Inventário do dublê: tira/põe unidades de `code` (slot zerado vira vazio; sem slot, cria).
@@ -868,6 +907,14 @@ impl crate::client::DataClient for MockDataClient {
         self.calls.lock().unwrap().push("get_npc_items".to_string());
         Ok(self.npc_items.lock().unwrap().clone())
     }
+    async fn get_achievements(&self) -> Result<Vec<Achievement>, crate::client::GameError> {
+        self.calls.lock().unwrap().push("get_achievements".to_string());
+        Ok(Vec::new())
+    }
+    async fn get_account_achievements(&self, account: &str) -> Result<Vec<AccountAchievement>, crate::client::GameError> {
+        self.calls.lock().unwrap().push(format!("get_account_achievements({account})"));
+        Ok(Vec::new())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1040,6 +1087,15 @@ impl ActionClient for SimClient {
         Ok(WithdrawData { cooldown: past_cooldown("withdraw"), character: c, extra: BankPayload { items: vec![], bank: vec![] } })
     }
     async fn recycle(&self, _name: &str, _code: &str, _quantity: i32) -> Result<RecycleData, GameError> { panic!("sim: recycle") }
+    async fn use_item(&self, name: &str, code: &str, quantity: i32) -> Result<UseData, GameError> {
+        sim_pause().await;
+        let (_, c) = self.with_char(name, format!("use({code},{quantity})"), |c, _| {
+            if c.quantity_of(code) < quantity { return Err(GameError::MissingItems { message: "sim".into() }); }
+            take_from_inventory(c, code, quantity);
+            Ok(())
+        })?;
+        Ok(UseData { cooldown: past_cooldown("use"), character: c, extra: Empty {} })
+    }
     async fn get_bank_items(&self, item_code: &str) -> Result<Vec<ItemStack>, GameError> {
         Ok(self.world.lock().unwrap().bank.iter().filter(|i| item_code.is_empty() || i.code == item_code).cloned().collect())
     }
@@ -1095,6 +1151,8 @@ impl crate::client::DataClient for SimClient {
     async fn get_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> { Ok(Vec::new()) }
     async fn get_ge_history(&self, _code: &str) -> Result<Vec<GeHistoryEntry>, GameError> { Ok(Vec::new()) }
     async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> { Ok(Vec::new()) }
+    async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError> { Ok(Vec::new()) }
+    async fn get_account_achievements(&self, _account: &str) -> Result<Vec<AccountAchievement>, GameError> { Ok(Vec::new()) }
 }
 
 #[cfg(test)]

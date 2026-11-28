@@ -3,7 +3,7 @@
 // que o modelo descarta. Nenhuma ação é enviada (só GETs).
 use crate::client::HttpGameClient;
 use crate::models::Character;
-use crate::world::models::{GeHistoryEntry, GeOrder, Item, MapTile, Monster, Npc, NpcItem, Resource, Task};
+use crate::world::models::{AccountAchievement, Achievement, GeHistoryEntry, GeOrder, Item, MapTile, Monster, Npc, NpcItem, Resource, Task};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -80,6 +80,7 @@ pub async fn run(client: &HttpGameClient, character: &str) -> String {
         check_endpoint::<Npc>(client, "npcs", "npcs/details").await,
         check_endpoint::<Task>(client, "tasks", "tasks/list").await,
         check_endpoint::<NpcItem>(client, "npc_items", "npcs/items").await,
+        check_endpoint::<Achievement>(client, "achievements", "achievements").await,
     ];
     // Mercado (slice 4): o livro do GE é lido UMA vez e serve para duas checagens — as ordens
     // e o histórico do código da 1ª ordem (o histórico é por item; sem ordens não há um código
@@ -95,10 +96,20 @@ pub async fn run(client: &HttpGameClient, character: &str) -> String {
         }
         Err(e) => lines.push(format!("FAIL ge_orders (GET grandexchange/orders) {e}")),
     }
-    lines.push(match client.get_raw_data(&format!("characters/{character}")).await {
-        Ok(raw) => check::<Character>("character", &[raw]),
-        Err(e) => format!("FAIL character {e}"),
-    });
+    // O progresso das conquistas é por CONTA: o nome dela vem do próprio personagem.
+    match client.get_raw_data(&format!("characters/{character}")).await {
+        Ok(raw) => {
+            let account = raw.get("account").and_then(|a| a.as_str()).unwrap_or("").to_string();
+            lines.push(check::<Character>("character", &[raw]));
+            lines.push(if account.is_empty() {
+                "SKIP account_achievements (personagem sem campo account)".to_string()
+            } else {
+                check_endpoint::<AccountAchievement>(client, "account_achievements",
+                    &format!("accounts/{account}/achievements")).await
+            });
+        }
+        Err(e) => lines.push(format!("FAIL character {e}")),
+    }
     lines.join("\n")
 }
 

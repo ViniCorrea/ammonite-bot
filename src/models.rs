@@ -393,6 +393,9 @@ pub type EquipData = ActionData<Empty>;
 // unequip: mesma forma da resposta de equip.
 pub type UnequipData = ActionData<Empty>;
 
+// use: o `item` extra da resposta é ignorado; o character vem com o inventário/HP novos.
+pub type UseData = ActionData<Empty>;
+
 pub type MoveData    = ActionData<Empty>;
 // Gather usa o MESMO SkillDataSchema que craft (details{xp, items}) — antes
 // descartava xp/items via ActionData<Empty>, silenciosamente (o flatten num

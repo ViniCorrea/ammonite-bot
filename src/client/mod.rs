@@ -8,7 +8,7 @@ pub use http::HttpGameClient;
 pub use limiter::{metered, timeout_excluding_limiter, Bucket, RateBudget, WaitMeter};
 
 use crate::models::{Character, MoveData, GatherData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
-    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, BankDetails};
+    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, BankDetails, UseData};
 
 // Decisão consciente: usamos `async fn` puro na trait. O lint alerta que o
 // Future gerado não é garantidamente `Send` — o que só importaria se fôssemos
@@ -68,6 +68,8 @@ pub trait ActionClient {
     async fn ge_cancel(&self, name: &str, id: &str) -> Result<GeTransactionData, GameError>;
     // Vende `quantity` (1–100) para uma ordem de COMPRA `id` de outra conta; o ouro vem na hora.
     async fn ge_fill(&self, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError>;
+    // Consome `quantity` de um consumível do inventário (POST /my/{name}/action/use).
+    async fn use_item(&self, name: &str, code: &str, quantity: i32) -> Result<UseData, GameError>;
     async fn npc_buy(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError>;
     async fn npc_sell(&self, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError>;
     async fn deposit_gold(&self, name: &str, quantity: i32) -> Result<BankGoldData, GameError>;
@@ -81,7 +83,7 @@ pub trait ActionClient {
     async fn get_bank_details(&self) -> Result<BankDetails, GameError>;
 }
 
-use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem};
+use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem, Achievement, AccountAchievement};
 
 // GETs do mundo (dados estáticos). Segregado de ActionClient (ADR-0011): o
 // carregador de conhecimento/planejador depende só disto. Mesmo padrão de
@@ -108,6 +110,10 @@ pub trait DataClient {
     async fn get_ge_history(&self, code: &str) -> Result<Vec<GeHistoryEntry>, GameError>;
     // Todos os itens que os NPCs mercadores vendem/compram, com preço (nullable) e moeda.
     async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError>;
+    // ---- Conquistas (slice 6): catálogo e progresso da conta, GETs públicos, paginados. ----
+    async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError>;
+    // O progresso é volátil (muda a cada ação): nunca vai para o cache de disco do mundo.
+    async fn get_account_achievements(&self, account: &str) -> Result<Vec<AccountAchievement>, GameError>;
 }
 
 // Dublê de teste (equivalente a um Mock<IGameClient> do Moq em C#, ou um

@@ -247,6 +247,60 @@ pub struct NpcItem {
     pub sell_price: Option<i32>,
 }
 
+// ---- Conquistas (slice 6) ----
+// `type_` fica como String de propósito: uma temporada nova pode trazer tipos que não
+// conhecemos; o planejador marca como bloqueado em vez de o catálogo inteiro falhar no parse.
+// Os `default` seguem a mesma ideia (só o essencial é obrigatório). description/rewards são
+// ignorados: nenhuma decisão usa.
+// PERF: String por tipo/alvo (um enum + interning evitaria alocar), mas são ~100 conquistas
+// lidas 1x a cada dezenas de ticks, compartilhadas por Arc — irrelevante.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Objective {
+    #[serde(rename = "type")]
+    pub type_: String,
+    // null em combat_level, task, recycling, favor.
+    #[serde(default)]
+    pub target: Option<String>,
+    pub total: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Achievement {
+    pub code: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub points: i32,
+    #[serde(default)]
+    pub objectives: Vec<Objective>,
+}
+
+// GET /accounts/{account}/achievements: o mesmo, mais o progresso da CONTA.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountObjective {
+    #[serde(rename = "type")]
+    pub type_: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub progress: i32,
+    pub total: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountAchievement {
+    pub code: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub points: i32,
+    #[serde(default)]
+    pub objectives: Vec<AccountObjective>,
+    // None = ainda não concluída.
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

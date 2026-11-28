@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown, FightData, CraftData, WithdrawData, RecycleData, ItemStack,
-    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData}, world::models::GeOrder};
+    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, UseData}, world::models::GeOrder};
 use tokio::time::Instant;
 
 // Quanto esperar por um cooldown. Fonte da verdade da DURAÇÃO: `total_seconds` do
@@ -202,6 +202,16 @@ pub async fn withdraw_many<C: ActionClient>(
 pub async fn recycle<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<RecycleData, GameError> {
     let sent = Instant::now();
     let data = client.recycle(name, code, quantity).await?;
+    let rtt = sent.elapsed();
+    wait_for_cooldown(&data.cooldown, rtt).await;
+    Ok(data)
+}
+
+// Consome um item (comida, poção...) e paga o cooldown. Como as demais ações não idempotentes,
+// sem retry próprio: repetir poderia consumir duas vezes.
+pub async fn use_item<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<UseData, GameError> {
+    let sent = Instant::now();
+    let data = client.use_item(name, code, quantity).await?;
     let rtt = sent.elapsed();
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data)
@@ -544,5 +554,18 @@ mod tests {
             mock.calls(),
             vec!["withdraw(hero)".to_string(), "withdraw(hero)".to_string()]
         );
+    }
+}
+#[cfg(test)]
+mod use_item_tests {
+    use super::*;
+    use crate::client::{character_at, MockGameClient};
+
+    #[tokio::test]
+    async fn use_item_calls_the_action_and_returns_the_new_character() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        let d = use_item(&mock, "hero", "apple", 2).await.unwrap();
+        assert_eq!(mock.calls(), vec!["use(hero,apple,2)".to_string()]);
+        assert_eq!(d.cooldown.reason, "use");
     }
 }

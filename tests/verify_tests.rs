@@ -81,3 +81,27 @@ async fn verify_run_diffs_market_endpoints_read_only() {
     assert!(report.contains("OK ge_history"), "{report}");
     assert!(report.contains("OK npc_items n=1 unmodeled={}"), "null de preço não é campo perdido: {report}");
 }
+
+#[tokio::test]
+async fn verify_run_checks_achievement_endpoints_read_only() {
+    let server = MockServer::start().await;
+    mount_all(&server, page(serde_json::json!([]))).await;
+    // O personagem informa a conta; o mount mais prioritário vence o do mount_all.
+    Mock::given(method("GET")).and(path("/characters/X"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":
+            {"name":"X","account":"someone","level":1,"hp":10,"max_hp":10,"x":0,"y":0}})))
+        .with_priority(1).mount(&server).await;
+    let ach = |extra: serde_json::Value| page(serde_json::json!([
+        {"code":"a","name":"A","points":1,"objectives":[extra],"completed_at":null}]));
+    mount_get(&server, "/achievements", ach(serde_json::json!({"type":"task","target":null,"total":1}))).await;
+    mount_get(&server, "/accounts/someone/achievements",
+        ach(serde_json::json!({"type":"task","target":null,"total":1,"progress":0,"extra_ach":1}))).await;
+    let client = HttpGameClient::new(server.uri(), "t");
+    let report = verify::run(&client, "X").await;
+    for r in server.received_requests().await.unwrap() {
+        assert_eq!(r.method.as_str(), "GET", "verify só pode enviar GET");
+    }
+    assert!(report.contains("OK achievements"), "{report}");
+    assert!(report.contains("OK account_achievements"), "{report}");
+    assert!(report.contains("extra_ach"), "{report}");
+}

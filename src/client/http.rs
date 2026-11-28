@@ -6,8 +6,8 @@ use crate::client::limiter::{Bucket, RateBudget};
 use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
 use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
-    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData};
-use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem};
+    GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, UseData};
+use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem, Achievement, AccountAchievement};
 
 pub struct HttpGameClient {
     // PERF (já aplicado): guardamos UM reqwest::Client e reusamos em toda request.
@@ -363,6 +363,11 @@ impl ActionClient for HttpGameClient {
         Ok(envelope.data)
     }
 
+    async fn use_item(&self, name: &str, code: &str, quantity: i32) -> Result<UseData, GameError> {
+        // PERF: json! via post_action (Value dinâmico); cold path (1 req por cooldown).
+        self.post_action(name, "use", serde_json::json!({ "code": code, "quantity": quantity })).await
+    }
+
     async fn equip(&self, name: &str, code: &str, slot: &str, quantity: i32) -> Result<EquipData, GameError> {
         let url = format!("{}/my/{}/action/equip", self.base_url, name);
         // Corpo é ARRAY (até 20 itens); equipamos 1 por ação.
@@ -555,6 +560,15 @@ impl DataClient for HttpGameClient {
 
     async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> {
         self.get_all_pages("npcs/items").await
+    }
+
+    async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError> {
+        self.get_all_pages("achievements").await
+    }
+
+    // `account` vem do campo `account` do personagem (API), restrito a [a-zA-Z0-9_-]: seguro no path.
+    async fn get_account_achievements(&self, account: &str) -> Result<Vec<AccountAchievement>, GameError> {
+        self.get_all_pages(&format!("accounts/{account}/achievements")).await
     }
 }
 
@@ -811,6 +825,24 @@ mod tests {
         let d = client.recycle("A", "copper", 2).await.unwrap();
         assert_eq!(d.extra.details.items[0].quantity, 2);
         assert!(!d.extra.details.enhanced);
+    }
+
+    #[tokio::test]
+    async fn use_item_envia_body_e_desserializa() {
+        let server = MockServer::start().await;
+        // Shape do OpenAPI (UseItemSchema): cooldown + item + character.
+        let body = serde_json::json!({ "data": {
+            "cooldown": { "total_seconds": 3, "remaining_seconds": 3, "started_at": "t", "expiration": "t", "reason": "use" },
+            "item": { "code": "apple", "name": "Apple", "level": 1, "type": "consumable" },
+            "character": { "name": "A", "level": 1, "hp": 10, "max_hp": 10, "x": 0, "y": 0 }
+        }});
+        Mock::given(method("POST")).and(path("/my/A/action/use"))
+            .and(body_json(serde_json::json!({ "code": "apple", "quantity": 3 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).expect(1).mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let d = client.use_item("A", "apple", 3).await.unwrap();
+        assert_eq!(d.character.hp, 10);
+        assert_eq!(d.cooldown.total_seconds, 3);
     }
 
     #[tokio::test]

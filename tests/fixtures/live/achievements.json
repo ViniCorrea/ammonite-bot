@@ -1,0 +1,106 @@
+{
+ "data": [
+  {
+   "name": "In every color",
+   "code": "in_every_color",
+   "description": "Slimes splash every hue across the forest. Hunt 50 of each color to restore the forest's balance.",
+   "points": 1,
+   "objectives": [
+    {
+     "type": "combat_kill",
+     "target": "red_slime",
+     "total": 50
+    },
+    {
+     "type": "combat_kill",
+     "target": "blue_slime",
+     "total": 50
+    },
+    {
+     "type": "combat_kill",
+     "target": "yellow_slime",
+     "total": 50
+    },
+    {
+     "type": "combat_kill",
+     "target": "green_slime",
+     "total": 50
+    }
+   ],
+   "rewards": {
+    "gold": 1000,
+    "items": [
+     {
+      "code": "apple",
+      "quantity": 10
+     }
+    ]
+   }
+  },
+  {
+   "name": "Novice",
+   "code": "novice",
+   "description": "Every hero starts somewhere. Reach level 10 and step onto the path of adventure.",
+   "points": 1,
+   "objectives": [
+    {
+     "type": "combat_level",
+     "target": null,
+     "total": 10
+    }
+   ],
+   "rewards": {
+    "gold": 1000,
+    "items": [
+     {
+      "code": "novice_guide",
+      "quantity": 5
+     }
+    ]
+   }
+  },
+  {
+   "name": "Ecologist",
+   "code": "ecologist",
+   "description": "The world breathes easier thanks to your efforts. Recycle 1 000 items.",
+   "points": 1,
+   "objectives": [
+    {
+     "type": "recycling",
+     "target": null,
+     "total": 1000
+    }
+   ],
+   "rewards": {
+    "gold": 1000,
+    "items": null
+   }
+  },
+  {
+   "name": "A Helping Hand",
+   "code": "a_helping_hand",
+   "description": "Complete 50 favors at the seasonal altar.",
+   "points": 2,
+   "objectives": [
+    {
+     "type": "favor",
+     "target": null,
+     "total": 50
+    }
+   ],
+   "rewards": {
+    "gold": 2000,
+    "items": [
+     {
+      "code": "altar_doll",
+      "quantity": 5
+     }
+    ]
+   }
+  }
+ ],
+ "total": 4,
+ "page": 1,
+ "size": 100,
+ "pages": 1
+}

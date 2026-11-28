@@ -1,0 +1,117 @@
+{
+ "data": [
+  {
+   "name": "In every color",
+   "code": "in_every_color",
+   "description": "Slimes splash every hue across the forest. Hunt 50 of each color to restore the forest's balance.",
+   "points": 1,
+   "objectives": [
+    {
+     "type": "combat_kill",
+     "target": "red_slime",
+     "progress": 50,
+     "total": 50
+    },
+    {
+     "type": "combat_kill",
+     "target": "blue_slime",
+     "progress": 0,
+     "total": 50
+    },
+    {
+     "type": "combat_kill",
+     "target": "yellow_slime",
+     "progress": 50,
+     "total": 50
+    },
+    {
+     "type": "combat_kill",
+     "target": "green_slime",
+     "progress": 50,
+     "total": 50
+    }
+   ],
+   "rewards": {
+    "gold": 1000,
+    "items": [
+     {
+      "code": "apple",
+      "quantity": 10
+     }
+    ]
+   },
+   "completed_at": null
+  },
+  {
+   "name": "Novice",
+   "code": "novice",
+   "description": "Every hero starts somewhere. Reach level 10 and step onto the path of adventure.",
+   "points": 1,
+   "objectives": [
+    {
+     "type": "combat_level",
+     "target": null,
+     "progress": 10,
+     "total": 10
+    }
+   ],
+   "rewards": {
+    "gold": 1000,
+    "items": [
+     {
+      "code": "novice_guide",
+      "quantity": 5
+     }
+    ]
+   },
+   "completed_at": "2026-11-27T21:33:08.100Z"
+  },
+  {
+   "name": "Ecologist",
+   "code": "ecologist",
+   "description": "The world breathes easier thanks to your efforts. Recycle 1 000 items.",
+   "points": 1,
+   "objectives": [
+    {
+     "type": "recycling",
+     "target": null,
+     "progress": 1,
+     "total": 1000
+    }
+   ],
+   "rewards": {
+    "gold": 1000,
+    "items": null
+   },
+   "completed_at": null
+  },
+  {
+   "name": "A Helping Hand",
+   "code": "a_helping_hand",
+   "description": "Complete 50 favors at the seasonal altar.",
+   "points": 2,
+   "objectives": [
+    {
+     "type": "favor",
+     "target": null,
+     "progress": 0,
+     "total": 50
+    }
+   ],
+   "rewards": {
+    "gold": 2000,
+    "items": [
+     {
+      "code": "altar_doll",
+      "quantity": 5
+     }
+    ]
+   },
+   "completed_at": null
+  }
+ ],
+ "total": 4,
+ "page": 1,
+ "size": 100,
+ "pages": 1
+}

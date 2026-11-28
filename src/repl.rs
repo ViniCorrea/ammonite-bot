@@ -21,6 +21,7 @@ pub enum Command {
     Craft { code: String, quantity: i32 },    // fabrica quantity unidades de code
     Withdraw { code: String, quantity: i32 }, // saca quantity unidades de code do banco
     Recycle { code: String, quantity: i32 },  // recicla quantity unidades de code
+    Use { code: String, quantity: i32 },      // consome quantity unidades de code
     CraftChain { code: String, n: u32 }, // planeja (A*, encadeamento 1 nivel) E executa
     Unequip { slot: String, quantity: i32 }, // desequipa o slot (ex.: helmet); quantity p/ utility
     Equip { code: String, slot: String }, // equipa um item do inventário no slot dado (padrão: weapon)
@@ -66,6 +67,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("craft-chain <code> <n>", "planeja (coleta+craft intermediario+craft) e executa n unidades do alvo"),
     ("withdraw <code> <n>", "saca n unidades do banco"),
     ("recycle <code> <n>", "recicla n unidades de um item"),
+    ("use <code> <qty>",  "consome qty unidades de um item do inventario"),
     ("ge-orders <code>",  "mostra ordens do Grand Exchange e vendas recentes de um item"),
     ("ge-buy <order_id> <n>", "compra n unidades de uma ordem de venda (no tile do GE; n 1-100)"),
     ("ge-sell <code> <n> <preco>", "cria ordem de venda de n itens a preco/unidade (no tile do GE)"),
@@ -171,6 +173,7 @@ fn parse_command(input: &str) -> Result<Command, String> {
             let quantity = n.parse::<i32>().map_err(|_| format!("Invalid count: {}", n))?;
             Ok(Command::Recycle { code: code.to_string(), quantity })
         }
+        ["use", code, n] => Ok(Command::Use { code: code.to_string(), quantity: parse_count(n, i32::MAX)? }),
         // "gather" + code + n: planejar E executar. O braço ["gather"] acima já
         // capturou a coleta única, então aqui só chega a forma de 3 elementos.
         ["gather", code, n] => {
@@ -693,6 +696,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // Mercado: lê o que estiver vencido (cadência em brain::economy; falha mantém o snapshot).
         let wanted = crate::brain::economy::history_wanted(knowledge, prev_goal.as_deref(), &character.inventory);
         economy.refresh(client, tick, &wanted).await;
+        // Conquistas (slice 6): progresso da CONTA, 1 leitura por período para todos os
+        // personagens. Ainda não decide nada (o planejador vem nas próximas tarefas).
+        account.refresh_achievements(client, name, tick, &character.account).await;
         let spent_today = economy.spent_today(clock()).await;
         let stale = economy.stale_order(tick);
         let recent = economy.recently_bought(tick);
@@ -1638,6 +1644,12 @@ pub async fn run<C: ActionClient + DataClient>(client: &C, character_name: &str,
                         println!("Recycle: itens=[{}] gold={}", items.join(", "), data.extra.details.gold);
                     }
                     Err(e) => eprintln!("Error recycling: {}", e),
+                }
+            }
+            Ok(Command::Use { code, quantity }) => {
+                match crate::game::use_item(client, character_name, &code, quantity).await {
+                    Ok(data) => println!("Use: {}x{} hp={}/{}", code, quantity, data.character.hp, data.character.max_hp),
+                    Err(e) => eprintln!("Error using item: {}", e),
                 }
             }
             Ok(Command::GeOrders { code }) => show_ge_orders(client, &code).await,
@@ -2747,6 +2759,27 @@ mod tests {
     #[test]
     fn rejects_withdraw_with_non_numeric_count() {
         assert!(parse_command("withdraw x y").is_err());
+    }
+
+    #[test]
+    fn parses_use_command() {
+        assert_eq!(parse_command("use apple 3"), Ok(Command::Use { code: "apple".to_string(), quantity: 3 }));
+        assert!(parse_command("use apple 0").is_err());
+        assert!(parse_command("use apple x").is_err());
+        assert!(help_text().contains("use <code> <qty>"));
+    }
+
+    // O live_loop alimenta o progresso compartilhado da conta (catálogo + progresso).
+    #[tokio::test]
+    async fn live_loop_fills_the_shared_achievement_progress() {
+        let mut c = crate::client::character_at(0, 0);
+        c.account = "someone".to_string();
+        let mock = crate::client::MockGameClient::new(c);
+        let account = crate::brain::account::AccountHandle::new();
+        let k = Knowledge::build(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let profile = crate::brain::profile::CharacterProfile::default();
+        live_loop_with_clock_shared(&mock, "hero", &k, &profile, Some(3), &chrono::Utc::now, &account).await;
+        assert_eq!(mock.achievement_calls(), vec!["get_achievements", "get_account_achievements(someone)"]);
     }
 
     #[test]

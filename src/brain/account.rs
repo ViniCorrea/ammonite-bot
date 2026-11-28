@@ -26,7 +26,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::models::Skills;
 use crate::world::market::{may_spend, Market};
-use crate::world::models::{GeHistoryEntry, GeOrder, NpcItem};
+use crate::world::models::{AccountAchievement, Achievement, GeHistoryEntry, GeOrder, NpcItem};
 
 /// Gasto do dia (UTC). Zera quando o dia vira PARA FRENTE; relógio voltando não zera (um ajuste
 /// de relógio não pode liberar um teto novo). Custos negativos não descontam.
@@ -528,6 +528,16 @@ pub struct AccountState {
     bank_items_ver: u64,
     bank_items_reading: Arc<AtomicBool>,
     bank_items_failing: bool,
+    // --- conquistas (slice 6): catálogo e progresso da CONTA ---
+    // PERF: Arc — o planejador de cada personagem pega o snapshot com um incremento de contador.
+    // Catálogo: lido 1x por processo (não muda dentro de uma temporada).
+    pub achievements: Arc<Vec<Achievement>>,
+    pub progress: Arc<Vec<AccountAchievement>>,
+    achievements_loaded: bool,
+    // Tick da conta da última tentativa de leitura (falha também conta).
+    progress_read_at: Option<usize>,
+    progress_reading: Arc<AtomicBool>,
+    progress_failing: bool,
     // --- gasto ---
     ledger: SpendLedger,
     in_flight: Vec<InFlight>,
@@ -550,6 +560,9 @@ pub struct AccountHandle(Arc<tokio::sync::Mutex<AccountState>>);
 /// agora 1 leitura por período para todos).
 pub(crate) const BANK_SNAPSHOT_TICKS: usize = 20;
 
+/// Ticks da CONTA entre leituras do progresso das conquistas (e entre re-ordenações do plano).
+pub const PLAN_REFRESH_TICKS: usize = 50;
+
 impl AccountHandle {
     pub fn new() -> AccountHandle { AccountHandle::default() }
 
@@ -569,6 +582,36 @@ impl AccountHandle {
             if let Some(l) = log { crate::live_log::log_line(&l); }
         }
         self.with(|a| a.bank_items.clone()).await
+    }
+
+    /// Progresso das conquistas para o tick `char_tick` de `who`: venceu (PLAN_REFRESH_TICKS) e
+    /// ninguém está lendo → ESTE personagem lê (fora do lock) e troca o snapshot; os outros seguem
+    /// sem esperar. Leva junto o catálogo enquanto ele não tiver sido lido com sucesso. Falha ou
+    /// tempo esgotado mantêm o anterior (log só na 1ª de uma sequência) e o próximo período tenta
+    /// de novo. Conta desconhecida ("") → nada a ler.
+    pub async fn refresh_achievements<C: crate::client::DataClient>(&self, client: &C, who: &str, char_tick: usize, account: &str) {
+        let account = account.trim();
+        if account.is_empty() {
+            return;
+        }
+        let plan = self.with(|a| {
+            let at = a.observe_tick(who, char_tick);
+            a.begin_progress_read(at)
+        }).await;
+        let Some((claim, need_catalog)) = plan else { return };
+        let (mut catalog, mut progress) = (None, None);
+        let reading = async {
+            if need_catalog {
+                catalog = Some(client.get_achievements().await);
+            }
+            progress = Some(client.get_account_achievements(account).await);
+        };
+        // Mesmo teto do refresh do mercado (não conta a fila do limitador): leitura pendurada não
+        // segura o claim para sempre. O que já chegou é aplicado.
+        let timed_out = crate::client::timeout_excluding_limiter(crate::brain::economy::REFRESH_TIMEOUT, reading).await.is_err();
+        let log = self.with(|a| a.apply_progress_read(catalog, progress, timed_out)).await;
+        drop(claim);
+        if let Some(l) = log { crate::live_log::log_line(&l); }
     }
 
     /// Roda `f` com o estado travado. A closure é síncrona: o lock é solto ao retornar e nunca
@@ -644,6 +687,39 @@ impl AccountState {
     pub(crate) fn try_claim_refresh(&mut self) -> Option<RefreshClaim> {
         self.refreshing.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
         Some(RefreshClaim(self.refreshing.clone()))
+    }
+
+    // --- conquistas (snapshot compartilhado) ---
+
+    /// Venceu e ninguém lendo → o direito de ler + se o catálogo ainda falta.
+    fn begin_progress_read(&mut self, at: usize) -> Option<(RefreshClaim, bool)> {
+        if self.progress_read_at.is_some_and(|t| at < t + PLAN_REFRESH_TICKS) { return None; }
+        self.progress_reading.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        self.progress_read_at = Some(at);
+        Some((RefreshClaim(self.progress_reading.clone()), !self.achievements_loaded))
+    }
+
+    /// Aplica o que chegou (None = não pedido ou abandonado no tempo esgotado).
+    fn apply_progress_read(
+        &mut self,
+        catalog: Option<Result<Vec<Achievement>, crate::client::GameError>>,
+        progress: Option<Result<Vec<AccountAchievement>, crate::client::GameError>>,
+        timed_out: bool,
+    ) -> Option<String> {
+        let mut error = timed_out.then(|| "tempo esgotado".to_string());
+        match catalog {
+            Some(Ok(c)) => { self.achievements = Arc::new(c); self.achievements_loaded = true; }
+            Some(Err(e)) => error = Some(format!("catálogo: {e}")),
+            None => {}
+        }
+        match progress {
+            Some(Ok(p)) => self.progress = Arc::new(p),
+            Some(Err(e)) => error = Some(format!("progresso: {e}")),
+            None => {}
+        }
+        let first = error.is_some() && !self.progress_failing;
+        self.progress_failing = error.is_some();
+        error.filter(|_| first).map(|e| format!("conquistas: falha na leitura (mantém o snapshot anterior): {e}"))
     }
 
     // --- itens do banco (snapshot compartilhado) ---
@@ -843,6 +919,8 @@ mod tests {
     use chrono::TimeZone;
     use crate::world::market::{DAILY_SPEND_CAP, GOLD_RESERVE};
     use crate::models::ItemStack;
+    use crate::client::{character_at, MockGameClient};
+    use crate::world::models::AccountObjective;
 
     fn now() -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap() }
 
@@ -1424,4 +1502,110 @@ mod tests {
         b.forget_character("smith");
         assert!(b.view("fighter", 0).skipped.is_empty());
     }
+
+    // --- conquistas (slice 6): catálogo e progresso compartilhados ---
+
+    fn achievement(code: &str) -> Achievement {
+        Achievement { code: code.into(), name: code.into(), points: 1, objectives: Vec::new() }
+    }
+
+    fn account_achievement(code: &str, progress: i32) -> AccountAchievement {
+        AccountAchievement { code: code.into(), name: code.into(), points: 1, completed_at: None,
+            objectives: vec![AccountObjective { type_: "combat_kill".into(), target: Some("chicken".into()), progress, total: 100 }] }
+    }
+
+    fn achievement_mock() -> MockGameClient {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.set_achievements(vec![achievement("a1")]);
+        mock.set_account_achievements(vec![account_achievement("a1", 7)]);
+        mock
+    }
+
+    fn n_calls(mock: &MockGameClient, call: &str) -> usize {
+        mock.achievement_calls().iter().filter(|c| c.as_str() == call).count()
+    }
+
+    const PROGRESS_CALL: &str = "get_account_achievements(acc)";
+
+    #[tokio::test]
+    async fn progress_is_refreshed_once_per_period_across_characters() {
+        let h = AccountHandle::new();
+        let mock = achievement_mock();
+        for t in 0..PLAN_REFRESH_TICKS {
+            for who in ["a", "b", "c"] { h.refresh_achievements(&mock, who, t, "acc").await; }
+        }
+        assert_eq!(n_calls(&mock, "get_achievements"), 1);
+        assert_eq!(n_calls(&mock, PROGRESS_CALL), 1);
+        let (cat, prog) = h.with(|a| (a.achievements.clone(), a.progress.clone())).await;
+        assert_eq!(cat[0].code, "a1");
+        assert_eq!(prog[0].objectives[0].progress, 7);
+
+        mock.set_account_achievements(vec![account_achievement("a1", 9)]);
+        for who in ["a", "b", "c"] { h.refresh_achievements(&mock, who, PLAN_REFRESH_TICKS, "acc").await; }
+        assert_eq!(n_calls(&mock, "get_achievements"), 1, "catálogo: 1x por processo");
+        assert_eq!(n_calls(&mock, PROGRESS_CALL), 2);
+        assert_eq!(h.with(|a| a.progress[0].objectives[0].progress).await, 9);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_one_character_reads_progress_and_the_others_do_not_wait() {
+        let h = AccountHandle::new();
+        let mock = achievement_mock();
+        mock.set_achievement_delay(std::time::Duration::from_secs(5));
+        let start = tokio::time::Instant::now();
+        let other = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let t0 = tokio::time::Instant::now();
+            // Mesmo com o período vencido de novo, a leitura em voo faz o outro pular.
+            h.refresh_achievements(&mock, "b", 0, "acc").await;
+            h.refresh_achievements(&mock, "b", PLAN_REFRESH_TICKS, "acc").await;
+            // O lock não está preso durante o HTTP.
+            h.with(|a| a.account_tick()).await;
+            assert_eq!(t0.elapsed(), std::time::Duration::ZERO);
+        };
+        tokio::join!(h.refresh_achievements(&mock, "a", 0, "acc"), other);
+        assert!(start.elapsed() >= std::time::Duration::from_secs(5));
+        assert_eq!(n_calls(&mock, PROGRESS_CALL), 1);
+    }
+
+    #[tokio::test]
+    async fn progress_failure_keeps_previous_and_retries_next_period() {
+        let h = AccountHandle::new();
+        let mock = achievement_mock();
+        mock.fail_achievement_reads(true);
+        h.refresh_achievements(&mock, "a", 0, "acc").await;
+        assert!(h.with(|a| a.achievements.is_empty() && a.progress.is_empty()).await);
+        h.refresh_achievements(&mock, "a", 1, "acc").await;
+        assert_eq!(n_calls(&mock, "get_achievements"), 1, "falha não martela a API");
+
+        mock.fail_achievement_reads(false);
+        h.refresh_achievements(&mock, "a", PLAN_REFRESH_TICKS, "acc").await;
+        assert_eq!(h.with(|a| (a.achievements.len(), a.progress.len())).await, (1, 1), "flag solta e catálogo relido");
+
+        mock.fail_achievement_reads(true);
+        h.refresh_achievements(&mock, "a", 2 * PLAN_REFRESH_TICKS, "acc").await;
+        assert_eq!(h.with(|a| a.progress.len()).await, 1, "mantém o anterior");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_progress_read_times_out_and_releases_the_claim() {
+        let h = AccountHandle::new();
+        let mock = achievement_mock();
+        mock.set_achievement_delay(std::time::Duration::from_secs(100_000));
+        let start = tokio::time::Instant::now();
+        h.refresh_achievements(&mock, "a", 0, "acc").await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(100), "{:?}", start.elapsed());
+        mock.set_achievement_delay(std::time::Duration::ZERO);
+        h.refresh_achievements(&mock, "a", PLAN_REFRESH_TICKS, "acc").await;
+        assert_eq!(h.with(|a| a.progress.len()).await, 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_account_reads_nothing() {
+        let h = AccountHandle::new();
+        let mock = achievement_mock();
+        h.refresh_achievements(&mock, "a", 0, "").await;
+        assert!(mock.achievement_calls().is_empty());
+    }
 }
+
