@@ -604,6 +604,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let last_id = last_claim.as_ref().map(|(id, _)| *id);
         let (mut board, board_events, acct_now, reserved, last_now) = account.with(|a| {
             let now = a.observe_tick(name, tick) as u64;
+            // Planejador (slice 6): o estado deste personagem para o plano compartilhado da conta.
+            a.publish_character(&character);
             let ev = a.requests.expire(now);
             a.requests.register(name, produces, skills_now);
             let reserved = a.requests.reservations_against(name);
@@ -697,8 +699,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let wanted = crate::brain::economy::history_wanted(knowledge, prev_goal.as_deref(), &character.inventory);
         economy.refresh(client, tick, &wanted).await;
         // Conquistas (slice 6): progresso da CONTA, 1 leitura por período para todos os
-        // personagens. Ainda não decide nada (o planejador vem nas próximas tarefas).
+        // personagens; com progresso novo (ou uma meta pulada), UM personagem refaz o plano de
+        // metas de todos (fora do lock).
         account.refresh_achievements(client, name, tick, &character.account).await;
+        account.refresh_plan(knowledge, name, tick).await;
         let spent_today = economy.spent_today(clock()).await;
         let stale = economy.stale_order(tick);
         let recent = economy.recently_bought(tick);

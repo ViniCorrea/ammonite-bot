@@ -4,3 +4,247 @@
 pub mod cost;
 // - `rank`: pontos por hora de cada conquista e a distribuição de metas entre os personagens.
 pub mod rank;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::models::{Character, ItemStack};
+use crate::planner::cost::{estimate_objective, CharView, Estimate, RateTable};
+use crate::planner::rank::{assign, rank, Goal, PrereqKey, Ranked, RankedObjective};
+use crate::world::knowledge::Knowledge;
+use crate::world::market::Market;
+use crate::world::models::{AccountAchievement, Achievement, NpcItem};
+
+/// Entradas de UM refresh do plano (Task 4): o que o AccountState tem no instante do claim.
+pub struct PlanInputs<'a> {
+    pub knowledge: &'a Knowledge,
+    pub market: Option<&'a Market>,
+    pub npc_items: &'a [NpcItem],
+    /// Último snapshot publicado de cada personagem (quem ainda não publicou fica de fora).
+    pub chars: &'a [Character],
+    /// Banco da conta (um Arc para todas as CharView).
+    pub bank: Arc<[ItemStack]>,
+    pub achievements: &'a [Achievement],
+    pub progress: &'a [AccountAchievement],
+    /// Metas atuais (base da histerese de `assign`).
+    pub current: &'a HashMap<String, Goal>,
+    /// Metas que o personagem desistiu por uma janela (falha, travada, orçamento): fora das opções DELE.
+    pub skips: &'a [(String, Goal)],
+    pub now_tick: u64,
+    pub rates: &'a RateTable,
+}
+
+/// Saída do refresh: o ranking inteiro (para `plan`/log e para restantes/segundos da meta) e as metas.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub ranked: Vec<Ranked>,
+    pub goals: HashMap<String, Goal>,
+}
+
+/// Chave da meta no GoalBudget e nos logs: `ach:<conquista>:<objetivo>` (o prefixo nunca colide
+/// com um código de item nem com `role-train:`).
+pub fn goal_key(g: &Goal) -> String { format!("ach:{}:{}", g.achievement, g.objective) }
+
+/// Meta de um personagem como o live_loop a lê: a meta, os restantes do objetivo e os segundos
+/// estimados no último ranking, e a geração do plano (contadores locais zeram quando ela muda).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignedGoal {
+    pub goal: Goal,
+    pub remaining: i32,
+    pub seconds: f64,
+    pub generation: u64,
+}
+
+/// Mesma meta (identidade da histerese de rank::assign): trabalho → (conquista, objetivo);
+/// pré-requisito → mesmo PrereqKey.
+pub fn same_goal(a: &Goal, b: &Goal) -> bool {
+    match (&a.prerequisite, &b.prerequisite) {
+        (None, None) => a.achievement == b.achievement && a.objective == b.objective,
+        (Some(p), Some(q)) => PrereqKey::of(p) == PrereqKey::of(q),
+        _ => false,
+    }
+}
+
+/// Uma linha curta da meta para o log.
+pub fn describe_goal(g: &Goal) -> String {
+    match &g.prerequisite {
+        Some(p) => format!("{} #{} destravar {:?}", g.achievement, g.objective, p),
+        None => format!("{} #{} {:?}", g.achievement, g.objective, g.kind),
+    }
+}
+
+/// Objetivo ranqueado da meta (restantes e estimativa), se ainda existir no ranking.
+pub fn objective_of<'a>(ranked: &'a [Ranked], g: &Goal) -> Option<&'a RankedObjective> {
+    ranked.iter().find(|r| r.code == g.achievement)?.objectives.iter().find(|o| o.index == g.objective)
+}
+
+/// Segundos estimados da meta (trabalho do objetivo ou preço do pré-requisito); None sem preço.
+pub fn goal_seconds(ranked: &[Ranked], g: &Goal) -> Option<f64> {
+    match &objective_of(ranked, g)?.estimate {
+        Estimate::Work { seconds, .. } => Some(*seconds),
+        Estimate::Blocked { prerequisite_seconds, .. } => *prerequisite_seconds,
+    }
+}
+
+/// Tira a meta `g` das opções de `who` num ranking (cópia usada só pela distribuição): trabalho →
+/// `who` sai dos executores daquele objetivo; pré-requisito → os pré-requisitos com o mesmo
+/// PrereqKey (dono = `who`) perdem o preço, então não viram opção. Pontos/hora já calculados não
+/// mudam (os outros personagens veem o mesmo ranking).
+pub fn exclude(ranked: &mut [Ranked], who: &str, g: &Goal) {
+    match &g.prerequisite {
+        None => {
+            for r in ranked.iter_mut().filter(|r| r.code == g.achievement) {
+                for o in r.objectives.iter_mut().filter(|o| o.index == g.objective) {
+                    if let Estimate::Work { executors, .. } = &mut o.estimate {
+                        executors.retain(|e| e != who);
+                    }
+                }
+            }
+        }
+        Some(p) => {
+            let key = PrereqKey::of(p);
+            for o in ranked.iter_mut().flat_map(|r| r.objectives.iter_mut()) {
+                if let Estimate::Blocked { prerequisite: Some(q), prerequisite_seconds, .. } = &mut o.estimate
+                    && PrereqKey::of(q) == key {
+                    *prerequisite_seconds = None;
+                }
+            }
+        }
+    }
+}
+
+/// Um refresh inteiro: CharView de cada personagem publicado → rank (estimate_objective por
+/// objetivo restante) → distribuição com histerese, sem as metas puladas de cada um.
+/// Catálogo ou progresso vazios = sem dados: nenhum plano (nenhuma meta).
+// PERF: domina o refresh: ~90 conquistas × objetivos × personagens estimativas (best_loadout +
+// Monte Carlo nas de luta). Medido na Task 3 com dados reais: ~400–480 ms em debug (release ~10×
+// menos), 1x por PLAN_REFRESH_TICKS ticks de conta e fora do lock. Limitado pelo tamanho do
+// catálogo × 5 personagens (sem laço aberto). Se pesar: cache de kill_cost por (personagem,
+// monstro) dentro do refresh (ver planner::cost).
+pub fn plan(i: &PlanInputs) -> Plan {
+    if i.achievements.is_empty() || i.progress.is_empty() || i.chars.is_empty() {
+        return Plan::default();
+    }
+    let views: Vec<CharView> = i.chars.iter().map(|c| CharView::from_character(i.knowledge, c, i.bank.clone())).collect();
+    let ranked = rank(i.achievements, i.progress, |a, idx, rem| {
+        estimate_objective(i.knowledge, i.market, i.npc_items, &views, &a.objectives[idx], rem, i.rates)
+    });
+    // PERF: clona o ranking (≤ ~90 entradas) só quando há metas puladas.
+    let goals = if i.skips.is_empty() {
+        assign(&ranked, &views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), i.current, i.now_tick)
+    } else {
+        // Cada personagem com pulos vê o ranking sem as metas dele; os demais, o ranking puro. A
+        // distribuição é feita uma vez com TODOS os pulos (cada pulo só mexe nas opções do dono).
+        let mut filtered = ranked.clone();
+        for (who, g) in i.skips { exclude(&mut filtered, who, g); }
+        assign(&filtered, &views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), i.current, i.now_tick)
+    };
+    Plan { ranked, goals }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::cost::WorkKind;
+    use crate::world::models::{AccountObjective, DropRate, MapContent, MapInteractions, MapTile, Monster, Objective, Resource};
+
+    pub(crate) fn tile(x: i32, y: i32, t: &str, c: &str) -> MapTile {
+        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } }
+    }
+    fn mon(code: &str, level: i32, hp: i32) -> Monster {
+        Monster { critical_strike: 0, initiative: 0, effects: vec![], code: code.into(), name: code.into(), level, hp,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0, res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![] }
+    }
+    // chicken (nível 1) e copper_rocks; todos vencem o chicken com 60 de ataque.
+    fn world() -> Knowledge {
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(2, 0, "resource", "copper_rocks"), tile(5, 5, "bank", "bank")],
+            vec![mon("chicken", 1, 30)],
+            vec![],
+        )
+    }
+    fn hero(name: &str) -> Character {
+        let mut c = crate::client::character_at(0, 0);
+        c.name = name.into();
+        c.attack_earth = 60;
+        c.mining_level = 1;
+        c.account = "acc".into();
+        c
+    }
+    fn ach(code: &str, points: i32, objs: Vec<Objective>) -> Achievement {
+        Achievement { code: code.into(), name: code.into(), points, objectives: objs }
+    }
+    fn obj(t: &str, target: &str, total: i32) -> Objective { Objective { type_: t.into(), target: Some(target.into()), total } }
+    fn prog(a: &Achievement, done: &[i32]) -> AccountAchievement {
+        AccountAchievement { code: a.code.clone(), name: a.name.clone(), points: a.points, completed_at: None,
+            objectives: a.objectives.iter().zip(done).map(|(o, p)| AccountObjective { type_: o.type_.clone(), target: o.target.clone(), progress: *p, total: o.total }).collect() }
+    }
+
+    fn inputs<'a>(k: &'a Knowledge, chars: &'a [Character], achs: &'a [Achievement], progress: &'a [AccountAchievement],
+        current: &'a HashMap<String, Goal>, skips: &'a [(String, Goal)], rates: &'a RateTable) -> PlanInputs<'a> {
+        PlanInputs { knowledge: k, market: None, npc_items: &[], chars, bank: Arc::from(Vec::new()), achievements: achs,
+            progress, current, skips, now_tick: 7, rates }
+    }
+
+    #[test]
+    fn plan_assigns_a_goal_to_each_published_character() {
+        let k = world();
+        let chars = [hero("Ana"), hero("Bia")];
+        let a = ach("chickens", 2, vec![obj("combat_kill", "chicken", 20)]);
+        let p = prog(&a, &[5]);
+        let (cur, rates) = (HashMap::new(), RateTable::default());
+        let out = plan(&inputs(&k, &chars, std::slice::from_ref(&a), std::slice::from_ref(&p), &cur, &[], &rates));
+        for n in ["Ana", "Bia"] {
+            let g = &out.goals[n];
+            assert_eq!((g.achievement.as_str(), g.objective), ("chickens", 0));
+            assert_eq!(g.kind, WorkKind::Kill { monster: "chicken".into() });
+            assert_eq!(g.since, 7);
+        }
+        assert_eq!(goal_key(&out.goals["Ana"]), "ach:chickens:0");
+        assert_eq!(objective_of(&out.ranked, &out.goals["Ana"]).unwrap().remaining, 15);
+        assert!(goal_seconds(&out.ranked, &out.goals["Ana"]).unwrap() > 0.0);
+    }
+
+    #[test]
+    fn no_data_means_no_plan() {
+        let k = world();
+        let chars = [hero("Ana")];
+        let a = ach("chickens", 2, vec![obj("combat_kill", "chicken", 20)]);
+        let (cur, rates) = (HashMap::new(), RateTable::default());
+        assert!(plan(&inputs(&k, &chars, &[], &[], &cur, &[], &rates)).goals.is_empty(), "catálogo vazio");
+        assert!(plan(&inputs(&k, &chars, std::slice::from_ref(&a), &[], &cur, &[], &rates)).goals.is_empty(), "progresso vazio");
+        assert!(plan(&inputs(&k, &[], std::slice::from_ref(&a), &[prog(&a, &[0])], &cur, &[], &rates)).goals.is_empty(), "ninguém publicou");
+    }
+
+    #[test]
+    fn skipped_goal_leaves_only_that_characters_options() {
+        let k = world();
+        let chars = [hero("Ana"), hero("Bia")];
+        let a = ach("chickens", 2, vec![obj("combat_kill", "chicken", 20)]);
+        let b = ach("ores", 1, vec![obj("gathering", "copper_ore", 50)]);
+        let achs = [a.clone(), b.clone()];
+        let progress = [prog(&a, &[0]), prog(&b, &[0])];
+        let (cur, rates) = (HashMap::new(), RateTable::default());
+        let first = plan(&inputs(&k, &chars, &achs, &progress, &cur, &[], &rates));
+        let ana = first.goals["Ana"].clone();
+        let skips = [("Ana".to_string(), ana.clone())];
+        let again = plan(&inputs(&k, &chars, &achs, &progress, &first.goals, &skips, &rates));
+        assert_ne!(goal_key(&again.goals["Ana"]), goal_key(&ana), "a meta pulada sai das opções de Ana");
+        assert_eq!(goal_key(&again.goals["Bia"]), goal_key(&first.goals["Bia"]), "Bia não é afetada");
+    }
+
+    #[test]
+    fn completed_objective_drops_the_goal() {
+        let k = world();
+        let chars = [hero("Ana")];
+        let a = ach("chickens", 2, vec![obj("combat_kill", "chicken", 20)]);
+        let (cur, rates) = (HashMap::new(), RateTable::default());
+        let first = plan(&inputs(&k, &chars, std::slice::from_ref(&a), &[prog(&a, &[5])], &cur, &[], &rates));
+        assert!(first.goals.contains_key("Ana"));
+        let after = plan(&inputs(&k, &chars, std::slice::from_ref(&a), &[prog(&a, &[20])], &first.goals, &[], &rates));
+        assert!(after.goals.is_empty(), "objetivo cumprido: a meta some no refresh seguinte");
+    }
+}

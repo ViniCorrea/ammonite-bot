@@ -26,6 +26,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::models::Skills;
 use crate::world::market::{may_spend, Market};
+use crate::planner::rank::{Goal, Ranked};
 use crate::world::models::{AccountAchievement, Achievement, GeHistoryEntry, GeOrder, NpcItem};
 
 /// Gasto do dia (UTC). Zera quando o dia vira PARA FRENTE; relógio voltando não zera (um ajuste
@@ -482,6 +483,19 @@ impl Drop for RefreshClaim {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
+// Entradas copiadas sob o lock para o plano ser calculado fora dele.
+struct PlanJob {
+    market: Option<Arc<Market>>,
+    npc_items: Option<Vec<NpcItem>>,
+    chars: Vec<crate::models::Character>,
+    bank: Arc<[crate::models::ItemStack]>,
+    achievements: Arc<Vec<Achievement>>,
+    progress: Arc<Vec<AccountAchievement>>,
+    current: HashMap<String, Goal>,
+    skips: Vec<(String, Goal)>,
+    now: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct AccountState {
     // --- relógio da conta ---
@@ -538,6 +552,23 @@ pub struct AccountState {
     progress_read_at: Option<usize>,
     progress_reading: Arc<AtomicBool>,
     progress_failing: bool,
+    // Sobe a cada leitura de progresso aplicada com sucesso: o plano é refeito 1x por geração.
+    progress_gen: u64,
+    // --- planejador (slice 6, Task 4) ---
+    // Último snapshot publicado por cada personagem (o live_loop publica 1x por tick). O plano usa
+    // estes; quem ainda não publicou fica de fora do plano daquele período.
+    // PERF: BTreeMap → ordem por nome determinística; 1 clone de Character por tick por personagem.
+    chars_seen: std::collections::BTreeMap<String, crate::models::Character>,
+    pub goals: HashMap<String, Goal>,
+    pub ranked: Arc<Vec<Ranked>>,
+    // Geração de progresso do último plano feito (None = nunca), pedido de replanejar (pulo de meta)
+    // e o claim de quem está calculando agora.
+    planned_gen: Option<u64>,
+    plan_dirty: bool,
+    planning: Arc<AtomicBool>,
+    plans_run: u64,
+    // Metas puladas por personagem até um tick da conta (falha, travada, orçamento) — sempre por janela.
+    goal_skips: Vec<(String, Goal, u64)>,
     // --- gasto ---
     ledger: SpendLedger,
     in_flight: Vec<InFlight>,
@@ -614,6 +645,33 @@ impl AccountHandle {
         if let Some(l) = log { crate::live_log::log_line(&l); }
     }
 
+    /// Plano de metas (slice 6, Task 4) para o tick `char_tick` de `who`: quando chega uma geração nova
+    /// de progresso (1x por PLAN_REFRESH_TICKS) ou alguém pulou uma meta, UM personagem (claim, como o
+    /// refresh do mercado) copia as entradas sob o lock, calcula rank + distribuição para TODOS os
+    /// personagens publicados FORA do lock e troca as metas. Os outros seguem sem esperar.
+    // PERF: o cálculo (~400 ms em debug, ~10× menos em release; ver planner::plan) roda síncrono na
+    // thread do runtime de quem pegou o claim — a cada 50 ticks de conta, enquanto os outros estão
+    // no cooldown do servidor. block_in_place/spawn_blocking evitariam segurar a thread, mas pedem
+    // runtime multi-thread / dados 'static; não compensa para algo tão raro.
+    pub async fn refresh_plan(&self, k: &crate::world::knowledge::Knowledge, who: &str, char_tick: usize) {
+        let job = self.with(|a| {
+            let at = a.observe_tick(who, char_tick);
+            a.begin_plan(at)
+        }).await;
+        let Some((claim, job)) = job else { return };
+        let started = std::time::Instant::now();
+        let rates = crate::planner::cost::RateTable::default();
+        let out = crate::planner::plan(&crate::planner::PlanInputs {
+            knowledge: k, market: job.market.as_deref(), npc_items: job.npc_items.as_deref().unwrap_or(&[]),
+            chars: &job.chars, bank: job.bank, achievements: &job.achievements, progress: &job.progress,
+            current: &job.current, skips: &job.skips, now_tick: job.now, rates: &rates,
+        });
+        let ms = started.elapsed().as_millis();
+        let lines = self.with(|a| a.apply_plan(out, ms)).await;
+        drop(claim);
+        for l in lines { crate::live_log::log_line(&l); }
+    }
+
     /// Roda `f` com o estado travado. A closure é síncrona: o lock é solto ao retornar e nunca
     /// atravessa um `.await`. Um pânico dentro de `f` solta o lock no unwind (o Mutex do tokio
     /// não envenena).
@@ -653,6 +711,9 @@ impl AccountState {
     /// riqueza prometida — senão ficariam como ouro "fantasma" travando os outros. Devolve o total.
     pub fn forget_character(&mut self, who: &str) -> i32 {
         self.char_ticks.remove(who);
+        // Planejador: sem snapshot nem meta (a vaga do grind volta para os outros no próximo plano).
+        self.chars_seen.remove(who);
+        self.goals.remove(who);
         // Quadro: claims dele voltam a Open, pedidos dele (e reservas) saem, sai dos produtores.
         self.requests.forget_character(who);
         let lost: i32 = self.in_flight.iter().filter(|f| f.owner == who).map(|f| f.cost).sum();
@@ -713,13 +774,104 @@ impl AccountState {
             None => {}
         }
         match progress {
-            Some(Ok(p)) => self.progress = Arc::new(p),
+            Some(Ok(p)) => { self.progress = Arc::new(p); self.progress_gen += 1; }
             Some(Err(e)) => error = Some(format!("progresso: {e}")),
             None => {}
         }
         let first = error.is_some() && !self.progress_failing;
         self.progress_failing = error.is_some();
         error.filter(|_| first).map(|e| format!("conquistas: falha na leitura (mantém o snapshot anterior): {e}"))
+    }
+
+    // --- planejador (slice 6, Task 4) ---
+
+    /// Último estado do personagem (o live_loop chama 1x por tick, na closure do topo do tick).
+    pub fn publish_character(&mut self, c: &crate::models::Character) {
+        self.chars_seen.insert(c.name.clone(), c.clone());
+    }
+
+    /// Quantos planos foram calculados neste processo (testes e log).
+    pub fn plans_run(&self) -> u64 { self.plans_run }
+
+    /// Vencido → o claim + uma cópia das entradas. Sem dados (catálogo/progresso vazios, ninguém
+    /// publicou) nunca vence. Tick 0 da conta espera: os personagens que começam juntos publicam
+    /// no tick 0 e o 1º plano (tick ≥ 1) já vê todos.
+    fn begin_plan(&mut self, at: usize) -> Option<(RefreshClaim, PlanJob)> {
+        if at < 1 || self.achievements.is_empty() || self.progress.is_empty() || self.chars_seen.is_empty() { return None; }
+        if self.planned_gen == Some(self.progress_gen) && !self.plan_dirty { return None; }
+        self.planning.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        self.planned_gen = Some(self.progress_gen);
+        self.plan_dirty = false;
+        let now = at as u64;
+        self.goal_skips.retain(|(_, _, until)| *until > now);
+        // PERF: clones de ~5 Character, do mapa de metas e do banco (dezenas de pilhas) 1x por plano.
+        let job = PlanJob {
+            market: self.market.clone(),
+            npc_items: self.npc_items.clone(),
+            chars: self.chars_seen.values().cloned().collect(),
+            bank: Arc::from(self.bank_items.clone()),
+            achievements: self.achievements.clone(),
+            progress: self.progress.clone(),
+            current: self.goals.clone(),
+            skips: self.goal_skips.iter().map(|(w, g, _)| (w.clone(), g.clone())).collect(),
+            now,
+        };
+        Some((RefreshClaim(self.planning.clone()), job))
+    }
+
+    /// Troca as metas; devolve as linhas de log (uma por personagem cuja meta mudou + o resumo).
+    fn apply_plan(&mut self, out: crate::planner::Plan, ms: u128) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut names: Vec<&String> = out.goals.keys().chain(self.goals.keys()).collect();
+        names.sort();
+        names.dedup();
+        for n in names {
+            let (old, new) = (self.goals.get(n), out.goals.get(n));
+            let same = match (old, new) {
+                (Some(a), Some(b)) => crate::planner::same_goal(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                lines.push(match new {
+                    Some(g) => format!("plano: {} → {} ({:.3} pt/h)", n, crate::planner::describe_goal(g), g.value),
+                    None => format!("plano: {} sem meta de conquista", n),
+                });
+            }
+        }
+        lines.push(format!("plano: {} conquistas ranqueadas, {} metas, {} ms", out.ranked.len(), out.goals.len(), ms));
+        self.goals = out.goals;
+        self.ranked = Arc::new(out.ranked);
+        self.plans_run += 1;
+        lines
+    }
+
+    /// A meta de `who` agora (None: sem meta ou pulada até depois de `now`), com os restantes e os
+    /// segundos estimados do último ranking.
+    pub fn goal_for(&self, who: &str, now: u64) -> Option<crate::planner::AssignedGoal> {
+        let g = self.goals.get(who)?;
+        if self.goal_skipped(who, g, now) { return None; }
+        Some(crate::planner::AssignedGoal {
+            goal: g.clone(),
+            remaining: crate::planner::objective_of(&self.ranked, g).map_or(0, |o| o.remaining),
+            seconds: crate::planner::goal_seconds(&self.ranked, g).unwrap_or(0.0),
+            generation: self.plans_run,
+        })
+    }
+
+    /// `who` pulou a meta `g` até o tick da conta `until`? (mesma identidade da histerese).
+    pub fn goal_skipped(&self, who: &str, g: &Goal, now: u64) -> bool {
+        self.goal_skips.iter().any(|(w, sg, until)| w == who && *until > now && crate::planner::same_goal(sg, g))
+    }
+
+    /// `who` desiste da meta `g` até `until` (falha, travada, orçamento): some já da vista dele e o
+    /// próximo tick replaneja sem ela. Sempre por janela — o mundo muda, nada é permanente.
+    pub fn skip_goal(&mut self, who: &str, g: Goal, until: u64) {
+        match self.goal_skips.iter_mut().find(|(w, sg, _)| w == who && crate::planner::same_goal(sg, &g)) {
+            Some(e) => e.2 = e.2.max(until),
+            None => self.goal_skips.push((who.to_string(), g, until)),
+        }
+        self.plan_dirty = true;
     }
 
     // --- itens do banco (snapshot compartilhado) ---
@@ -1606,6 +1758,119 @@ mod tests {
         let mock = achievement_mock();
         h.refresh_achievements(&mock, "a", 0, "").await;
         assert!(mock.achievement_calls().is_empty());
+    }
+
+    // --- planejador compartilhado (slice 6, Task 4) ---
+
+    fn plan_world() -> crate::world::knowledge::Knowledge {
+        use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile, Monster, Resource};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        crate::world::knowledge::Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(2, 0, "resource", "copper_rocks"), tile(5, 5, "bank", "bank")],
+            vec![Monster { critical_strike: 0, initiative: 0, effects: vec![], code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
+                attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0, res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+                min_gold: 0, max_gold: 0, drops: vec![] }],
+            vec![],
+        )
+    }
+    fn plan_char(name: &str) -> crate::models::Character {
+        let mut c = character_at(0, 0);
+        c.name = name.into();
+        c.attack_earth = 60;
+        c.mining_level = 1;
+        c.account = "acc".into();
+        c
+    }
+    fn plan_achievements() -> Vec<Achievement> {
+        use crate::world::models::Objective;
+        vec![
+            Achievement { code: "chickens".into(), name: "chickens".into(), points: 2,
+                objectives: vec![Objective { type_: "combat_kill".into(), target: Some("chicken".into()), total: 20 }] },
+            Achievement { code: "ores".into(), name: "ores".into(), points: 1,
+                objectives: vec![Objective { type_: "gathering".into(), target: Some("copper_ore".into()), total: 50 }] },
+        ]
+    }
+    fn plan_progress(chickens: i32) -> Vec<AccountAchievement> {
+        let one = |code: &str, t: &str, target: &str, progress: i32, total: i32| AccountAchievement {
+            code: code.into(), name: code.into(), points: 1, completed_at: None,
+            objectives: vec![AccountObjective { type_: t.into(), target: Some(target.into()), progress, total }] };
+        vec![one("chickens", "combat_kill", "chicken", chickens, 20), one("ores", "gathering", "copper_ore", 0, 50)]
+    }
+    fn plan_mock(chickens: i32) -> MockGameClient {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.set_achievements(plan_achievements());
+        mock.set_account_achievements(plan_progress(chickens));
+        mock
+    }
+    // Um tick de `who`: publica o personagem, lê o progresso se vencido, refaz o plano se vencido.
+    async fn plan_tick(h: &AccountHandle, mock: &MockGameClient, k: &crate::world::knowledge::Knowledge, who: &str, t: usize) {
+        let c = plan_char(who);
+        h.with(|a| { a.observe_tick(who, t); a.publish_character(&c); }).await;
+        h.refresh_achievements(mock, who, t, "acc").await;
+        h.refresh_plan(k, who, t).await;
+    }
+
+    #[tokio::test]
+    async fn planner_computed_once_per_period_across_three_characters() {
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        for t in 0..PLAN_REFRESH_TICKS {
+            for who in ["a", "b", "c"] { plan_tick(&h, &mock, &k, who, t).await; }
+        }
+        assert_eq!(h.with(|a| a.plans_run()).await, 1, "1 plano por período, por TODOS os personagens");
+        let now = h.with(|a| a.account_tick()).await;
+        for who in ["a", "b", "c"] {
+            let g = h.with(|a| a.goal_for(who, now)).await.unwrap_or_else(|| panic!("{who} sem meta"));
+            assert!(g.remaining > 0);
+            assert!(g.seconds > 0.0);
+        }
+        // Período seguinte: novo progresso → exatamente mais um plano.
+        for t in PLAN_REFRESH_TICKS..PLAN_REFRESH_TICKS + 5 {
+            for who in ["a", "b", "c"] { plan_tick(&h, &mock, &k, who, t).await; }
+        }
+        assert_eq!(h.with(|a| a.plans_run()).await, 2);
+    }
+
+    #[tokio::test]
+    async fn no_achievement_data_means_no_plan_and_no_goals() {
+        let (h, k) = (AccountHandle::new(), plan_world());
+        let mock = MockGameClient::new(character_at(0, 0)); // catálogo e progresso vazios
+        for t in 0..5 {
+            for who in ["a", "b"] { plan_tick(&h, &mock, &k, who, t).await; }
+        }
+        assert_eq!(h.with(|a| a.plans_run()).await, 0);
+        assert!(h.with(|a| a.goal_for("a", 4)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn completed_objective_stops_after_progress_refresh() {
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        for t in 0..3 { plan_tick(&h, &mock, &k, "a", t).await; }
+        let g = h.with(|a| a.goal_for("a", 2)).await.unwrap();
+        assert_eq!(g.goal.achievement, "chickens");
+        // O objetivo foi cumprido (por qualquer personagem da conta): no próximo período a meta some.
+        mock.set_account_achievements(plan_progress(20));
+        for t in 3..PLAN_REFRESH_TICKS + 2 { plan_tick(&h, &mock, &k, "a", t).await; }
+        let now = h.with(|a| a.account_tick()).await;
+        let g = h.with(|a| a.goal_for("a", now)).await.unwrap();
+        assert_eq!(g.goal.achievement, "ores", "chickens cumprida → próxima meta");
+    }
+
+    #[tokio::test]
+    async fn skipped_goal_is_hidden_and_triggers_a_replan_without_it() {
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        for t in 0..3 { plan_tick(&h, &mock, &k, "a", t).await; }
+        let g = h.with(|a| a.goal_for("a", 2)).await.unwrap().goal;
+        h.with(|a| a.skip_goal("a", g.clone(), 2 + 50)).await;
+        assert!(h.with(|a| a.goal_for("a", 2)).await.is_none(), "pulada: some na hora");
+        let runs = h.with(|a| a.plans_run()).await;
+        plan_tick(&h, &mock, &k, "a", 3).await;
+        assert_eq!(h.with(|a| a.plans_run()).await, runs + 1, "pulo pede um replanejamento");
+        let other = h.with(|a| a.goal_for("a", 3)).await.unwrap().goal;
+        assert_ne!(other.achievement, g.achievement, "o replanejamento não devolve a meta pulada");
+        // A janela acaba: o pulo expira (nada permanente).
+        assert!(!h.with(|a| a.goal_skipped("a", &g, 52)).await);
     }
 }
 
