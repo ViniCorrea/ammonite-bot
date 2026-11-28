@@ -221,7 +221,7 @@ pub enum BlockReason {
 }
 
 /// Meta intermediária que destrava um objetivo bloqueado.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Prereq {
     LevelCharacter { name: String, level: i32 },
     TrainSkill { name: String, skill: String, level: i32 },
@@ -235,7 +235,7 @@ pub enum Estimate {
     /// menor custo total aparece (o treino é dele).
     Work { seconds: f64, executors: Vec<String>, kind: WorkKind },
     /// `prerequisite_seconds` = custo estimado do pré-requisito (treino até o nível, subir o nível
-    /// por luta); None quando não há preço v1 (GetGear) ou ele próprio não tem limite.
+    /// por luta; GetGear = subir 1 nível); None quando ele próprio não tem limite.
     Blocked { reason: BlockReason, prerequisite: Option<Prereq>, prerequisite_seconds: Option<f64> },
 }
 
@@ -550,13 +550,17 @@ impl Cx<'_> {
     }
 
     // Custo de um pré-requisito (para o ranking comparar). Treino: train_raw (None se infinito);
-    // nível: level_seconds do personagem; gear: sem preço v1.
+    // nível: level_seconds do personagem; gear (v1): o preço de subir 1 nível — subir libera gear
+    // melhor e o próprio nível ajuda na luta; sem isso a conquista ficava bloqueada para sempre.
     fn prereq_seconds(&self, chars: &[CharView], p: &Prereq) -> Option<f64> {
         let find = |name: &str| chars.iter().find(|c| c.name == name);
         let s = match p {
             Prereq::TrainSkill { name, skill, level } => self.train_raw(find(name)?, skill, *level),
             Prereq::LevelCharacter { name, level } => self.level_seconds(find(name)?, *level).ok()?,
-            Prereq::GetGear { .. } => return None,
+            Prereq::GetGear { name, .. } => {
+                let c = find(name)?;
+                self.level_seconds(c, c.level + 1).ok()?
+            }
         };
         s.is_finite().then_some(s)
     }
@@ -1144,9 +1148,15 @@ mod tests {
         let (r, p) = blocked(&est(&k, &chars, &obj("combat_kill", Some("dragon"), 10), 10));
         assert_eq!(r, BlockReason::MonsterTooStrong);
         assert_eq!(p, Some(Prereq::LevelCharacter { name: "Vang".into(), level: 6 }));
-        // O custo do pré-requisito vem junto: subir o Vang ao 6 (finito); gear ainda não tem preço.
+        // O custo do pré-requisito vem junto: subir o Vang ao 6 (finito).
         let e = est(&k, &chars, &obj("combat_kill", Some("dragon"), 10), 10);
         assert!(prereq_seconds(&e).is_some_and(|s| s.is_finite() && s > 0.0));
+        // Gear tem o preço de subir 1 nível (v1): o mesmo que LevelCharacter{nível + 1}.
+        let cx = Cx { k: &k, market: None, npc_items: &[] };
+        let gear = cx.prereq_seconds(&chars, &Prereq::GetGear { name: "Vang".into(), monster: "chicken".into() });
+        assert!(gear.is_some_and(|s| s.is_finite() && s > 0.0), "{gear:?}");
+        assert_eq!(gear, cx.prereq_seconds(&chars, &Prereq::LevelCharacter { name: "Vang".into(), level: 6 }));
+        // Quem não vence monstro nenhum não sobe de nível: sem preço (continua bloqueado de vez).
         assert_eq!(prereq_seconds(&est(&k, &[view(&k, &plain("Ana", 5))], &obj("combat_kill", Some("chicken"), 10), 10)), None);
     }
 

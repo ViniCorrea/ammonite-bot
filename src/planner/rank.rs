@@ -8,25 +8,28 @@
 // - restantes de um objetivo = total − progresso da conta (progresso ausente = 0). Conquista com
 //   `completed_at` ou sem nenhum objetivo restante sai do ranking; objetivo terminado não é estimado.
 // - S(a) = Σ segundos dos objetivos Work restantes de `a` (multiobjetivo = soma).
-// - Bloqueio: se TODOS os objetivos bloqueados de `a` têm pré-requisito com preço finito,
-//   S(a) += Σ preço de cada pré-requisito DISTINTO (pago 1x) + Σ preço do pré-requisito por objetivo
-//   bloqueado (palpite do trabalho do próprio objetivo, que o v1 não sabe medir enquanto travado:
-//   UNBLOCK_WORK_FACTOR = 2 no caso de 1 objetivo). Vira candidata a "destravar". Senão a conquista
-//   é bloqueada de vez: segundos = ∞, pontos/hora = 0, vai para o fim.
+// - Objetivo bloqueado com pré-requisito de preço finito p: S += p 1x por pré-requisito DISTINTO
+//   + palpite do trabalho travado (que o v1 não mede enquanto travado):
+//   guess = p × (UNBLOCK_WORK_FACTOR − 1) × min(1, restantes / LOCKED_TYPICAL_UNITS)
+//   (1 unidade travada custa ~nada além do destravamento; 100+ custam outro p).
+// - Se ALGUM objetivo bloqueado não tem preço, a conquista é "bloqueada de vez": segundos = ∞,
+//   pontos/hora = 0, vai para o fim. Mas `priced_points_per_hour` (pontos/hora só sobre a parte com
+//   preço) é guardado e `assign` ainda oferece os grinds/pré-requisitos com preço dela a
+//   HARD_PARTIAL_FACTOR (0,5×): o trabalho conta para os pontos quando o resto destravar.
 // - Crédito de trabalho compartilhado (o mesmo (tipo, alvo) em várias conquistas conta 1x: a
-//   moagem avança todas): valor(a) = P(a) + Σ_{b ≠ a} P(b) × coberto(a→b) / S(b), onde, para cada
-//   objetivo Work `o` de `a` com chave k e cada objetivo Work `o'` de `b` com a mesma chave,
+//   moagem avança todas): valor(a) = P(a) + Σ_{b ≠ a} P(b) × min(1, coberto(a→b) / S(b)), onde, para
+//   cada objetivo Work `o` de `a` com chave k e cada objetivo Work `o'` de `b` com a mesma chave,
 //   coberto += seg(o') × min(r(o), r(o')) / r(o') — a fração do trabalho de `b` que já sai de
 //   graça ao terminar `o`. Só entre conquistas não bloqueadas de vez.
 // - pontos/hora(a) = valor(a) × 3600 / max(S(a), MIN_SECONDS).
 // - Ordem: pontos/hora decrescente (empate → código); bloqueadas de vez no fim, por código.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::planner::cost::{BlockReason, Estimate, Prereq, WorkKind};
-use crate::world::models::{AccountAchievement, Achievement};
+use crate::world::models::{AccountAchievement, AccountObjective, Achievement};
 
-/// Máximo de personagens na mesma moagem compartilhável (kills/coleta/craft somam na conta).
-/// Mais que isso disputa o mesmo spawn/recurso e deixa outras conquistas paradas.
+/// Máximo de personagens no mesmo spawn (monstro ou recurso) / mesma moagem compartilhável
+/// (kills/coleta/craft somam na conta). Mais que isso disputa o spawn e deixa outras conquistas paradas.
 pub const MAX_SHARERS: usize = 3;
 /// Uma meta nova só substitui a atual se for ≥ 20% melhor (evita thrash e viagem perdida).
 pub const SWITCH_FACTOR: f64 = 1.2;
@@ -34,9 +37,12 @@ pub const SWITCH_FACTOR: f64 = 1.2;
 pub const MIN_SECONDS: f64 = 1.0;
 /// Teto de segundos por estimativa (~317 anos): f64::MAX somado não vira ∞.
 pub const MAX_SECONDS: f64 = 1e10;
-/// Fator do pré-requisito por objetivo bloqueado: 1× o próprio pré-requisito + 1× o palpite do
-/// trabalho travado (ver o cabeçalho).
+/// Pré-requisito por objetivo bloqueado: 1× o próprio + até (FACTOR − 1)× de palpite do trabalho travado.
 pub const UNBLOCK_WORK_FACTOR: f64 = 2.0;
+/// Restantes a partir dos quais o palpite do trabalho travado é cheio (ver o cabeçalho).
+pub const LOCKED_TYPICAL_UNITS: f64 = 100.0;
+/// Peso das partes com preço de uma conquista bloqueada de vez.
+pub const HARD_PARTIAL_FACTOR: f64 = 0.5;
 
 /// Um objetivo ainda não terminado de uma conquista ranqueada.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +62,8 @@ pub struct Ranked {
     /// Segundos restantes (soma dos objetivos + destravamento); ∞ se bloqueada de vez.
     pub seconds: f64,
     pub points_per_hour: f64,
+    /// Pontos/hora sobre a parte com preço (= points_per_hour se não bloqueada de vez; 0 se nada tem preço).
+    pub priced_points_per_hour: f64,
     pub objectives: Vec<RankedObjective>,
     /// Motivo do 1º objetivo bloqueado (por índice). Some com pontos/hora > 0 = candidata a
     /// destravar; Some com segundos ∞ = bloqueada de vez.
@@ -63,7 +71,7 @@ pub struct Ranked {
 }
 
 impl Ranked {
-    /// Bloqueada sem pré-requisito com preço: nada a executar.
+    /// Algum objetivo bloqueado sem pré-requisito com preço.
     pub fn hard_blocked(&self) -> bool { !self.seconds.is_finite() }
 }
 
@@ -84,6 +92,11 @@ fn sanitize(e: Estimate) -> Estimate {
     }
 }
 
+// Palpite do trabalho de um objetivo travado atrás de um pré-requisito de `p` segundos.
+fn locked_guess(p: f64, remaining: i32) -> f64 {
+    p * (UNBLOCK_WORK_FACTOR - 1.0) * (remaining.max(0) as f64 / LOCKED_TYPICAL_UNITS).min(1.0)
+}
+
 /// Ranqueia as conquistas não concluídas. `estimate(conquista, índice do objetivo, restantes)` só é
 /// chamado para objetivos com restantes > 0 (a Task 4 passa um fecho sobre estimate_objective).
 // PERF: o crédito compartilhado é O(conquistas² × objetivos²) no pior caso (~91² × poucos) com
@@ -98,6 +111,7 @@ pub fn rank(
     let mut out: Vec<Ranked> = Vec::new();
     // Chaves (tipo, alvo) dos objetivos de cada entrada de `out`, na mesma ordem.
     let mut keys: Vec<Vec<(&str, Option<&str>)>> = Vec::new();
+    let mut priced: Vec<f64> = Vec::new(); // segundos da parte com preço
     for a in achievements {
         let p = by_code.get(a.code.as_str());
         if p.is_some_and(|p| p.completed_at.is_some()) {
@@ -118,12 +132,14 @@ pub fn rank(
         if objectives.is_empty() {
             continue; // tudo cumprido; completed_at só ainda não chegou
         }
-        let (seconds, blocked) = base_seconds(&objectives);
+        let b = base_seconds(&objectives);
+        let seconds = if b.hard { f64::INFINITY } else { b.priced };
         out.push(Ranked {
             code: a.code.clone(), points: a.points, value: a.points.max(0) as f64, seconds,
-            points_per_hour: 0.0, objectives, blocked,
+            points_per_hour: 0.0, priced_points_per_hour: 0.0, objectives, blocked: b.reason,
         });
         keys.push(obj_keys);
+        priced.push(if b.any_priced { b.priced } else { f64::INFINITY });
     }
     // Crédito compartilhado (fórmula no cabeçalho). Lê `out` imutável, escreve depois.
     let bonus: Vec<f64> = (0..out.len()).map(|ai| {
@@ -152,12 +168,14 @@ pub fn rank(
         }
         sum
     }).collect();
-    for (r, extra) in out.iter_mut().zip(bonus) {
-        if r.hard_blocked() {
-            continue;
-        }
+    for ((r, extra), ps) in out.iter_mut().zip(bonus).zip(priced) {
         r.value += extra;
-        r.points_per_hour = r.value * 3600.0 / r.seconds.max(MIN_SECONDS);
+        if ps.is_finite() {
+            r.priced_points_per_hour = r.value * 3600.0 / ps.max(MIN_SECONDS);
+        }
+        if !r.hard_blocked() {
+            r.points_per_hour = r.priced_points_per_hour;
+        }
     }
     out.sort_by(|x, y| {
         x.hard_blocked().cmp(&y.hard_blocked())
@@ -169,28 +187,32 @@ pub fn rank(
 
 // Progresso do objetivo `i`: o da mesma posição se (tipo, alvo) bate, senão o 1º que bate.
 fn progress_of(p: &AccountAchievement, i: usize, type_: &str, target: Option<&str>) -> i32 {
-    let same = |o: &&crate::world::models::AccountObjective| o.type_ == type_ && o.target.as_deref() == target;
+    let same = |o: &&AccountObjective| o.type_ == type_ && o.target.as_deref() == target;
     p.objectives.get(i).filter(same).or_else(|| p.objectives.iter().find(same)).map_or(0, |o| o.progress)
 }
 
-// (segundos, motivo do bloqueio). Segundos ∞ = bloqueada de vez.
-fn base_seconds(objectives: &[RankedObjective]) -> (f64, Option<BlockReason>) {
-    let mut work = 0.0;
-    let mut per_obj = 0.0;
-    let mut distinct: BTreeSet<String> = BTreeSet::new(); // PERF: Debug do Prereq como chave; ≤ poucos por conquista
-    let mut prereq_once = 0.0;
-    let mut reason = None;
-    let mut hard = false;
+struct Base {
+    priced: f64,
+    any_priced: bool,
+    hard: bool,
+    reason: Option<BlockReason>,
+}
+
+fn base_seconds(objectives: &[RankedObjective]) -> Base {
+    let mut sum = 0.0;
+    let mut distinct: BTreeSet<&Prereq> = BTreeSet::new();
+    let (mut reason, mut hard, mut any_priced) = (None, false, false);
     for o in objectives {
         match &o.estimate {
-            Estimate::Work { seconds, .. } => work += seconds,
+            Estimate::Work { seconds, .. } => { sum += seconds; any_priced = true; }
             Estimate::Blocked { reason: r, prerequisite, prerequisite_seconds } => {
                 reason.get_or_insert(*r);
                 match (prerequisite, prerequisite_seconds) {
                     (Some(p), Some(s)) => {
-                        per_obj += s * (UNBLOCK_WORK_FACTOR - 1.0);
-                        if distinct.insert(format!("{p:?}")) {
-                            prereq_once += s;
+                        any_priced = true;
+                        sum += locked_guess(*s, o.remaining);
+                        if distinct.insert(p) {
+                            sum += s;
                         }
                     }
                     _ => hard = true,
@@ -198,10 +220,7 @@ fn base_seconds(objectives: &[RankedObjective]) -> (f64, Option<BlockReason>) {
             }
         }
     }
-    if hard {
-        return (f64::INFINITY, reason);
-    }
-    ((work + prereq_once + per_obj).min(MAX_SECONDS * 4.0), reason)
+    Base { priced: sum.min(MAX_SECONDS * 4.0), any_priced, hard, reason }
 }
 
 // ---- Distribuição ----
@@ -214,41 +233,61 @@ pub struct Goal {
     pub objective: usize,
     pub kind: WorkKind,
     pub prerequisite: Option<Prereq>,
-    /// Pontos/hora da conquista no último ranking (base da histerese).
+    /// Pontos/hora da meta no último ranking (base da histerese).
     pub value: f64,
     /// Tick de conta em que a meta foi escolhida (mantido enquanto ela continua).
     pub since: u64,
 }
 
-// Vaga disputada: moagem compartilhável (por tipo de trabalho, entre conquistas), objetivo
-// não compartilhável (por conquista/objetivo) ou pré-requisito.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Slot {
-    Shared(WorkKind),
-    Single(String, usize),
-    Prereq(Prereq),
+/// Identidade de um pré-requisito para agrupar e para a histerese: dono + tipo (+ skill / monstro);
+/// o nível exato fica de fora (ele sobe em degraus a cada refresh).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PrereqKey {
+    Level(String),
+    Train(String, String),
+    Gear(String, String),
 }
 
-impl Slot {
-    fn cap(&self) -> usize { if matches!(self, Slot::Shared(_)) { MAX_SHARERS } else { 1 } }
-}
-
-// Trabalho que soma na conta inteira, qualquer personagem contribui: pode ser dividido.
-// LevelUp (nível de UM personagem), compra/venda em NPC e uso de itens não.
-fn shareable(kind: &WorkKind) -> bool {
-    matches!(kind, WorkKind::Kill { .. } | WorkKind::Drop { .. } | WorkKind::Gather { .. }
-        | WorkKind::Craft { .. } | WorkKind::Tasks | WorkKind::Recycle { .. })
-}
-
-fn prereq_owner(p: &Prereq) -> &str {
-    match p {
-        Prereq::LevelCharacter { name, .. } | Prereq::TrainSkill { name, .. } | Prereq::GetGear { name, .. } => name,
+impl PrereqKey {
+    pub fn of(p: &Prereq) -> PrereqKey {
+        match p {
+            Prereq::LevelCharacter { name, .. } => PrereqKey::Level(name.clone()),
+            Prereq::TrainSkill { name, skill, .. } => PrereqKey::Train(name.clone(), skill.clone()),
+            Prereq::GetGear { name, monster } => PrereqKey::Gear(name.clone(), monster.clone()),
+        }
+    }
+    fn owner(&self) -> &str {
+        match self { PrereqKey::Level(n) | PrereqKey::Train(n, _) | PrereqKey::Gear(n, _) => n }
     }
 }
 
+// Vaga disputada: spawn (monstro de kill/drop, recurso de coleta), outra moagem compartilhável
+// (por tipo de trabalho), objetivo não compartilhável (conquista/objetivo) ou pré-requisito.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Slot {
+    Spawn(String),
+    Shared(WorkKind),
+    Single(String, usize),
+    Prereq(PrereqKey),
+}
+
+impl Slot {
+    fn of(kind: &WorkKind, code: &str, objective: usize) -> Slot {
+        match kind {
+            WorkKind::Kill { monster } | WorkKind::Drop { monster, .. } => Slot::Spawn(format!("m:{monster}")),
+            WorkKind::Gather { resource, .. } => Slot::Spawn(format!("r:{resource}")),
+            // Somam na conta, qualquer personagem contribui.
+            WorkKind::Craft { .. } | WorkKind::Tasks | WorkKind::Recycle { .. } => Slot::Shared(kind.clone()),
+            // LevelUp (nível de UM personagem), compra/venda em NPC, uso de itens: 1 só.
+            _ => Slot::Single(code.to_string(), objective),
+        }
+    }
+    fn cap(&self) -> usize { if matches!(self, Slot::Spawn(_) | Slot::Shared(_)) { MAX_SHARERS } else { 1 } }
+}
+
 #[derive(Debug, Clone)]
-struct Opt<'a> {
-    code: &'a str,
+struct Opt {
+    code: String,
     objective: usize,
     kind: WorkKind,
     prerequisite: Option<Prereq>,
@@ -256,56 +295,137 @@ struct Opt<'a> {
     slot: Slot,
 }
 
-impl Opt<'_> {
+impl Opt {
+    // Mesma meta: trabalho → mesma (conquista, objetivo); pré-requisito → mesmo PrereqKey. O kind
+    // (monstro do drop, recurso da coleta) e o nível exato podem mudar sem contar como troca.
     fn same_goal(&self, g: &Goal) -> bool {
-        self.code == g.achievement && self.objective == g.objective && self.kind == g.kind && self.prerequisite == g.prerequisite
+        match (&self.prerequisite, &g.prerequisite) {
+            (None, None) => self.code == g.achievement && self.objective == g.objective,
+            (Some(a), Some(b)) => PrereqKey::of(a) == PrereqKey::of(b),
+            _ => false,
+        }
     }
     fn goal(&self, since: u64) -> Goal {
-        Goal { achievement: self.code.to_string(), objective: self.objective, kind: self.kind.clone(),
+        Goal { achievement: self.code.clone(), objective: self.objective, kind: self.kind.clone(),
             prerequisite: self.prerequisite.clone(), value: self.value, since }
     }
 }
 
-// Opções de UM personagem, da melhor para a pior (valor desc, código, objetivo). `ranked` já vem
-// ordenado; a ordenação estável aqui só garante o desempate mesmo se não vier.
-fn options_for<'a>(ranked: &'a [Ranked], who: &str) -> Vec<Opt<'a>> {
-    let mut v = Vec::new();
-    for r in ranked.iter().filter(|r| !r.hard_blocked()) {
+// Peso de uma conquista para a distribuição: 1, ou HARD_PARTIAL_FACTOR se bloqueada de vez.
+fn weight(r: &Ranked) -> f64 { if r.hard_blocked() { HARD_PARTIAL_FACTOR } else { 1.0 } }
+
+// Um objetivo travado atrás de um pré-requisito, como membro do grupo do PrereqKey.
+struct Member<'a> {
+    code: &'a str,
+    objective: usize,
+    prereq: &'a Prereq,
+    seconds: f64,
+    guess: f64,
+    points: f64,
+}
+
+// Opções de pré-requisito agrupadas por PrereqKey. Uma conquista entra 1x por grupo (o objetivo com o
+// pré-requisito mais caro; palpites somados). Valor de um subconjunto C do grupo:
+//   valor(C) = Σ_C pontos × 3600 / (max_C preço + Σ_C palpites)
+// (subir ao maior nível pedido paga os menores). Para cada limiar de preço L (os preços distintos),
+// os membros com preço ≤ L entram em ordem de pontos/palpite decrescente (empate → código) e cada
+// prefixo é avaliado; fica o melhor (empate → o primeiro achado). Com preço fixo, o prefixo por razão
+// é o subconjunto ótimo (argumento da mochila fracionária); assim um membro caríssimo (nível 40) ou
+// de palpite grande e poucos pontos não dilui o destravamento barato. A meta aponta para o membro
+// mais caro do subconjunto (prerequisite = o alvo mais alto necessário).
+// PERF: O(membros² log membros) por grupo; ≤ ~20 membros, ≤ 5 personagens × poucos tipos.
+fn prereq_options(ranked: &[Ranked]) -> Vec<(PrereqKey, Opt)> {
+    let mut groups: BTreeMap<PrereqKey, Vec<Member>> = BTreeMap::new();
+    for r in ranked {
+        let mut mine: BTreeMap<PrereqKey, Member> = BTreeMap::new();
         for o in &r.objectives {
-            match &o.estimate {
-                Estimate::Work { executors, kind, .. } => {
-                    if *kind == WorkKind::Done || !executors.iter().any(|e| e == who) {
-                        continue;
-                    }
-                    let slot = if shareable(kind) { Slot::Shared(kind.clone()) } else { Slot::Single(r.code.clone(), o.index) };
-                    v.push(Opt { code: &r.code, objective: o.index, kind: kind.clone(), prerequisite: None,
-                        value: r.points_per_hour, slot });
+            let Estimate::Blocked { prerequisite: Some(p), prerequisite_seconds: Some(s), .. } = &o.estimate else { continue };
+            let guess = locked_guess(*s, o.remaining);
+            let m = mine.entry(PrereqKey::of(p)).or_insert(Member {
+                code: &r.code, objective: o.index, prereq: p, seconds: *s, guess: 0.0,
+                points: r.points.max(0) as f64 * weight(r),
+            });
+            m.guess += guess;
+            if *s > m.seconds {
+                (m.seconds, m.prereq, m.objective) = (*s, p, o.index);
+            }
+        }
+        for (k, m) in mine {
+            groups.entry(k).or_default().push(m);
+        }
+    }
+    let mut out = Vec::new();
+    for (key, ms) in groups {
+        let mut limits: Vec<f64> = ms.iter().map(|m| m.seconds).collect();
+        limits.sort_by(f64::total_cmp);
+        limits.dedup();
+        // Razão pontos/palpite (palpite 0 → ∞: entra primeiro).
+        let ratio = |m: &Member| if m.guess > 0.0 { m.points / m.guess } else { f64::INFINITY };
+        let mut best: Option<(f64, usize)> = None; // (valor, índice do membro mais caro)
+        for lim in limits {
+            let mut el: Vec<usize> = (0..ms.len()).filter(|&i| ms[i].seconds <= lim).collect();
+            el.sort_by(|&a, &b| ratio(&ms[b]).total_cmp(&ratio(&ms[a])).then_with(|| ms[a].code.cmp(ms[b].code)));
+            let (mut pts, mut guess, mut top): (f64, f64, Option<usize>) = (0.0, 0.0, None);
+            for i in el {
+                pts += ms[i].points;
+                guess += ms[i].guess;
+                // Mais caro; empate de preço → o alvo mais alto (Ord do Prereq: mesmo dono/tipo, compara o nível).
+                if top.is_none_or(|t| ms[i].seconds.total_cmp(&ms[t].seconds).then_with(|| ms[i].prereq.cmp(ms[t].prereq)).is_gt()) {
+                    top = Some(i);
                 }
-                Estimate::Blocked { prerequisite: Some(p), prerequisite_seconds: Some(_), .. } if prereq_owner(p) == who => {
-                    v.push(Opt { code: &r.code, objective: o.index, kind: WorkKind::Unblock, prerequisite: Some(p.clone()),
-                        value: r.points_per_hour, slot: Slot::Prereq(p.clone()) });
+                let t = top.expect("acabou de ser definido");
+                let v = pts * 3600.0 / (ms[t].seconds + guess).max(MIN_SECONDS);
+                if best.is_none_or(|(bv, _)| v > bv) {
+                    best = Some((v, t));
                 }
-                Estimate::Blocked { .. } => {}
+            }
+        }
+        let Some((value, i)) = best else { continue };
+        if value <= 0.0 {
+            continue;
+        }
+        let m = &ms[i];
+        out.push((key.clone(), Opt { code: m.code.to_string(), objective: m.objective, kind: WorkKind::Unblock,
+            prerequisite: Some(m.prereq.clone()), value, slot: Slot::Prereq(key) }));
+    }
+    out
+}
+
+// Opções de UM personagem, da melhor para a pior (valor desc, código, objetivo).
+fn options_for(ranked: &[Ranked], prereqs: &[(PrereqKey, Opt)], who: &str) -> Vec<Opt> {
+    let mut v = Vec::new();
+    for r in ranked {
+        let value = if r.hard_blocked() { r.priced_points_per_hour * HARD_PARTIAL_FACTOR } else { r.points_per_hour };
+        if value <= 0.0 {
+            continue;
+        }
+        for o in &r.objectives {
+            if let Estimate::Work { executors, kind, .. } = &o.estimate
+                && *kind != WorkKind::Done && executors.iter().any(|e| e == who) {
+                v.push(Opt { code: r.code.clone(), objective: o.index, kind: kind.clone(), prerequisite: None,
+                    value, slot: Slot::of(kind, &r.code, o.index) });
             }
         }
     }
-    v.sort_by(|x, y| y.value.total_cmp(&x.value).then_with(|| x.code.cmp(y.code)).then(x.objective.cmp(&y.objective)));
+    v.extend(prereqs.iter().filter(|(k, _)| k.owner() == who).map(|(_, o)| o.clone()));
+    v.sort_by(|x, y| y.value.total_cmp(&x.value).then_with(|| x.code.cmp(&y.code)).then(x.objective.cmp(&y.objective)));
     v
 }
 
 /// Distribui metas (guloso com histerese). Personagens em ordem de NOME (não da entrada), então o
 /// resultado não depende da ordem nem da posição deles. Passos:
-/// 1. Cada meta atual ainda VÁLIDA (conquista no ranking, não bloqueada de vez, o personagem ainda é
-///    executor do mesmo trabalho ou dono do mesmo pré-requisito) reserva a sua vaga, se couber.
+/// 1. Cada meta atual ainda VÁLIDA (mesma conquista/objetivo entre as opções do personagem, ou mesmo
+///    PrereqKey) reserva a sua vaga, se couber.
 /// 2. Cada personagem pega a melhor opção com vaga livre (a própria vaga conta como livre). Com meta
 ///    atual, só troca se a nova valer ≥ SWITCH_FACTOR × a atual (valor do ranking NOVO); ao manter,
-///    `since` fica e `value` é atualizado. Sem opção → sem meta (comportamento normal da L1).
-// PERF: O(personagens × opções) com clones de WorkKind/Prereq; 5 × ~centenas por refresh.
+///    `since` fica e kind/prerequisite/value vêm do ranking novo. Sem opção → sem meta (L1 normal).
+// PERF: O(personagens × opções) com clones de WorkKind/Prereq/String; 5 × ~centenas por refresh.
 pub fn assign<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<String, Goal>, now_tick: u64) -> HashMap<String, Goal> {
     let mut names: Vec<&str> = chars.iter().map(|s| s.as_ref()).collect();
     names.sort_unstable();
     names.dedup();
-    let opts: Vec<Vec<Opt>> = names.iter().map(|n| options_for(ranked, n)).collect();
+    let prereqs = prereq_options(ranked);
+    let opts: Vec<Vec<Opt>> = names.iter().map(|n| options_for(ranked, &prereqs, n)).collect();
     let mut used: HashMap<Slot, usize> = HashMap::new();
     // 1. Reservas das metas atuais válidas.
     let mut held: Vec<Option<usize>> = vec![None; names.len()];
@@ -323,18 +443,18 @@ pub fn assign<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<S
     // 2. Escolha.
     let mut out = HashMap::new();
     for (ci, n) in names.iter().enumerate() {
-        let mine = held[ci].map(|oi| &opts[ci][oi]);
-        let best = opts[ci].iter().find(|o| {
-            mine.is_some_and(|m| m.slot == o.slot) || used.get(&o.slot).copied().unwrap_or(0) < o.slot.cap()
+        let mine = held[ci].map(|oi| (oi, &opts[ci][oi]));
+        let best = opts[ci].iter().enumerate().find(|(_, o)| {
+            mine.is_some_and(|(_, m)| m.slot == o.slot) || used.get(&o.slot).copied().unwrap_or(0) < o.slot.cap()
         });
         let pick = match (mine, best) {
-            (Some(m), Some(b)) if b.value >= SWITCH_FACTOR * m.value && !std::ptr::eq(m, b) => {
+            (Some((mi, m)), Some((bi, b))) if bi != mi && b.value >= SWITCH_FACTOR * m.value => {
                 *used.get_mut(&m.slot).expect("vaga reservada") -= 1;
                 *used.entry(b.slot.clone()).or_insert(0) += 1;
                 Some(b.goal(now_tick))
             }
-            (Some(m), _) => Some(m.goal(current[*n].since)),
-            (None, Some(b)) => {
+            (Some((_, m)), _) => Some(m.goal(current[*n].since)),
+            (None, Some((_, b))) => {
                 *used.entry(b.slot.clone()).or_insert(0) += 1;
                 Some(b.goal(now_tick))
             }
@@ -463,9 +583,9 @@ mod tests {
         let r = run(&[a, b, c], &[], &t);
         assert_eq!(codes(&r), vec!["goblin", "slow", "gold"]);
         let g = by(&r, "goblin");
-        // Pré-requisito (1800 s) + palpite de trabalho do objetivo travado do mesmo tamanho.
-        assert_eq!(g.seconds, 3600.0);
-        assert_eq!(g.points_per_hour, 6.0);
+        // Pré-requisito (1800 s) + palpite do trabalho travado: 1800 × min(1, 30/100) = 540.
+        assert!((g.seconds - 2340.0).abs() < 1e-9, "{}", g.seconds);
+        assert!((g.points_per_hour - 6.0 * 3600.0 / 2340.0).abs() < 1e-9);
         assert_eq!(g.blocked, Some(BlockReason::MonsterTooStrong));
         let gold = by(&r, "gold");
         assert_eq!(gold.blocked, Some(BlockReason::SkillTooLow));
@@ -482,8 +602,8 @@ mod tests {
             ("meat", 1, blk(BlockReason::LevelTooLow, Some(lvl), Some(1000.0))),
         ]);
         let r = run(&[a], &[], &t);
-        // 1 nível (1000) + palpite de trabalho por objetivo (2 × 1000).
-        assert_eq!(r[0].seconds, 3000.0);
+        // 1 nível (1000) + palpite por objetivo (2 × 1000 × 10/100).
+        assert!((r[0].seconds - 1200.0).abs() < 1e-9, "{}", r[0].seconds);
     }
 
     #[test]
@@ -614,7 +734,7 @@ mod tests {
         let current: HashMap<String, Goal> = [
             ("Ana".to_string(), g("gone", kill("chicken"))),              // concluída / sumiu do ranking
             ("Bia".to_string(), g("blocked", kill("chicken"))),           // ficou bloqueada
-            ("Cid".to_string(), g("other_kind", kill("chicken"))),        // o trabalho mudou
+            ("Cid".to_string(), g("other_kind", kill("chicken"))),        // ainda válida, mas best vale 2×
         ].into();
         let m = assign(&r, &names(&["Ana", "Bia", "Cid"]), &current, 9);
         for who in ["Ana", "Bia", "Cid"] {
@@ -674,5 +794,126 @@ mod tests {
         // Empate de valor → código da conquista: a_kill (3 vagas), b_buy (1), c_kill para Eva.
         assert_eq!(goal_of(&m1, "Dan"), "b_buy");
         assert_eq!(goal_of(&m1, "Eva"), "c_kill");
+    }
+
+    #[test]
+    fn locked_work_guess_scales_with_remaining() {
+        let p = Prereq::LevelCharacter { name: "Ana".into(), level: 15 };
+        let one = ach("one", 1, vec![obj("combat_drop", Some("x"), 1)]);
+        let many = ach("many", 1, vec![obj("combat_drop", Some("y"), 1000)]);
+        let t = table(&[
+            ("one", 0, blk(BlockReason::NotAfford, Some(p.clone()), Some(1000.0))),
+            ("many", 0, blk(BlockReason::NotAfford, Some(p), Some(1000.0))),
+        ]);
+        let r = run(&[one, many], &[], &t);
+        assert!((by(&r, "one").seconds - 1010.0).abs() < 1e-9);
+        assert!((by(&r, "many").seconds - 2000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hard_blocked_achievement_still_exposes_its_priced_grind_at_half_value() {
+        let a = ach("mixed", 4, vec![obj("combat_kill", Some("chicken"), 10), obj("favor", None, 10)]);
+        let r = run(&[a], &[], &table(&[
+            ("mixed", 0, work(3600.0, &["Ana"], kill("chicken"))),
+            ("mixed", 1, blk(BlockReason::Unsupported, None, None)),
+        ]));
+        assert!(r[0].hard_blocked());
+        assert_eq!(r[0].points_per_hour, 0.0);
+        assert_eq!(r[0].blocked, Some(BlockReason::Unsupported));
+        assert_eq!(r[0].priced_points_per_hour, 4.0);
+        let m = assign(&r, &names(&["Ana"]), &HashMap::new(), 0);
+        assert_eq!(m["Ana"].achievement, "mixed");
+        assert_eq!(m["Ana"].objective, 0);
+        assert!((m["Ana"].value - 2.0).abs() < 1e-9, "{}", m["Ana"].value);
+    }
+
+    // ---- assign: valor do pré-requisito, identidade da meta, vagas por spawn ----
+
+    fn lvl(who: &str, level: i32) -> Prereq { Prereq::LevelCharacter { name: who.into(), level } }
+
+    #[test]
+    fn prerequisite_value_is_summed_over_the_achievements_it_unblocks() {
+        // Três conquistas de 2 pt travadas no mesmo "subir Ana" (15 e 16: o nível exato não importa);
+        // sozinha cada uma dá ~2 pt/h, menos que o grind de 4 pt/h; juntas, ~6 pt/h.
+        let r = ranked(vec![
+            single("grind", 4, work(3600.0, &["Ana"], kill("chicken"))),
+            single("u1", 2, blk(BlockReason::MonsterTooStrong, Some(lvl("Ana", 15)), Some(3600.0))),
+            single("u2", 2, blk(BlockReason::LevelTooLow, Some(lvl("Ana", 15)), Some(3600.0))),
+            single("u3", 2, blk(BlockReason::MonsterTooStrong, Some(lvl("Ana", 16)), Some(3600.0))),
+        ]);
+        assert!(by(&r, "u1").points_per_hour < by(&r, "grind").points_per_hour);
+        let m = assign(&r, &names(&["Ana"]), &HashMap::new(), 0);
+        let g = &m["Ana"];
+        assert_eq!(g.kind, WorkKind::Unblock);
+        // Prefixo inteiro: 6 pt / (3600 + 3 × 360 de palpite) h.
+        assert!((g.value - 6.0 * 3600.0 / (3600.0 + 3.0 * 360.0)).abs() < 1e-9, "{}", g.value);
+        // O alvo do pré-requisito é o mais alto do grupo escolhido.
+        assert_eq!(g.prerequisite, Some(lvl("Ana", 16)));
+    }
+
+    #[test]
+    fn expensive_member_does_not_dilute_the_prerequisite_group() {
+        let r = ranked(vec![
+            single("cheap", 5, blk(BlockReason::LevelTooLow, Some(lvl("Ana", 15)), Some(3600.0))),
+            single("far", 1, blk(BlockReason::LevelTooLow, Some(lvl("Ana", 40)), Some(1.0e6))),
+        ]);
+        let m = assign(&r, &names(&["Ana"]), &HashMap::new(), 0);
+        assert_eq!(m["Ana"].prerequisite, Some(lvl("Ana", 15)));
+        assert_eq!(m["Ana"].achievement, "cheap");
+        assert!((m["Ana"].value - 5.0 * 3600.0 / 3960.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prerequisite_group_picks_the_best_subset_not_code_order() {
+        // Mesmo preço (3600 s). "a_many" (1 pt, 1000 travados → palpite cheio) vem antes no código,
+        // mas só "z_one" (4 pt, 1 travado) vale mais: 4 × 3600 / 3636.
+        let r = ranked(vec![
+            (ach("a_many", 1, vec![obj("x", Some("a"), 1000)]), blk(BlockReason::MonsterTooStrong, Some(lvl("Ana", 15)), Some(3600.0))),
+            (ach("z_one", 4, vec![obj("x", Some("z"), 1)]), blk(BlockReason::NotAfford, Some(lvl("Ana", 15)), Some(3600.0))),
+        ]);
+        let m = assign(&r, &names(&["Ana"]), &HashMap::new(), 0);
+        assert_eq!(m["Ana"].achievement, "z_one");
+        assert!((m["Ana"].value - 4.0 * 3600.0 / 3636.0).abs() < 1e-9, "{}", m["Ana"].value);
+    }
+
+    #[test]
+    fn goal_identity_ignores_kind_changes_so_hysteresis_holds() {
+        let drop = |m: &str| WorkKind::Drop { item: "feather".into(), monster: m.into() };
+        let current: HashMap<String, Goal> = [
+            ("Ana".to_string(), Goal { achievement: "feathers".into(), objective: 0, kind: drop("chicken"),
+                prerequisite: None, value: 10.0, since: 3 }),
+            ("Bia".to_string(), Goal { achievement: "goblin".into(), objective: 0, kind: WorkKind::Unblock,
+                prerequisite: Some(lvl("Bia", 15)), value: 10.0, since: 4 }),
+        ].into();
+        // O monstro do drop mudou (chicken → turkey) e o nível subiu um degrau (15 → 16);
+        // uma alternativa só 10% melhor não tira ninguém da meta.
+        let r = ranked(vec![
+            single("feathers", 10, work(3600.0, &["Ana"], drop("turkey"))),
+            single("goblin", 10, blk(BlockReason::MonsterTooStrong, Some(lvl("Bia", 16)), Some(3600.0 / 1.1 - 360.0))),
+            single("other", 11, work(3600.0, &["Ana", "Bia"], kill("cow"))),
+        ]);
+        let m = assign(&r, &names(&["Ana", "Bia"]), &current, 50);
+        assert_eq!(m["Ana"].achievement, "feathers");
+        assert_eq!(m["Ana"].since, 3);
+        assert_eq!(m["Ana"].kind, drop("turkey"));
+        assert_eq!(m["Bia"].achievement, "goblin");
+        assert_eq!(m["Bia"].since, 4);
+        assert_eq!(m["Bia"].prerequisite, Some(lvl("Bia", 16)));
+    }
+
+    #[test]
+    fn share_cap_is_per_spawn_across_kill_and_drop() {
+        let r = ranked(vec![
+            single("k", 10, work(3600.0, &ALL, kill("chicken"))),
+            single("d", 9, work(3600.0, &ALL, WorkKind::Drop { item: "feather".into(), monster: "chicken".into() })),
+            single("g1", 8, work(3600.0, &ALL, WorkKind::Gather { item: "copper_ore".into(), resource: "copper_rocks".into() })),
+            single("g2", 7, work(3600.0, &ALL, WorkKind::Gather { item: "topaz".into(), resource: "copper_rocks".into() })),
+        ]);
+        let m = assign(&r, &names(&ALL), &HashMap::new(), 0);
+        let chicken = m.values().filter(|g| matches!(&g.kind,
+            WorkKind::Kill { monster } | WorkKind::Drop { monster, .. } if monster == "chicken")).count();
+        assert_eq!(chicken, MAX_SHARERS);
+        assert_eq!(goal_of(&m, "Dan"), "g1");
+        assert_eq!(goal_of(&m, "Eva"), "g1");
     }
 }
