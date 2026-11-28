@@ -118,14 +118,16 @@ async fn main() {
             let stop = Arc::new(AtomicBool::new(false));
             tokio::spawn(watch_signals(stop.clone()));
             let account_for_give_up = account.clone();
+            let account_for_report = account.clone();
             let stop_for_loops = stop.clone();
             let run_one = move |spec: CharacterSpec| {
                 let (client, knowledge, account, stop) = (client.clone(), knowledge.clone(), account.clone(), stop_for_loops.clone());
                 let profile = profile_for(spec.role);
                 async move { repl::live_loop_until(&*client, &spec.name, &knowledge, &profile, max_ticks, &account, &stop).await }
             };
-            // Desistiu de um personagem: o que ele deixou reservado em voo sai da riqueza
-            // prometida da conta (o custo fica no teto) — sem ouro fantasma travando os outros.
+            // Personagem parado (dormindo pelo teto de reinícios ou de vez — não existe): o que ele
+            // deixou reservado em voo sai da riqueza prometida da conta (o custo fica no teto) e o
+            // quadro solta os claims/pedidos dele — sem ouro fantasma nem pedido travando os outros.
             let forget = move |name: String| {
                 let account = account_for_give_up.clone();
                 async move {
@@ -135,7 +137,16 @@ async fn main() {
                     }
                 }
             };
-            supervisor::supervise_until(specs, run_one, RestartPolicy::default(), forget, stop.clone()).await;
+            // Relatório da frota (review final, I1): 1 linha a cada 30 min com o estado de cada
+            // personagem (rodando / dormindo / parado de vez) e o último tick dele.
+            let report = move |states: Vec<(String, supervisor::CharState)>| {
+                let account = account_for_report.clone();
+                async move {
+                    let ticks = account.with(|a| a.last_ticks()).await;
+                    live_log::log_line(&supervisor::fleet_line(&states, &ticks));
+                }
+            };
+            supervisor::supervise_fleet(specs, run_one, RestartPolicy::default(), forget, stop.clone(), report).await;
             if stop.load(Ordering::SeqCst) {
                 live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
             }

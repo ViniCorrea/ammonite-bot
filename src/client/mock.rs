@@ -928,7 +928,8 @@ fn sim_full(c: &Character, add: i32) -> bool { c.inv_count() as i32 + add > c.in
 
 impl ActionClient for SimClient {
     async fn get_character(&self, name: &str) -> Result<Character, GameError> {
-        Ok(self.world.lock().unwrap().chars.get(name).cloned().expect("SimClient: personagem desconhecido"))
+        // Personagem que não existe: o mesmo 498 da API.
+        self.world.lock().unwrap().chars.get(name).cloned().ok_or(GameError::CharacterNotFound)
     }
     async fn move_character(&self, name: &str, x: i32, y: i32) -> Result<MoveData, GameError> {
         sim_pause().await;

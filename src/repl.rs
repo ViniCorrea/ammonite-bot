@@ -477,6 +477,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
 ) -> LoopOutcome {
     let mut character = match crate::game::status(client, name).await {
         Ok(c) => c,
+        // Personagem não existe (498: nome errado/apagado): 1 linha e para de vez — reiniciar 5× não
+        // muda nada (review final, item 4).
+        Err(crate::client::GameError::CharacterNotFound) => {
+            crate::live_log::log_line("live: personagem não existe na conta — parado de vez (confira ARTIFACTSMMO_CHARACTERS)");
+            return LoopOutcome { end: crate::supervisor::RunEnd::NotFound, spent: 0 };
+        }
         Err(e) => {
             crate::live_log::log_line(&format!("live: erro lendo estado inicial: {}", e));
             // Erro (rede/API) antes do 1º tick: parada reiniciável — o supervisor tenta de novo.
@@ -785,7 +791,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             idle_attempts += 1;
             if idle_attempts >= IDLE_MAX_RETRIES {
                 log_summary(&StopReason::IdleExhausted, tick, &counts, &character, &economy.summary(clock()).await);
-                end = crate::supervisor::RunEnd::Finished;
+                // Idle ≠ fim: o supervisor dorme IDLE_RESTART e reinicia (o mundo muda).
+                end = crate::supervisor::RunEnd::Idle;
                 break;
             }
             crate::live_log::log_line(&format!(
@@ -1729,9 +1736,12 @@ mod tests {
         let mock = MockGameClient::new(character_full_hp(2, 0));
         mock.push_gather(Ok(gather_ok()));
         assert_eq!(live_loop(&mock, "hero", &k, &p, Some(1)).await, RunEnd::Finished);
-        // Idle esgotado → fim normal.
+        // Idle esgotado → Idle (o supervisor dorme e reinicia; review final I1).
         let idle = MockGameClient::new(Character { level: 0, ..character_full_hp(0, 0) });
-        assert_eq!(live_loop(&idle, "hero", &k, &p, None).await, RunEnd::Finished);
+        assert_eq!(live_loop(&idle, "hero", &k, &p, None).await, RunEnd::Idle);
+        // Personagem que não existe (498 na leitura inicial) → NotFound (para de vez).
+        let sim = crate::client::SimClient::new(board_world(), vec![], vec![]);
+        assert_eq!(live_loop(&sim, "Typo", board_world(), &p, None).await, RunEnd::NotFound);
         // Circuit-breaker → parada reiniciável.
         let failing = MockGameClient::new(character_full_hp(2, 0));
         for _ in 0..MAX_CONSECUTIVE_FAILURES {

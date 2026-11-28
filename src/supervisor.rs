@@ -20,10 +20,81 @@ impl Default for RestartPolicy {
 // Como uma execução de um personagem terminou.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunEnd {
-    // Fim normal (limite de ticks, idle esgotado): nunca reinicia.
+    // Fim normal (limite de ticks, parada pedida): nunca reinicia.
     Finished,
     // Parada do circuit-breaker (ou erro de leitura inicial): reinicia após backoff.
     Stopped,
+    // Idle esgotado (nada a fazer agora): reinicia depois de IDLE_RESTART (o mundo muda — HP,
+    // eventos, banco, outros personagens), nunca desiste.
+    Idle,
+    // O personagem não existe na conta (498 na leitura inicial: nome errado/apagado): para de vez,
+    // sem reinícios — repetir não muda nada.
+    NotFound,
+}
+
+// Estado de cada personagem para o relatório da frota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharState { Running, Sleeping, GivenUp, Finished }
+
+impl CharState {
+    fn label(self) -> &'static str {
+        match self { CharState::Running => "rodando", CharState::Sleeping => "dormindo", CharState::GivenUp => "parado de vez", CharState::Finished => "terminado" }
+    }
+}
+
+/// Intervalo do relatório da frota.
+pub const FLEET_REPORT_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Teto de reinícios/hora batido: dorme isto, zera a janela e tenta de novo (nunca desiste de vez).
+pub const CAP_SLEEP: Duration = Duration::from_secs(30 * 60);
+/// Idle esgotado: dorme isto e reinicia.
+pub const IDLE_RESTART: Duration = Duration::from_secs(10 * 60);
+
+/// Linha do relatório: estado e último tick (do relógio da conta) de cada personagem.
+pub fn fleet_line(states: &[(String, CharState)], ticks: &std::collections::HashMap<String, usize>) -> String {
+    let parts: Vec<String> = states.iter()
+        .map(|(n, st)| format!("{n} {} (tick {})", st.label(), ticks.get(n).map_or("?".to_string(), |t| t.to_string())))
+        .collect();
+    format!("frota: {}", parts.join("; "))
+}
+
+type Fleet = Arc<std::sync::Mutex<Vec<(String, CharState)>>>;
+
+fn set_state(fleet: &Fleet, name: &str, st: CharState) {
+    // Mutex std: seção curtíssima, nunca atravessa .await.
+    if let Some(e) = fleet.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find(|(n, _)| n == name) { e.1 = st; }
+}
+
+/// Como `supervise_until`, com o relatório da frota: a cada FLEET_REPORT_EVERY chama `report` com o
+/// estado de cada personagem (o chamador junta o último tick e loga).
+pub async fn supervise_fleet<F, Fut, G, GFut, R, RFut>(specs: Vec<CharacterSpec>, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>, report: R)
+where
+    F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = RunEnd> + Send + 'static,
+    G: Fn(String) -> GFut + Send + Sync + Clone + 'static,
+    GFut: Future<Output = ()> + Send + 'static,
+    R: Fn(Vec<(String, CharState)>) -> RFut + Send + Sync + 'static,
+    RFut: Future<Output = ()> + Send + 'static,
+{
+    let fleet: Fleet = Arc::new(std::sync::Mutex::new(specs.iter().map(|s| (s.name.clone(), CharState::Running)).collect()));
+    let (f2, stop2) = (fleet.clone(), stop.clone());
+    let reporter = tokio::spawn(async move {
+        loop {
+            if sleep_unless_stopped(FLEET_REPORT_EVERY, &stop2).await { return; }
+            let snap = f2.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            report(snap).await;
+        }
+    });
+    let handles: Vec<_> = specs.into_iter()
+        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy, on_give_up.clone(), stop.clone(), fleet.clone()))))
+        .collect();
+    for (name, h) in handles {
+        // O laço por personagem não deveria falhar (o pânico da execução é pego dentro dele);
+        // se falhar mesmo assim, fica no log em vez de sumir.
+        if let Err(e) = h.await {
+            crate::live_log::log_line_for(&name, &format!("supervisor: o laço de supervisão falhou — {}; personagem parado", join_error_text(e)));
+        }
+    }
+    reporter.abort();
 }
 
 // Teto do backoff entre reinícios.
@@ -84,16 +155,7 @@ where
     G: Fn(String) -> GFut + Send + Sync + Clone + 'static,
     GFut: Future<Output = ()> + Send + 'static,
 {
-    let handles: Vec<_> = specs.into_iter()
-        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy, on_give_up.clone(), stop.clone()))))
-        .collect();
-    for (name, h) in handles {
-        // O laço por personagem não deveria falhar (o pânico da execução é pego dentro dele);
-        // se falhar mesmo assim, fica no log em vez de sumir.
-        if let Err(e) = h.await {
-            crate::live_log::log_line_for(&name, &format!("supervisor: o laço de supervisão falhou — {}; personagem parado", join_error_text(e)));
-        }
-    }
+    supervise_fleet(specs, run_one, policy, on_give_up, stop, |_| std::future::ready(())).await
 }
 
 // Dorme `total`, acordando a cada ≤ 1 s para olhar a flag. Devolve true se a parada chegou.
@@ -109,7 +171,7 @@ pub(crate) async fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) -> 
     }
 }
 
-async fn supervise_one<F, Fut, G, GFut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>)
+async fn supervise_one<F, Fut, G, GFut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>, fleet: Fleet)
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = RunEnd> + Send + 'static,
@@ -124,8 +186,10 @@ where
     loop {
         if stop.load(Ordering::SeqCst) {
             crate::live_log::log_line_for(&name, "supervisor: parada pedida — não inicia");
+            set_state(&fleet, &name, CharState::Finished);
             return;
         }
+        set_state(&fleet, &name, CharState::Running);
         let end = tokio::spawn(run_one(spec.clone())).await;
         let why = match end {
             Ok(RunEnd::Finished) => {
@@ -135,24 +199,54 @@ where
                     "supervisor: terminou normalmente — sem reinício"
                 };
                 crate::live_log::log_line_for(&name, msg);
+                set_state(&fleet, &name, CharState::Finished);
                 return;
+            }
+            // Nome errado/apagado: repetir não muda nada — 1 linha e para de vez (review final, item 4).
+            Ok(RunEnd::NotFound) => {
+                crate::live_log::log_line_for(&name, "supervisor: personagem não existe na conta (498) — parado de vez, sem reinícios");
+                set_state(&fleet, &name, CharState::GivenUp);
+                on_give_up(name).await;
+                return;
+            }
+            // Idle esgotado não é falha: dorme e volta (o mundo muda); não gasta o teto de reinícios.
+            Ok(RunEnd::Idle) => {
+                if stop.load(Ordering::SeqCst) { set_state(&fleet, &name, CharState::Finished); return; }
+                crate::live_log::log_line_for(&name, &format!("supervisor: idle esgotado — reinicia em {}s", IDLE_RESTART.as_secs()));
+                set_state(&fleet, &name, CharState::Sleeping);
+                if sleep_unless_stopped(IDLE_RESTART, &stop).await {
+                    crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do idle — sem reinício");
+                    set_state(&fleet, &name, CharState::Finished);
+                    return;
+                }
+                continue;
             }
             Ok(RunEnd::Stopped) => "parou (circuit-breaker / erro)".to_string(),
             Err(e) => join_error_text(e),
         };
         if stop.load(Ordering::SeqCst) {
             crate::live_log::log_line_for(&name, &format!("supervisor: {why}; parada pedida — sem reinício"));
+            set_state(&fleet, &name, CharState::Finished);
             return;
         }
         let now = tokio::time::Instant::now();
         restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+        set_state(&fleet, &name, CharState::Sleeping);
         if restarts.len() as u32 >= policy.max_restarts_per_hour {
+            // Teto batido: não desiste para sempre (review final, I1) — solta o estado de conta dele
+            // (claims, reservas em voo: não travam os outros enquanto dorme), dorme, zera a janela.
             crate::live_log::log_line_for(&name, &format!(
-                "supervisor: {why}; {} reinícios na última hora (teto {}) — desistindo deste personagem",
-                restarts.len(), policy.max_restarts_per_hour
+                "supervisor: {why}; {} reinícios na última hora (teto {}) — dormindo {} min e tentando de novo",
+                restarts.len(), policy.max_restarts_per_hour, CAP_SLEEP.as_secs() / 60
             ));
-            on_give_up(name).await;
-            return;
+            on_give_up(name.clone()).await;
+            if sleep_unless_stopped(CAP_SLEEP, &stop).await {
+                crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do teto — sem reinício");
+                set_state(&fleet, &name, CharState::Finished);
+                return;
+            }
+            restarts.clear();
+            continue;
         }
         let wait = backoff_secs(policy.base_backoff_secs, restarts.len() as u32);
         crate::live_log::log_line_for(&name, &format!(
@@ -161,6 +255,7 @@ where
         ));
         if sleep_unless_stopped(Duration::from_secs(wait), &stop).await {
             crate::live_log::log_line_for(&name, "supervisor: parada pedida durante o backoff — sem reinício");
+            set_state(&fleet, &name, CharState::Finished);
             return;
         }
         // Marca o reinício no instante em que ele acontece (depois do backoff).
@@ -212,23 +307,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn supervisor_restarts_with_backoff_then_gives_up_after_cap() {
-        // Sempre Stopped: 1 execução + 5 reinícios (teto/hora), com espera 30,60,120,240,480 s
-        // entre elas; depois desiste e `supervise` retorna.
+    async fn supervisor_restarts_with_backoff_then_sleeps_at_cap() {
+        // Stopped nas 6 primeiras: 1 execução + 5 reinícios (teto/hora), com espera 30,60,120,240,480 s;
+        // no teto dorme CAP_SLEEP (não desiste de vez) e a 7ª termina normal.
         let starts: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
         let s = starts.clone();
         let run_one = move |_spec: CharacterSpec| {
             let s = s.clone();
             async move {
-                s.lock().unwrap().push(tokio::time::Instant::now());
-                RunEnd::Stopped
+                let n = { let mut g = s.lock().unwrap(); g.push(tokio::time::Instant::now()); g.len() };
+                if n >= 7 { RunEnd::Finished } else { RunEnd::Stopped }
             }
         };
         supervise(specs(&["Flaky"]), run_one, RestartPolicy { max_restarts_per_hour: 5, base_backoff_secs: 30 }).await;
         let starts = starts.lock().unwrap().clone();
-        assert_eq!(starts.len(), 6, "1 execução + 5 reinícios, depois desiste");
+        assert_eq!(starts.len(), 7);
         let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
-        assert_eq!(gaps, vec![30, 60, 120, 240, 480]);
+        assert_eq!(gaps, vec![30, 60, 120, 240, 480, CAP_SLEEP.as_secs()]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -239,8 +334,8 @@ mod tests {
         let run_one = move |_spec: CharacterSpec| {
             let s = s.clone();
             async move {
-                s.lock().unwrap().push(tokio::time::Instant::now());
-                RunEnd::Stopped
+                let n = { let mut g = s.lock().unwrap(); g.push(tokio::time::Instant::now()); g.len() };
+                if n >= 7 { RunEnd::Finished } else { RunEnd::Stopped }
             }
         };
         supervise(specs(&["Flaky"]), run_one, RestartPolicy { max_restarts_per_hour: 6, base_backoff_secs: 100 }).await;
@@ -302,8 +397,15 @@ mod tests {
             let g = g.clone();
             async move { g.lock().unwrap().push(name); }
         };
-        let run_one = |spec: CharacterSpec| async move {
-            if spec.name == "Flaky" { RunEnd::Stopped } else { RunEnd::Finished }
+        // Flaky: Stopped até depois do 1º teto (1 + 2 reinícios), depois termina normal.
+        let n = Arc::new(Mutex::new(0u32));
+        let run_one = move |spec: CharacterSpec| {
+            let n = n.clone();
+            async move {
+                if spec.name != "Flaky" { return RunEnd::Finished; }
+                let k = { let mut g = n.lock().unwrap(); *g += 1; *g };
+                if k <= 3 { RunEnd::Stopped } else { RunEnd::Finished }
+            }
         };
         supervise_with_give_up(specs(&["Flaky", "Fine"]), run_one,
             RestartPolicy { max_restarts_per_hour: 2, base_backoff_secs: 1 }, hook).await;
@@ -348,5 +450,88 @@ mod tests {
         supervise_until(specs(&["Flaky"]), run_two, RestartPolicy::default(), |_: String| std::future::ready(()), stop2).await;
         assert_eq!(*runs2.lock().unwrap(), 1);
         assert_eq!(t1.elapsed(), Duration::ZERO);
+    }
+
+    // ---------------- review final da slice 5 (I1) ----------------
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_sleeps_after_cap_and_retries_instead_of_giving_up_forever() {
+        // Stopped nas 8 primeiras execuções: 1 + 5 reinícios (30..480 s), teto → solta o estado da
+        // conta (hook), dorme 30 min, zera a janela e volta; a 9ª termina normal.
+        let starts: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let s = starts.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let s = s.clone();
+            async move {
+                let n = { let mut g = s.lock().unwrap(); g.push(tokio::time::Instant::now()); g.len() };
+                if n >= 9 { RunEnd::Finished } else { RunEnd::Stopped }
+            }
+        };
+        let hooks = Arc::new(Mutex::new(0u32));
+        let h = hooks.clone();
+        let hook = move |_: String| { let h = h.clone(); async move { *h.lock().unwrap() += 1; } };
+        supervise_with_give_up(specs(&["Flaky"]), run_one, RestartPolicy { max_restarts_per_hour: 5, base_backoff_secs: 30 }, hook).await;
+        let starts = starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 9);
+        let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(gaps, vec![30, 60, 120, 240, 480, 30 * 60, 30, 60]);
+        assert_eq!(*hooks.lock().unwrap(), 1, "solta o estado de conta ao dormir pelo teto");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_exhausted_restarts_after_ten_minutes() {
+        let starts: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let s = starts.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let s = s.clone();
+            async move {
+                let n = { let mut g = s.lock().unwrap(); g.push(tokio::time::Instant::now()); g.len() };
+                if n < 3 { RunEnd::Idle } else { RunEnd::Finished }
+            }
+        };
+        supervise(specs(&["Idle"]), run_one, RestartPolicy::default()).await;
+        let starts = starts.lock().unwrap().clone();
+        let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(gaps, vec![600, 600], "idle não consome o teto de reinícios");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_character_stops_permanently() {
+        let runs = Arc::new(Mutex::new(0u32));
+        let r = runs.clone();
+        let run_one = move |_spec: CharacterSpec| { let r = r.clone(); async move { *r.lock().unwrap() += 1; RunEnd::NotFound } };
+        let gave = Arc::new(Mutex::new(Vec::new()));
+        let g = gave.clone();
+        let hook = move |n: String| { let g = g.clone(); async move { g.lock().unwrap().push(n); } };
+        crate::live_log::take_captured();
+        supervise_with_give_up(specs(&["Typo"]), run_one, RestartPolicy::default(), hook).await;
+        assert_eq!(*runs.lock().unwrap(), 1, "sem reinícios");
+        assert_eq!(*gave.lock().unwrap(), vec!["Typo".to_string()]);
+        let logs = crate::live_log::take_captured();
+        assert_eq!(logs.iter().filter(|l| l.contains("não existe")).count(), 1, "{logs:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_status_reported_every_thirty_minutes() {
+        // Um personagem roda 65 min, o outro termina já: 2 relatórios (30 e 60 min), com os estados.
+        let run_one = |spec: CharacterSpec| async move {
+            if spec.name == "Long" { tokio::time::sleep(Duration::from_secs(65 * 60)).await; }
+            RunEnd::Finished
+        };
+        let reports: Arc<Mutex<Vec<Vec<(String, CharState)>>>> = Arc::new(Mutex::new(Vec::new()));
+        let r = reports.clone();
+        let report = move |states: Vec<(String, CharState)>| { let r = r.clone(); async move { r.lock().unwrap().push(states); } };
+        supervise_fleet(specs(&["Long", "Short"]), run_one, RestartPolicy::default(), |_: String| std::future::ready(()),
+            Arc::new(AtomicBool::new(false)), report).await;
+        let reports = reports.lock().unwrap().clone();
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert_eq!(reports[0], vec![("Long".to_string(), CharState::Running), ("Short".to_string(), CharState::Finished)]);
+    }
+
+    #[test]
+    fn fleet_line_lists_state_and_last_tick() {
+        let ticks = std::collections::HashMap::from([("A".to_string(), 120usize)]);
+        let line = fleet_line(&[("A".into(), CharState::Running), ("B".into(), CharState::Sleeping), ("C".into(), CharState::GivenUp)], &ticks);
+        assert_eq!(line, "frota: A rodando (tick 120); B dormindo (tick ?); C parado de vez (tick ?)");
     }
 }

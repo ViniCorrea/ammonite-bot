@@ -613,6 +613,11 @@ impl AccountState {
         Some(codes.len())
     }
 
+    /// Último tick (do próprio personagem) visto de cada personagem — para o relatório da frota.
+    pub fn last_ticks(&self) -> HashMap<String, usize> {
+        self.char_ticks.iter().map(|(n, (t, _))| (n.clone(), *t)).collect()
+    }
+
     /// Tick da conta atual (unidade do quadro de pedidos).
     pub fn account_tick(&self) -> u64 { self.tick as u64 }
 
