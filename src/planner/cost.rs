@@ -118,6 +118,13 @@ fn gather_seconds(level: i32) -> f64 { S.gather + level.max(0) as f64 / 2.0 }
 fn per_gather(level: i32) -> f64 { gather_seconds(level) + bank_trip() / GATHERS_PER_BANK_TRIP }
 // Ida e volta ao banco com depósito.
 fn bank_trip() -> f64 { 2.0 * avg_move() + S.bank }
+/// Fração do descanso "quase cheio" (S.rest, 65 s) cobrada por luta no piso do trabalho travado: um
+/// monstro recém-destravado fica no limite do gate seguro (termina com ≥ 30% do HP), então cada
+/// luta custa uns ~50% de HP de descanso — metade do descanso mediano.
+pub const LOCKED_REST_FRAC: f64 = 0.5;
+/// Segundos por kill no piso do trabalho travado (sem simulador: o personagem ainda não vence):
+/// luta mediana (17 s) + LOCKED_REST_FRAC × descanso + banco amortizado (≈ 50,8 s).
+fn locked_kill_seconds() -> f64 { S.fight + LOCKED_REST_FRAC * S.rest + bank_trip() / KILLS_PER_BANK_TRIP }
 
 // ---- Visão do personagem ----
 
@@ -238,7 +245,10 @@ pub enum Estimate {
     Work { seconds: f64, executors: Vec<String>, kind: WorkKind },
     /// `prerequisite_seconds` = custo estimado do pré-requisito (treino: caminho INTEIRO até o nível
     /// que o objetivo exige, embora o passo peça só o seguinte; subir o nível por luta); None quando ele próprio não tem limite ou não tem preço (GetGear).
-    Blocked { reason: BlockReason, prerequisite: Option<Prereq>, prerequisite_seconds: Option<f64> },
+    /// `locked_seconds` = PISO do trabalho travado atrás do pré-requisito (o v1 não o mede enquanto
+    /// travado; ver locked_floor), já com o multiplicador do tipo; None = sem piso (o ranking usa o
+    /// palpite antigo — só estimativas montadas à mão nos testes).
+    Blocked { reason: BlockReason, prerequisite: Option<Prereq>, prerequisite_seconds: Option<f64>, locked_seconds: Option<f64> },
 }
 
 /// Multiplicador por tipo de objetivo (padrão 1.0). A Task 5 alimenta com o medido/estimado.
@@ -330,20 +340,32 @@ pub fn estimate_objective_cached(
         }
         // O custo do pré-requisito acompanha o bloqueio: o ranking (Task 3) compara "destravar +
         // fazer" com as outras metas. None = sem preço v1 (gear) ou o próprio pré-requisito sem limite.
-        Estimate::Blocked { reason, prerequisite, prerequisite_seconds } => {
+        Estimate::Blocked { reason, prerequisite, prerequisite_seconds, .. } => {
             // Treino já chega com o preço do caminho inteiro (None = sem limite): o passo
             // (nível seguinte) não diz quanto falta. Nível/gear são precificados aqui.
+            // Monstro forte demais (review final, I2): o passo EXECUTADO continua +1 nível
+            // (re-avaliado a cada refresh), mas o PREÇO é subir até max(nível + 1, nível do
+            // monstro) — abaixo disso o simulador certamente não aceita a luta. Ainda otimista
+            // (no nível do monstro pode faltar gear), mas não mais "1 nível destrava tudo".
             let prerequisite_seconds = match &prerequisite {
                 Some(Prereq::TrainSkill { .. }) => prerequisite_seconds,
+                Some(Prereq::LevelCharacter { name, level }) if reason == BlockReason::MonsterTooStrong => {
+                    let to = cx.locked_monster_level(&obj.type_, target).map_or(*level, |m| m.max(*level));
+                    cx.prereq_seconds(chars, &Prereq::LevelCharacter { name: name.clone(), level: to })
+                }
                 p => p.as_ref().and_then(|p| cx.prereq_seconds(chars, p)),
             };
-            Estimate::Blocked { reason, prerequisite, prerequisite_seconds }
+            // Piso do trabalho travado só faz sentido com o destravamento precificado.
+            let locked_seconds = prerequisite_seconds
+                .map(|_| cx.locked_floor(&obj.type_, target, n) * rates.multiplier(&obj.type_))
+                .filter(|s| s.is_finite());
+            Estimate::Blocked { reason, prerequisite, prerequisite_seconds, locked_seconds }
         }
     }
 }
 
 fn blocked(reason: BlockReason, prerequisite: Option<Prereq>) -> Estimate {
-    Estimate::Blocked { reason, prerequisite, prerequisite_seconds: None }
+    Estimate::Blocked { reason, prerequisite, prerequisite_seconds: None, locked_seconds: None }
 }
 
 // ---- Miolo ----
@@ -398,7 +420,7 @@ fn combine(results: Vec<(&str, Result<Plan, Blk>)>, single: bool) -> Estimate {
     }
     errs.sort_by(|a, b| a.1.hint.total_cmp(&b.1.hint).then_with(|| a.0.cmp(b.0)));
     match errs.into_iter().next() {
-        Some((_, b)) => Estimate::Blocked { reason: b.reason, prerequisite: b.prereq, prerequisite_seconds: b.price },
+        Some((_, b)) => Estimate::Blocked { reason: b.reason, prerequisite: b.prereq, prerequisite_seconds: b.price, locked_seconds: None },
         None => blocked(BlockReason::NoData, None),
     }
 }
@@ -639,6 +661,57 @@ impl Cx<'_> {
             Prereq::GetGear { .. } => return None,
         };
         s.is_finite().then_some(s)
+    }
+
+    // Nível do monstro que trava um objetivo de luta (o que monster_blk viu): o alvo do kill; no
+    // drop, a fonte de MENOR nível (a mesma de `drop`). Outros tipos → None (o preço fica o do passo).
+    fn locked_monster_level(&self, type_: &str, target: Option<&str>) -> Option<i32> {
+        let t = target?;
+        match type_ {
+            "combat_kill" => self.k.monster(t).map(|m| m.level),
+            "combat_drop" => self.drop_sources(t).iter().map(|(m, _)| m.level).min(),
+            _ => None,
+        }
+    }
+
+    // PISO (segundos) do trabalho de `n` unidades travadas atrás de um pré-requisito (review final,
+    // I2) — substitui o palpite proporcional ao preço do destravamento, que fazia 1 nível barato
+    // parecer destravar 100 kills de graça. Cada tipo conta o MÍNIMO de ações que o objetivo exige,
+    // com as constantes v1 (nada aqui depende de quem executa, que ainda não pode):
+    //   combat_kill  n × locked_kill_seconds (17 s de luta + descanso + banco amortizado)
+    //   combat_drop  n × kills por unidade (a fonte mais generosa) × locked_kill_seconds
+    //   task         n × TASK_KILLS × locked_kill_seconds
+    //   gathering    n × coletas por unidade (recurso de menor nível) × per_gather(nível dele)
+    //   crafting     ⌈n / rendimento⌉ × (1 craft + 1 coleta de nível 1 por unidade de insumo)
+    //   use/recycle  n × 3 s (uma ação por unidade); npc_buy/sell ⌈n / lote⌉ × 3 s
+    //   combat_level 0 (o trabalho travado É o próprio nível, já no preço)
+    // Fonte desconhecida → 1 ação do tipo por unidade (ainda um piso).
+    fn locked_floor(&self, type_: &str, target: Option<&str>, n: f64) -> f64 {
+        let kill = locked_kill_seconds();
+        match (type_, target) {
+            ("combat_kill", _) => n * kill,
+            ("combat_drop", Some(t)) => {
+                let kpu = self.drop_sources(t).iter().map(|(_, kpu)| *kpu).min_by(f64::total_cmp).unwrap_or(1.0);
+                n * kpu * kill
+            }
+            ("task", _) => n * TASK_KILLS * kill,
+            ("gathering", Some(t)) => match self.lowest_source(t) {
+                Some((r, gpu)) => n * gpu * per_gather(r.level),
+                None => n * per_gather(1),
+            },
+            ("crafting", Some(t)) => match self.k.recipe(t) {
+                Some(r) => {
+                    let ings: f64 = r.items.iter().map(|i| i.quantity.max(0) as f64).sum();
+                    (n / r.quantity.max(1) as f64).ceil() * (S.craft + ings * gather_seconds(1))
+                }
+                None => n * S.craft,
+            },
+            ("use", _) => n * S.use_item,
+            ("recycling", _) => n * S.recycle,
+            ("npc_buy", _) | ("npc_sell", _) => (n / NPC_TRADE_BATCH).ceil() * S.trade,
+            ("combat_level", _) => 0.0,
+            _ => n * S.use_item,
+        }
     }
 
     // ---- combat_kill ----

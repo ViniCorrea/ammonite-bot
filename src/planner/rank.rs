@@ -9,9 +9,10 @@
 //   `completed_at` ou sem nenhum objetivo restante sai do ranking; objetivo terminado não é estimado.
 // - S(a) = Σ segundos dos objetivos Work restantes de `a` (multiobjetivo = soma).
 // - Objetivo bloqueado com pré-requisito de preço finito p: S += p 1x por pré-requisito DISTINTO
-//   + palpite do trabalho travado (que o v1 não mede enquanto travado):
-//   guess = p × (UNBLOCK_WORK_FACTOR − 1) × min(1, restantes / LOCKED_TYPICAL_UNITS)
-//   (1 unidade travada custa ~nada além do destravamento; 100+ custam outro p).
+//   + o trabalho travado (que o v1 não mede enquanto travado): o PISO do modelo de custo
+//   (Estimate::Blocked.locked_seconds = restantes × ações mínimas por unidade; ver
+//   cost::locked_floor — review final, I2). Sem piso (só estimativas montadas à mão), o palpite
+//   antigo: p × (UNBLOCK_WORK_FACTOR − 1) × min(1, restantes / LOCKED_TYPICAL_UNITS).
 // - Se ALGUM objetivo bloqueado não tem preço, a conquista é "bloqueada de vez": segundos = ∞,
 //   pontos/hora = 0, vai para o fim. Mas `priced_points_per_hour` (pontos/hora só sobre a parte com
 //   preço) é guardado e `assign` ainda oferece os grinds/pré-requisitos com preço dela a
@@ -79,22 +80,33 @@ impl Ranked {
 fn sanitize(e: Estimate) -> Estimate {
     match e {
         Estimate::Work { seconds, .. } if seconds.is_nan() || seconds == f64::INFINITY => {
-            Estimate::Blocked { reason: BlockReason::NoData, prerequisite: None, prerequisite_seconds: None }
+            Estimate::Blocked { reason: BlockReason::NoData, prerequisite: None, prerequisite_seconds: None, locked_seconds: None }
         }
         Estimate::Work { seconds, executors, kind } => {
             Estimate::Work { seconds: seconds.clamp(0.0, MAX_SECONDS), executors, kind }
         }
-        Estimate::Blocked { reason, prerequisite, prerequisite_seconds } => Estimate::Blocked {
+        Estimate::Blocked { reason, prerequisite, prerequisite_seconds, locked_seconds } => Estimate::Blocked {
             reason,
             prerequisite,
             prerequisite_seconds: prerequisite_seconds.filter(|s| s.is_finite()).map(|s| s.clamp(0.0, MAX_SECONDS)),
+            locked_seconds: locked_seconds.filter(|s| s.is_finite()).map(|s| s.clamp(0.0, MAX_SECONDS)),
         },
     }
 }
 
-// Palpite do trabalho de um objetivo travado atrás de um pré-requisito de `p` segundos.
+// Palpite do trabalho de um objetivo travado atrás de um pré-requisito de `p` segundos (fallback
+// para estimativas sem piso — só as montadas à mão; o modelo de custo sempre manda o piso).
 fn locked_guess(p: f64, remaining: i32) -> f64 {
     p * (UNBLOCK_WORK_FACTOR - 1.0) * (remaining.max(0) as f64 / LOCKED_TYPICAL_UNITS).min(1.0)
+}
+
+// Trabalho travado de um objetivo bloqueado: o PISO do modelo de custo (cost::locked_floor —
+// restantes × ações mínimas por unidade) quando veio; senão o palpite proporcional ao preço.
+fn locked_work(e: &Estimate, p: f64, remaining: i32) -> f64 {
+    match e {
+        Estimate::Blocked { locked_seconds: Some(l), .. } => *l,
+        _ => locked_guess(p, remaining),
+    }
 }
 
 /// Ranqueia as conquistas não concluídas. `estimate(conquista, índice do objetivo, restantes)` só é
@@ -206,12 +218,12 @@ fn base_seconds(objectives: &[RankedObjective]) -> Base {
     for o in objectives {
         match &o.estimate {
             Estimate::Work { seconds, .. } => { sum += seconds; any_priced = true; }
-            Estimate::Blocked { reason: r, prerequisite, prerequisite_seconds } => {
+            Estimate::Blocked { reason: r, prerequisite, prerequisite_seconds, .. } => {
                 reason.get_or_insert(*r);
                 match (prerequisite, prerequisite_seconds) {
                     (Some(p), Some(s)) => {
                         any_priced = true;
-                        sum += locked_guess(*s, o.remaining);
+                        sum += locked_work(&o.estimate, *s, o.remaining);
                         let paid = distinct.entry(p).or_insert(0.0);
                         if *s > *paid {
                             sum += s - *paid;
@@ -343,7 +355,7 @@ fn prereq_options(ranked: &[Ranked]) -> Vec<(PrereqKey, Opt)> {
         let mut mine: BTreeMap<PrereqKey, Member> = BTreeMap::new();
         for o in &r.objectives {
             let Estimate::Blocked { prerequisite: Some(p), prerequisite_seconds: Some(s), .. } = &o.estimate else { continue };
-            let guess = locked_guess(*s, o.remaining);
+            let guess = locked_work(&o.estimate, *s, o.remaining);
             let m = mine.entry(PrereqKey::of(p)).or_insert(Member {
                 code: &r.code, objective: o.index, prereq: p, seconds: *s, guess: 0.0,
                 points: r.points.max(0) as f64 * weight(r),
@@ -500,7 +512,7 @@ mod tests {
         Estimate::Work { seconds, executors: execs.iter().map(|s| s.to_string()).collect(), kind }
     }
     fn blk(reason: BlockReason, prereq: Option<Prereq>, secs: Option<f64>) -> Estimate {
-        Estimate::Blocked { reason, prerequisite: prereq, prerequisite_seconds: secs }
+        Estimate::Blocked { reason, prerequisite: prereq, prerequisite_seconds: secs, locked_seconds: None }
     }
     // Estimativas fixas por (conquista, objetivo); o que não estiver no mapa é um erro do teste.
     fn table(entries: &[(&str, usize, Estimate)]) -> HashMap<(String, usize), Estimate> {

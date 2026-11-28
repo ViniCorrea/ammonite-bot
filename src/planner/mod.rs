@@ -283,6 +283,52 @@ mod tests {
         assert!(summary_line(&out, &["Ana"], &rates).contains("calib gathering=1.30"));
     }
 
+    // Review final, I2: destravar por nível não pode valer muito mais que uma moagem real. Antes, o
+    // preço era subir 1 nível e o trabalho travado um palpite ≤ esse preço → "subir ao 15" a 22,9
+    // pt/h contra 1,18 das moagens reais. Mundo no shape real: o herói nível 1 vence o chicken
+    // (nível 1) e não o wolf (nível 8); duas conquistas iguais de 100 kills, uma em cada.
+    #[test]
+    fn level_unblock_is_not_priced_far_above_a_real_grind() {
+        let mut k = world();
+        let wolf = Monster { attack_earth: 80, ..mon("wolf", 8, 600) };
+        k = Knowledge::build(
+            k.resources().cloned().collect(),
+            vec![tile(3, 0, "monster", "chicken"), tile(4, 0, "monster", "wolf"), tile(2, 0, "resource", "copper_rocks"), tile(5, 5, "bank", "bank")],
+            vec![mon("chicken", 1, 30), wolf],
+            vec![],
+        );
+        let chars = [hero("Ana")];
+        let chickens = ach("chickens", 5, vec![obj("combat_kill", "chicken", 100)]);
+        let wolves = ach("wolves", 5, vec![obj("combat_kill", "wolf", 100)]);
+        let achs = [chickens.clone(), wolves.clone()];
+        let progress = [prog(&chickens, &[0]), prog(&wolves, &[0])];
+        let (cur, rates) = (HashMap::new(), RateTable::default());
+        let out = plan(&inputs(&k, &chars, &achs, &progress, &cur, &[], &rates));
+        let pph = |code: &str| out.ranked.iter().find(|r| r.code == code).unwrap().points_per_hour;
+        let w = out.ranked.iter().find(|r| r.code == "wolves").unwrap();
+        // O passo executado continua sendo +1 nível; o PREÇO é subir até o nível do monstro.
+        match &w.objectives[0].estimate {
+            Estimate::Blocked { prerequisite: Some(cost::Prereq::LevelCharacter { level, .. }), prerequisite_seconds: Some(s), locked_seconds, .. } => {
+                assert_eq!(*level, 2, "passo = nível atual + 1");
+                let views = [CharView::from_character(&k, &chars[0], Arc::from(Vec::new()))];
+                let one_step = goal_seconds(&out.ranked, &Goal { achievement: "wolves".into(), objective: 0, kind: WorkKind::Unblock,
+                    prerequisite: Some(cost::Prereq::LevelCharacter { name: "Ana".into(), level: 2 }), value: 0.0, since: 0 }).unwrap();
+                assert_eq!(one_step, *s);
+                let to_2 = cost::estimate_objective(&k, None, &[], &views, &Objective { type_: "combat_level".into(), target: None, total: 2 }, 1, &rates);
+                let Estimate::Work { seconds: to_2, .. } = to_2 else { panic!("{to_2:?}") };
+                assert!(*s > 3.0 * to_2, "preço até o nível 8 ({s}) ≫ subir só ao 2 ({to_2})");
+                // Piso do trabalho travado: 100 kills × (17 s de luta + descanso + banco amortizado).
+                assert!(locked_seconds.is_some_and(|l| l >= 100.0 * 17.0), "{locked_seconds:?}");
+            }
+            other => panic!("esperava bloqueio por nível com preço: {other:?}"),
+        }
+        assert!(pph("wolves") > 0.0, "ainda é uma opção com preço");
+        assert!(pph("wolves") <= 3.0 * pph("chickens"), "wolves {} vs chickens {}", pph("wolves"), pph("chickens"));
+        // A meta de destravar (grupo do pré-requisito) também não passa de ~3× a moagem real.
+        let g = rank::assign(&out.ranked, &["Ana"], &HashMap::new(), 0);
+        assert_eq!(g["Ana"].achievement, "chickens", "a moagem real vence o destravamento caro");
+    }
+
     #[test]
     fn completed_objective_drops_the_goal() {
         let k = world();
