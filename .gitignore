@@ -13,3 +13,7 @@ cache/
 logs/
 *.swp
 nohup.out
+
+# Interface (ui/)
+ui/node_modules/
+ui/dist/
