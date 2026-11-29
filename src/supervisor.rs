@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::telemetry::Telemetry;
-use protocol::{RunState, SupervisorView};
+use protocol::{RunState, SupervisorReason, SupervisorView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartPolicy {
@@ -75,8 +75,9 @@ struct Status<'a> {
 }
 
 impl Status<'_> {
-    // `wake` = quanto falta para o próximo reinício (só dormindo).
-    fn set(&self, st: CharState, restarts: &[tokio::time::Instant], wake: Option<Duration>) {
+    // `wake` = quanto falta para o próximo reinício (só dormindo); `reason` = por que não está
+    // rodando (None rodando ou terminado).
+    fn set(&self, st: CharState, restarts: &[tokio::time::Instant], wake: Option<Duration>, reason: Option<SupervisorReason>) {
         set_state(self.fleet, &self.name, st);
         // PERF: a vista (e a data em RFC 3339) só é montada com a telemetria ligada.
         if !self.telemetry.is_enabled() {
@@ -95,7 +96,7 @@ impl Status<'_> {
             CharState::Finished => RunState::Finished,
         };
         let restarts_last_hour = u32::try_from(in_window).unwrap_or(u32::MAX);
-        self.telemetry.supervisor(&self.name, SupervisorView { state, restarts_last_hour, next_restart_at });
+        self.telemetry.supervisor(&self.name, SupervisorView { state, restarts_last_hour, next_restart_at, reason });
     }
 }
 
@@ -237,10 +238,10 @@ where
     loop {
         if stop.load(Ordering::SeqCst) {
             crate::live_log::log_line_for(&name, "supervisor: parada pedida — não inicia");
-            status.set(CharState::Finished, &restarts, None);
+            status.set(CharState::Finished, &restarts, None, None);
             return;
         }
-        status.set(CharState::Running, &restarts, None);
+        status.set(CharState::Running, &restarts, None, None);
         let end = tokio::spawn(run_one(spec.clone())).await;
         let why = match end {
             Ok(RunEnd::Finished) => {
@@ -250,24 +251,24 @@ where
                     "supervisor: terminou normalmente — sem reinício"
                 };
                 crate::live_log::log_line_for(&name, msg);
-                status.set(CharState::Finished, &restarts, None);
+                status.set(CharState::Finished, &restarts, None, None);
                 return;
             }
             // Nome errado/apagado: repetir não muda nada — 1 linha e para de vez (review final, item 4).
             Ok(RunEnd::NotFound) => {
                 crate::live_log::log_line_for(&name, "supervisor: personagem não existe na conta (498) — parado de vez, sem reinícios");
-                status.set(CharState::GivenUp, &restarts, None);
+                status.set(CharState::GivenUp, &restarts, None, Some(SupervisorReason::NotFound));
                 on_give_up(name).await;
                 return;
             }
             // Idle esgotado não é falha: dorme e volta (o mundo muda); não gasta o teto de reinícios.
             Ok(RunEnd::Idle) => {
-                if stop.load(Ordering::SeqCst) { status.set(CharState::Finished, &restarts, None); return; }
+                if stop.load(Ordering::SeqCst) { status.set(CharState::Finished, &restarts, None, None); return; }
                 crate::live_log::log_line_for(&name, &format!("supervisor: idle esgotado — reinicia em {}s", IDLE_RESTART.as_secs()));
-                status.set(CharState::Sleeping, &restarts, Some(IDLE_RESTART));
+                status.set(CharState::Sleeping, &restarts, Some(IDLE_RESTART), Some(SupervisorReason::Idle));
                 if sleep_unless_stopped(IDLE_RESTART, &stop).await {
                     crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do idle — sem reinício");
-                    status.set(CharState::Finished, &restarts, None);
+                    status.set(CharState::Finished, &restarts, None, None);
                     return;
                 }
                 continue;
@@ -277,13 +278,13 @@ where
         };
         if stop.load(Ordering::SeqCst) {
             crate::live_log::log_line_for(&name, &format!("supervisor: {why}; parada pedida — sem reinício"));
-            status.set(CharState::Finished, &restarts, None);
+            status.set(CharState::Finished, &restarts, None, None);
             return;
         }
         let now = tokio::time::Instant::now();
         restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
         if restarts.len() as u32 >= policy.max_restarts_per_hour {
-            status.set(CharState::Sleeping, &restarts, Some(CAP_SLEEP));
+            status.set(CharState::Sleeping, &restarts, Some(CAP_SLEEP), Some(SupervisorReason::RestartCap));
             // Teto batido: não desiste para sempre (review final, I1) — solta o estado de conta dele
             // (claims, reservas em voo: não travam os outros enquanto dorme), dorme, zera a janela.
             crate::live_log::log_line_for(&name, &format!(
@@ -293,7 +294,7 @@ where
             on_give_up(name.clone()).await;
             if sleep_unless_stopped(CAP_SLEEP, &stop).await {
                 crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do teto — sem reinício");
-                status.set(CharState::Finished, &restarts, None);
+                status.set(CharState::Finished, &restarts, None, None);
                 return;
             }
             restarts.clear();
@@ -304,10 +305,10 @@ where
             "supervisor: {why}; reinício {}/{} da última hora em {wait}s",
             restarts.len() + 1, policy.max_restarts_per_hour
         ));
-        status.set(CharState::Sleeping, &restarts, Some(Duration::from_secs(wait)));
+        status.set(CharState::Sleeping, &restarts, Some(Duration::from_secs(wait)), Some(SupervisorReason::Failure));
         if sleep_unless_stopped(Duration::from_secs(wait), &stop).await {
             crate::live_log::log_line_for(&name, "supervisor: parada pedida durante o backoff — sem reinício");
-            status.set(CharState::Finished, &restarts, None);
+            status.set(CharState::Finished, &restarts, None, None);
             return;
         }
         // Marca o reinício no instante em que ele acontece (depois do backoff).
@@ -583,7 +584,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn observed_fleet_reports_sleeping_with_next_restart() {
-        use protocol::RunState;
+        use protocol::{RunState, SupervisorReason};
         // 1ª execução para (Stopped) → backoff de 30 s; a 2ª termina normal.
         let n = Arc::new(Mutex::new(0u32));
         let run_one = move |_spec: CharacterSpec| {
@@ -601,6 +602,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
         assert_eq!(sup.state, RunState::Sleeping);
+        assert_eq!(sup.reason, Some(SupervisorReason::Failure));
         assert_eq!(sup.restarts_last_hour, 0, "nenhum reinício feito ainda");
         let at = sup.next_restart_at.expect("dormindo: quando volta");
         let at = chrono::DateTime::parse_from_rfc3339(&at).unwrap();
@@ -609,6 +611,42 @@ mod tests {
         fleet.await.unwrap();
         let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
         assert_eq!((sup.state, sup.restarts_last_hour, sup.next_restart_at), (RunState::Finished, 1, None));
+        assert_eq!(sup.reason, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observed_fleet_reports_why_each_character_is_not_running() {
+        use protocol::{RunState, SupervisorReason};
+        // 1ª: roda 10 s e fica ociosa; 2ª: para com teto 0 → sono do teto; 3ª: personagem sumiu.
+        let n = Arc::new(Mutex::new(0u32));
+        let run_one = move |_spec: CharacterSpec| {
+            let n = n.clone();
+            async move {
+                let k = { let mut g = n.lock().unwrap(); *g += 1; *g };
+                match k {
+                    1 => { tokio::time::sleep(Duration::from_secs(10)).await; RunEnd::Idle }
+                    2 => RunEnd::Stopped,
+                    _ => RunEnd::NotFound,
+                }
+            }
+        };
+        let t = crate::telemetry::Telemetry::enabled(&[("Flaky".into(), "generalist".into())]);
+        let fleet = tokio::spawn(supervise_fleet_observed(specs(&["Flaky"]), run_one,
+            RestartPolicy { max_restarts_per_hour: 0, base_backoff_secs: 30 }, |_: String| std::future::ready(()),
+            Arc::new(AtomicBool::new(false)), |_| std::future::ready(()), t.clone()));
+        let now = || {
+            let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+            (sup.state, sup.reason)
+        };
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(now(), (RunState::Running, None));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(now(), (RunState::Sleeping, Some(SupervisorReason::Idle)));
+        tokio::time::sleep(IDLE_RESTART).await;
+        assert_eq!(now(), (RunState::Sleeping, Some(SupervisorReason::RestartCap)));
+        fleet.await.unwrap();
+        assert_eq!(now(), (RunState::GivenUp, Some(SupervisorReason::NotFound)));
     }
 
     #[test]

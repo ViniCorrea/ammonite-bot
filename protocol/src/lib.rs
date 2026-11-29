@@ -15,7 +15,7 @@ use ts_rs::TS;
 // volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
 
 /// Versão do protocolo anunciada no `Hello`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Mensagem do bot para a UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -148,6 +148,21 @@ pub struct SupervisorView {
     pub state: RunState,
     pub restarts_last_hour: u32,
     pub next_restart_at: Option<String>,
+    /// Por que não está rodando; `None` rodando ou terminado.
+    pub reason: Option<SupervisorReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorReason {
+    /// Sem nada a fazer: dorme e volta.
+    Idle,
+    /// Fim anormal: dorme o backoff antes de reiniciar.
+    Failure,
+    /// Teto de reinícios por hora batido.
+    RestartCap,
+    /// O personagem não existe na conta: parado de vez.
+    NotFound,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -231,6 +246,10 @@ pub struct PlannerView {
     pub plan_ms: u32,
     pub generation: f64,
     pub next_refresh_tick: f64,
+    /// Soma dos pontos/hora das conquistas com alguém designado (cada uma uma vez).
+    pub planned_points_per_hour: f64,
+    /// `planned_points_per_hour` dos últimos planos, do mais antigo ao mais novo.
+    pub trend: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -255,6 +274,8 @@ pub struct AccountView {
     pub account: String,
     pub points_earned: u32,
     pub points_total: u32,
+    /// Pontos concluídos no dia UTC corrente (o mesmo dia do teto de gasto).
+    pub points_today: u32,
     pub bank_gold: i32,
     pub spent_today: i32,
     pub daily_cap: i32,

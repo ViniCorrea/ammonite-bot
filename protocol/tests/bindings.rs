@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use artifactsmmo_protocol::{ClientMessage, Event, EventPayload, RunState, ServerMessage};
+use artifactsmmo_protocol::{
+    ClientMessage, Event, EventPayload, PROTOCOL_VERSION, RunState, ServerMessage,
+};
 use ts_rs::{Config, TS};
 
 const HINT: &str = "rode UPDATE_BINDINGS=1 cargo test -p artifactsmmo-protocol";
@@ -89,4 +91,12 @@ fn wire_shape_is_tagged_and_numbers_are_js_safe() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn ui_expects_the_same_protocol_version() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/src/connection/version.ts");
+    let body = fs::read_to_string(&path).expect("ler ui/src/connection/version.ts");
+    let expected = format!("PROTOCOL_VERSION = {PROTOCOL_VERSION};");
+    assert!(body.contains(&expected), "version.ts deve conter `{expected}`");
 }

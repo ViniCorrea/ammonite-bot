@@ -889,15 +889,25 @@ impl AccountState {
             let points = a.map_or(0, |a| a.points.max(0) as u32);
             crate::telemetry::convert::goal_view(&g.goal, self.choices.get(who), g.remaining - units, total, points, g.seconds)
         });
-        let earned: u32 = self.progress.iter()
-            .filter(|p| p.completed_at.is_some())
-            .map(|p| self.achievement_points(&p.code).unwrap_or(p.points.max(0) as u32))
-            .sum();
+        // Pontos do catálogo; sem a conquista lá, os do progresso.
+        let (today, mut earned, mut earned_today) = (now.date_naive(), 0u32, 0u32);
+        // PERF: reinterpreta o RFC 3339 de cada concluída a cada tick; guardar a data já
+        // convertida ao aplicar o progresso evitaria, mas são ~100 textos curtos.
+        for p in &self.progress[..] {
+            let Some(at) = p.completed_at.as_deref() else { continue };
+            let points = self.achievement_points(&p.code).unwrap_or(p.points.max(0) as u32);
+            earned += points;
+            // Data ilegível conta no total, mas não no dia.
+            if DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.with_timezone(&Utc).date_naive() == today) {
+                earned_today += points;
+            }
+        }
         let total: u32 = self.achievements.iter().map(|a| a.points.max(0) as u32).sum();
         let view = protocol::AccountView {
             account: account.to_string(),
             points_earned: earned,
             points_total: total,
+            points_today: earned_today,
             bank_gold: self.bank_gold,
             spent_today: self.spent(now),
             daily_cap: crate::world::market::DAILY_SPEND_CAP,
@@ -2097,6 +2107,22 @@ mod tests {
     }
 
     fn now_utc() -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap() }
+
+    #[test]
+    fn points_today_counts_only_achievements_completed_today_utc() {
+        let done = |code: &str, at: &str| AccountAchievement { completed_at: Some(at.into()), ..account_achievement(code, 100) };
+        let mut cat = vec![achievement("today"), achievement("yesterday"), achievement("broken")];
+        (cat[0].points, cat[1].points, cat[2].points) = (5, 7, 11);
+        let mut a = AccountState::default();
+        let progress = vec![
+            done("today", "2026-11-28T23:59:00Z"),
+            done("yesterday", "2026-11-27T23:59:00Z"),
+            done("broken", "sim"),
+        ];
+        a.apply_progress_read(Some(Ok(cat)), Some(Ok(progress)), false, &Telemetry::disabled());
+        let (_, view) = a.telemetry_views("a", None, 0, "acc", now_utc());
+        assert_eq!((view.points_today, view.points_earned), (5, 23));
+    }
 
     #[tokio::test]
     async fn no_achievement_data_means_no_plan_and_no_goals() {

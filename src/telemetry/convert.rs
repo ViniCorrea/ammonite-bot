@@ -243,8 +243,15 @@ pub(crate) fn planner_view(
     generation: u64,
     next_refresh_tick: u64,
 ) -> PlannerView {
+    let ranked: Vec<RankedView> = ranked.iter().map(|r| ranked_view(r, goals)).collect();
+    // Uma parcela por conquista com alguém (não por personagem). As parcelas já vêm finitas de
+    // `ranked_view`; o `finite` cobre o estouro da soma.
+    let planned: f64 = ranked.iter().filter(|r| !r.assigned_to.is_empty()).map(|r| r.points_per_hour).sum();
     PlannerView {
-        ranked: ranked.iter().map(|r| ranked_view(r, goals)).collect(),
+        planned_points_per_hour: finite(planned),
+        // Histórico entre planos: quem preenche é `Telemetry::planner`.
+        trend: Vec::new(),
+        ranked,
         plan_ms,
         generation: generation as f64,
         next_refresh_tick: next_refresh_tick as f64,
@@ -413,6 +420,20 @@ mod tests {
         let b = &p.ranked[1];
         assert_eq!((b.eta_seconds, b.blocked.as_deref()), (None, Some("NoSource")));
         assert!(b.assigned_to.is_empty());
+    }
+
+    #[test]
+    fn planned_points_per_hour_counts_each_assigned_achievement_once() {
+        let goals: HashMap<String, Goal> =
+            [("Ana", "a"), ("Bia", "a"), ("Caio", "c")].map(|(n, g)| (n.to_string(), goal(g))).into();
+        let mut list = [ranked("a", 1.0, None), ranked("b", 1.0, None), ranked("c", 1.0, None)];
+        (list[0].points_per_hour, list[1].points_per_hour, list[2].points_per_hour) = (2.5, 100.0, 4.0);
+        let p = planner_view(&list, &goals, 1, 1, 1);
+        assert_eq!(p.planned_points_per_hour, 6.5);
+        assert!(p.trend.is_empty(), "a tendência é da telemetria");
+
+        list[2].points_per_hour = f64::INFINITY;
+        assert_eq!(planner_view(&list, &goals, 1, 1, 1).planned_points_per_hour, 2.5);
     }
 
     #[test]

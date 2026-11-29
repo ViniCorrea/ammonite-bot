@@ -19,6 +19,8 @@ use tokio::sync::broadcast;
 pub const RING_CAPACITY: usize = 20_000;
 /// Folga de um receptor antes de começar a perder eventos.
 pub const BUS_CAPACITY: usize = 1_024;
+/// Quantos planos entram em `PlannerView.trend`.
+pub const PLANNER_TREND_LEN: usize = 24;
 
 /// Handle barato de clonar; `Default` é a telemetria desligada (todo método vira no-op).
 #[derive(Debug, Clone, Default)]
@@ -247,11 +249,19 @@ impl Telemetry {
         state.emit(EventPayload::AccountUpdated { account: view });
     }
 
-    pub fn planner(&self, view: PlannerView) {
+    /// `trend` é daqui (o que vier em `view` é descartado): cada plano novo acrescenta o seu
+    /// `planned_points_per_hour`; plano igual ao guardado não acrescenta nem emite.
+    pub fn planner(&self, mut view: PlannerView) {
         let Some(mut state) = self.lock() else { return };
+        // PERF: copia a tendência (até 24 f64) para comparar o resto, mesmo sem mudança.
+        view.trend.clone_from(&state.planner.trend);
         if state.planner == view {
             return;
         }
+        view.trend.push(view.planned_points_per_hour);
+        // PERF: `drain` do início desloca os demais; com 24 itens um `VecDeque` não ganha nada.
+        let excess = view.trend.len().saturating_sub(PLANNER_TREND_LEN);
+        view.trend.drain(..excess);
         // PERF: o ranking inteiro é clonado para o estado e para o evento; só muda quando o
         // planner recalcula, então não compensa compartilhar via `Arc`.
         state.planner = view.clone();
@@ -387,6 +397,26 @@ mod tests {
         t.supervisor("A", sup.clone());
         t.supervisor("A", sup);
         assert_eq!(seq(), 6.0);
+    }
+
+    #[test]
+    fn planner_trend_appends_per_new_plan_and_is_bounded() {
+        let plan = |i: u32| PlannerView { generation: i.into(), planned_points_per_hour: i.into(), ..Default::default() };
+
+        let t = fleet();
+        let (_, mut rx) = t.subscribe().unwrap();
+        t.planner(plan(1));
+        t.planner(plan(1));
+        assert_eq!(t.snapshot().unwrap().planner.trend, [1.0]);
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+        for i in 2..=30 {
+            t.planner(plan(i));
+        }
+        let trend = t.snapshot().unwrap().planner.trend;
+        assert_eq!(trend.len(), PLANNER_TREND_LEN);
+        assert_eq!((trend[0], trend[PLANNER_TREND_LEN - 1]), (7.0, 30.0));
     }
 
     #[test]
