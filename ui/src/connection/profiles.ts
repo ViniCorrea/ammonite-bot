@@ -24,6 +24,8 @@ export function loadProfiles(storage: Pick<Storage, "getItem">): ProfileState {
     if (typeof parsed !== "object" || parsed === null) return onlyDefault();
     const { profiles, activeId } = parsed as Record<string, unknown>;
     if (!Array.isArray(profiles)) return onlyDefault();
+    // PERF: `filter` + `map` copiam a lista (e cada perfil, para largar campos estranhos) uma
+    // vez na carga; são poucos perfis e roda só ao abrir o app, então não compensa evitar.
     const valid = profiles.filter(isProfile).map(({ id, name, url, token }) => ({ id, name, url, token }));
     if (valid.length === 0) return onlyDefault();
     // Ativo que não existe mais (perfil apagado em outra aba, edição manual) cai no primeiro.

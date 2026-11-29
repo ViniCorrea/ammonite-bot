@@ -22,7 +22,11 @@ import { PROTOCOL_VERSION } from "./version";
 export const SILENCE_MS = 60_000,
   SNAPSHOT_TIMEOUT_MS = 30_000,
   WATCHDOG_EVERY_MS = 5_000,
-  INCOMPATIBLE_RETRY_MS = 30_000;
+  INCOMPATIBLE_RETRY_MS = 30_000,
+  // Folga para o snapshot do resync de silêncio chegar antes de deixarmos de dizer "ao vivo":
+  // num bot quieto ele chega em ~1 s e a tela não pisca; depois de o notebook dormir, os dados
+  // de horas atrás não ficam 30 s passando por atuais.
+  RESYNC_GRACE_MS = 5_000;
 
 export type ConnectionHandlers = {
   onHello(h: Hello): void;
@@ -73,6 +77,9 @@ export function connect(profile: Profile, handlers: ConnectionHandlers, deps?: P
   let lastReason: FailReason | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryAt = 0;
+  // Instante do resync de silêncio ainda sem resposta; `null` = nenhum.
+  let silenceResyncAt: number | null = null;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
 
   const emit = (c: ConnState) => {
     if (!disposed) handlers.onState(c);
@@ -83,9 +90,24 @@ export function connect(profile: Profile, handlers: ConnectionHandlers, deps?: P
     retryTimer = null;
   };
 
+  const clearGrace = () => {
+    if (graceTimer !== null) clearTimeout(graceTimer);
+    graceTimer = null;
+    silenceResyncAt = null;
+  };
+
+  // Resync de silêncio sem resposta dentro da folga: o que está na tela pode ser velho.
+  const checkGrace = (now: number) => {
+    if (silenceResyncAt === null || !live || now - silenceResyncAt < RESYNC_GRACE_MS) return;
+    clearGrace();
+    live = false;
+    emit({ phase: "connecting" });
+  };
+
   // Solta e fecha o socket atual sem que ele avise mais nada.
   const dropSocket = () => {
     gen++;
+    clearGrace();
     const s = socket;
     socket = null;
     live = false;
@@ -160,6 +182,7 @@ export function connect(profile: Profile, handlers: ConnectionHandlers, deps?: P
         handlers.onSnapshot(snap);
         lastSeq = snap.seq;
         waitingSince = null;
+        clearGrace();
         attempt = 0;
         lastReason = undefined;
         if (!live) {
@@ -227,10 +250,21 @@ export function connect(profile: Profile, handlers: ConnectionHandlers, deps?: P
     if (disposed) return;
     const now = Date.now();
     if (socket !== null && waitingSince !== null && now - waitingSince >= SNAPSHOT_TIMEOUT_MS) {
+      const hadHello = sawHello;
       dropSocket();
-      fail("timeout");
+      // Sem `Hello` o bot nunca falou: o diagnóstico diz mais que "parou de responder".
+      if (hadHello) fail("timeout");
+      else closedBeforeHello(gen);
     } else if (live && waitingSince === null && now - lastMessageAt >= SILENCE_MS) {
+      // PERF: num bot quieto (todos dormindo), cada minuto de silêncio custa um snapshot
+      // inteiro serializado no servidor e reaplicado na loja. É o preço de notar um socket meio
+      // aberto sem acesso aos pings; um `Ping` de aplicação no protocolo sairia mais barato.
       requestResync();
+      silenceResyncAt = now;
+      // Timer próprio além da vigia: com ela a 5 s a folga viraria até 10 s.
+      graceTimer = setTimeout(() => checkGrace(Date.now()), RESYNC_GRACE_MS);
+    } else {
+      checkGrace(now);
     }
     // Nova tentativa atrasada pelo estrangulamento de timers da aba: roda já.
     if (retryTimer !== null && now >= retryAt) open();

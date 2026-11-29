@@ -1,7 +1,7 @@
 import { event, snapshot } from "@/demo/fixtures";
 import type { Snapshot } from "@/protocol/Snapshot";
 import type { ConnState } from "@/state/types";
-import { connect, INCOMPATIBLE_RETRY_MS, SILENCE_MS, SNAPSHOT_TIMEOUT_MS, type ConnectionDeps } from "./client";
+import { connect, INCOMPATIBLE_RETRY_MS, RESYNC_GRACE_MS, SILENCE_MS, SNAPSHOT_TIMEOUT_MS, type ConnectionDeps } from "./client";
 import type { Profile } from "./profiles";
 import { PROTOCOL_VERSION } from "./version";
 
@@ -193,11 +193,64 @@ it("silence_resyncs_then_reconnects_when_nothing_answers", () => {
   expect(t.states().at(-1)).toEqual({ phase: "connecting", reason: "timeout" });
 });
 
-it("a_handshake_that_never_finishes_times_out", () => {
+it("a_handshake_that_never_finishes_times_out_and_reports_the_diagnosis", async () => {
   const t = setup();
   vi.advanceTimersByTime(SNAPSHOT_TIMEOUT_MS);
   expect(t.last().closed).toBe(true);
-  expect(t.states().at(-1)).toMatchObject({ phase: "down", reason: "timeout" });
+  expect(t.states()).toEqual([{ phase: "connecting" }]);
+  await flush();
+  expect(t.states().at(-1)).toEqual({ phase: "down", reason: "unreachable", retryAt: Date.now() + 1000 });
+});
+
+it("open_socket_that_never_says_hello_reports_the_diagnosis", async () => {
+  const t = setup();
+  t.last().open();
+  vi.advanceTimersByTime(SNAPSHOT_TIMEOUT_MS);
+  await flush();
+  expect(t.states().at(-1)).toMatchObject({ phase: "down", reason: "unreachable" });
+});
+
+it("silence_resync_unanswered_past_the_grace_stops_claiming_live", () => {
+  const t = setup();
+  const s = t.last();
+  goLive(s);
+  // Notebook acordando: o relógio pulou, nenhum timer rodou.
+  vi.setSystemTime(Date.now() + 3 * 3600_000);
+  t.conn.check();
+  expect(s.sent).toEqual([RESYNC]);
+  vi.advanceTimersByTime(RESYNC_GRACE_MS - 1);
+  expect(t.states().at(-1)).toEqual({ phase: "live" });
+  vi.advanceTimersByTime(1);
+  expect(t.states().at(-1)).toEqual({ phase: "connecting" });
+  expect(s.closed).toBe(false);
+  // A resposta atrasada volta ao vivo, com os dados antes do estado.
+  s.receive(snap(9));
+  expect(t.calls.slice(-2).map((c) => c[0])).toEqual(["snapshot", "state"]);
+  expect(t.states().at(-1)).toEqual({ phase: "live" });
+});
+
+it("silence_resync_answered_within_the_grace_never_leaves_live", () => {
+  const t = setup();
+  const s = t.last();
+  goLive(s);
+  vi.advanceTimersByTime(SILENCE_MS);
+  expect(s.sent).toEqual([RESYNC]);
+  vi.advanceTimersByTime(RESYNC_GRACE_MS - 1);
+  s.receive(snap(5));
+  vi.advanceTimersByTime(SNAPSHOT_TIMEOUT_MS);
+  expect(t.states()).toEqual([{ phase: "connecting" }, { phase: "live" }]);
+});
+
+it("unanswered_silence_resync_still_reconnects_after_the_timeout", () => {
+  const t = setup();
+  const s = t.last();
+  goLive(s);
+  vi.advanceTimersByTime(SILENCE_MS + SNAPSHOT_TIMEOUT_MS);
+  expect(s.closed).toBe(true);
+  expect(t.states().slice(-2)).toEqual([
+    { phase: "connecting" },
+    { phase: "down", reason: "timeout", retryAt: Date.now() + 1000 },
+  ]);
 });
 
 it("check_runs_the_watchdog_at_once_after_a_throttled_tab", () => {
