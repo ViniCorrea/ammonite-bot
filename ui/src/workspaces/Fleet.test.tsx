@@ -23,6 +23,12 @@ const card = (name: string) => document.querySelector<HTMLElement>(`[data-charac
 const tile = (name: string) => screen.getByRole("group", { name });
 
 it("demo_shows_five_cards_with_their_status", () => {
+  // "back in 9m" vira "8m" se passar 1 s entre montar a demo e desenhar o cartão; com a linha do
+  // tempo o desenho é pesado no jsdom e, numa máquina carregada, passa disso. O relógio fica parado.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
   load(demoSnapshot(Date.now()));
   render(<Fleet />);
   expect(cards().map((c) => c.dataset.characterCard)).toEqual(["Ayla", "Brom", "Cleo", "Dara", "Edric"]);

@@ -1,0 +1,332 @@
+// Faixas da última hora, uma por personagem: blocos em HTML posicionados por porcentagem sobre
+// um trilho "parado". Um só balão de detalhes para a tela inteira, não um por bloco.
+import { AlertTriangle } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { memo, useId, useRef, useState } from "react";
+import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
+import { readable } from "@/lib/format";
+import { ACTIVITY_LABEL, type Activity, type Segment } from "@/lib/timeline";
+import { cn } from "@/lib/utils";
+
+export const ACTIVITY_BG: Record<Activity, string> = {
+  fight: "bg-act-fight",
+  gather: "bg-act-gather",
+  craft: "bg-act-craft",
+  logistics: "bg-act-bank",
+  rest: "bg-act-rest",
+};
+
+export type LaneView = {
+  name: string;
+  segments: Segment[];
+  errors: number;
+  activeMinutes: number;
+  /** O último bloco ainda cresce: o personagem está agindo agora e a conexão está ao vivo. */
+  pulsing: boolean;
+};
+
+type Props = {
+  lanes: LaneView[];
+  /** Começo e fim da janela, no relógio do bot. */
+  from: number;
+  to: number;
+  /** Para mostrar horas no relógio local. */
+  clockOffsetMs: number;
+  /** Rótulo da borda direita: "now" ao vivo, a hora congelada fora do ar. */
+  endLabel: string;
+};
+
+type Active = { lane: number; index: number; via: "hover" | "focus" };
+
+const TIME = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+
+/** "45s", "2m 10s", "1h 2m": a duração de um bloco, sempre com a unidade menor ao lado. */
+export function span(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+const TICKS = [
+  { at: 0, label: "−60m" },
+  { at: 25, label: "−45m" },
+  { at: 50, label: "−30m" },
+  { at: 75, label: "−15m" },
+];
+
+export function Timeline({ lanes, from, to, clockOffsetMs, endLabel }: Props) {
+  const [active, setActive] = useState<Active | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const tipId = useId();
+  const reduced = useReducedMotionPref();
+  const width = Math.max(1, to - from);
+
+  // Um balão aberto por um bloco que sumiu (saiu da janela, foi juntado) fecha sozinho.
+  const shown = active && lanes[active.lane]?.segments[active.index] ? active : null;
+
+  const focusBlock = (lane: number, index: number) =>
+    root.current?.querySelector<HTMLElement>(`[data-lane="${lane}"] [data-segment="${index}"]`)?.focus();
+
+  // Setas andam entre blocos; para cima e para baixo vão ao bloco mais próximo no tempo.
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const el = e.target as HTMLElement;
+    if (el.dataset.segment === undefined || e.altKey || e.ctrlKey || e.metaKey) return;
+    const lane = Number(el.closest<HTMLElement>("[data-lane]")?.dataset.lane);
+    const index = Number(el.dataset.segment);
+    const segs = lanes[lane]?.segments ?? [];
+    if (e.key === "Escape") {
+      setActive(null);
+      return;
+    }
+    let target: [number, number] | null = null;
+    if (e.key === "ArrowLeft") target = [lane, Math.max(0, index - 1)];
+    else if (e.key === "ArrowRight") target = [lane, Math.min(segs.length - 1, index + 1)];
+    else if (e.key === "Home") target = [lane, 0];
+    else if (e.key === "End") target = [lane, segs.length - 1];
+    else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      const mid = (segs[index].start + segs[index].end) / 2;
+      const step = e.key === "ArrowUp" ? -1 : 1;
+      for (let l = lane + step; l >= 0 && l < lanes.length; l += step) {
+        const other = lanes[l].segments;
+        if (other.length === 0) continue;
+        let best = 0;
+        other.forEach((s, i) => {
+          const b = other[best];
+          if (Math.abs((s.start + s.end) / 2 - mid) < Math.abs((b.start + b.end) / 2 - mid)) best = i;
+        });
+        target = [l, best];
+        break;
+      }
+    } else return;
+    e.preventDefault();
+    if (target) focusBlock(...target);
+  };
+
+  return (
+    <div
+      ref={root}
+      onKeyDown={onKeyDown}
+      className="relative flex flex-1 flex-col"
+      style={{ "--lane-name": "156px" } as React.CSSProperties}
+    >
+      <div className="relative flex flex-1 flex-col justify-center">
+        {/* Linhas de quarto de hora atrás das faixas: aparecem entre elas, sem riscar os blocos. */}
+        <div aria-hidden className="pointer-events-none absolute inset-y-0 right-0 left-[var(--lane-name)]">
+          {TICKS.slice(1).map((t) => (
+            <span key={t.at} className="absolute inset-y-0 w-px bg-white/[0.045]" style={{ left: `${t.at}%` }} />
+          ))}
+        </div>
+        {lanes.map((lane, l) => (
+          <Lane
+            key={lane.name}
+            lane={lane}
+            l={l}
+            from={from}
+            width={width}
+            clockOffsetMs={clockOffsetMs}
+            reduced={reduced}
+            active={shown?.lane === l ? shown.index : null}
+            tipId={tipId}
+            setActive={setActive}
+          />
+        ))}
+      </div>
+      {/* Eixo: só a coluna das faixas; o primeiro rótulo encosta à esquerda, o último à direita. */}
+      <div aria-hidden className="mt-1.5 grid grid-cols-[var(--lane-name)_1fr]">
+        <span />
+        <div className="relative h-4 text-[11px] text-muted-foreground tabular-nums">
+          {TICKS.map((t) => (
+            <span key={t.at} className="absolute top-0" style={{ left: `${t.at}%`, transform: `translateX(-${t.at}%)` }}>
+              {t.label}
+            </span>
+          ))}
+          <span className="absolute top-0 right-0">{endLabel}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+type LaneProps = {
+  lane: LaneView;
+  l: number;
+  from: number;
+  width: number;
+  clockOffsetMs: number;
+  reduced: boolean;
+  /** Índice do bloco com o balão nesta faixa. */
+  active: number | null;
+  tipId: string;
+  setActive: React.Dispatch<React.SetStateAction<Active | null>>;
+};
+
+// PERF: `memo` com props primitivas para que passar o mouse numa faixa não redesenhe os blocos
+// das outras. A cada batida do relógio todas mudam mesmo assim (a janela anda): são algumas
+// centenas de divs a cada 2 s. Um `transform` único por faixa evitaria isso, ao custo de
+// recalcular as posições quando a janela pulasse.
+const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, active, tipId, setActive }: LaneProps) {
+  const { segments } = lane;
+  const pct = (t: number) => ((t - from) / width) * 100;
+  // Roving tabindex: um só bloco por faixa no Tab, o mais recente (ou o que está com o balão).
+  const tabbable = active ?? segments.length - 1;
+  const clearHover = () => setActive((a) => (a?.via === "hover" && a.lane === l ? null : a));
+  const clearFocus = () => setActive((a) => (a?.via === "focus" && a.lane === l ? null : a));
+
+  return (
+    <div data-lane={l} className="grid max-h-[64px] min-h-[40px] flex-1 grid-cols-[var(--lane-name)_1fr] items-center">
+      <div className="min-w-0 pr-3">
+        <p className="truncate text-[12.5px] leading-4 font-medium text-foreground">{lane.name}</p>
+        <p className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] leading-[14px] text-muted-foreground tabular-nums">
+          <span>{segments.length === 0 ? "idle" : `${Math.round(lane.activeMinutes)}m active`}</span>
+          {lane.errors > 0 && (
+            <span className="inline-flex items-center gap-1 text-foreground/85">
+              <Marker inline />
+              {`${lane.errors} ${lane.errors === 1 ? "error" : "errors"}`}
+            </span>
+          )}
+        </p>
+      </div>
+
+      <div className="relative">
+        {/* Marcadores de falha acima do trilho: a falha não depende só da cor. */}
+        <div aria-hidden className="relative h-[7px]">
+          {segments.map((s, i) =>
+            s.ok ? null : <Marker key={i} data-error-marker="" style={{ left: `${pct((s.start + s.end) / 2)}%` }} />,
+          )}
+        </div>
+        <div
+          role="list"
+          aria-label={`${lane.name} activity`}
+          className="relative mt-[3px] h-4 rounded-[4px] bg-act-idle"
+        >
+          {segments.map((s, i) => {
+            const left = pct(s.start);
+            const size = pct(s.end) - left;
+            return (
+              <div
+                key={`${s.start}:${i}`}
+                role="listitem"
+                data-segment={i}
+                tabIndex={i === tabbable ? 0 : -1}
+                aria-label={`${ACTIVITY_LABEL[s.activity]}${s.ok ? "" : ", failed"}`}
+                aria-describedby={active === i ? tipId : undefined}
+                onPointerEnter={() => setActive({ lane: l, index: i, via: "hover" })}
+                onPointerLeave={clearHover}
+                onFocus={() => setActive({ lane: l, index: i, via: "focus" })}
+                onBlur={clearFocus}
+                className={cn(
+                  // A borda da cor do cartão abre 2 px entre dois blocos vizinhos; com o mínimo de
+                  // 4 px de largura sobram 2 px de cor num passo curtíssimo.
+                  "absolute inset-y-0 rounded-[3px] border-x border-card bg-clip-padding transition-[filter] duration-150",
+                  "hover:brightness-125 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-foreground",
+                  s.ok ? ACTIVITY_BG[s.activity] : "bg-status-critical",
+                  active === i && "brightness-125",
+                )}
+                // Encosta no fim do trilho em vez de passar dele quando o mínimo de 4 px empurra.
+                style={{ left: `min(${left}%, calc(100% - 4px))`, width: `max(${size}%, 4px)` }}
+              />
+            );
+          })}
+          {lane.pulsing && segments.length > 0 && (
+            <span aria-hidden className="pointer-events-none absolute top-1/2 -right-[3px] flex size-1.5 -translate-y-1/2">
+              <span
+                className={cn(
+                  "absolute inset-0 animate-ping rounded-full opacity-70 [animation-duration:1.8s]",
+                  ACTIVITY_BG[segments[segments.length - 1].activity],
+                )}
+              />
+              <span className="relative size-1.5 rounded-full bg-foreground" />
+            </span>
+          )}
+        </div>
+        {/* Abertura: uma cortina da cor do cartão recua da esquerda para a direita, cobrindo
+            também os marcadores e o ponto de "agora". */}
+        {!reduced && (
+          <motion.span
+            aria-hidden
+            initial={{ scaleX: 1 }}
+            animate={{ scaleX: 0 }}
+            transition={{ duration: 0.7, delay: 0.12 + l * 0.05, ease: [0.4, 0, 0.2, 1] }}
+            className="pointer-events-none absolute -inset-y-px -right-1 left-0 z-20 origin-right bg-card"
+          />
+        )}
+        <AnimatePresence>
+          {active !== null && (
+            <Tip
+              key="tip"
+              id={tipId}
+              seg={segments[active]}
+              center={pct((segments[active].start + segments[active].end) / 2)}
+              clockOffsetMs={clockOffsetMs}
+            />
+          )}
+        </AnimatePresence>
+      </div>
+    </div>
+  );
+});
+
+/** Triângulo vermelho apontando para o bloco que falhou; `inline` ao lado do texto de erros. */
+function Marker({ inline = false, ...props }: React.ComponentProps<"span"> & { inline?: boolean }) {
+  return (
+    <span
+      {...props}
+      className={cn(
+        "h-0 w-0 shrink-0 border-x-[4px] border-t-[6px] border-x-transparent border-t-status-critical",
+        inline ? "inline-block" : "absolute top-0 -translate-x-1/2",
+      )}
+    />
+  );
+}
+
+function Tip({ id, seg, center, clockOffsetMs }: { id: string; seg: Segment; center: number; clockOffsetMs: number }) {
+  // O balão desliza pela própria largura conforme a posição: centrado no meio, encostado nas
+  // pontas, nunca fora do trilho. A seta fica exatamente sobre o bloco pelo mesmo motivo.
+  const anchor = Math.min(Math.max(center, 0), 100);
+  const label = readable(seg.label).trim();
+  return (
+    <motion.div
+      id={id}
+      role="tooltip"
+      initial={{ opacity: 0, y: 4 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 2, transition: { duration: 0.08 } }}
+      transition={{ duration: 0.14, ease: [0.2, 0, 0, 1] }}
+      className="pointer-events-none absolute bottom-[calc(100%+6px)] z-30 w-[250px]"
+      style={{ left: `${anchor}%`, translateX: `-${anchor}%` }}
+    >
+      <div className="relative rounded-lg border border-white/[0.09] bg-popover px-3 py-2.5 shadow-[0_8px_24px_rgb(0_0_0/0.45)]">
+        <div className="flex items-center gap-2">
+          <span aria-hidden className={cn("size-2 shrink-0 rounded-[2px]", seg.ok ? ACTIVITY_BG[seg.activity] : "bg-status-critical")} />
+          <span className="text-[12.5px] font-medium text-foreground">{ACTIVITY_LABEL[seg.activity]}</span>
+          {!seg.ok && (
+            <span className="ml-auto rounded-[4px] bg-status-critical/15 px-1.5 text-[10.5px] leading-4 font-medium text-[#ef5b5c]">
+              Failed
+            </span>
+          )}
+        </div>
+        {/* "Fight" sob "Fight" não diz nada: a frase só aparece quando acrescenta algo. */}
+        {label.toLowerCase() !== ACTIVITY_LABEL[seg.activity].toLowerCase() && (
+          <p className="mt-1 line-clamp-2 text-[12px] leading-4 text-foreground/85">{label}</p>
+        )}
+        <p className="mt-1.5 text-[11.5px] text-muted-foreground tabular-nums">
+          {TIME.format(seg.start - clockOffsetMs)} · {span(seg.end - seg.start)} · {seg.count}{" "}
+          {seg.count === 1 ? "action" : "actions"}
+        </p>
+        {seg.message !== null && (
+          <p className="mt-1.5 flex gap-1.5 border-t border-white/[0.06] pt-1.5 text-[11.5px] leading-4 text-foreground/85">
+            <AlertTriangle aria-hidden className="mt-px size-3 shrink-0 text-status-critical" strokeWidth={2.2} />
+            <span className="line-clamp-3 break-words">{seg.message}</span>
+          </p>
+        )}
+        <span
+          aria-hidden
+          className="absolute top-full size-2 -translate-x-1/2 -translate-y-1 rotate-45 border-r border-b border-white/[0.09] bg-popover"
+          style={{ left: `clamp(10px, ${anchor}%, calc(100% - 10px))` }}
+        />
+      </div>
+    </motion.div>
+  );
+}

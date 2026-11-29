@@ -1,4 +1,4 @@
-// Tela inicial: os indicadores da conta e um cartão por personagem. A Fleet só monta com dados
+// Tela inicial: os indicadores da conta, um cartão por personagem e a última hora. A Fleet só monta com dados
 // (a casca mostra "conectando" antes), mas tolera `data` nulo para não quebrar num reset.
 import { motion } from "motion/react";
 import { useCallback, useEffect, useRef } from "react";
@@ -7,6 +7,7 @@ import { useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { CharacterCard } from "./fleet/CharacterCard";
 import { KpiTiles } from "./fleet/KpiTiles";
+import { TimelinePanel } from "./fleet/TimelinePanel";
 
 const GRID = { shown: { transition: { staggerChildren: 0.045, delayChildren: 0.04 } } };
 
@@ -115,6 +116,9 @@ export function Fleet() {
             ))}
           </motion.div>
         </section>
+
+        {/* Ocupa a altura que sobra; numa janela baixa tem altura mínima e o painel rola. */}
+        <TimelinePanel />
       </div>
     </div>
   );
