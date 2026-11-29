@@ -30,7 +30,7 @@ pub enum Bucket { Action, Data, Account }
 
 impl Bucket {
     fn idx(self) -> usize { self as usize }
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self { Bucket::Action => "ação", Bucket::Data => "dados", Bucket::Account => "conta" }
     }
 }
@@ -316,8 +316,8 @@ impl RateBudget {
         }
     }
 
-    // (usadas, guarda) da janela de 1 h do balde; None se o balde não tem janela horária.
-    fn hourly_used(&self, bucket: Bucket) -> Option<(usize, usize)> {
+    /// (usadas, guarda) da janela de 1 h do balde; None se o balde não tem janela horária.
+    pub fn hourly_used(&self, bucket: Bucket) -> Option<(usize, usize)> {
         let mut lane = self.lane(bucket);
         let w = lane.hourly(Instant::now())?;
         Some((w.grants.len(), w.limit))

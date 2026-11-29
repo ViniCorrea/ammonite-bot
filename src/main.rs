@@ -1,14 +1,22 @@
 use artifactsmmo_bot::brain::profile::{parse_characters, CharacterProfile, CharacterSpec, Role};
-use artifactsmmo_bot::client::{HttpGameClient, RateBudget};
+use artifactsmmo_bot::brain::account::AccountHandle;
+use artifactsmmo_bot::client::{Bucket, HttpGameClient, RateBudget};
 use artifactsmmo_bot::live_log;
 use artifactsmmo_bot::repl;
+use artifactsmmo_bot::server::{self, ServerConfig};
+use artifactsmmo_bot::telemetry::Telemetry;
 use artifactsmmo_bot::world::loader;
 use artifactsmmo_bot::supervisor::{self, RestartPolicy};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use protocol::RateView;
+use tokio::task::JoinHandle;
 
 const API_BASE_URL: &str = "https://api.artifactsmmo.com";
+/// Ritmo da amostra de uso do limitador publicada na UI.
+const RATE_SAMPLE_EVERY: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() {
@@ -81,14 +89,10 @@ async fn main() {
     // personagens via Arc: as tasks do supervisor precisam de dados 'static, e `&*client`
     // dá o `&HttpGameClient` que o live_loop genérico já aceita — sem mexer nas traits.
     // PERF: Arc = 1 contador atômico por clone (1 por (re)início de personagem); irrelevante.
-    // Estado de CONTA (banco, ordens do GE, snapshot do mercado, teto diário, reserva): criado
-    // 1x por processo, FORA da closure reiniciável do supervisor — um reinício continua o mesmo
-    // teto, e todos os personagens dividem o mesmo estado (ver brain::account).
-    let account = artifactsmmo_bot::brain::account::AccountHandle::new();
     // Orçamento de taxa do PROCESSO: os limites da API são por IP, então UM RateBudget para todos
     // os personagens (e para o boot/refresh do mercado), preso ao cliente compartilhado.
     let budget = Arc::new(RateBudget::new());
-    let client = Arc::new(HttpGameClient::new(API_BASE_URL, token).with_capture("logs/api-capture.jsonl").with_limiter(budget));
+    let client = Arc::new(HttpGameClient::new(API_BASE_URL, token).with_capture("logs/api-capture.jsonl").with_limiter(budget.clone()));
 
     // `verify`: checagem de contrato somente-leitura (Slice 1). Roda ANTES de carregar o
     // Knowledge — não depende do cache e não envia nenhuma ação.
@@ -111,6 +115,31 @@ async fn main() {
 
     match boot_mode {
         BootMode::Live { max_ticks } => {
+            // UI (opcional): qualquer falha aqui só desliga a interface; o bot segue igual.
+            let ui = match ui_addr(&args, std::env::var("ARTIFACTSMMO_UI_ADDR").ok().as_deref()) {
+                None => None,
+                Some(addr) => match start_ui(&addr, &specs).await {
+                    Ok(ui) => Some(ui),
+                    Err(e) => {
+                        live_log::log_line(&format!("ui: desligada — {e}"));
+                        None
+                    }
+                },
+            };
+            let telemetry = ui.as_ref().map_or_else(Telemetry::disabled, |ui| ui.telemetry.clone());
+            // Tasks da UI, abortadas quando a frota termina.
+            let ui_tasks = ui.map(|ui| {
+                let sink = ui.telemetry.clone();
+                live_log::set_sink(move |character, line| sink.log(character, line));
+                let sampler = tokio::spawn(sample_rates(ui.telemetry, budget.clone()));
+                live_log::log_line(&format!("ui: ouvindo em {}", ui.addr));
+                [ui.server, sampler]
+            });
+            // Estado de CONTA (banco, ordens do GE, snapshot do mercado, teto diário, reserva):
+            // criado 1x por processo, FORA da closure reiniciável do supervisor — um reinício
+            // continua o mesmo teto, e todos os personagens dividem o mesmo estado (ver
+            // brain::account).
+            let account = AccountHandle::with_telemetry(telemetry.clone());
             // Folga de taxa no início (best-effort): só observabilidade — falha vira 1 linha de log.
             match client.get_raw_data("my/rates").await {
                 Ok(v) => live_log::log_line(&format!("live: taxas da API (GET /my/rates): {}", rates_summary(&v))),
@@ -154,7 +183,10 @@ async fn main() {
                     live_log::log_line(&supervisor::fleet_line(&states, &ticks));
                 }
             };
-            supervisor::supervise_fleet(specs, run_one, RestartPolicy::default(), forget, stop.clone(), report).await;
+            supervisor::supervise_fleet_observed(specs, run_one, RestartPolicy::default(), forget, stop.clone(), report, telemetry).await;
+            for task in ui_tasks.into_iter().flatten() {
+                task.abort();
+            }
             if stop.load(Ordering::SeqCst) {
                 live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
             }
@@ -164,6 +196,56 @@ async fn main() {
             let profile = profile_for(specs[0].role);
             repl::run(&*client, &character_name, &knowledge, &profile).await;
         }
+    }
+}
+
+/// `--ui`, `--ui=host:porta` ou ARTIFACTSMMO_UI_ADDR (flag vence). None = UI desligada.
+fn ui_addr(args: &[String], env: Option<&str>) -> Option<String> {
+    args.iter()
+        .skip(1)
+        .find_map(|a| if a == "--ui" { Some(server::DEFAULT_ADDR) } else { a.strip_prefix("--ui=") })
+        .or_else(|| env.map(str::trim).filter(|v| !v.is_empty()))
+        .map(str::to_string)
+}
+
+struct Ui {
+    telemetry: Telemetry,
+    addr: std::net::SocketAddr,
+    server: JoinHandle<()>,
+}
+
+// Resolve a configuração (token e origens extras vêm do ambiente), cria a telemetria e sobe o
+// servidor. O Err é o motivo para o log; nenhuma mensagem carrega o token.
+async fn start_ui(addr: &str, specs: &[CharacterSpec]) -> Result<Ui, String> {
+    let origins = std::env::var("ARTIFACTSMMO_UI_ORIGINS")
+        .map(|csv| csv.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
+    let config = ServerConfig::new(addr, std::env::var("ARTIFACTSMMO_UI_TOKEN").ok(), origins)?;
+    let characters: Vec<(String, String)> = specs.iter().map(|s| (s.name.clone(), s.role.as_str().to_string())).collect();
+    let telemetry = Telemetry::enabled(&characters);
+    let (addr, server) = server::start(telemetry.clone(), config).await?;
+    Ok(Ui { telemetry, addr, server })
+}
+
+// Uso das janelas de 1 h do limitador (os baldes que têm janela horária: ação e dados).
+// PERF: aloca um Vec e duas Strings por amostra; a cada 5 s é irrelevante, e a telemetria já
+// descarta amostra igual à anterior.
+fn rate_views(budget: &RateBudget) -> Vec<RateView> {
+    [Bucket::Action, Bucket::Data]
+        .into_iter()
+        .filter_map(|b| {
+            let (used, limit) = budget.hourly_used(b)?;
+            Some(RateView { bucket: b.label().to_string(), used: used as u32, limit: limit as u32 })
+        })
+        .collect()
+}
+
+// O 1º tick do interval é imediato: a UI já nasce com os números. Roda até ser abortada.
+async fn sample_rates(telemetry: Telemetry, budget: Arc<RateBudget>) {
+    let mut every = tokio::time::interval(RATE_SAMPLE_EVERY);
+    loop {
+        every.tick().await;
+        telemetry.rate(rate_views(&budget));
     }
 }
 
@@ -276,7 +358,8 @@ fn parse_boot_mode(args: &[String]) -> BootMode {
     match args.get(1).map(String::as_str) {
         Some("plan") => BootMode::Plan,
         Some("live") => {
-            let max_ticks = args.get(2).and_then(|s| s.parse::<usize>().ok());
+            // 1º argumento numérico depois de `live`: `--ui` pode vir antes ou depois.
+            let max_ticks = args.iter().skip(2).find_map(|s| s.parse::<usize>().ok());
             BootMode::Live { max_ticks }
         }
         _ => BootMode::Interactive,
@@ -286,6 +369,38 @@ fn parse_boot_mode(args: &[String]) -> BootMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn ui_is_off_without_flag_or_env() {
+        assert_eq!(ui_addr(&args(&["prog", "live"]), None), None);
+        assert_eq!(ui_addr(&args(&["prog", "live", "50"]), Some("  ")), None);
+    }
+
+    #[test]
+    fn ui_flag_and_env_resolve_the_address() {
+        let default = Some(server::DEFAULT_ADDR.to_string());
+        assert_eq!(ui_addr(&args(&["prog", "live", "--ui"]), None), default);
+        assert_eq!(ui_addr(&args(&["prog", "live"]), Some(" 127.0.0.1:9000 ")), Some("127.0.0.1:9000".to_string()));
+        assert_eq!(ui_addr(&args(&["prog", "live", "--ui=0.0.0.0:9"]), Some("127.0.0.1:1")), Some("0.0.0.0:9".to_string()));
+        assert_eq!(ui_addr(&args(&["prog", "live", "--ui"]), Some("127.0.0.1:1")), default, "flag sem valor também vence a env");
+    }
+
+    #[test]
+    fn max_ticks_survives_the_ui_flag_in_any_order() {
+        for v in [["prog", "live", "--ui", "50"], ["prog", "live", "50", "--ui"]] {
+            assert_eq!(parse_boot_mode(&args(&v)), BootMode::Live { max_ticks: Some(50) }, "{v:?}");
+        }
+        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui=127.0.0.1:9"])), BootMode::Live { max_ticks: None });
+    }
+
+    #[test]
+    fn rate_views_report_the_hourly_action_and_data_windows() {
+        let v = rate_views(&RateBudget::new());
+        let got: Vec<_> = v.iter().map(|r| (r.bucket.as_str(), r.used, r.limit)).collect();
+        assert_eq!(got, [("ação", 0, 3950), ("dados", 0, 1580)]);
+    }
 
     #[test]
     fn characters_env_takes_precedence_over_single_character() {

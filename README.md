@@ -253,6 +253,29 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 
 ---
 
+## Interface (UI)
+
+`live --ui` sobe, junto do bot, um servidor HTTP + WebSocket somente-leitura com o estado dos personagens, os eventos recentes, o plano e a saúde (uso do limitador, erros, latência). Sem a flag (e sem `ARTIFACTSMMO_UI_ADDR`) o bot roda como antes; se o servidor não subir, o log traz `ui: desligada — <motivo>` e o bot segue sem ele.
+
+```bash
+cargo run -- live --ui                  # escuta em 127.0.0.1:7878
+cargo run -- live --ui=127.0.0.1:9000   # outro endereço (IP:porta, não nome de host)
+```
+
+Com o bot numa VM, mantenha o bind em loopback e abra um túnel SSH da sua máquina:
+
+```bash
+ssh -L 7878:localhost:7878 vm
+```
+
+Variáveis de ambiente (opcionais):
+
+- `ARTIFACTSMMO_UI_ADDR` — liga a UI neste `IP:porta` sem a flag (a flag vence).
+- `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot` (`Authorization: Bearer`) e `/api/ws` (`?token=`); obrigatório fora de loopback. `/api/health` não exige.
+- `ARTIFACTSMMO_UI_ORIGINS` — origens extras aceitas, separadas por vírgula (as do Vite e do Tauri locais já entram).
+
+---
+
 ## Invariantes da API (resumo)
 
 - Base URL: `https://api.artifactsmmo.com`; auth via header `Authorization: Bearer <token>`.

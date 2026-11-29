@@ -42,6 +42,17 @@ impl CharacterProfile {
 pub enum Role { Fighter, Miner, Woodcutter, Crafter, Generalist }
 
 impl Role {
+    /// Nome do papel, o mesmo que `ARTIFACTSMMO_CHARACTERS` aceita.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Fighter => "fighter",
+            Role::Miner => "miner",
+            Role::Woodcutter => "woodcutter",
+            Role::Crafter => "crafter",
+            Role::Generalist => "generalist",
+        }
+    }
+
     // Skills "da profissão": a coleta (Miner/Woodcutter) e o treino de papel (todos menos
     // Fighter/Generalist, que ficam idênticos à slice 4) só olham estas.
     pub fn primary_skills(self) -> &'static [&'static str] {
