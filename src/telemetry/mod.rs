@@ -5,7 +5,7 @@
 
 pub(crate) mod convert;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -42,6 +42,12 @@ struct State {
     planner: PlannerView,
     health: HealthView,
     control: ControlState,
+    // Duas fontes de `CharacterView.stuck`: o live_loop (passo da meta fixada falhando) e o
+    // planejador (pin sem caminho no plano). Separadas para um não apagar o motivo do outro; a
+    // vista mostra a do loop na frente (é a mais recente e concreta) e cai na do plano.
+    // PERF: HashMap com ≤ 5 entradas; Vec linear daria no mesmo.
+    loop_stuck: HashMap<String, String>,
+    planner_stuck: HashMap<String, String>,
     // PERF: anel `VecDeque`: descartar o mais antigo é O(1), sem deslocar os demais. Cresce
     // sob demanda até RING_CAPACITY e depois não realoca mais.
     ring: VecDeque<Event>,
@@ -103,6 +109,12 @@ impl State {
         self.emit(EventPayload::HealthUpdated { health });
     }
 
+    // Recalcula `stuck` a partir das duas fontes e emite se mudou.
+    fn refresh_stuck(&mut self, name: &str) {
+        let stuck = self.loop_stuck.get(name).or_else(|| self.planner_stuck.get(name)).cloned();
+        self.update_character(name, |c| c.stuck = stuck);
+    }
+
     fn knows(&self, name: &str) -> bool {
         self.characters.iter().any(|c| c.name == name)
     }
@@ -143,6 +155,8 @@ impl Telemetry {
             planner: PlannerView::default(),
             health: HealthView::default(),
             control: ControlState::default(),
+            loop_stuck: HashMap::new(),
+            planner_stuck: HashMap::new(),
             ring: VecDeque::new(),
             tx,
         };
@@ -188,9 +202,24 @@ impl Telemetry {
         });
     }
 
+    /// Motivo de travamento vindo do live_loop (None limpa só o que o loop marcou).
     pub fn character_stuck(&self, name: &str, stuck: Option<String>) {
         let Some(mut state) = self.lock() else { return };
-        state.update_character(name, |c| c.stuck = stuck);
+        match stuck {
+            Some(s) => state.loop_stuck.insert(name.to_string(), s),
+            None => state.loop_stuck.remove(name),
+        };
+        state.refresh_stuck(name);
+    }
+
+    /// Motivo de travamento vindo do planejador (pin sem caminho no plano); o loop não o apaga.
+    pub fn planner_stuck(&self, name: &str, stuck: Option<String>) {
+        let Some(mut state) = self.lock() else { return };
+        match stuck {
+            Some(s) => state.planner_stuck.insert(name.to_string(), s),
+            None => state.planner_stuck.remove(name),
+        };
+        state.refresh_stuck(name);
     }
 
     pub fn goal(&self, name: &str, goal: Option<GoalView>) {
@@ -239,6 +268,10 @@ impl Telemetry {
     /// dormindo, volta à mesma depois.
     pub fn supervisor(&self, name: &str, view: SupervisorView) {
         let Some(mut state) = self.lock() else { return };
+        if matches!(view.state, RunState::Paused | RunState::GivenUp | RunState::Finished) {
+            state.loop_stuck.remove(name);
+            state.planner_stuck.remove(name);
+        }
         state.update_character(name, |c| {
             if view.state != RunState::Running {
                 c.cooldown = None;
@@ -617,6 +650,31 @@ mod tests {
 
         t.character_stuck("A", None);
         assert_eq!(t.snapshot().unwrap().characters[0].stuck, None);
+    }
+
+    #[test]
+    fn planner_stuck_is_a_separate_source_the_loop_cannot_wipe() {
+        let t = fleet();
+        let stuck = |t: &Telemetry| t.snapshot().unwrap().characters[0].stuck.clone();
+        t.planner_stuck("A", Some("fixação sem caminho no plano: x".into()));
+        assert_eq!(stuck(&t).as_deref(), Some("fixação sem caminho no plano: x"));
+        // O loop limpa o que ELE marcou (ex.: no início da execução): o motivo do plano fica.
+        t.character_stuck("A", None);
+        assert_eq!(stuck(&t).as_deref(), Some("fixação sem caminho no plano: x"));
+        // Motivo do loop, quando há, aparece na frente; ao limpar, volta o do plano.
+        t.character_stuck("A", Some("recusado".into()));
+        assert_eq!(stuck(&t).as_deref(), Some("recusado"));
+        t.character_stuck("A", None);
+        assert_eq!(stuck(&t).as_deref(), Some("fixação sem caminho no plano: x"));
+        t.planner_stuck("A", None);
+        assert_eq!(stuck(&t), None);
+        // Pausa limpa as duas fontes.
+        t.planner_stuck("A", Some("p".into()));
+        t.character_stuck("A", Some("l".into()));
+        t.supervisor("A", SupervisorView { state: RunState::Paused, ..Default::default() });
+        assert_eq!(stuck(&t), None);
+        t.character_stuck("A", None);
+        assert_eq!(stuck(&t), None, "pausa esqueceu também o motivo do plano");
     }
 
     #[test]

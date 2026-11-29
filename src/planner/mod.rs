@@ -53,6 +53,10 @@ pub struct Plan {
     /// Segundos estimados individualmente para cada personagem com pin ativo (usado em `goal_for`
     /// quando o ranking da frota tem estimativa de outro personagem ou sem preço).
     pub pin_seconds: HashMap<String, f64>,
+    /// Pins ativos (personagem publicado e não pausado) que o plano NÃO conseguiu honrar, com o
+    /// motivo legível. O pin continua guardado em `Control`; quem publica o plano marca o
+    /// personagem como travado em vez de deixá-lo voltar ao automático calado.
+    pub unresolved_pins: HashMap<String, String>,
 }
 
 /// Chave da meta no GoalBudget e nos logs: `ach:<conquista>:<objetivo>` (o prefixo nunca colide
@@ -386,14 +390,25 @@ pub fn plan(i: &PlanInputs) -> Plan {
     // um objetivo mesmo quando outro personagem da frota foi mais barato em `ranked`.
     let mut pin_overrides: HashMap<String, Goal> = HashMap::new();
     let mut pin_seconds: HashMap<String, f64> = HashMap::new();
+    // Motivo de cada pin ativo sem avaliação individual (vale só se o fallback pelo ranking também
+    // falhar; ver o fim da função).
+    let mut pin_failures: HashMap<String, String> = HashMap::new();
     for (who, (ach_code, obj_idx)) in i.pins {
         if i.paused.contains(who) {
             continue;
         }
+        // Sem snapshot publicado ainda: transitório, não é falta de caminho.
         let Some(view) = views.iter().find(|v| v.name == *who) else { continue };
-        let Some(ach) = i.achievements.iter().find(|a| a.code == *ach_code) else { continue };
-        let Some(obj) = ach.objectives.get(*obj_idx) else { continue };
+        let Some(ach) = i.achievements.iter().find(|a| a.code == *ach_code) else {
+            pin_failures.insert(who.clone(), format!("{ach_code} #{obj_idx}: conquista fora do catálogo"));
+            continue;
+        };
+        let Some(obj) = ach.objectives.get(*obj_idx) else {
+            pin_failures.insert(who.clone(), format!("{ach_code} #{obj_idx}: objetivo não existe"));
+            continue;
+        };
         let prog = i.progress.iter().find(|p| p.code == *ach_code);
+        // Concluído: o auto-clear de quem publica o plano remove o pin; não é travamento.
         if prog.is_some_and(|p| p.completed_at.is_some()) {
             continue;
         }
@@ -420,6 +435,13 @@ pub fn plan(i: &PlanInputs) -> Plan {
                 pin_seconds.insert(who.clone(), s);
             }
             pin_overrides.insert(who.clone(), goal);
+        } else {
+            let why = match &est {
+                Estimate::Blocked { reason, .. } => format!("bloqueado para {who}: {reason:?}"),
+                Estimate::Work { kind: WorkKind::Done, .. } => "objetivo já cumprido".to_string(),
+                Estimate::Work { .. } => format!("{who} não consegue executar"),
+            };
+            pin_failures.insert(who.clone(), format!("{ach_code} #{obj_idx}: {why}"));
         }
     }
 
@@ -434,7 +456,40 @@ pub fn plan(i: &PlanInputs) -> Plan {
         for (who, g) in i.skips { exclude(&mut filtered, who, g); }
         assign_explained(&filtered, &char_names, i.current, i.pins, i.paused, &pin_overrides, i.now_tick)
     };
-    Plan { ranked, goals, choices, pin_seconds }
+    // Pin ativo que não virou `Decision::Pinned` (nem pela avaliação individual nem pelo fallback do
+    // ranking) não tem caminho neste plano: devolve o motivo em vez de deixá-lo sumir calado.
+    // PERF: ≤ 5 pins por plano; uma busca por pin em `views` (≤ 5 personagens).
+    let unresolved_pins: HashMap<String, String> = i
+        .pins
+        .iter()
+        .filter(|(who, _)| !i.paused.contains(*who) && views.iter().any(|v| v.name == **who))
+        .filter(|(who, _)| choices.get(*who).is_none_or(|c| c.decision != rank::Decision::Pinned))
+        .filter_map(|(who, (ach_code, obj_idx))| {
+            // Concluído (ou objetivo zerado) sem motivo registrado: o auto-clear cuida dele.
+            let reason = match pin_failures.remove(who) {
+                Some(r) => r,
+                None if !pin_done(i, ach_code, *obj_idx) => {
+                    format!("{ach_code} #{obj_idx}: sem opção no ranking")
+                }
+                None => return None,
+            };
+            Some((who.clone(), reason))
+        })
+        .collect();
+    Plan { ranked, goals, choices, pin_seconds, unresolved_pins }
+}
+
+// O pin (conquista, objetivo) já está cumprido no progresso? (concluída ou restantes <= 0.)
+fn pin_done(i: &PlanInputs, ach_code: &str, obj_idx: usize) -> bool {
+    let prog = i.progress.iter().find(|p| p.code == ach_code);
+    if prog.is_some_and(|p| p.completed_at.is_some()) {
+        return true;
+    }
+    let Some(obj) = i.achievements.iter().find(|a| a.code == ach_code).and_then(|a| a.objectives.get(obj_idx)) else {
+        return false;
+    };
+    let done = prog.map_or(0, |p| rank::progress_of(p, obj_idx, &obj.type_, obj.target.as_deref()));
+    obj.total.saturating_sub(done.max(0)) <= 0
 }
 
 #[cfg(test)]
@@ -718,5 +773,37 @@ mod tests {
         assert_eq!(out.choices["Bia"].decision, rank::Decision::Pinned);
         // Ana planeja em volta da vaga Single de lvl5 que Bia reservou.
         assert_eq!(out.goals["Ana"].achievement, "ores");
+        assert!(out.unresolved_pins.is_empty(), "{:?}", out.unresolved_pins);
+    }
+
+    #[test]
+    fn unresolvable_pin_is_reported_with_a_reason_and_paused_or_honoured_pins_are_not() {
+        // "altar" (favor) é bloqueio duro: o pin guardado não vira meta; o plano devolve o motivo
+        // em vez de ignorá-lo calado. Pin pausado e pin honrado não aparecem.
+        let k = world();
+        let chars = [hero("Ana"), hero("Bia"), hero("Cid")];
+        let chickens = ach("chickens", 2, vec![obj("combat_kill", "chicken", 20)]);
+        let altar = ach("altar", 5, vec![obj("favor", "altar", 1)]);
+        let achs = [chickens.clone(), altar.clone()];
+        let progress = [prog(&chickens, &[0]), prog(&altar, &[0])];
+        let (cur, rates) = (HashMap::new(), RateTable::default());
+        let pins: HashMap<String, (String, usize)> = [
+            ("Ana".to_string(), ("altar".to_string(), 0)),
+            ("Bia".to_string(), ("altar".to_string(), 0)),
+            ("Cid".to_string(), ("chickens".to_string(), 0)),
+        ].into();
+        let paused: HashSet<String> = ["Bia".to_string()].into();
+        let inp = PlanInputs {
+            knowledge: &k, market: None, npc_items: &[], chars: &chars, bank: Arc::from(Vec::new()),
+            achievements: &achs, progress: &progress, current: &cur, skips: &[],
+            pins: &pins, paused: &paused, now_tick: 7, rates: &rates,
+        };
+        let out = plan(&inp);
+        assert_eq!(out.unresolved_pins.len(), 1, "{:?}", out.unresolved_pins);
+        let reason = &out.unresolved_pins["Ana"];
+        assert!(reason.contains("altar #0"), "{reason}");
+        assert!(reason.contains("Unsupported"), "{reason}");
+        assert_ne!(out.choices.get("Ana").map(|c| c.decision), Some(rank::Decision::Pinned));
+        assert_eq!(out.choices["Cid"].decision, rank::Decision::Pinned);
     }
 }

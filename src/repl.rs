@@ -259,6 +259,21 @@ const UNBEATABLE_CANCEL_WINDOW: usize = 100;
 const UNBEATABLE_CANCEL_MAX: usize = 2000;
 
 // Janela do próximo cancelamento depois de um que usou `prev`.
+/// Teto da espera entre recusas seguidas de um passo de meta FIXADA (10 min).
+const PINNED_REFUSAL_MAX_SECS: u64 = 600;
+
+/// Espera depois da `n`-ésima recusa seguida (0 = primeira) de um passo de meta fixada:
+/// min(NOOP_TICK_SECS × 2^n, 10 min). A meta fixada nunca é pulada, então sem isto a mesma ação
+/// recusada iria à API real a cada ~5 s para sempre (review final, I2).
+fn pinned_refusal_backoff(n: u32) -> std::time::Duration {
+    // checked_shl/checked_mul: n grande satura no teto em vez de estourar.
+    let secs = 1u64
+        .checked_shl(n)
+        .and_then(|f| NOOP_TICK_SECS.checked_mul(f))
+        .map_or(PINNED_REFUSAL_MAX_SECS, |s| s.min(PINNED_REFUSAL_MAX_SECS));
+    std::time::Duration::from_secs(secs)
+}
+
 fn next_cancel_window(prev: usize) -> usize { prev.saturating_mul(2).min(UNBEATABLE_CANCEL_MAX) }
 
 // O claim que eu segurava (`last`) sumiu da vista deste tick (`now`) sem eu tê-lo entregue/largado
@@ -676,6 +691,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // Motivo de orçamento esgotado da meta fixada: sobrevive a passos bem-sucedidos (o orçamento é
     // recriado e eles não medem progresso); só cai com progresso medido, troca de meta ou desfixação.
     let mut budget_stuck: Option<String> = None;
+    // Recusas seguidas de passo da meta FIXADA (backoff exponencial): zera em passo bem-sucedido,
+    // progresso medido ou troca de meta/desfixação.
+    let mut pinned_refusals: u32 = 0;
     // A telemetria sobrevive a reinícios do supervisor e `stuck_reason` não: sem isto, a marca da
     // execução anterior nunca seria limpa.
     account.telemetry().character_stuck(name, None);
@@ -829,6 +847,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         if ach_key != last_ach_key || !pinned_now {
             clear_stuck(telemetry, name, &mut stuck_reason);
             budget_stuck = None;
+            pinned_refusals = 0;
             if ach_key != last_ach_key {
                 ach_stuck = 0;
             }
@@ -845,6 +864,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     e.1 = g.remaining;
                     clear_stuck(telemetry, name, &mut stuck_reason);
                     budget_stuck = None;
+                    pinned_refusals = 0;
                 }
                 Some(_) => {}
                 None => ach_starts.push((key.clone(), g.remaining)),
@@ -1312,6 +1332,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 }
                 character = c;
                 consecutive_failures = 0;
+                pinned_refusals = 0;
                 tick += 1;
             }
             Err(e) => {
@@ -1491,6 +1512,17 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     if e.is_gear_refusal() {
                         if g.pinned {
                             report_stuck(telemetry, name, &mut stuck_reason, tick, &key, format!("recusado: {e}"));
+                            // Pin e motivo ficam; só a cadência de novas tentativas desacelera.
+                            // `sleep_loop_wait` acorda já em pausa/parada, mesmo na espera longa.
+                            let wait = pinned_refusal_backoff(pinned_refusals);
+                            pinned_refusals = pinned_refusals.saturating_add(1);
+                            if pinned_refusals > 1 {
+                                crate::live_log::log_line(&format!(
+                                    "[{}] meta fixada {} recusada {}× seguidas — nova tentativa em {}s", tick + 1, key, pinned_refusals, wait.as_secs()
+                                ));
+                            }
+                            sleep_loop_wait(wait, name, account, stop).await;
+                            continue;
                         } else {
                             crate::live_log::log_line(&format!(
                                 "[{}] {:?} → {:?} ✗ recusado, meta de conquista {} pulada por {} ticks da conta — {}", tick + 1, candidate, step, key, ACH_SKIP_LONG, e
@@ -4681,6 +4713,60 @@ mod tests {
         assert!(!account.with(|a| a.goal_skipped("Hero", &goal, now_tick)).await, "recusa em meta fixada não chama skip_goal");
         assert!(saw_stuck.load(std::sync::atomic::Ordering::SeqCst), "stuck foi publicado após a recusa");
         assert_eq!(t.snapshot().unwrap().characters[0].stuck, None, "sucesso do passo Achieve limpa stuck");
+    }
+
+    #[test]
+    fn pinned_refusal_backoff_doubles_from_the_noop_tick_up_to_ten_minutes() {
+        let s = |n| pinned_refusal_backoff(n).as_secs();
+        assert_eq!((s(0), s(1), s(2), s(3)), (5, 10, 20, 40));
+        assert_eq!(s(7), 600, "5 × 2^7 = 640 → teto de 10 min");
+        assert_eq!(s(u32::MAX), 600, "sem overflow");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_pinned_refusals_back_off_exponentially_keep_the_pin_and_reset_on_success() {
+        use crate::planner::cost::WorkKind;
+        use crate::planner::rank::Goal;
+        use crate::telemetry::Telemetry;
+
+        let k = world();
+        let mut ch = character_full_hp(2, 0);
+        ch.name = "Hero".into();
+        ch.account = String::new();
+        ch.mining_level = 1;
+        let ch_after = ch.clone();
+        let mock = MockGameClient::new(ch);
+        // 3 recusas seguidas da API e depois sucesso.
+        for _ in 0..3 {
+            mock.push_gather(Err(GameError::SkillLevelTooLow { message: "skill too low".into() }));
+        }
+        mock.push_gather(Ok(crate::models::GatherData { character: ch_after, ..gather_ok() }));
+        let t = Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        let goal = Goal {
+            achievement: "mine_copper".into(), objective: 0,
+            kind: WorkKind::Gather { resource: "copper_rocks".into(), item: "copper_ore".into() },
+            prerequisite: None, value: 5.0, since: 0,
+        };
+        account.with(|a| set_pinned_goal(a, "Hero", goal.clone(), 100, 600.0)).await;
+
+        // Durante a 3ª espera (20 s, começa em ~15 s) o pin segue com o motivo de travamento.
+        let t_obs = t.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_c = seen.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+            *seen_c.lock().unwrap() = t_obs.snapshot().unwrap().characters[0].stuck.clone();
+        });
+        let started = tokio::time::Instant::now();
+        let out = live_loop_with_clock_shared(&mock, "Hero", &k, &prof(), Some(1), &fixed_clock, &account).await;
+        assert_eq!(out.end, crate::supervisor::RunEnd::Finished);
+        // Esperas 5 + 10 + 20 s (sem backoff seriam 3 × 5 s).
+        assert!(started.elapsed() >= std::time::Duration::from_secs(35), "{:?}", started.elapsed());
+        assert!(seen.lock().unwrap().as_deref().is_some_and(|s| s.contains("recusado")), "{:?}", seen.lock().unwrap());
+        let now_tick = account.with(|a| a.account_tick()).await;
+        assert!(!account.with(|a| a.goal_skipped("Hero", &goal, now_tick)).await, "pin mantido, sem skip");
+        assert_eq!(t.snapshot().unwrap().characters[0].stuck, None, "sucesso limpa");
     }
 
     #[tokio::test(start_paused = true)]

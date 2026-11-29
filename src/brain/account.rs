@@ -590,6 +590,10 @@ pub struct AccountState {
     pub ranked: Arc<Vec<Ranked>>,
     // Segundos individuais estimados para metas fixadas no último plano.
     pin_seconds: HashMap<String, f64>,
+    // Pins ativos sem caminho no último plano aplicado (personagem → motivo já com o prefixo da
+    // UI). Só muda quando o motivo muda: é o que garante 1 linha de log por mudança e que a marca
+    // `stuck` do planejador caia quando o pin resolve, some ou troca.
+    pin_unresolved: HashMap<String, String>,
     // Geração de progresso do último plano feito (None = nunca), pedido de replanejar (pulo de meta),
     // época monotônica contra aplicação fora de ordem (refresh_plan vs replan_now) e o claim de quem
     // está calculando agora.
@@ -753,9 +757,18 @@ impl AccountHandle {
     /// `chars_seen` e o pin em `Control`. Telemetria é publicada sob o lock da conta (ordem fixa
     /// conta → telemetria, igual a `publish_views`) para que um `cmd_resume` + `replan_now`
     /// concorrente nunca seja sobrescrito por `None` fora de ordem.
+    ///
+    /// Só age se `who` AINDA está pausado dentro do lock: entre o chamador ver a pausa (live_loop
+    /// no limite do tick, hook `on_pause` do supervisor) e este lock, um `cmd_resume` +
+    /// replanejamento pode ter terminado — apagar a meta nova aí deixaria o personagem sem meta
+    /// até o próximo plano (review final, M1).
     pub async fn release_for_pause(&self, who: &str) {
         self.with(|a| {
+            if !a.control.is_paused(who) {
+                return;
+            }
             a.requests.forget_character(who);
+            a.pin_unresolved.remove(who);
             a.goals.remove(who);
             a.choices.remove(who);
             if let Some(w) = &mut a.window_goals {
@@ -764,6 +777,7 @@ impl AccountHandle {
             if self.telemetry.is_enabled() {
                 self.telemetry.goal(who, None);
                 self.telemetry.character_stuck(who, None);
+                self.telemetry.planner_stuck(who, None);
             }
         })
         .await;
@@ -820,16 +834,24 @@ impl AccountHandle {
             if job_epoch != a.plan_epoch {
                 // Plano obsoleto: houve mutação de controle, progresso novo ou outro plano mais
                 // recente enquanto este calculava fora do lock — descarta para não reverter nada.
+                // Mas pede outro (review final, M2): a mudança que este plano cobria pode não estar
+                // em nenhum plano em voo (begin_plan limpou o pedido), e sem isto esperaria o
+                // próximo período. Sem `mark_plan_dirty`: subir a época descartaria também o
+                // plano mais novo, que é válido.
+                a.plan_dirty = true;
                 if pruned_skips && self.telemetry.is_enabled() {
                     self.telemetry.control_changed(a.control.view(now_utc));
                 }
                 return (Vec::new(), pruned_skips);
             }
-            let (lines, pins_cleared) = a.apply_plan(out, ms, rates, job_progress_gen);
+            let (lines, pins_cleared, stuck_changes) = a.apply_plan(out, ms, rates, job_progress_gen);
             let expired_pruned = a.control.prune_expired_skips(now_utc);
             let changed = pruned_skips || pins_cleared || expired_pruned;
             // PERF: a vista (ranking inteiro, ~91 conquistas) só é montada com a telemetria ligada.
             if self.telemetry.is_enabled() {
+                for (who, reason) in stuck_changes {
+                    self.telemetry.planner_stuck(&who, reason);
+                }
                 self.telemetry.planner(a.planner_view(ms));
                 if push_all_goals {
                     a.push_goal_views(&self.telemetry);
@@ -1593,16 +1615,19 @@ impl AccountState {
         (lines, cleared)
     }
 
-    /// Troca as metas; devolve as linhas de log (uma por personagem cuja meta mudou + o resumo) e
-    /// se algum pin concluído foi removido automaticamente.
+    /// Troca as metas; devolve as linhas de log (uma por personagem cuja meta mudou + o resumo),
+    /// se algum pin concluído foi removido automaticamente e as mudanças da marca `stuck` do
+    /// planejador (pin sem caminho no plano: Some(motivo) marca, None limpa).
+    #[allow(clippy::type_complexity)]
     fn apply_plan(
         &mut self,
         out: crate::planner::Plan,
         ms: u128,
         rates: crate::planner::cost::RateTable,
         progress_gen: u64,
-    ) -> (Vec<String>, bool) {
+    ) -> (Vec<String>, bool, Vec<(String, Option<String>)>) {
         let (mut lines, pins_cleared) = self.auto_clear_completed_pins();
+        let stuck_changes = self.update_unresolved_pins(&out.unresolved_pins, &mut lines);
         let mut names: Vec<&String> = out.goals.keys().chain(self.goals.keys()).collect();
         names.sort();
         names.dedup();
@@ -1636,7 +1661,43 @@ impl AccountState {
         self.plans_run += 1;
         // Carimba exatamente a geração de progresso que produziu este plano (imune a replan_now concorrente).
         self.goals_gen = progress_gen;
-        (lines, pins_cleared)
+        (lines, pins_cleared, stuck_changes)
+    }
+
+    // Compara os pins sem caminho deste plano com os do anterior: motivo novo ou diferente →
+    // marca + 1 linha de log; pin que resolveu, saiu (desfixado, pausado, concluído) ou trocou →
+    // limpa. O pin em si nunca é tocado aqui.
+    fn update_unresolved_pins(
+        &mut self,
+        unresolved: &HashMap<String, String>,
+        lines: &mut Vec<String>,
+    ) -> Vec<(String, Option<String>)> {
+        let mut changes = Vec::new();
+        // PERF: ≤ 5 entradas; ordena só para o log e os eventos saírem em ordem estável.
+        let mut gone: Vec<String> = self
+            .pin_unresolved
+            .keys()
+            .filter(|w| !unresolved.contains_key(*w))
+            .cloned()
+            .collect();
+        gone.sort_unstable();
+        for who in gone {
+            self.pin_unresolved.remove(&who);
+            lines.push(format!("controle: fixação de {who} voltou a ter caminho no plano (ou foi removida)"));
+            changes.push((who, None));
+        }
+        let mut now: Vec<(&String, &String)> = unresolved.iter().collect();
+        now.sort_unstable();
+        for (who, reason) in now {
+            let msg = format!("fixação sem caminho no plano: {reason}");
+            if self.pin_unresolved.get(who) == Some(&msg) {
+                continue;
+            }
+            lines.push(format!("controle: {who} — {msg} (pin mantido)"));
+            self.pin_unresolved.insert(who.clone(), msg.clone());
+            changes.push((who.clone(), Some(msg)));
+        }
+        changes
     }
 
     /// A meta de `who` agora (None: sem meta, pausado ou pulada até depois de `now`), com os
@@ -3270,6 +3331,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pin_without_path_in_plan_is_kept_and_marked_stuck_until_it_resolves_or_is_removed() {
+        use crate::world::models::{MapContent, MapInteractions, MapTile, Monster};
+        use protocol::{PinRequest, UnpinRequest};
+
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into())]);
+        let (h, mock, k) = (AccountHandle::with_telemetry(t.clone()), plan_mock(0), plan_world());
+        for tick in 0..2 { plan_tick(&h, &mock, &k, "a", tick).await; }
+        assert!(h.cmd_pin(&k, PinRequest { character: "a".into(), achievement: "ores".into(), objective: Some(0) }).await.ok);
+        let stuck = || t.snapshot().unwrap().characters[0].stuck.clone();
+        assert_eq!(stuck(), None);
+
+        // O mundo muda: o recurso de copper some do mapa → "ores" vira bloqueio duro para "a".
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let blocked = Knowledge::build(
+            vec![],
+            vec![tile(3, 0, "monster", "chicken"), tile(5, 5, "bank", "bank")],
+            vec![Monster { critical_strike: 0, initiative: 0, effects: vec![], code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
+                attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0, res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+                min_gold: 0, max_gold: 0, drops: vec![] }],
+            vec![],
+        );
+        crate::live_log::take_captured();
+        h.replan_now(&blocked).await;
+        assert_eq!(t.snapshot().unwrap().control.pins.len(), 1, "o pin nunca é largado");
+        let s = stuck().expect("pin sem caminho marca travado");
+        assert!(s.starts_with("fixação sem caminho no plano: ores #0"), "{s}");
+        let g = h.with(|a| a.goal_for("a", 2)).await;
+        assert!(g.as_ref().is_none_or(|g| !g.pinned), "{g:?}");
+        // Log 1x por mudança: replanejar de novo com o mesmo motivo não repete a linha.
+        h.replan_now(&blocked).await;
+        let lines = crate::live_log::take_captured();
+        assert_eq!(lines.iter().filter(|l| l.contains("sem caminho no plano")).count(), 1, "{lines:?}");
+
+        // O live_loop limpa só o que ELE marcou: o motivo do plano fica.
+        t.character_stuck("a", None);
+        assert_eq!(stuck().as_deref(), Some(s.as_str()));
+
+        // O caminho volta → o pin resolve e o motivo some.
+        h.replan_now(&k).await;
+        assert_eq!(stuck(), None);
+        assert!(h.with(|a| a.goal_for("a", 2)).await.unwrap().pinned);
+
+        // Sem caminho de novo e então desfixado → limpa.
+        h.replan_now(&blocked).await;
+        assert!(stuck().is_some());
+        assert!(h.cmd_unpin(&blocked, UnpinRequest { character: "a".into() }).await.ok);
+        assert_eq!(stuck(), None);
+    }
+
+    #[tokio::test]
     async fn release_for_pause_clears_goal_and_stuck_and_resume_restores_goal() {
         use protocol::CharacterRequest;
 
@@ -3290,6 +3401,43 @@ mod tests {
         assert!(h.cmd_resume(&k, CharacterRequest { character: "a".into() }).await.ok);
         let snap2 = t.snapshot().unwrap();
         assert_eq!(snap2.characters[0].goal.as_ref().unwrap().achievement, "chickens");
+    }
+
+    #[tokio::test]
+    async fn discarded_stale_plan_asks_for_a_new_one() {
+        // Review final, M2: o plano descartado por época velha não pode deixar o pedido de
+        // replanejamento "consumido" — senão a mudança que ele cobria espera o próximo período.
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        let ca = plan_char("a");
+        h.with(|a| { a.observe_tick("a", 1); a.publish_character(&ca); }).await;
+        h.refresh_achievements(&mock, "a", 0, "acc").await;
+        let (claim, stale) = h.with(|a| a.begin_plan(1)).await.expect("deveria iniciar plano");
+        // Outro plano começa (época sobe, pedido limpo) e ainda não aplicou.
+        let _newer = h.with(|a| a.begin_plan_now()).await.unwrap();
+        assert!(!h.with(|a| a.plan_dirty).await);
+        h.execute_plan_job(&k, stale, false).await;
+        drop(claim);
+        assert!(h.with(|a| a.plan_dirty).await, "descarte pede replanejamento");
+    }
+
+    #[tokio::test]
+    async fn release_for_pause_after_a_concurrent_resume_keeps_the_fresh_goal() {
+        // Corrida (review final, M1): o live_loop viu a pausa, mas o `cmd_resume` + replanejamento
+        // terminaram antes do release tomar o lock. Release tardio não pode apagar a meta nova.
+        use protocol::CharacterRequest;
+
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into())]);
+        let (h, mock, k) = (AccountHandle::with_telemetry(t.clone()), plan_mock(0), plan_world());
+        for tick in 0..2 { plan_tick(&h, &mock, &k, "a", tick).await; }
+        assert!(h.cmd_pause(&k, CharacterRequest { character: "a".into() }).await.ok);
+        assert!(h.cmd_resume(&k, CharacterRequest { character: "a".into() }).await.ok);
+        let req_id = h.with(|a| a.requests.post("copper_bar", 1, "b", 0).unwrap()).await;
+        assert!(h.with(|a| a.requests.claim(req_id, "a", 0)).await);
+
+        h.release_for_pause("a").await;
+        assert_eq!(h.with(|a| a.goal_for("a", 1)).await.unwrap().goal.achievement, "chickens");
+        assert!(t.snapshot().unwrap().characters[0].goal.is_some(), "vista da meta preservada");
+        assert!(!h.with(|a| a.requests.get(req_id).unwrap().is_open()).await, "claim de quem não está pausado fica");
     }
 }
 
