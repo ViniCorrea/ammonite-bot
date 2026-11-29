@@ -1,19 +1,20 @@
 import { Activity, Coins, HeartPulse, LayoutGrid, ListOrdered, Settings, type LucideIcon } from "lucide-react";
 import { motion } from "motion/react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { WORKSPACE_SHORTCUT } from "@/lib/commands";
 import { cn } from "@/lib/utils";
 import { useSettings, WORKSPACE_LABEL, type Workspace } from "@/state/settings";
 import { Kbd } from "./bits";
 
-type Item = { workspace: Workspace; icon: LucideIcon; shortcut: string };
+type Item = { workspace: Workspace; icon: LucideIcon };
 
 export const RAIL_ITEMS: Item[] = [
-  { workspace: "fleet", icon: LayoutGrid, shortcut: "1" },
-  { workspace: "planner", icon: ListOrdered, shortcut: "2" },
-  { workspace: "activity", icon: Activity, shortcut: "3" },
-  { workspace: "health", icon: HeartPulse, shortcut: "4" },
+  { workspace: "fleet", icon: LayoutGrid },
+  { workspace: "planner", icon: ListOrdered },
+  { workspace: "activity", icon: Activity },
+  { workspace: "health", icon: HeartPulse },
 ];
-const SETTINGS: Item = { workspace: "settings", icon: Settings, shortcut: "," };
+export const SETTINGS_ITEM: Item = { workspace: "settings", icon: Settings };
 
 const ITEM =
   "relative grid size-9 place-items-center rounded-lg text-muted-foreground transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring";
@@ -38,7 +39,7 @@ export function Rail() {
         </TooltipContent>
       </Tooltip>
       <div className="flex-1" />
-      <RailButton item={SETTINGS} />
+      <RailButton item={SETTINGS_ITEM} />
     </nav>
   );
 }
@@ -75,7 +76,7 @@ function RailButton({ item }: { item: Item }) {
       </TooltipTrigger>
       <TooltipContent side="right" sideOffset={8}>
         {label}
-        <Kbd className="border-black/15 bg-black/10 text-background/70">{item.shortcut}</Kbd>
+        <Kbd className="border-black/15 bg-black/10 text-background/70">{WORKSPACE_SHORTCUT[item.workspace]}</Kbd>
       </TooltipContent>
     </Tooltip>
   );

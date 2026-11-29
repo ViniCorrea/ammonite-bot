@@ -39,12 +39,14 @@ function CommandDialog({
   children,
   className,
   showCloseButton = false,
+  contentProps,
   ...props
 }: React.ComponentProps<typeof Dialog> & {
   title?: string
   description?: string
   className?: string
   showCloseButton?: boolean
+  contentProps?: React.ComponentProps<typeof DialogContent>
 }) {
   return (
     <Dialog {...props}>
@@ -58,6 +60,7 @@ function CommandDialog({
           className
         )}
         showCloseButton={showCloseButton}
+        {...contentProps}
       >
         {children}
       </DialogContent>

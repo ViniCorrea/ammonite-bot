@@ -8,9 +8,10 @@ import { demoSnapshot } from "./fixtures";
 
 /**
  * `still`: sem animação (capturas de tela). `state`: "stale", "offline" ou "incompatible" para ver os avisos de
- * conexão. `workspace`: tela inicial, para capturar outras telas além da Fleet.
+ * conexão. `workspace`: tela inicial, para capturar outras telas além da Fleet. `palette`: começa com a
+ * paleta de comandos aberta.
  */
-export function startDemo(still: boolean, state: string | null = null, workspace: string | null = null) {
+export function startDemo(still: boolean, state: string | null = null, workspace: string | null = null, palette = false) {
   const now = Date.now();
   const bot = useBot.getState();
   bot.reset();
@@ -36,6 +37,7 @@ export function startDemo(still: boolean, state: string | null = null, workspace
   }
   // `setState` direto, não `setReducedMotion`: a captura de tela não vira preferência salva.
   if (workspace !== null && workspace in WORKSPACE_LABEL) useSettings.getState().go(workspace as Workspace);
+  if (palette) useSettings.getState().setPaletteOpen(true);
   // `skipAnimations` também pula fades: a captura de tela sai no estado final, não no meio.
   if (still) {
     useSettings.setState({ reducedMotion: "on" });

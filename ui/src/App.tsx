@@ -1,5 +1,6 @@
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { useEffect } from "react";
+import { CommandPalette } from "@/components/shell/CommandPalette";
 import { ConnectionBanner } from "@/components/shell/ConnectionBanner";
 import { IncompatibleScreen } from "@/components/shell/IncompatibleScreen";
 import { OfflineScreen } from "@/components/shell/OfflineScreen";
@@ -9,6 +10,7 @@ import { TitleBar } from "@/components/shell/TitleBar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useBotConnection } from "@/hooks/useBotConnection";
 import { motionConfigValue, useReducedMotionPref } from "@/hooks/useReducedMotionPref";
+import { useShortcuts } from "@/hooks/useShortcuts";
 import { activeProfile, useSettings, type Workspace } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { ComingSoon } from "@/workspaces/ComingSoon";
@@ -31,6 +33,7 @@ function LiveApp() {
 function Shell({ demo = false, reconnectNow }: { demo?: boolean; reconnectNow(): void }) {
   const pref = useSettings((s) => s.reducedMotion);
   const reduced = useReducedMotionPref();
+  useShortcuts();
 
   // As animações em CSS (pulso, spinner, transições) seguem o mesmo ajuste que o Motion.
   useEffect(() => {
@@ -50,6 +53,7 @@ function Shell({ demo = false, reconnectNow }: { demo?: boolean; reconnectNow():
           </div>
           <StatusBar demo={demo} />
         </div>
+        <CommandPalette reconnect={reconnectNow} />
       </TooltipProvider>
     </MotionConfig>
   );
