@@ -10,8 +10,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use protocol::{
-    AccountView, CharacterView, ControlState, CooldownView, ErrorCount, Event, EventPayload,
-    GoalView, HealthView, PlannerView, RateView, RunState, Snapshot, StepInfo, SupervisorView,
+    AccountView, CharacterView, CircuitBreakerTrip, ControlState, CooldownView, ErrorCount, Event,
+    EventPayload, GoalView, HealthSample, HealthView, PlannerView, RateView, RunState, Snapshot,
+    StepInfo, SupervisorView,
 };
 use tokio::sync::broadcast;
 
@@ -21,6 +22,12 @@ pub const RING_CAPACITY: usize = 20_000;
 pub const BUS_CAPACITY: usize = 1_024;
 /// Quantos planos entram em `PlannerView.trend`.
 pub const PLANNER_TREND_LEN: usize = 24;
+/// Quantas amostras entram em `HealthView.samples` (120 × 30 s = 1 hora).
+pub const HEALTH_HISTORY_LEN: usize = 120;
+/// Cadência mínima entre amostras consecutivas em `HealthView.samples`.
+pub const HEALTH_SAMPLE_EVERY: chrono::Duration = chrono::Duration::seconds(30);
+/// Quantos disparos do circuit-breaker ficam guardados em `HealthView.circuit_breaker_trips`.
+pub const CIRCUIT_BREAKER_HISTORY_LEN: usize = 100;
 
 /// Handle barato de clonar; `Default` é a telemetria desligada (todo método vira no-op).
 #[derive(Debug, Clone, Default)]
@@ -41,6 +48,7 @@ struct State {
     characters: Vec<CharacterView>,
     planner: PlannerView,
     health: HealthView,
+    last_health_sample: Option<chrono::DateTime<chrono::Utc>>,
     control: ControlState,
     // Duas fontes de `CharacterView.stuck`: o live_loop (passo da meta fixada falhando) e o
     // planejador (pin sem caminho no plano). Separadas para um não apagar o motivo do outro; a
@@ -105,8 +113,28 @@ impl State {
     }
 
     fn emit_health(&mut self) {
+        // PERF: clona `HealthView` inteiro (vetores limitados a 120 amostras + 100 disparos) ao
+        // emitir; o evento sai no máximo a cada 5–30 s (ou em erro), então evitar o clone com
+        // `Arc` não compensa complicar o crate `protocol`.
         let health = self.health.clone();
         self.emit(EventPayload::HealthUpdated { health });
+    }
+
+    // Grava uma amostra se nunca houve amostra ou se passou `HEALTH_SAMPLE_EVERY` desde a última.
+    fn maybe_push_health_sample(&mut self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        if !self.last_health_sample.is_none_or(|t| now - t >= HEALTH_SAMPLE_EVERY) {
+            return false;
+        }
+        self.last_health_sample = Some(now);
+        self.health.samples.push(HealthSample {
+            at: now.to_rfc3339(),
+            rate: self.health.rate.clone(),
+            latency_ms: self.health.latency_ms,
+        });
+        // PERF: `drain` do início desloca os demais; com ≤ 120 amostras um `VecDeque` não ganha nada.
+        let excess = self.health.samples.len().saturating_sub(HEALTH_HISTORY_LEN);
+        self.health.samples.drain(..excess);
+        true
     }
 
     // Recalcula `stuck` a partir das duas fontes e emite se mudou.
@@ -154,6 +182,7 @@ impl Telemetry {
             characters,
             planner: PlannerView::default(),
             health: HealthView::default(),
+            last_health_sample: None,
             control: ControlState::default(),
             loop_stuck: HashMap::new(),
             planner_stuck: HashMap::new(),
@@ -228,13 +257,19 @@ impl Telemetry {
     }
 
     pub fn cooldown(&self, name: &str, cooldown: CooldownView, latency_ms: u32) {
+        self.cooldown_at(name, cooldown, latency_ms, chrono::Utc::now());
+    }
+
+    fn cooldown_at(&self, name: &str, cooldown: CooldownView, latency_ms: u32, now: chrono::DateTime<chrono::Utc>) {
         let Some(mut state) = self.lock() else { return };
         if !state.knows(name) {
             return;
         }
         state.update_character(name, |c| c.cooldown = Some(cooldown));
-        if state.health.latency_ms != Some(latency_ms) {
-            state.health.latency_ms = Some(latency_ms);
+        let latency_changed = state.health.latency_ms != Some(latency_ms);
+        state.health.latency_ms = Some(latency_ms);
+        let sampled = state.maybe_push_health_sample(now);
+        if latency_changed || sampled {
             state.emit_health();
         }
     }
@@ -314,11 +349,36 @@ impl Telemetry {
     }
 
     pub fn rate(&self, rate: Vec<RateView>) {
+        self.rate_at(rate, chrono::Utc::now());
+    }
+
+    fn rate_at(&self, rate: Vec<RateView>, now: chrono::DateTime<chrono::Utc>) {
         let Some(mut state) = self.lock() else { return };
-        if state.health.rate == rate {
+        let changed = state.health.rate != rate;
+        if changed {
+            state.health.rate = rate;
+        }
+        let sampled = state.maybe_push_health_sample(now);
+        if changed || sampled {
+            state.emit_health();
+        }
+    }
+
+    /// Registra um disparo do circuit-breaker para `name` (ignora personagem desconhecido).
+    pub fn circuit_breaker_trip(&self, name: &str, reason: &str) {
+        let Some(mut state) = self.lock() else { return };
+        if !state.knows(name) {
             return;
         }
-        state.health.rate = rate;
+        state.health.circuit_breaker_total = state.health.circuit_breaker_total.saturating_add(1);
+        state.health.circuit_breaker_trips.push(CircuitBreakerTrip {
+            at: chrono::Utc::now().to_rfc3339(),
+            character: name.to_string(),
+            reason: reason.to_string(),
+        });
+        // PERF: `drain` do início desloca os demais; com ≤ 100 disparos raros um `VecDeque` não ganha nada.
+        let excess = state.health.circuit_breaker_trips.len().saturating_sub(CIRCUIT_BREAKER_HISTORY_LEN);
+        state.health.circuit_breaker_trips.drain(..excess);
         state.emit_health();
     }
 
@@ -523,6 +583,7 @@ mod tests {
         t.step_started("Z", step());
         t.step_finished("Z", false, Some(499), None);
         t.supervisor("Z", SupervisorView { state: RunState::Sleeping, ..Default::default() });
+        t.circuit_breaker_trip("Z", "500");
         t.step_finished("A", false, Some(499), None);
 
         let snap = t.snapshot().unwrap();
@@ -724,5 +785,84 @@ mod tests {
         assert_eq!(calls, 1);
         let events = t.snapshot().unwrap().recent_events;
         assert_eq!(events[0].payload, EventPayload::Log { character: Some("A".into()), line: "dentro".into() });
+    }
+
+    #[test]
+    fn health_samples_record_at_interval_and_are_bounded() {
+        let t = fleet();
+        let (_, mut rx) = t.subscribe().unwrap();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let rate1 = vec![RateView { bucket: "action".into(), used: 10, limit: 100 }];
+        let rate2 = vec![RateView { bucket: "action".into(), used: 20, limit: 100 }];
+
+        // Primeira atualização grava a primeira amostra.
+        t.rate_at(rate1.clone(), t0);
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.health.samples.len(), 1);
+        assert_eq!(snap.health.samples[0].at, t0.to_rfc3339());
+        assert_eq!(snap.health.samples[0].rate, rate1);
+        assert_eq!(snap.health.samples[0].latency_ms, None);
+        assert!(matches!(rx.try_recv().unwrap().payload, EventPayload::HealthUpdated { .. }));
+
+        // 10 s depois: atualiza os escalares `rate`/`latency_ms` sem duplicar amostra.
+        let t10 = t0 + chrono::Duration::seconds(10);
+        t.rate_at(rate2.clone(), t10);
+        assert!(matches!(rx.try_recv().unwrap().payload, EventPayload::HealthUpdated { .. }));
+        t.cooldown_at("A", cooldown(), 85, t10);
+        assert!(matches!(rx.try_recv().unwrap().payload, EventPayload::CharacterUpdated { .. }));
+        assert!(matches!(rx.try_recv().unwrap().payload, EventPayload::HealthUpdated { .. }));
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.health.rate, rate2);
+        assert_eq!(snap.health.latency_ms, Some(85));
+        assert_eq!(snap.health.samples.len(), 1);
+
+        // 30 s depois: grava a 2ª amostra mesmo com `rate` inalterado e emite HealthUpdated.
+        let t30 = t0 + HEALTH_SAMPLE_EVERY;
+        t.rate_at(rate2.clone(), t30);
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.health.samples.len(), 2);
+        assert_eq!(snap.health.samples[1].at, t30.to_rfc3339());
+        assert_eq!(snap.health.samples[1].rate, rate2);
+        assert_eq!(snap.health.samples[1].latency_ms, Some(85));
+        assert!(matches!(rx.try_recv().unwrap().payload, EventPayload::HealthUpdated { .. }));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+        // Após HEALTH_HISTORY_LEN + 5 intervalos no total, mantém só os mais recentes.
+        for i in 2..(HEALTH_HISTORY_LEN + 5) {
+            let ti = t0 + HEALTH_SAMPLE_EVERY * i as i32;
+            t.rate_at(rate2.clone(), ti);
+        }
+        let samples = t.snapshot().unwrap().health.samples;
+        assert_eq!(samples.len(), HEALTH_HISTORY_LEN);
+        assert_eq!(samples[0].at, (t0 + HEALTH_SAMPLE_EVERY * 5).to_rfc3339());
+        assert_eq!(
+            samples[HEALTH_HISTORY_LEN - 1].at,
+            (t0 + HEALTH_SAMPLE_EVERY * (HEALTH_HISTORY_LEN + 4) as i32).to_rfc3339()
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_trips_increment_total_and_bound_history() {
+        let t = fleet();
+        let (_, mut rx) = t.subscribe().unwrap();
+        let total = CIRCUIT_BREAKER_HISTORY_LEN + 3;
+
+        for i in 0..total {
+            t.circuit_breaker_trip("A", &format!("erro {i}"));
+            let ev = rx.try_recv().unwrap();
+            assert!(matches!(ev.payload, EventPayload::HealthUpdated { .. }));
+        }
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.health.circuit_breaker_total, total as u32);
+        assert_eq!(snap.health.circuit_breaker_trips.len(), CIRCUIT_BREAKER_HISTORY_LEN);
+        assert_eq!(snap.health.circuit_breaker_trips[0].character, "A");
+        assert_eq!(snap.health.circuit_breaker_trips[0].reason, "erro 3");
+        assert_eq!(
+            snap.health.circuit_breaker_trips[CIRCUIT_BREAKER_HISTORY_LEN - 1].reason,
+            format!("erro {}", total - 1)
+        );
+        assert!(chrono::DateTime::parse_from_rfc3339(&snap.health.circuit_breaker_trips[0].at).is_ok());
     }
 }

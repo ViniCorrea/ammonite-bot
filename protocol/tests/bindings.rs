@@ -5,9 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use artifactsmmo_protocol::{
-    CharacterRequest, ClientMessage, CommandError, CommandResult, ControlState, Event,
-    EventPayload, GoalDecision, GoalSource, PROTOCOL_VERSION, PinRequest, PinView, RunState,
-    ServerMessage, SkipDuration, SkipRequest, SkipView, UnpinRequest, UnskipRequest,
+    CharacterRequest, CircuitBreakerTrip, ClientMessage, CommandError, CommandResult, ControlState,
+    ErrorCount, Event, EventPayload, GoalDecision, GoalSource, HealthSample, HealthView,
+    PROTOCOL_VERSION, PinRequest, PinView, RateView, RunState, ServerMessage, SkipDuration,
+    SkipRequest, SkipView, UnpinRequest, UnskipRequest,
 };
 use ts_rs::{Config, TS};
 
@@ -77,7 +78,7 @@ fn bindings_are_up_to_date() {
 
 #[test]
 fn wire_shape_is_tagged_and_numbers_are_js_safe() {
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
 
     let m = ServerMessage::Event(Event {
         seq: 7.0,
@@ -163,6 +164,49 @@ fn wire_shape_is_tagged_and_numbers_are_js_safe() {
     .unwrap();
     let _char_req: CharacterRequest =
         serde_json::from_value(serde_json::json!({ "character": "Ana" })).unwrap();
+
+    let health = HealthView {
+        errors_by_code: vec![ErrorCount { code: 500, count: 2 }],
+        rate: vec![RateView {
+            bucket: "action".into(),
+            used: 12,
+            limit: 60,
+        }],
+        latency_ms: Some(84),
+        samples: vec![HealthSample {
+            at: "2026-11-29T12:00:00Z".into(),
+            rate: vec![RateView {
+                bucket: "action".into(),
+                used: 12,
+                limit: 60,
+            }],
+            latency_ms: Some(84),
+        }],
+        circuit_breaker_trips: vec![CircuitBreakerTrip {
+            at: "2026-11-29T12:01:00Z".into(),
+            character: "Ana".into(),
+            reason: "500 internal error".into(),
+        }],
+        circuit_breaker_total: 1,
+    };
+    let health_ev = ServerMessage::Event(Event {
+        seq: 9.0,
+        at: "2026-11-29T12:01:00Z".into(),
+        payload: EventPayload::HealthUpdated {
+            health: health.clone(),
+        },
+    });
+    let health_json = serde_json::to_value(&health_ev).unwrap();
+    assert_eq!(health_json["type"], "Event");
+    assert_eq!(health_json["payload"]["kind"], "HealthUpdated");
+    assert_eq!(health_json["payload"]["health"]["samples"][0]["latency_ms"], 84);
+    assert_eq!(
+        health_json["payload"]["health"]["circuit_breaker_trips"][0]["character"],
+        "Ana"
+    );
+    assert_eq!(health_json["payload"]["health"]["circuit_breaker_total"], 1);
+    let roundtrip: HealthView = serde_json::from_value(health_json["payload"]["health"].clone()).unwrap();
+    assert_eq!(roundtrip, health);
 
     // Nenhum .ts gerado pode conter "bigint" (u64/i64 no fio).
     let tmp = tempfile::tempdir().unwrap();

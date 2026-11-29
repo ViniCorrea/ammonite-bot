@@ -15,7 +15,7 @@ use ts_rs::TS;
 // volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
 
 /// Versão do protocolo anunciada no `Hello`.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Mensagem do bot para a UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -312,6 +312,26 @@ pub struct HealthView {
     pub errors_by_code: Vec<ErrorCount>,
     pub rate: Vec<RateView>,
     pub latency_ms: Option<u32>,
+    /// Amostras periódicas (mais antiga → mais nova) para os gráficos de Saúde.
+    pub samples: Vec<HealthSample>,
+    /// Últimos disparos do circuit-breaker (mais antigo → mais novo).
+    pub circuit_breaker_trips: Vec<CircuitBreakerTrip>,
+    /// Total acumulado de disparos desde o início do bot.
+    pub circuit_breaker_total: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct HealthSample {
+    pub at: String,
+    pub rate: Vec<RateView>,
+    pub latency_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CircuitBreakerTrip {
+    pub at: String,
+    pub character: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

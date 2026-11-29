@@ -1634,6 +1634,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     tick + 1, candidate, step, consecutive_failures, MAX_CONSECUTIVE_FAILURES, e
                 ));
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                    crate::telemetry::current(|t, n| t.circuit_breaker_trip(n, &e.to_string()));
                     log_summary(
                         &StopReason::CircuitBreaker { last_error: e.to_string() },
                         tick, &counts, &character, &economy.summary(clock()).await,
@@ -2301,6 +2302,26 @@ mod tests {
             expected.push("gather()".to_string());
         }
         assert_eq!(mock.calls(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_circuit_breaker_records_telemetry_trip() {
+        let k = world();
+        let mock = MockGameClient::new(character_full_hp(2, 0));
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            mock.push_gather(Err(GameError::CharacterNotFound));
+        }
+        let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+
+        let end = live_loop_shared(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), None, &account).await;
+
+        assert_eq!(end, crate::supervisor::RunEnd::Stopped);
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.health.circuit_breaker_total, 1);
+        assert_eq!(snap.health.circuit_breaker_trips.len(), 1);
+        assert_eq!(snap.health.circuit_breaker_trips[0].character, "hero");
+        assert!(!snap.health.circuit_breaker_trips[0].reason.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
