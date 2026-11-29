@@ -1,14 +1,16 @@
-import { AlertCircle, KeyRound, Pencil, Plus, Trash2 } from "lucide-react";
+import { AlertCircle, Bell, KeyRound, Pencil, Plus, Trash2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { normalizeUrl, type Profile } from "@/connection/profiles";
 import { PROTOCOL_VERSION } from "@/connection/version";
 import { LANGUAGE_NAME, LANGUAGES, useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-import { useSettings, type ReducedMotion } from "@/state/settings";
+import { getPlatform, type NotificationPermissionState } from "@/platform";
+import { useSettings, type NotificationPrefs, type ReducedMotion } from "@/state/settings";
 import { useBot } from "@/state/store";
 
 const EXPAND = {
@@ -25,11 +27,14 @@ function newId(): string {
 
 export function Settings() {
   const { t } = useI18n();
+  const supportsAutostart = getPlatform().supportsAutostart;
   return (
     <div className="h-full overflow-y-auto">
       <div className="mx-auto flex max-w-[680px] flex-col gap-8 px-8 pt-8 pb-12">
         <h1 className="text-[17px] font-semibold tracking-[-0.015em] text-foreground">{t.settings.heading}</h1>
         <Connections />
+        <NotificationsSection />
+        {supportsAutostart && <AutostartSection />}
         <LanguageSection />
         <Motion />
         <About />
@@ -338,6 +343,191 @@ const Label = ({ htmlFor, children }: { htmlFor: string; children: React.ReactNo
     {children}
   </label>
 );
+
+const TRIGGER_KEYS: readonly Exclude<keyof NotificationPrefs, "enabled">[] = [
+  "characterStopped",
+  "restartBurst",
+  "achievementEarned",
+  "pinnedStuck",
+  "connectionLost",
+];
+
+function NotificationsSection() {
+  const prefs = useSettings((s) => s.notifications);
+  const setPref = useSettings((s) => s.setNotificationPref);
+  const { t } = useI18n();
+  const ids = useId();
+  const [permission, setPermission] = useState<NotificationPermissionState>("default");
+  const [requesting, setRequesting] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getPlatform()
+      .notificationPermission()
+      .then((state) => {
+        if (!cancelled) setPermission(state);
+      })
+      .catch(() => {
+        if (!cancelled) setPermission("unsupported");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleRequestPermission = async () => {
+    setRequesting(true);
+    try {
+      const next = await getPlatform().requestNotificationPermission();
+      setPermission(next);
+    } finally {
+      setRequesting(false);
+    }
+  };
+
+  const handleTest = async () => {
+    const platform = getPlatform();
+    let current = permission;
+    if (current === "default") {
+      current = await platform.requestNotificationPermission();
+      setPermission(current);
+    }
+    if (current === "granted") {
+      await platform.notify(t.notifications.testTitle, t.notifications.testBody);
+    }
+  };
+
+  const canTest = permission === "granted" || permission === "default";
+
+  return (
+    <Section
+      title={t.notifications.title}
+      description={t.notifications.desc}
+      action={
+        <div className="flex items-center gap-2">
+          {permission === "default" && (
+            <Button size="sm" variant="outline" disabled={requesting} onClick={() => void handleRequestPermission()}>
+              {t.notifications.requestPermission}
+            </Button>
+          )}
+          <Button size="sm" variant="outline" disabled={!canTest} onClick={() => void handleTest()}>
+            <Bell />
+            {t.notifications.testButton}
+          </Button>
+        </div>
+      }
+    >
+      <div className="overflow-hidden rounded-xl border border-border bg-card">
+        <div className="flex items-center justify-between gap-4 border-b border-border bg-white/[0.015] px-4 py-2.5 text-[12px]">
+          <span className="text-muted-foreground">{t.notifications.permissionLabel}</span>
+          <span
+            className={cn(
+              "rounded-full px-2 py-0.5 text-[11px] font-medium",
+              permission === "granted"
+                ? "bg-status-ok/15 text-status-ok"
+                : permission === "denied"
+                  ? "bg-status-critical/15 text-status-critical"
+                  : "bg-white/[0.06] text-muted-foreground",
+            )}
+          >
+            {t.notifications.permissionStatus[permission]}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 border-b border-border px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <label htmlFor={`${ids}-enabled`} className="block cursor-pointer font-medium text-foreground">
+              {t.notifications.masterLabel}
+            </label>
+            <p id={`${ids}-enabled-desc`} className="mt-0.5 text-[12px] text-muted-foreground">
+              {t.notifications.masterDesc}
+            </p>
+          </div>
+          <Switch
+            id={`${ids}-enabled`}
+            aria-describedby={`${ids}-enabled-desc`}
+            checked={prefs.enabled}
+            onCheckedChange={(checked) => setPref("enabled", checked)}
+          />
+        </div>
+
+        <ul className="divide-y divide-border">
+          {TRIGGER_KEYS.map((key) => {
+            const copy = t.notifications.triggers[key];
+            const rowId = `${ids}-${key}`;
+            return (
+              <li
+                key={key}
+                className={cn("flex items-center justify-between gap-4 px-4 py-3 transition-opacity", !prefs.enabled && "opacity-50")}
+              >
+                <div className="min-w-0 flex-1">
+                  <label
+                    htmlFor={rowId}
+                    className={cn("block font-medium text-foreground", prefs.enabled && "cursor-pointer")}
+                  >
+                    {copy.label}
+                  </label>
+                  <p id={`${rowId}-desc`} className="mt-0.5 text-[12px] text-muted-foreground">
+                    {copy.desc}
+                  </p>
+                </div>
+                <Switch
+                  id={rowId}
+                  aria-describedby={`${rowId}-desc`}
+                  checked={prefs[key]}
+                  disabled={!prefs.enabled}
+                  onCheckedChange={(checked) => setPref(key, checked)}
+                />
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    </Section>
+  );
+}
+
+/** Visível apenas no aplicativo desktop Tauri (`supportsAutostart`). */
+function AutostartSection() {
+  const { t } = useI18n();
+  const id = useId();
+  const [enabled, setEnabled] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getPlatform()
+      .isAutostartEnabled()
+      .then((value) => {
+        if (!cancelled) setEnabled(value);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleToggle = async (next: boolean) => {
+    setSaving(true);
+    try {
+      await getPlatform().setAutostartEnabled(next);
+      setEnabled(next);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Section title={t.desktop.autostartTitle} description={t.desktop.autostartDesc}>
+      <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-card px-4 py-3">
+        <label htmlFor={id} className="min-w-0 flex-1 cursor-pointer font-medium text-foreground">
+          {t.desktop.autostartLabel}
+        </label>
+        <Switch id={id} checked={enabled} disabled={saving} onCheckedChange={(checked) => void handleToggle(checked)} />
+      </div>
+    </Section>
+  );
+}
 
 function LanguageSection() {
   const value = useSettings((s) => s.language);

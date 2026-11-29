@@ -1,0 +1,88 @@
+// Adaptador desktop Tauri v2: imports dinâmicos e preguiçosos para que carregar `platform/`
+// num navegador nunca execute IPC nem puxe módulos Tauri antes da hora.
+import type { NotificationPermissionState, PlatformAdapter } from "./types";
+
+function normalizePermission(raw: unknown): NotificationPermissionState {
+  if (raw === "granted" || raw === "denied" || raw === "default") return raw;
+  return "default";
+}
+
+export const tauriAdapter: PlatformAdapter = {
+  isDesktop: true,
+  hasWindowControls: true,
+  supportsAutostart: true,
+  async minimizeWindow(): Promise<void> {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().minimize();
+  },
+  async toggleMaximizeWindow(): Promise<void> {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().toggleMaximize();
+  },
+  async isWindowMaximized(): Promise<boolean> {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    return await getCurrentWindow().isMaximized();
+  },
+  async onWindowMaximizedChange(cb: (maximized: boolean) => void): Promise<() => void> {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const win = getCurrentWindow();
+    let last = await win.isMaximized();
+    // Tauri v2 não emite um evento dedicado de maximização; observamos `onResized` e filtramos mudanças.
+    // PERF: durante arrasto de borda `onResized` dispara por quadro; se houver pressão de IPC, debouncar.
+    const unlisten = await win.onResized(async () => {
+      try {
+        const next = await win.isMaximized();
+        if (next !== last) {
+          last = next;
+          cb(next);
+        }
+      } catch {
+        // Janela pode estar fechando durante o redimensionamento.
+      }
+    });
+    return unlisten;
+  },
+  async closeWindow(): Promise<void> {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().close();
+  },
+  async notificationPermission(): Promise<NotificationPermissionState> {
+    try {
+      const { isPermissionGranted } = await import("@tauri-apps/plugin-notification");
+      return (await isPermissionGranted()) ? "granted" : "default";
+    } catch {
+      return "unsupported";
+    }
+  },
+  async requestNotificationPermission(): Promise<NotificationPermissionState> {
+    try {
+      const { isPermissionGranted, requestPermission } = await import("@tauri-apps/plugin-notification");
+      if (await isPermissionGranted()) return "granted";
+      return normalizePermission(await requestPermission());
+    } catch {
+      return "unsupported";
+    }
+  },
+  async notify(title: string, body: string): Promise<void> {
+    try {
+      const { isPermissionGranted, sendNotification } = await import("@tauri-apps/plugin-notification");
+      if (!(await isPermissionGranted())) return;
+      sendNotification({ title, body });
+    } catch {
+      // Falha silenciosa: notificação nunca deve interromper o fluxo principal.
+    }
+  },
+  async isAutostartEnabled(): Promise<boolean> {
+    try {
+      const { isEnabled } = await import("@tauri-apps/plugin-autostart");
+      return await isEnabled();
+    } catch {
+      return false;
+    }
+  },
+  async setAutostartEnabled(enabled: boolean): Promise<void> {
+    const { enable, disable } = await import("@tauri-apps/plugin-autostart");
+    if (enabled) await enable();
+    else await disable();
+  },
+};

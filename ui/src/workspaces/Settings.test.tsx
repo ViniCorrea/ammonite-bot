@@ -1,11 +1,13 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { setPlatformForTest, type PlatformAdapter } from "@/platform";
 import { createSettings, useSettings } from "@/state/settings";
 import { resetStores } from "@/test/stores";
 import { Settings } from "./Settings";
 
 beforeEach(resetStores);
+afterEach(() => setPlatformForTest(null));
 
 const renderSettings = () =>
   render(
@@ -81,4 +83,83 @@ it("an_armed_delete_disarms_when_focus_leaves", async () => {
   await user.click(screen.getByRole("button", { name: "Add connection" }));
   expect(screen.queryByRole("button", { name: "Confirm delete VM" })).not.toBeInTheDocument();
   expect(useSettings.getState().profiles).toHaveLength(2);
+});
+
+function desktopAdapter(over: Partial<PlatformAdapter> = {}): PlatformAdapter {
+  return {
+    isDesktop: true,
+    hasWindowControls: true,
+    supportsAutostart: true,
+    minimizeWindow: async () => {},
+    toggleMaximizeWindow: async () => {},
+    isWindowMaximized: async () => false,
+    onWindowMaximizedChange: async () => () => {},
+    closeWindow: async () => {},
+    notificationPermission: async () => "granted",
+    requestNotificationPermission: async () => "granted",
+    notify: async () => {},
+    isAutostartEnabled: async () => false,
+    setAutostartEnabled: async () => {},
+    ...over,
+  };
+}
+
+it("notifications_section_renders_toggles_permission_and_test_button", async () => {
+  const notify = vi.fn(async () => {});
+  setPlatformForTest(desktopAdapter({ supportsAutostart: false, notify }));
+  const user = userEvent.setup();
+  renderSettings();
+
+  // Status de permissão e botão de teste aparecem.
+  expect(await screen.findByText("Allowed")).toBeInTheDocument();
+  const testBtn = screen.getByRole("button", { name: "Send test" });
+  await user.click(testBtn);
+  expect(notify).toHaveBeenCalledWith("Artifacts Control", "Notifications are working.");
+
+  // Chave geral + 5 gatilhos.
+  const master = screen.getByRole("switch", { name: "Enable notifications" });
+  const stopped = screen.getByRole("switch", { name: "Character stopped" });
+  const burst = screen.getByRole("switch", { name: "Restart burst" });
+  const ach = screen.getByRole("switch", { name: "Achievement earned" });
+  const stuck = screen.getByRole("switch", { name: "Pinned goal stuck" });
+  const lost = screen.getByRole("switch", { name: "Connection lost" });
+
+  expect(master).toHaveAttribute("aria-checked", "true");
+  expect(stopped).toHaveAttribute("aria-checked", "true");
+  expect(burst).toHaveAttribute("aria-checked", "true");
+  expect(ach).toHaveAttribute("aria-checked", "true");
+  expect(stuck).toHaveAttribute("aria-checked", "true");
+  expect(lost).toHaveAttribute("aria-checked", "true");
+
+  await user.click(burst);
+  expect(useSettings.getState().notifications.restartBurst).toBe(false);
+  expect(createSettings(localStorage).getState().notifications.restartBurst).toBe(false);
+
+  await user.click(master);
+  expect(useSettings.getState().notifications.enabled).toBe(false);
+  expect(stopped).toBeDisabled();
+});
+
+it("autostart_section_is_hidden_in_browser_and_interactive_in_desktop", async () => {
+  // No navegador padrão, a seção não aparece.
+  const { unmount } = renderSettings();
+  expect(screen.queryByRole("switch", { name: "Launch on system startup" })).not.toBeInTheDocument();
+  unmount();
+
+  // No adaptador desktop, aparece e chama setAutostartEnabled.
+  const setAutostartEnabled = vi.fn(async () => {});
+  setPlatformForTest(
+    desktopAdapter({
+      isAutostartEnabled: async () => true,
+      setAutostartEnabled,
+    }),
+  );
+  const user = userEvent.setup();
+  renderSettings();
+
+  const toggle = screen.getByRole("switch", { name: "Launch on system startup" });
+  await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
+  await user.click(toggle);
+  expect(setAutostartEnabled).toHaveBeenCalledWith(false);
+  await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
 });

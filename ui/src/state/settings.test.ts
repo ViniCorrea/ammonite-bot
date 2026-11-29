@@ -141,3 +141,45 @@ it("split_sizes_persist_clamped_and_detail_character_is_per_session", () => {
   storage.setItem("artifacts-control.prefs", JSON.stringify({ splitSizes: { detail: "x", planner: 30, huge: 900 } }));
   expect(createSettings(storage).getState().splitSizes).toEqual({ planner: 30 });
 });
+
+it("notifications_default_to_all_true_persist_and_tolerate_corrupt_storage", () => {
+  const storage = memory();
+  const initial = createSettings(storage).getState();
+  expect(initial.notifications).toEqual({
+    enabled: true,
+    characterStopped: true,
+    restartBurst: true,
+    achievementEarned: true,
+    pinnedStuck: true,
+    connectionLost: true,
+  });
+
+  initial.setNotificationPref("restartBurst", false);
+  initial.setNotificationPref("connectionLost", false);
+  const reloaded = createSettings(storage).getState();
+  expect(reloaded.notifications).toEqual({
+    enabled: true,
+    characterStopped: true,
+    restartBurst: false,
+    achievementEarned: true,
+    pinnedStuck: true,
+    connectionLost: false,
+  });
+
+  // Objeto parcial ou com valores inválidos cai no padrão `true` para chaves ruins/ausentes.
+  storage.setItem(
+    "artifacts-control.prefs",
+    JSON.stringify({ notifications: { enabled: false, restartBurst: "nope", pinnedStuck: 123 } }),
+  );
+  expect(createSettings(storage).getState().notifications).toEqual({
+    enabled: false,
+    characterStopped: true,
+    restartBurst: true,
+    achievementEarned: true,
+    pinnedStuck: true,
+    connectionLost: true,
+  });
+
+  storage.setItem("artifacts-control.prefs", JSON.stringify({ notifications: "corrupt" }));
+  expect(createSettings(storage).getState().notifications.enabled).toBe(true);
+});

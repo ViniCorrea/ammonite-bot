@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { SILENCE_MS } from "@/connection/client";
+import { setPlatformForTest, type PlatformAdapter } from "@/platform";
 import { useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { FakeSocket, hello, stubNetwork } from "@/test/fakeSocket";
@@ -16,6 +17,7 @@ beforeEach(() => {
   stubNetwork();
 });
 afterEach(() => {
+  setPlatformForTest(null);
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -185,4 +187,110 @@ it("the_reconnect_button_is_debounced", async () => {
   await user.click(button);
   await user.click(button);
   await waitFor(() => expect(FakeSocket.instances.length).toBe(before + 1));
+});
+
+it("titlebar_window_controls_hidden_in_browser_and_wired_in_desktop", async () => {
+  // No navegador padrão, botões de janela ficam ocultos.
+  const { unmount } = renderApp();
+  expect(screen.queryByRole("button", { name: "Minimize" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Maximize" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
+  unmount();
+
+  const minimizeWindow = vi.fn(async () => {});
+  const toggleMaximizeWindow = vi.fn(async () => {});
+  const closeWindow = vi.fn(async () => {});
+  let onMaxCb: ((maximized: boolean) => void) | null = null;
+  const desktop: PlatformAdapter = {
+    isDesktop: true,
+    hasWindowControls: true,
+    supportsAutostart: true,
+    minimizeWindow,
+    toggleMaximizeWindow,
+    isWindowMaximized: async () => false,
+    onWindowMaximizedChange: async (cb) => {
+      onMaxCb = cb;
+      return () => {
+        if (onMaxCb === cb) onMaxCb = null;
+      };
+    },
+    closeWindow,
+    notificationPermission: async () => "granted",
+    requestNotificationPermission: async () => "granted",
+    notify: async () => {},
+    isAutostartEnabled: async () => false,
+    setAutostartEnabled: async () => {},
+  };
+  setPlatformForTest(desktop);
+
+  const user = userEvent.setup();
+  renderApp();
+
+  await user.click(screen.getByRole("button", { name: "Minimize" }));
+  expect(minimizeWindow).toHaveBeenCalledTimes(1);
+
+  await user.click(screen.getByRole("button", { name: "Maximize" }));
+  expect(toggleMaximizeWindow).toHaveBeenCalledTimes(1);
+
+  act(() => onMaxCb?.(true));
+  expect(await screen.findByRole("button", { name: "Restore" })).toBeInTheDocument();
+
+  await user.click(screen.getByRole("button", { name: "Close" }));
+  expect(closeWindow).toHaveBeenCalledTimes(1);
+});
+
+it("demo_mode_never_emits_notifications", () => {
+  const notify = vi.fn(async () => {});
+  setPlatformForTest({
+    isDesktop: false,
+    hasWindowControls: false,
+    supportsAutostart: false,
+    minimizeWindow: async () => {},
+    toggleMaximizeWindow: async () => {},
+    isWindowMaximized: async () => false,
+    onWindowMaximizedChange: async () => () => {},
+    closeWindow: async () => {},
+    notificationPermission: async () => "granted",
+    requestNotificationPermission: async () => "granted",
+    notify,
+    isAutostartEnabled: async () => false,
+    setAutostartEnabled: async () => {},
+  });
+
+  render(<App demo />);
+  act(() => {
+    useBot.getState().onSnapshot(
+      {
+        seq: 1,
+        account: {
+          account: "demo",
+          points_earned: 0,
+          points_total: 0,
+          points_today: 0,
+          bank_gold: 0,
+          spent_today: 0,
+          daily_cap: 0,
+          tick: 1,
+        },
+        characters: [],
+        planner: { ranked: [], plan_ms: 0, generation: 1, next_refresh_tick: 10, planned_points_per_hour: 0, trend: [] },
+        health: {
+          errors_by_code: [],
+          rate: [],
+          latency_ms: null,
+          samples: [],
+          circuit_breaker_trips: [],
+          circuit_breaker_total: 0,
+        },
+        control: { pins: [], skips: [], paused: [] },
+        recent_events: [],
+      },
+      Date.now(),
+    );
+    useBot.getState().onEvent(
+      { seq: 2, at: new Date().toISOString(), payload: { kind: "AchievementEarned", code: "demo_ach", points: 5 } },
+      Date.now(),
+    );
+  });
+  expect(notify).not.toHaveBeenCalled();
 });

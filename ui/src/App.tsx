@@ -10,6 +10,7 @@ import { TitleBar } from "@/components/shell/TitleBar";
 import { ToastStack } from "@/components/shell/ToastStack";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useBotConnection } from "@/hooks/useBotConnection";
+import { useNotifications } from "@/hooks/useNotifications";
 import { motionConfigValue, useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { useShortcuts } from "@/hooks/useShortcuts";
 import { useI18n } from "@/i18n";
@@ -30,10 +31,12 @@ export function App({ demo = false }: { demo?: boolean }) {
   return demo ? <Shell demo reconnectNow={noop} /> : <LiveApp />;
 }
 
-// O único lugar que chama `useBotConnection`: cada chamada abriria um socket próprio.
+// O único lugar que chama `useBotConnection` e `useNotifications`: cada chamada abriria um socket próprio,
+// e o modo demo não deve emitir notificações do sistema.
 function LiveApp() {
   const profile = useSettings(activeProfile);
   const { reconnectNow } = useBotConnection(profile);
+  useNotifications(profile);
   // Avisos (e o "Desfazer") de um bot não ficam na tela sob outro.
   const { id, url, token } = profile;
   useEffect(() => useToasts.getState().clear(), [id, url, token]);

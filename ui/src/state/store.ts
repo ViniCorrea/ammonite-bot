@@ -10,6 +10,8 @@ import type { BotData, Clock, ConnState } from "./types";
 export type BotStore = {
   hello: Hello | null;
   data: BotData | null;
+  /** Sobe a cada `onSnapshot` (conexão inicial ou resync) para distinguir substituição de evento ao vivo. */
+  snapshotGen: number;
   conn: ConnState;
   /** Instante local em que a conexão deixou de estar ao vivo; `null` ao vivo ou antes disso. */
   staleSince: number | null;
@@ -27,6 +29,7 @@ export type BotStore = {
 const initial = {
   hello: null,
   data: null,
+  snapshotGen: 0,
   conn: { phase: "connecting" } as ConnState,
   staleSince: null,
   clockOffsetMs: 0,
@@ -39,7 +42,8 @@ const clockAt = (now: number, offset: number): Clock => ({ local: now, bot: now 
 export const useBot = create<BotStore>()((set) => ({
   ...initial,
   onHello: (hello, now) => set({ hello, clockOffsetMs: clockOffset(hello.server_time, now) }),
-  onSnapshot: (s, now) => set((st) => ({ data: fromSnapshot(s, clockAt(now, st.clockOffsetMs)) })),
+  onSnapshot: (s, now) =>
+    set((st) => ({ data: fromSnapshot(s, clockAt(now, st.clockOffsetMs)), snapshotGen: st.snapshotGen + 1 })),
   onEvent: (e, now) =>
     set((st) => {
       // Um `at` ilegível mantém a diferença já medida em vez de zerá-la.

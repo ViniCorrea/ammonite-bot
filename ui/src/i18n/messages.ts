@@ -428,6 +428,72 @@ const en = {
     tripsTitle: "Recent circuit-breaker trips",
     tripsEmpty: "No circuit-breaker trips recorded",
   },
+  windowControls: {
+    groupAria: "Window controls",
+    minimize: "Minimize",
+    maximize: "Maximize",
+    restore: "Restore",
+    close: "Close",
+  },
+  notifications: {
+    title: "Notifications",
+    desc: "System alerts for important events while the app runs in the background.",
+    masterLabel: "Enable notifications",
+    masterDesc: "Master switch for all desktop and browser alerts.",
+    permissionLabel: "Permission",
+    permissionStatus: {
+      granted: "Allowed",
+      denied: "Blocked",
+      default: "Not requested",
+      unsupported: "Unavailable",
+    },
+    requestPermission: "Allow notifications",
+    testButton: "Send test",
+    testTitle: "Artifacts Control",
+    testBody: "Notifications are working.",
+    triggers: {
+      characterStopped: {
+        label: "Character stopped",
+        desc: "When a character gives up or finishes.",
+      },
+      restartBurst: {
+        label: "Restart burst",
+        desc: "When a character reaches 3 or more restarts in an hour.",
+      },
+      achievementEarned: {
+        label: "Achievement earned",
+        desc: "When a new achievement is completed live.",
+      },
+      pinnedStuck: {
+        label: "Pinned goal stuck",
+        desc: "When a pinned goal reports no progress.",
+      },
+      connectionLost: {
+        label: "Connection lost",
+        desc: "When the bot stays disconnected for more than 30 seconds.",
+      },
+    },
+    events: {
+      characterGivenUpTitle: (name: string) => `${name} stopped`,
+      characterGivenUpBody: "Supervisor gave up after repeated restarts.",
+      characterFinishedTitle: (name: string) => `${name} finished`,
+      characterFinishedBody: "Character has no more work to run.",
+      restartBurstTitle: (name: string) => `${name} restarting often`,
+      restartBurstBody: (count: number) => `${count} restarts in the last hour.`,
+      achievementTitle: "Achievement earned",
+      achievementBody: (name: string, points: number) =>
+        `${name} (+${points} ${points === 1 ? "pt" : "pts"})`,
+      pinnedStuckTitle: (name: string) => `${name} stuck on pinned goal`,
+      pinnedStuckBody: (reason: string) => reason,
+      connectionLostTitle: "Connection lost",
+      connectionLostBody: (profile: string) => `Disconnected from ${profile} for more than 30 seconds.`,
+    },
+  },
+  desktop: {
+    autostartTitle: "Startup",
+    autostartDesc: "Launch Artifacts Control automatically when you sign in.",
+    autostartLabel: "Launch on system startup",
+  },
 } as const;
 
 type Widen<T> = T extends string
@@ -864,6 +930,71 @@ const ptBR: Messages = {
     errorsTotal: (count) => `${count} no total`,
     tripsTitle: "Disparos recentes do circuit-breaker",
     tripsEmpty: "Nenhum disparo do circuit-breaker registrado",
+  },
+  windowControls: {
+    groupAria: "Controles da janela",
+    minimize: "Minimizar",
+    maximize: "Maximizar",
+    restore: "Restaurar",
+    close: "Fechar",
+  },
+  notifications: {
+    title: "Notificações",
+    desc: "Alertas do sistema para eventos importantes enquanto o app roda em segundo plano.",
+    masterLabel: "Ativar notificações",
+    masterDesc: "Chave geral para todos os alertas do sistema e do navegador.",
+    permissionLabel: "Permissão",
+    permissionStatus: {
+      granted: "Permitida",
+      denied: "Bloqueada",
+      default: "Não solicitada",
+      unsupported: "Indisponível",
+    },
+    requestPermission: "Permitir notificações",
+    testButton: "Enviar teste",
+    testTitle: "Artifacts Control",
+    testBody: "As notificações estão funcionando.",
+    triggers: {
+      characterStopped: {
+        label: "Personagem parado",
+        desc: "Quando um personagem desiste ou termina.",
+      },
+      restartBurst: {
+        label: "Rajada de reinícios",
+        desc: "Quando um personagem atinge 3 ou mais reinícios em uma hora.",
+      },
+      achievementEarned: {
+        label: "Conquista obtida",
+        desc: "Quando uma nova conquista é concluída ao vivo.",
+      },
+      pinnedStuck: {
+        label: "Objetivo fixado travado",
+        desc: "Quando um objetivo fixado relata falta de progresso.",
+      },
+      connectionLost: {
+        label: "Conexão perdida",
+        desc: "Quando o bot fica desconectado por mais de 30 segundos.",
+      },
+    },
+    events: {
+      characterGivenUpTitle: (name) => `${name} parou`,
+      characterGivenUpBody: "O supervisor desistiu após reinícios repetidos.",
+      characterFinishedTitle: (name) => `${name} terminou`,
+      characterFinishedBody: "O personagem não tem mais trabalho para executar.",
+      restartBurstTitle: (name) => `${name} reiniciando com frequência`,
+      restartBurstBody: (count) => `${count} reinícios na última hora.`,
+      achievementTitle: "Conquista obtida",
+      achievementBody: (name, points) => `${name} (+${points} ${points === 1 ? "pt" : "pts"})`,
+      pinnedStuckTitle: (name) => `${name} travado no objetivo fixado`,
+      pinnedStuckBody: (reason) => reason,
+      connectionLostTitle: "Conexão perdida",
+      connectionLostBody: (profile) => `Desconectado de ${profile} há mais de 30 segundos.`,
+    },
+  },
+  desktop: {
+    autostartTitle: "Inicialização",
+    autostartDesc: "Abrir o Artifacts Control automaticamente ao iniciar a sessão.",
+    autostartLabel: "Iniciar com o sistema",
   },
 };
 

@@ -7,6 +7,24 @@ import { DEFAULT_LANGUAGE, LANGUAGES, type Language } from "@/i18n/types";
 export type Workspace = "fleet" | "planner" | "activity" | "health" | "settings";
 export type ReducedMotion = "system" | "on" | "off";
 
+export type NotificationPrefs = {
+  enabled: boolean;
+  characterStopped: boolean;
+  restartBurst: boolean;
+  achievementEarned: boolean;
+  pinnedStuck: boolean;
+  connectionLost: boolean;
+};
+
+export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
+  enabled: true,
+  characterStopped: true,
+  restartBurst: true,
+  achievementEarned: true,
+  pinnedStuck: true,
+  connectionLost: true,
+};
+
 export const WORKSPACE_LABEL: Record<Workspace, string> = {
   fleet: "Fleet",
   planner: "Planner",
@@ -20,6 +38,7 @@ export type SettingsStore = {
   activeId: string;
   reducedMotion: ReducedMotion;
   language: Language;
+  notifications: NotificationPrefs;
   workspace: Workspace;
   focusedCharacter: string | null;
   /** Sobe a cada pedido de foco num personagem, mesmo repetido: "Show Ayla" com a Ayla já em foco
@@ -37,18 +56,29 @@ export type SettingsStore = {
   setActive(id: string): void;
   setReducedMotion(v: ReducedMotion): void;
   setLanguage(v: Language): void;
+  setNotificationPref(key: keyof NotificationPrefs, value: boolean): void;
   go(w: Workspace): void;
   focusCharacter(name: string | null): void;
   setPaletteOpen(v: boolean): void;
 };
 
 type KeyValue = Pick<Storage, "getItem" | "setItem">;
-type SavedPrefs = { reducedMotion: ReducedMotion; language: Language; splitSizes: Record<string, number> };
+type SavedPrefs = {
+  reducedMotion: ReducedMotion;
+  language: Language;
+  splitSizes: Record<string, number>;
+  notifications: NotificationPrefs;
+};
 
 const PREFS_KEY = "artifacts-control.prefs";
 const MOTION: readonly ReducedMotion[] = ["system", "on", "off"];
 
-const defaultPrefs = (): SavedPrefs => ({ reducedMotion: "system", language: DEFAULT_LANGUAGE, splitSizes: {} });
+const defaultPrefs = (): SavedPrefs => ({
+  reducedMotion: "system",
+  language: DEFAULT_LANGUAGE,
+  splitSizes: {},
+  notifications: { ...DEFAULT_NOTIFICATION_PREFS },
+});
 const isPct = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
 
 /** Só entradas que são porcentagens de verdade: um valor editado à mão não quebra o layout. */
@@ -57,16 +87,37 @@ function validSizes(raw: unknown): Record<string, number> {
   return Object.fromEntries(Object.entries(raw).filter((e): e is [string, number] => isPct(e[1])));
 }
 
+/** Mantém o padrão `true` para qualquer chave ausente ou corrompida no armazenamento. */
+function validNotifications(raw: unknown): NotificationPrefs {
+  const out: NotificationPrefs = { ...DEFAULT_NOTIFICATION_PREFS };
+  if (typeof raw !== "object" || raw === null) return out;
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(out) as (keyof NotificationPrefs)[]) {
+    if (typeof obj[key] === "boolean") out[key] = obj[key];
+  }
+  return out;
+}
+
 function loadPrefs(storage: KeyValue): SavedPrefs {
   try {
     const raw = storage.getItem(PREFS_KEY);
     if (raw === null) return defaultPrefs();
-    const parsed = JSON.parse(raw) as { reducedMotion?: unknown; language?: unknown; splitSizes?: unknown };
+    const parsed = JSON.parse(raw) as {
+      reducedMotion?: unknown;
+      language?: unknown;
+      splitSizes?: unknown;
+      notifications?: unknown;
+    };
     const reducedMotion = MOTION.includes(parsed.reducedMotion as ReducedMotion)
       ? (parsed.reducedMotion as ReducedMotion)
       : "system";
     const language = LANGUAGES.includes(parsed.language as Language) ? (parsed.language as Language) : DEFAULT_LANGUAGE;
-    return { reducedMotion, language, splitSizes: validSizes(parsed.splitSizes) };
+    return {
+      reducedMotion,
+      language,
+      splitSizes: validSizes(parsed.splitSizes),
+      notifications: validNotifications(parsed.notifications),
+    };
   } catch {
     return defaultPrefs();
   }
@@ -98,13 +149,19 @@ export function createSettings(storage: KeyValue) {
     };
     const persistPrefs = () => {
       const s = get();
-      savePrefs(storage, { reducedMotion: s.reducedMotion, language: s.language, splitSizes: s.splitSizes });
+      savePrefs(storage, {
+        reducedMotion: s.reducedMotion,
+        language: s.language,
+        splitSizes: s.splitSizes,
+        notifications: s.notifications,
+      });
     };
     return {
       profiles,
       activeId,
       reducedMotion: prefs.reducedMotion,
       language: prefs.language,
+      notifications: prefs.notifications,
       workspace: "fleet",
       focusedCharacter: null,
       focusRequest: 0,
@@ -157,6 +214,10 @@ export function createSettings(storage: KeyValue) {
       },
       setLanguage(language) {
         set({ language });
+        persistPrefs();
+      },
+      setNotificationPref(key, value) {
+        set((s) => ({ notifications: { ...s.notifications, [key]: value } }));
         persistPrefs();
       },
       go: (workspace) => set({ workspace, detailCharacter: null }),
