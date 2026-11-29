@@ -459,7 +459,8 @@ pub async fn live_loop_until<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
     max_ticks: Option<usize>, account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
 ) -> crate::supervisor::RunEnd {
-    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account, stop)).await.end
+    crate::telemetry::scope(account.telemetry().clone(), name,
+        crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account, stop))).await.end
 }
 
 // Flag que nunca liga: REPL e testes antigos (sem parada externa).
@@ -472,7 +473,8 @@ pub(crate) async fn live_loop_with_clock_stop<C: ActionClient + DataClient>(
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
     account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
 ) -> LoopOutcome {
-    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, stop)).await
+    crate::telemetry::scope(account.telemetry().clone(), name,
+        crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, stop))).await
 }
 
 // Resultado do loop: como terminou + o gasto do dia ao sair (observabilidade dos testes; o
@@ -500,7 +502,8 @@ pub(crate) async fn live_loop_with_clock_shared<C: ActionClient + DataClient>(
     max_ticks: Option<usize>, clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
     account: &crate::brain::account::AccountHandle,
 ) -> LoopOutcome {
-    crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, &NEVER_STOP)).await
+    crate::telemetry::scope(account.telemetry().clone(), name,
+        crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, &NEVER_STOP))).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -651,6 +654,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             let last_now = last_id.and_then(|id| a.requests.get(id).cloned());
             (a.requests.view(name, now), ev, now, reserved, last_now)
         }).await;
+        // UI: o mesmo estado que o planejador acabou de receber.
+        // PERF: a vista (skills, equipamento) só é montada com a telemetria ligada.
+        let telemetry = account.telemetry();
+        if telemetry.is_enabled() {
+            telemetry.character(crate::telemetry::convert::character_view(&character));
+        }
         for ev in &board_events {
             match ev {
                 crate::brain::account::BoardEvent::Expired { id, item, requester, was_ready } => crate::live_log::log_line(&format!(
@@ -762,6 +771,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             goal: &g.goal, remaining: g.remaining - ach_units,
         });
         let spent_today = economy.spent_today(clock()).await;
+        // UI: meta deste personagem (None sem meta) e a conta. Um lock a mais por tick, só ligada.
+        if telemetry.is_enabled() {
+            let (goal_view, account_view) = account
+                .with(|a| a.telemetry_views(name, assigned.as_ref(), ach_units, &character.account, clock()))
+                .await;
+            telemetry.goal(name, goal_view);
+            telemetry.account(account_view);
+        }
         let stale = economy.stale_order(tick);
         let recent = economy.recently_bought(tick);
         let blocked = economy.buy_blocked(&character.inventory, tick);
@@ -987,7 +1004,19 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             economy.on_reserve_refused(&step, tick);
             continue;
         }
-        match crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await {
+        // UI: o tick é o mesmo `[n]` das linhas de log (tick + 1).
+        if telemetry.is_enabled() {
+            telemetry.step_started(name, crate::telemetry::convert::step_info(tick + 1, &candidate, &step));
+        }
+        let result = crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await;
+        // Um só ponto antes do `match`: cobre todo braço de sucesso e de falha.
+        if telemetry.is_enabled() {
+            match &result {
+                Ok(_) => telemetry.step_finished(name, true, None, None),
+                Err(e) => telemetry.step_finished(name, false, crate::telemetry::convert::error_code(e), Some(e.to_string())),
+            }
+        }
+        match result {
             Ok(outcome) => {
                 // Produto do pedido recusado por banco cheio: não larga nem conta strike — o produto
                 // fica protegido na mão e o depósito volta depois de uma janela; na 3ª seguida larga o
@@ -1938,6 +1967,47 @@ mod tests {
                 "gather()".to_string(),
             ]
         );
+    }
+
+    // Mesma fixture de `live_loop_stops_after_max_ticks` (Move, depois Gather), rodando com a conta dada.
+    async fn two_tick_run(account: &crate::brain::account::AccountHandle) -> Vec<String> {
+        let k = world();
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Ok(move_ok(2, 0)));
+        mock.push_gather(Ok(gather_ok()));
+        live_loop_shared(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(2), account).await;
+        mock.calls()
+    }
+
+    #[tokio::test]
+    async fn live_loop_publishes_character_step_and_cooldown() {
+        use protocol::EventPayload;
+        let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
+        two_tick_run(&crate::brain::account::AccountHandle::with_telemetry(t.clone())).await;
+
+        let snap = t.snapshot().unwrap();
+        let hero = &snap.characters[0];
+        assert!(hero.loaded);
+        assert!(hero.step.is_some());
+        assert!(hero.cooldown.is_some(), "o cooldown da ação é publicado antes da espera");
+        assert!(snap.health.latency_ms.is_some());
+        // Cada tick: StepStarted e, depois, StepFinished{ok} do MESMO passo.
+        let steps: Vec<(u32, bool, Option<bool>)> = snap.recent_events.iter().filter_map(|e| match &e.payload {
+            EventPayload::StepStarted { character, step } if character == "hero" => Some((step.tick, true, None)),
+            EventPayload::StepFinished { character, step, ok, .. } if character == "hero" => Some((step.tick, false, Some(*ok))),
+            _ => None,
+        }).collect();
+        assert_eq!(steps, vec![(1, true, None), (1, false, Some(true)), (2, true, None), (2, false, Some(true))]);
+    }
+
+    #[tokio::test]
+    async fn live_loop_with_disabled_telemetry_sends_the_same_actions() {
+        let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
+        let on = two_tick_run(&crate::brain::account::AccountHandle::with_telemetry(t)).await;
+        let off = two_tick_run(&crate::brain::account::AccountHandle::new()).await;
+        assert!(!crate::brain::account::AccountHandle::new().telemetry().is_enabled());
+        assert_eq!(on, off);
+        assert_eq!(off.len(), 3, "{off:?}");
     }
 
     #[tokio::test(start_paused = true)]

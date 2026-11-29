@@ -37,6 +37,19 @@ fn cooldown_duration(cooldown: &Cooldown, rtt: Duration) -> Duration {
 }
 
 pub async fn wait_for_cooldown(cooldown: &Cooldown, rtt: Duration) {
+    // UI: a espera acontece DENTRO da chamada da ação, então este é o único ponto de onde a
+    // contagem regressiva pode partir. Fora de um escopo de telemetria (REPL), nada.
+    // PERF: as Strings da vista só são clonadas com a telemetria ligada.
+    crate::telemetry::current(|t, name| {
+        if t.is_enabled() {
+            let view = protocol::CooldownView {
+                expires_at: cooldown.expiration.clone(),
+                total_seconds: u32::try_from(cooldown.total_seconds.max(0)).unwrap_or(u32::MAX),
+                reason: cooldown.reason.clone(),
+            };
+            t.cooldown(name, view, u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX));
+        }
+    });
     let dur = cooldown_duration(cooldown, rtt);
     if !dur.is_zero() {
         // PERF: tokio::time::sleep registra um timer e devolve a thread ao runtime —

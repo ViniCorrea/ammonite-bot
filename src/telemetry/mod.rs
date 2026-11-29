@@ -3,7 +3,7 @@
 //! Os produtores (as tasks dos personagens) só tomam um lock curto e nunca esperam por um
 //! cliente: um consumidor lento perde eventos (`Lagged`) e se recupera com um snapshot novo.
 
-mod convert;
+pub(crate) mod convert;
 
 use std::collections::VecDeque;
 use std::future::Future;

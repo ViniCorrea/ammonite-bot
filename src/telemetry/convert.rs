@@ -3,9 +3,6 @@
 //! Sem I/O nem estado. Todo `f64` que sai daqui é finito: o serde_json escreve NaN/∞ como
 //! `null`, o que quebraria o contrato dos campos `number` na UI.
 
-// Ainda sem chamadores fora dos testes: a Task 5 liga as conversões ao bot e remove este allow.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use protocol::{

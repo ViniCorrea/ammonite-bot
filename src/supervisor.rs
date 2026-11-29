@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::telemetry::Telemetry;
+use protocol::{RunState, SupervisorView};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartPolicy {
     pub max_restarts_per_hour: u32,
@@ -64,9 +67,56 @@ fn set_state(fleet: &Fleet, name: &str, st: CharState) {
     if let Some(e) = fleet.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find(|(n, _)| n == name) { e.1 = st; }
 }
 
+// Estado de um personagem no relatório da frota E na telemetria (uma mudança, os dois lugares).
+struct Status<'a> {
+    fleet: &'a Fleet,
+    telemetry: &'a Telemetry,
+    name: String,
+}
+
+impl Status<'_> {
+    // `wake` = quanto falta para o próximo reinício (só dormindo).
+    fn set(&self, st: CharState, restarts: &[tokio::time::Instant], wake: Option<Duration>) {
+        set_state(self.fleet, &self.name, st);
+        // PERF: a vista (e a data em RFC 3339) só é montada com a telemetria ligada.
+        if !self.telemetry.is_enabled() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let in_window = restarts.iter().filter(|t| now.duration_since(**t) < RESTART_WINDOW).count();
+        // Relógio de parede: a UI mostra a hora. `from_std` só falha para durações absurdas.
+        let next_restart_at = wake
+            .and_then(|w| chrono::Duration::from_std(w).ok())
+            .map(|w| (chrono::Utc::now() + w).to_rfc3339());
+        let state = match st {
+            CharState::Running => RunState::Running,
+            CharState::Sleeping => RunState::Sleeping,
+            CharState::GivenUp => RunState::GivenUp,
+            CharState::Finished => RunState::Finished,
+        };
+        let restarts_last_hour = u32::try_from(in_window).unwrap_or(u32::MAX);
+        self.telemetry.supervisor(&self.name, SupervisorView { state, restarts_last_hour, next_restart_at });
+    }
+}
+
 /// Como `supervise_until`, com o relatório da frota: a cada FLEET_REPORT_EVERY chama `report` com o
 /// estado de cada personagem (o chamador junta o último tick e loga).
 pub async fn supervise_fleet<F, Fut, G, GFut, R, RFut>(specs: Vec<CharacterSpec>, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>, report: R)
+where
+    F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = RunEnd> + Send + 'static,
+    G: Fn(String) -> GFut + Send + Sync + Clone + 'static,
+    GFut: Future<Output = ()> + Send + 'static,
+    R: Fn(Vec<(String, CharState)>) -> RFut + Send + Sync + 'static,
+    RFut: Future<Output = ()> + Send + 'static,
+{
+    supervise_fleet_observed(specs, run_one, policy, on_give_up, stop, report, Telemetry::disabled()).await
+}
+
+/// Como `supervise_fleet`, publicando cada mudança de estado de cada personagem na telemetria.
+pub async fn supervise_fleet_observed<F, Fut, G, GFut, R, RFut>(
+    specs: Vec<CharacterSpec>, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>, report: R, telemetry: Telemetry,
+)
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
     Fut: Future<Output = RunEnd> + Send + 'static,
@@ -85,7 +135,7 @@ where
         }
     });
     let handles: Vec<_> = specs.into_iter()
-        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy, on_give_up.clone(), stop.clone(), fleet.clone()))))
+        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy, on_give_up.clone(), stop.clone(), fleet.clone(), telemetry.clone()))))
         .collect();
     for (name, h) in handles {
         // O laço por personagem não deveria falhar (o pânico da execução é pego dentro dele);
@@ -171,7 +221,7 @@ pub(crate) async fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) -> 
     }
 }
 
-async fn supervise_one<F, Fut, G, GFut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>, fleet: Fleet)
+async fn supervise_one<F, Fut, G, GFut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>, fleet: Fleet, telemetry: Telemetry)
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = RunEnd> + Send + 'static,
@@ -183,13 +233,14 @@ where
     // testes avançam o tempo virtual com `start_paused`.
     // PERF: Vec pequeno (≤ teto/h, 5) com `retain` por fim anormal — mais simples que um VecDeque.
     let mut restarts: Vec<tokio::time::Instant> = Vec::new();
+    let status = Status { fleet: &fleet, telemetry: &telemetry, name: name.clone() };
     loop {
         if stop.load(Ordering::SeqCst) {
             crate::live_log::log_line_for(&name, "supervisor: parada pedida — não inicia");
-            set_state(&fleet, &name, CharState::Finished);
+            status.set(CharState::Finished, &restarts, None);
             return;
         }
-        set_state(&fleet, &name, CharState::Running);
+        status.set(CharState::Running, &restarts, None);
         let end = tokio::spawn(run_one(spec.clone())).await;
         let why = match end {
             Ok(RunEnd::Finished) => {
@@ -199,24 +250,24 @@ where
                     "supervisor: terminou normalmente — sem reinício"
                 };
                 crate::live_log::log_line_for(&name, msg);
-                set_state(&fleet, &name, CharState::Finished);
+                status.set(CharState::Finished, &restarts, None);
                 return;
             }
             // Nome errado/apagado: repetir não muda nada — 1 linha e para de vez (review final, item 4).
             Ok(RunEnd::NotFound) => {
                 crate::live_log::log_line_for(&name, "supervisor: personagem não existe na conta (498) — parado de vez, sem reinícios");
-                set_state(&fleet, &name, CharState::GivenUp);
+                status.set(CharState::GivenUp, &restarts, None);
                 on_give_up(name).await;
                 return;
             }
             // Idle esgotado não é falha: dorme e volta (o mundo muda); não gasta o teto de reinícios.
             Ok(RunEnd::Idle) => {
-                if stop.load(Ordering::SeqCst) { set_state(&fleet, &name, CharState::Finished); return; }
+                if stop.load(Ordering::SeqCst) { status.set(CharState::Finished, &restarts, None); return; }
                 crate::live_log::log_line_for(&name, &format!("supervisor: idle esgotado — reinicia em {}s", IDLE_RESTART.as_secs()));
-                set_state(&fleet, &name, CharState::Sleeping);
+                status.set(CharState::Sleeping, &restarts, Some(IDLE_RESTART));
                 if sleep_unless_stopped(IDLE_RESTART, &stop).await {
                     crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do idle — sem reinício");
-                    set_state(&fleet, &name, CharState::Finished);
+                    status.set(CharState::Finished, &restarts, None);
                     return;
                 }
                 continue;
@@ -226,13 +277,13 @@ where
         };
         if stop.load(Ordering::SeqCst) {
             crate::live_log::log_line_for(&name, &format!("supervisor: {why}; parada pedida — sem reinício"));
-            set_state(&fleet, &name, CharState::Finished);
+            status.set(CharState::Finished, &restarts, None);
             return;
         }
         let now = tokio::time::Instant::now();
         restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
-        set_state(&fleet, &name, CharState::Sleeping);
         if restarts.len() as u32 >= policy.max_restarts_per_hour {
+            status.set(CharState::Sleeping, &restarts, Some(CAP_SLEEP));
             // Teto batido: não desiste para sempre (review final, I1) — solta o estado de conta dele
             // (claims, reservas em voo: não travam os outros enquanto dorme), dorme, zera a janela.
             crate::live_log::log_line_for(&name, &format!(
@@ -242,7 +293,7 @@ where
             on_give_up(name.clone()).await;
             if sleep_unless_stopped(CAP_SLEEP, &stop).await {
                 crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do teto — sem reinício");
-                set_state(&fleet, &name, CharState::Finished);
+                status.set(CharState::Finished, &restarts, None);
                 return;
             }
             restarts.clear();
@@ -253,9 +304,10 @@ where
             "supervisor: {why}; reinício {}/{} da última hora em {wait}s",
             restarts.len() + 1, policy.max_restarts_per_hour
         ));
+        status.set(CharState::Sleeping, &restarts, Some(Duration::from_secs(wait)));
         if sleep_unless_stopped(Duration::from_secs(wait), &stop).await {
             crate::live_log::log_line_for(&name, "supervisor: parada pedida durante o backoff — sem reinício");
-            set_state(&fleet, &name, CharState::Finished);
+            status.set(CharState::Finished, &restarts, None);
             return;
         }
         // Marca o reinício no instante em que ele acontece (depois do backoff).
@@ -527,6 +579,36 @@ mod tests {
         let reports = reports.lock().unwrap().clone();
         assert_eq!(reports.len(), 2, "{reports:?}");
         assert_eq!(reports[0], vec![("Long".to_string(), CharState::Running), ("Short".to_string(), CharState::Finished)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observed_fleet_reports_sleeping_with_next_restart() {
+        use protocol::RunState;
+        // 1ª execução para (Stopped) → backoff de 30 s; a 2ª termina normal.
+        let n = Arc::new(Mutex::new(0u32));
+        let run_one = move |_spec: CharacterSpec| {
+            let n = n.clone();
+            async move {
+                let k = { let mut g = n.lock().unwrap(); *g += 1; *g };
+                if k == 1 { RunEnd::Stopped } else { RunEnd::Finished }
+            }
+        };
+        let t = crate::telemetry::Telemetry::enabled(&[("Flaky".into(), "generalist".into())]);
+        let fleet = tokio::spawn(supervise_fleet_observed(specs(&["Flaky"]), run_one,
+            RestartPolicy { max_restarts_per_hour: 5, base_backoff_secs: 30 }, |_: String| std::future::ready(()),
+            Arc::new(AtomicBool::new(false)), |_| std::future::ready(()), t.clone()));
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+        assert_eq!(sup.state, RunState::Sleeping);
+        assert_eq!(sup.restarts_last_hour, 0, "nenhum reinício feito ainda");
+        let at = sup.next_restart_at.expect("dormindo: quando volta");
+        let at = chrono::DateTime::parse_from_rfc3339(&at).unwrap();
+        assert!(at > chrono::Utc::now(), "{at}");
+
+        fleet.await.unwrap();
+        let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+        assert_eq!((sup.state, sup.restarts_last_hour, sup.next_restart_at), (RunState::Finished, 1, None));
     }
 
     #[test]

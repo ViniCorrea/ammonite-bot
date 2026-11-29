@@ -28,6 +28,7 @@ use crate::models::Skills;
 use crate::world::market::{may_spend, Market};
 use crate::planner::rank::{Choice, Goal, Ranked};
 use crate::world::models::{AccountAchievement, Achievement, GeHistoryEntry, GeOrder, NpcItem};
+use crate::telemetry::Telemetry;
 
 /// Gasto do dia (UTC). Zera quando o dia vira PARA FRENTE; relógio voltando não zera (um ajuste
 /// de relógio não pode liberar um teto novo). Custos negativos não descontam.
@@ -611,8 +612,9 @@ pub struct AccountState {
 
 /// Handle do estado de conta: um por PROCESSO (criado em `main`, fora da closure reiniciável do
 /// supervisor), clonado para cada personagem. Clone = incremento de contador.
+/// A telemetria mora no handle (e não no estado travado) para quem a usa não precisar do lock.
 #[derive(Debug, Clone, Default)]
-pub struct AccountHandle(Arc<tokio::sync::Mutex<AccountState>>);
+pub struct AccountHandle(Arc<tokio::sync::Mutex<AccountState>>, Telemetry);
 
 /// Ticks da CONTA entre leituras do banco inteiro (mesmo ritmo do antigo cache por personagem,
 /// agora 1 leitura por período para todos).
@@ -622,7 +624,12 @@ pub(crate) const BANK_SNAPSHOT_TICKS: usize = 20;
 pub const PLAN_REFRESH_TICKS: usize = 50;
 
 impl AccountHandle {
+    /// Telemetria desligada.
     pub fn new() -> AccountHandle { AccountHandle::default() }
+
+    pub fn with_telemetry(t: Telemetry) -> AccountHandle { AccountHandle(Arc::default(), t) }
+
+    pub fn telemetry(&self) -> &Telemetry { &self.1 }
 
     /// Itens do banco para o tick `char_tick` de `who`: se o snapshot da conta venceu e ninguém
     /// está lendo, ESTE personagem lê (fora do lock) e troca; senão usa o que houver (mesmo
@@ -667,7 +674,7 @@ impl AccountHandle {
         // Mesmo teto do refresh do mercado (não conta a fila do limitador): leitura pendurada não
         // segura o claim para sempre. O que já chegou é aplicado.
         let timed_out = crate::client::timeout_excluding_limiter(crate::brain::economy::REFRESH_TIMEOUT, reading).await.is_err();
-        let log = self.with(|a| a.apply_progress_read(catalog, progress, timed_out)).await;
+        let log = self.with(|a| a.apply_progress_read(catalog, progress, timed_out, &self.1)).await;
         drop(claim);
         if let Some(l) = log { crate::live_log::log_line(&l); }
     }
@@ -694,7 +701,14 @@ impl AccountHandle {
             current: &job.current, skips: &job.skips, now_tick: job.now, rates: &rates,
         });
         let ms = started.elapsed().as_millis();
-        let lines = self.with(|a| a.apply_plan(out, ms, rates)).await;
+        let lines = self.with(|a| {
+            let lines = a.apply_plan(out, ms, rates);
+            // PERF: a vista (ranking inteiro, ~91 conquistas) só é montada com a telemetria ligada.
+            if self.1.is_enabled() {
+                self.1.planner(a.planner_view(ms));
+            }
+            lines
+        }).await;
         drop(claim);
         for l in lines { crate::live_log::log_line(&l); }
     }
@@ -795,6 +809,7 @@ impl AccountState {
         catalog: Option<Result<Vec<Achievement>, crate::client::GameError>>,
         progress: Option<Result<Vec<AccountAchievement>, crate::client::GameError>>,
         timed_out: bool,
+        telemetry: &Telemetry,
     ) -> Option<String> {
         let mut error = timed_out.then(|| "tempo esgotado".to_string());
         match catalog {
@@ -804,6 +819,10 @@ impl AccountState {
         }
         match progress {
             Some(Ok(p)) => {
+                // Na 1ª carga tudo seria "novo": só anuncia a partir da 2ª leitura aplicada.
+                if self.progress_gen > 0 && telemetry.is_enabled() {
+                    self.announce_completed(&p, telemetry);
+                }
                 self.calibrate(&p);
                 self.progress = Arc::new(p);
                 self.progress_gen += 1;
@@ -814,6 +833,60 @@ impl AccountState {
         let first = error.is_some() && !self.progress_failing;
         self.progress_failing = error.is_some();
         error.filter(|_| first).map(|e| format!("conquistas: falha na leitura (mantém o snapshot anterior): {e}"))
+    }
+
+    // Conquistas concluídas em `new` que não estavam no progresso anterior (chamado ANTES da troca).
+    // PERF: O(n²) com busca linear no progresso anterior (~100 × ~100), 1x por leitura de progresso;
+    // um HashSet dos códigos concluídos tornaria O(n), mas não compensa nessa frequência.
+    fn announce_completed(&self, new: &[AccountAchievement], telemetry: &Telemetry) {
+        for p in new.iter().filter(|p| p.completed_at.is_some()) {
+            let was_done = self.progress.iter().any(|o| o.code == p.code && o.completed_at.is_some());
+            if !was_done {
+                telemetry.achievement(&p.code, self.achievement_points(&p.code).unwrap_or(p.points.max(0) as u32));
+            }
+        }
+    }
+
+    // Pontos de `code` segundo o catálogo (None se o catálogo não a conhece).
+    fn achievement_points(&self, code: &str) -> Option<u32> {
+        self.achievements.iter().find(|a| a.code == code).map(|a| a.points.max(0) as u32)
+    }
+
+    /// Vista do planejador para a UI (logo depois de `apply_plan`).
+    fn planner_view(&self, ms: u128) -> protocol::PlannerView {
+        // O plano seguinte vence quando a próxima leitura de progresso vencer.
+        let next = self.progress_read_at.map_or(0, |t| t + PLAN_REFRESH_TICKS) as u64;
+        crate::telemetry::convert::planner_view(&self.ranked, &self.goals, u32::try_from(ms).unwrap_or(u32::MAX), self.goals_gen, next)
+    }
+
+    /// Vistas da meta de `who` e da conta para a UI. `units` = unidades contadas localmente
+    /// (`goal_units`), descontadas dos restantes como na L1; `account` = nome da conta.
+    // PERF: varre o catálogo e o progresso (~100 cada) e aloca as Strings das vistas, 1x por tick;
+    // só é chamada com a telemetria ligada.
+    pub(crate) fn telemetry_views(
+        &mut self, who: &str, assigned: Option<&crate::planner::AssignedGoal>, units: i32, account: &str, now: DateTime<Utc>,
+    ) -> (Option<protocol::GoalView>, protocol::AccountView) {
+        let goal = assigned.map(|g| {
+            let a = self.achievements.iter().find(|a| a.code == g.goal.achievement);
+            let total = a.and_then(|a| a.objectives.get(g.goal.objective)).map_or(0, |o| o.total);
+            let points = a.map_or(0, |a| a.points.max(0) as u32);
+            crate::telemetry::convert::goal_view(&g.goal, self.choices.get(who), g.remaining - units, total, points, g.seconds)
+        });
+        let earned: u32 = self.progress.iter()
+            .filter(|p| p.completed_at.is_some())
+            .map(|p| self.achievement_points(&p.code).unwrap_or(p.points.max(0) as u32))
+            .sum();
+        let total: u32 = self.achievements.iter().map(|a| a.points.max(0) as u32).sum();
+        let view = protocol::AccountView {
+            account: account.to_string(),
+            points_earned: earned,
+            points_total: total,
+            bank_gold: self.bank_gold,
+            spent_today: self.spent(now),
+            daily_cap: crate::world::market::DAILY_SPEND_CAP,
+            tick: self.tick as f64,
+        };
+        (goal, view)
     }
 
     // --- planejador (slice 6, Task 4) ---
@@ -1770,6 +1843,32 @@ mod tests {
 
     const PROGRESS_CALL: &str = "get_account_achievements(acc)";
 
+    #[test]
+    fn newly_completed_achievement_is_announced_once_and_not_on_first_load() {
+        use protocol::EventPayload;
+        let t = crate::telemetry::Telemetry::enabled(&[]);
+        let earned = || -> Vec<(String, u32)> {
+            t.snapshot().unwrap().recent_events.iter().filter_map(|e| match &e.payload {
+                EventPayload::AchievementEarned { code, points } => Some((code.clone(), *points)),
+                _ => None,
+            }).collect()
+        };
+        let done = |code: &str| AccountAchievement { completed_at: Some("2026-11-28T00:00:00Z".into()), ..account_achievement(code, 100) };
+        let mut cat = vec![achievement("old"), achievement("a1"), achievement("a2")];
+        cat[1].points = 7;
+        let mut a = AccountState::default();
+        // 1ª carga: "old" já vinha concluída — não é novidade.
+        a.apply_progress_read(Some(Ok(cat)), Some(Ok(vec![done("old"), account_achievement("a1", 7), account_achievement("a2", 0)])), false, &t);
+        assert!(earned().is_empty());
+        // a1 concluída agora: anunciada 1x, com os pontos do catálogo.
+        a.apply_progress_read(None, Some(Ok(vec![done("old"), done("a1"), account_achievement("a2", 0)])), false, &t);
+        assert_eq!(earned(), vec![("a1".to_string(), 7)]);
+        // Mesma leitura de novo (e uma falha no meio): nada repetido.
+        a.apply_progress_read(None, Some(Err(crate::client::network_error())), false, &t);
+        a.apply_progress_read(None, Some(Ok(vec![done("old"), done("a1"), account_achievement("a2", 0)])), false, &t);
+        assert_eq!(earned().len(), 1);
+    }
+
     #[tokio::test]
     async fn progress_is_refreshed_once_per_period_across_characters() {
         let h = AccountHandle::new();
@@ -1952,6 +2051,28 @@ mod tests {
         }
         assert_eq!(h.with(|a| a.plans_run()).await, 2);
     }
+
+    #[tokio::test]
+    async fn plan_and_goal_views_reach_the_telemetry() {
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into())]);
+        let (h, mock, k) = (AccountHandle::with_telemetry(t.clone()), plan_mock(0), plan_world());
+        for tick in 0..2 { plan_tick(&h, &mock, &k, "a", tick).await; }
+        let planner = t.snapshot().unwrap().planner;
+        assert!(!planner.ranked.is_empty());
+        assert!(planner.ranked.iter().any(|r| r.assigned_to == ["a".to_string()]));
+        assert_eq!(planner.next_refresh_tick, PLAN_REFRESH_TICKS as f64, "progresso lido no tick 0");
+
+        let now = h.with(|a| a.account_tick()).await;
+        let g = h.with(|a| a.goal_for("a", now)).await.unwrap();
+        let (goal, acct) = h.with(|a| a.telemetry_views("a", Some(&g), 0, "acc", now_utc())).await;
+        let goal = goal.unwrap();
+        assert_eq!(goal.achievement, g.goal.achievement);
+        assert!(goal.total > 0 && goal.why.is_some(), "{goal:?}");
+        assert_eq!((acct.account.as_str(), acct.daily_cap), ("acc", DAILY_SPEND_CAP));
+        assert!(acct.points_total > 0);
+    }
+
+    fn now_utc() -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap() }
 
     #[tokio::test]
     async fn no_achievement_data_means_no_plan_and_no_goals() {

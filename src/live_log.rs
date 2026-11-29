@@ -34,14 +34,40 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn take_captured() -> Vec<String> { CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut())) }
 
+// Destino extra de cada linha (a telemetria da UI), definido 1x por `main`.
+type Sink = Box<dyn Fn(Option<&str>, &str) + Send + Sync>;
+static SINK: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
+
+/// Registra o destino extra: recebe (personagem, mensagem SEM a etiqueta `[Nome] `). Só a 1ª
+/// chamada vale (OnceLock); as seguintes são ignoradas.
+pub fn set_sink(f: impl Fn(Option<&str>, &str) + Send + Sync + 'static) {
+    let _ = SINK.set(Box::new(f));
+}
+
+// PERF: sem sink, um load atômico e nada mais. Com sink, o nome é emprestado do task_local
+// (sem clonar); quem decide se aloca é o próprio sink.
+fn to_sink(name: Option<&str>, msg: &str) {
+    if let Some(sink) = SINK.get() {
+        sink(name, msg);
+    }
+}
+
 // Linha explícita de um personagem (ex.: o supervisor, que roda fora do escopo da task).
-pub fn log_line_for(name: &str, msg: &str) { emit(&tag(name, msg)) }
+pub fn log_line_for(name: &str, msg: &str) {
+    to_sink(Some(name), msg);
+    emit(&tag(name, msg))
+}
 
 // Escreve uma linha com timestamp em logs/live.log (append) E espelha em stdout.
 // Falha de I/O ao gravar o arquivo NÃO propaga — é observabilidade, não
 // funcionalidade crítica (mesmo espírito de `cache::save`, que também engole
 // falha de gravação em `loader::load`).
-pub fn log_line(msg: &str) { emit(&scoped(msg)) }
+pub fn log_line(msg: &str) {
+    if SINK.get().is_some() && CHARACTER.try_with(|n| to_sink(Some(n), msg)).is_err() {
+        to_sink(None, msg);
+    }
+    emit(&scoped(msg))
+}
 
 fn emit(msg: &str) {
     // Em `cargo test` (lib) só imprime (e guarda para os testes): testes de live_loop não podem
@@ -102,6 +128,24 @@ mod tests {
             with_character("Bbb", async { tokio::task::yield_now().await; scoped("y") }),
         );
         assert_eq!((a.as_str(), b.as_str()), ("[Aaa] x", "[Bbb] y"));
+    }
+
+    #[tokio::test]
+    async fn sink_gets_character_and_untagged_message() {
+        // O sink é global e de 1x: guarda só o que esta thread emitiu (outros testes também logam).
+        thread_local! {
+            static SEEN: std::cell::RefCell<Vec<(Option<String>, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        set_sink(|c, m| SEEN.with(|s| s.borrow_mut().push((c.map(str::to_string), m.to_string()))));
+        with_character("Ana", async { log_line("tick") }).await;
+        log_line_for("Bia", "supervisor");
+        log_line("boot");
+        let seen = SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        assert_eq!(seen, vec![
+            (Some("Ana".into()), "tick".into()),
+            (Some("Bia".into()), "supervisor".into()),
+            (None, "boot".into()),
+        ]);
     }
 
     #[test]
