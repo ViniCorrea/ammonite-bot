@@ -1388,6 +1388,10 @@ impl AccountState {
         self.chars_seen.insert(c.name.clone(), c.clone());
     }
 
+    /// Controle do operador (só os testes do live_loop preparam/inspecionam o pin direto).
+    #[cfg(test)]
+    pub(crate) fn control_mut(&mut self) -> &mut Control { &mut self.control }
+
     /// Multiplicadores calibrados pelo progresso medido (planner::feedback).
     pub fn rates(&self) -> &crate::planner::cost::RateTable { &self.rates }
 

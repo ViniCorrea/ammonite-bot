@@ -162,6 +162,8 @@ async fn main() {
             tokio::spawn(watch_signals(stop.clone()));
             let account_for_give_up = account.clone();
             let account_for_report = account.clone();
+            let account_for_pause = account.clone();
+            let pause_notify = account.pause_notify();
             let stop_for_loops = stop.clone();
             let run_one = move |spec: CharacterSpec| {
                 let (client, knowledge, account, stop) = (client.clone(), knowledge.clone(), account.clone(), stop_for_loops.clone());
@@ -189,7 +191,13 @@ async fn main() {
                     live_log::log_line(&supervisor::fleet_line(&states, &ticks));
                 }
             };
-            supervisor::supervise_fleet_observed(specs, run_one, RestartPolicy::default(), forget, stop.clone(), report, telemetry).await;
+            // Pausa cooperativa: o supervisor consulta a MESMA conta que o live_loop; sem isto um
+            // `RunEnd::Paused` reiniciaria o personagem em laço.
+            let is_paused = move |name: String| {
+                let account = account_for_pause.clone();
+                async move { account.is_paused(&name).await }
+            };
+            supervisor::supervise_fleet_controlled(specs, run_one, RestartPolicy::default(), forget, stop.clone(), report, telemetry, is_paused, pause_notify).await;
             for task in ui_tasks.into_iter().flatten() {
                 task.abort();
             }

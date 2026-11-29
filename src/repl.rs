@@ -506,6 +506,55 @@ pub(crate) async fn live_loop_with_clock_shared<C: ActionClient + DataClient>(
         crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, &NEVER_STOP))).await
 }
 
+const STUCK_NO_STEP: &str = "sem passo possível";
+
+// Dorme `total`, acordando cedo em parada externa ou pausa deste personagem.
+// Devolve true se interrompido (parada ou pausa); false se o tempo venceu inteiro.
+// PERF: acorda a cada ≤ 500 ms e toma o lock da conta para ler a pausa; um `watch` por personagem
+// evitaria o polling, mas só roda em esperas ociosas — irrelevante frente ao cooldown.
+async fn sleep_loop_wait(
+    total: std::time::Duration,
+    name: &str,
+    account: &crate::brain::account::AccountHandle,
+    stop: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let pause_notify = account.pause_notify();
+    let is_paused = |who: String| async move { account.is_paused(&who).await };
+    !matches!(
+        crate::supervisor::sleep_unless_stopped_or_paused(total, name, &is_paused, &pause_notify, stop).await,
+        crate::supervisor::SleepEnd::Elapsed
+    )
+}
+
+// Publica motivo de travamento de uma meta fixada na telemetria e loga UMA vez por mudança de motivo.
+// PERF: o chamador aloca a String do motivo a cada tick travado, mesmo sem mudança; comparar antes
+// de formatar evitaria, mas são poucos bytes num caminho frio.
+fn report_stuck(
+    telemetry: &crate::telemetry::Telemetry,
+    name: &str,
+    stuck_reason: &mut Option<String>,
+    tick: usize,
+    key: &str,
+    reason: String,
+) {
+    if stuck_reason.as_deref() != Some(reason.as_str()) {
+        crate::live_log::log_line(&format!("[{}] meta fixada {} travada: {}", tick + 1, key, reason));
+        *stuck_reason = Some(reason.clone());
+        telemetry.character_stuck(name, Some(reason));
+    }
+}
+
+// Limpa o indicador de travamento da meta fixada (só toma o lock da telemetria se estava marcado).
+fn clear_stuck(
+    telemetry: &crate::telemetry::Telemetry,
+    name: &str,
+    stuck_reason: &mut Option<String>,
+) {
+    if stuck_reason.take().is_some() {
+        telemetry.character_stuck(name, None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn live_loop_body<C: ActionClient + DataClient>(
     client: &C, name: &str, knowledge: &Knowledge, profile: &crate::brain::profile::CharacterProfile,
@@ -620,6 +669,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     let mut cancel_window: usize = UNBEATABLE_CANCEL_WINDOW;
     // Chave da meta de pré-requisito cujo degrau já pediu replanejamento (1 pedido por degrau).
     let mut ach_reached: Option<String> = None;
+    // Telemetria de travamento em meta fixada (Stage 3, Task 4): último motivo publicado e última
+    // chave de meta vista — evita spam de log e limpa `CharacterView.stuck` ao progredir/trocar.
+    let mut stuck_reason: Option<String> = None;
+    let mut last_ach_key: Option<String> = None;
+    // A telemetria sobrevive a reinícios do supervisor e `stuck_reason` não: sem isto, a marca da
+    // execução anterior nunca seria limpa.
+    account.telemetry().character_stuck(name, None);
     // Como o loop terminou (cada `break` abaixo define o seu).
     let end;
 
@@ -629,6 +685,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             log_summary(&StopReason::Shutdown, tick, &counts, &character, &economy.summary(clock()).await);
             end = crate::supervisor::RunEnd::Finished;
+            break;
+        }
+        // PERF: 1 lock da conta a mais por tick; um AtomicBool por personagem evitaria, sem ganho
+        // mensurável num bot limitado por cooldown.
+        if account.is_paused(name).await {
+            account.release_for_pause(name).await;
+            crate::live_log::log_line("live: pausado pelo operador — parando no limite do tick");
+            end = crate::supervisor::RunEnd::Paused;
             break;
         }
         if let Some(max) = max_ticks {
@@ -757,13 +821,26 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // Meta de conquista deste personagem (None: sem meta, sem dados ou pulada agora).
         let assigned = account.with(|a| a.goal_for(name, acct_now)).await;
         let ach_key = assigned.as_ref().map(|g| crate::planner::goal_key(&g.goal));
+        // Troca de meta, desfixação ou saída da meta → limpa travamento anterior.
+        let pinned_now = assigned.as_ref().is_some_and(|g| g.pinned);
+        if ach_key != last_ach_key || !pinned_now {
+            clear_stuck(telemetry, name, &mut stuck_reason);
+            if ach_key != last_ach_key {
+                ach_stuck = 0;
+            }
+            last_ach_key = ach_key.clone();
+        }
         let ach_units = match (&assigned, &ach_key) {
             (Some(g), Some(key)) => account.with(|a| a.goal_units(key, g.generation)).await,
             _ => 0,
         };
         if let (Some(g), Some(key)) = (&assigned, &ach_key) {
             match ach_starts.iter_mut().find(|(k, _)| k == key) {
-                Some(e) if g.remaining < e.1 => { budget.forget_owned(|k| k == key); e.1 = g.remaining; }
+                Some(e) if g.remaining < e.1 => {
+                    budget.forget_owned(|k| k == key);
+                    e.1 = g.remaining;
+                    clear_stuck(telemetry, name, &mut stuck_reason);
+                }
                 Some(_) => {}
                 None => ach_starts.push((key.clone(), g.remaining)),
             }
@@ -836,14 +913,25 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             task_cancel_ok: !cancel_block_until.is_some_and(|t| tick < t),
         };
         // Meta travada (sem passo nem com HP cheio e mochila vazia; o equip não resolve) por
-        // ACH_STUCK_TICKS ticks → pulada por uma janela: o próximo plano dá outra a este personagem.
+        // ACH_STUCK_TICKS ticks → pulada por uma janela (ou marcada `stuck` na telemetria se fixada).
         if let (Some(g), Some(key)) = (&assigned, &ach_key) {
-            ach_stuck = if crate::brain::achieve::goal_stuck(&state) { ach_stuck + 1 } else { 0 };
-            if ach_stuck >= ACH_STUCK_TICKS {
-                crate::live_log::log_line(&format!("[{}] meta de conquista {} travada há {} ticks (sem passo possível) — pulada por {} ticks da conta",
-                    tick + 1, key, ach_stuck, ACH_SKIP_WINDOW));
-                account.with(|a| a.skip_goal(name, g.goal.clone(), acct_now + ACH_SKIP_WINDOW)).await;
+            if crate::brain::achieve::goal_stuck(&state) {
+                ach_stuck = ach_stuck.saturating_add(1);
+                if ach_stuck >= ACH_STUCK_TICKS {
+                    if g.pinned {
+                        report_stuck(telemetry, name, &mut stuck_reason, tick, key, STUCK_NO_STEP.to_string());
+                    } else {
+                        crate::live_log::log_line(&format!("[{}] meta de conquista {} travada há {} ticks (sem passo possível) — pulada por {} ticks da conta",
+                            tick + 1, key, ach_stuck, ACH_SKIP_WINDOW));
+                        account.with(|a| a.skip_goal(name, g.goal.clone(), acct_now + ACH_SKIP_WINDOW)).await;
+                        ach_stuck = 0;
+                    }
+                }
+            } else {
                 ach_stuck = 0;
+                if stuck_reason.as_deref() == Some(STUCK_NO_STEP) {
+                    clear_stuck(telemetry, name, &mut stuck_reason);
+                }
             }
         } else {
             ach_stuck = 0;
@@ -941,8 +1029,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 "live: idle ({}/{}) — reavaliando em {}s",
                 idle_attempts, IDLE_MAX_RETRIES, IDLE_RETRY_SECS
             ));
-            // Espera de idle não é passo: a parada a interrompe (≤ 1 s) e sai no topo do laço.
-            crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(IDLE_RETRY_SECS), stop).await;
+            // Espera de idle não é passo: a parada ou pausa a interrompem e saem no topo do laço.
+            sleep_loop_wait(std::time::Duration::from_secs(IDLE_RETRY_SECS), name, account, stop).await;
             continue;
         };
         idle_attempts = 0; // reseta: só conta tentativas de idle CONSECUTIVAS
@@ -954,7 +1042,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             if !account.with(|a| a.requests.claim(tid, name, acct_now)).await {
                 crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) já pego por outro produtor", tick + 1, tid, item));
                 // Sem ação no servidor: pausa de no-op (o próximo tick já não vê o pedido como Open).
-                crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
+                sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                 continue;
             }
             budget.observe_with_budget(&crate::brain::requests::fulfill_key(tid), e, tick, crate::brain::requests::fulfill_budget_for(e));
@@ -985,7 +1073,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             && matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. })
         {
             tick += 1;
-            crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
+            sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
             continue;
         }
         // Compra: reserva ATÔMICA no teto e na riqueza da CONTA logo antes de executar (outro
@@ -1055,14 +1143,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         empty_sweeps = 0;
                         crate::live_log::log_line(&format!("[{}] {} varreduras de depósito vazias seguidas — depósito/staging fora por {} ticks", tick, EMPTY_SWEEP_MAX, BANK_FULL_WINDOW_TICKS));
                     }
-                    // Parada durante a pausa: o topo do laço a vê de qualquer jeito.
-                    crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
+                    // Parada/pausa durante a espera: o topo do laço vê de qualquer jeito.
+                    sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                     continue;
                 }
                 if outcome.acted { empty_sweeps = 0; }
                 if !outcome.acted {
                     // Sem cooldown no servidor (ex.: 490): nunca gira sem pausa.
-                    crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
+                    sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                 }
                 let c = outcome.character;
                 log_market_success(&mut economy, &step, outcome.trade.as_ref(), planned_cost, gold_before, &c, tick, clock()).await;
@@ -1172,15 +1260,30 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     };
                     if n > 0 { account.with(|a| a.add_goal_units(key, g.generation, n)).await; }
                 }
-                if let (Some(key), Some(g)) = (&ach_key, &assigned)
-                    && let crate::brain::budget::BudgetVerdict::Exhausted { spent, budget: limit, .. } =
-                        budget.record(key, matches!(candidate, crate::brain::utility::Candidate::Achieve { .. }))
-                {
-                    crate::live_log::log_line(&format!(
-                        "[{}] orçamento da meta de conquista {} esgotado ({} de {} ações sem progresso medido) — pulada por {} ticks da conta",
-                        tick + 1, key, spent, limit, ACH_SKIP_LONG));
-                    account.with(|a| a.skip_goal(name, g.goal.clone(), acct_now + ACH_SKIP_LONG)).await;
-                    ach_starts.retain(|(k, _)| k != key);
+                let achieve_step = matches!(candidate, crate::brain::utility::Candidate::Achieve { .. });
+                if let (Some(key), Some(g)) = (&ach_key, &assigned) {
+                    if let crate::brain::budget::BudgetVerdict::Exhausted { spent, budget: limit, .. } =
+                        budget.record(key, achieve_step)
+                    {
+                        if g.pinned {
+                            report_stuck(
+                                telemetry,
+                                name,
+                                &mut stuck_reason,
+                                tick,
+                                key,
+                                format!("orçamento esgotado ({spent}/{limit} ações sem progresso medido)"),
+                            );
+                        } else {
+                            crate::live_log::log_line(&format!(
+                                "[{}] orçamento da meta de conquista {} esgotado ({} de {} ações sem progresso medido) — pulada por {} ticks da conta",
+                                tick + 1, key, spent, limit, ACH_SKIP_LONG));
+                            account.with(|a| a.skip_goal(name, g.goal.clone(), acct_now + ACH_SKIP_LONG)).await;
+                            ach_starts.retain(|(k, _)| k != key);
+                        }
+                    } else if achieve_step {
+                        clear_stuck(telemetry, name, &mut stuck_reason);
+                    }
                 }
                 // Derrota: o passo foi SUCESSO (não conta para o circuit-breaker), mas o par
                 // (monstro, equipamento atual) entra na lista de perdidas (luta comum ou da meta).
@@ -1278,8 +1381,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         C::GearGather { .. } | C::Train { .. } => if let Some(g) = &goal { skip_gear_window.push((g.item.clone(), tick)); },
                         C::RoleTrain { skill, .. } => skip_gear_window.push((crate::brain::utility::role_train_key(skill), tick)),
                         C::Achieve { .. } => if let Some(g) = &assigned {
-                            let g = g.goal.clone();
-                            account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
+                            if g.pinned {
+                                let key = crate::planner::goal_key(&g.goal);
+                                report_stuck(telemetry, name, &mut stuck_reason, tick, &key, "mochila cheia (497)".to_string());
+                            } else {
+                                let g = g.goal.clone();
+                                account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
+                            }
                         },
                         C::FulfillRequest { request_id, item, .. } => {
                             let id = *request_id;
@@ -1290,7 +1398,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         _ => {}
                     }
                     if let Ok(c) = crate::game::status(client, name).await { character = c; }
-                    crate::supervisor::sleep_unless_stopped(INVENTORY_FULL_IDLE, stop).await;
+                    sleep_loop_wait(INVENTORY_FULL_IDLE, name, account, stop).await;
                     continue;
                 }
                 // Corrida de saque (review final, I2): 478 ou 404 (API real, Task 6) num SAQUE = outro personagem levou o estoque
@@ -1308,8 +1416,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         C::GearWithdraw { .. } | C::GearStage { .. } => if let Some(g) = &goal { skip_gear_window.push((g.item.clone(), tick)); },
                         C::RoleTrain { skill, .. } => skip_gear_window.push((crate::brain::utility::role_train_key(skill), tick)),
                         C::Achieve { .. } => if let Some(g) = &assigned {
-                            let g = g.goal.clone();
-                            account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
+                            if g.pinned {
+                                let key = crate::planner::goal_key(&g.goal);
+                                report_stuck(telemetry, name, &mut stuck_reason, tick, &key, format!("saque do banco falhou: {e}"));
+                            } else {
+                                let g = g.goal.clone();
+                                account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
+                            }
                         },
                         C::FulfillRequest { request_id, item, .. } => {
                             let id = *request_id;
@@ -1325,7 +1438,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         tick + 1, candidate, step, BANK_GEAR_REFRESH_TICKS, e
                     ));
                     // Recusa sem cooldown: pausa de no-op antes do próximo tick (re-check).
-                    crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
+                    sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                     continue;
                 }
                 // Passo de uma meta de gear falhou (GearCraft/GearGather/GearWithdraw/Train): recusa
@@ -1360,25 +1473,34 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 }
                 // Passo da meta de conquista falhou: recusa de regra → meta pulada por ACH_SKIP_LONG (sem
                 // strike, como o gear); transitório → nada (repete; o breaker limita); outro erro → pulada
-                // por ACH_SKIP_WINDOW. Saque/staging que falha também relê o banco.
+                // por ACH_SKIP_WINDOW. Meta FIXADA nunca chama skip_goal — marca `stuck` na telemetria.
+                // Saque/staging que falha também relê o banco.
                 if let (crate::brain::utility::Candidate::Achieve { step: astep }, Some(g)) = (&candidate, &assigned) {
                     if matches!(astep, crate::brain::achieve::AchieveStep::Withdraw(_) | crate::brain::achieve::AchieveStep::Stage(_)) {
                         account.with(|a| a.invalidate_bank_items()).await;
                     }
                     let key = crate::planner::goal_key(&g.goal);
                     if e.is_gear_refusal() {
-                        crate::live_log::log_line(&format!(
-                            "[{}] {:?} → {:?} ✗ recusado, meta de conquista {} pulada por {} ticks da conta — {}", tick + 1, candidate, step, key, ACH_SKIP_LONG, e
-                        ));
-                        let g = g.goal.clone();
-                        account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_LONG)).await;
+                        if g.pinned {
+                            report_stuck(telemetry, name, &mut stuck_reason, tick, &key, format!("recusado: {e}"));
+                        } else {
+                            crate::live_log::log_line(&format!(
+                                "[{}] {:?} → {:?} ✗ recusado, meta de conquista {} pulada por {} ticks da conta — {}", tick + 1, candidate, step, key, ACH_SKIP_LONG, e
+                            ));
+                            let g = g.goal.clone();
+                            account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_LONG)).await;
+                        }
                         // Recusa sem cooldown: pausa de no-op antes do próximo tick (review final, M1).
-                        crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(NOOP_TICK_SECS), stop).await;
+                        sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                         continue;
                     }
                     if !e.is_transient_server() {
-                        let g = g.goal.clone();
-                        account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
+                        if g.pinned {
+                            report_stuck(telemetry, name, &mut stuck_reason, tick, &key, format!("erro: {e}"));
+                        } else {
+                            let g = g.goal.clone();
+                            account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_WINDOW)).await;
+                        }
                     }
                 }
                 // Passo do treino de papel falhou: a MESMA política, com a chave role-train:<skill>
@@ -1441,8 +1563,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     break;
                 }
                 let backoff = FAIL_BACKOFF_SECS * consecutive_failures as u64;
-                // Backoff de falha também não é passo: interrompível pela parada.
-                if crate::supervisor::sleep_unless_stopped(std::time::Duration::from_secs(backoff), stop).await {
+                // Backoff de falha também não é passo: interrompível pela parada ou pausa.
+                if sleep_loop_wait(std::time::Duration::from_secs(backoff), name, account, stop).await {
                     continue;
                 }
                 // Relê o estado antes de tentar de novo — pode ter mudado por
@@ -4335,5 +4457,287 @@ mod tests {
         assert!(t0.elapsed().as_secs() >= 400, "{:?}", t0.elapsed());
         assert!(sim.reads_of("Vang") <= 1_200, "leituras: {}", sim.reads_of("Vang"));
         assert!(count(&v, "fight") > 0, "faz outra coisa: {:?}", &v[..v.len().min(20)]);
+    }
+
+    // ---------------- Stage 3 (Task 4): pausa cooperativa e meta fixada travada ----------------
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_pauses_at_tick_boundary_and_releases_board() {
+        use crate::brain::profile::{CharacterProfile, Role};
+        use crate::telemetry::Telemetry;
+        use protocol::CharacterRequest;
+
+        crate::live_log::take_captured();
+        let k = board_world();
+        let sim = crate::client::SimClient::new(k, vec![board_char("Smith", "iron_sword", 60, 1, 3)], vec![]);
+        let t = Telemetry::enabled(&[("Smith".into(), "crafter".into())]);
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        let p = CharacterProfile::for_role(Role::Crafter);
+
+        // Pedido de Vang reivindicado por Smith + um pedido postado por Smith.
+        let (claimed_id, own_id) = account.with(|a| {
+            let cid = a.requests.post("copper_sword", 1, "Vang", 0).unwrap();
+            assert!(a.requests.claim(cid, "Smith", 0));
+            let oid = a.requests.post("iron_bar", 2, "Smith", 0).unwrap();
+            (cid, oid)
+        }).await;
+        account.with(|a| a.control_mut().set_pin("Smith".into(), "ach".into(), 0)).await;
+
+        let acc_pause = account.clone();
+        tokio::spawn(async move {
+            // Cada ação do SimClient leva 1 s: pausa no meio do 1º passo (500 ms).
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let res = acc_pause.cmd_pause(k, CharacterRequest { character: "Smith".into() }).await;
+            assert!(res.ok, "{res:?}");
+        });
+
+        let out = live_loop_with_clock_shared(&sim, "Smith", k, &p, Some(20), &fixed_clock, &account).await;
+        assert_eq!(out.end, crate::supervisor::RunEnd::Paused);
+        // Completou exatamente o 1º passo em curso e parou no limite do tick seguinte.
+        assert_eq!(sim.calls_of("Smith").len(), 1, "{:?}", sim.calls_of("Smith"));
+        // Quadro liberado: o claim voltou a Open e o pedido próprio saiu.
+        let (claimed, own) = account.with(|a| (a.requests.get(claimed_id).cloned(), a.requests.get(own_id).cloned())).await;
+        assert!(claimed.as_ref().is_some_and(|r| r.is_open()), "claim voltou a Open: {claimed:?}");
+        assert!(own.is_none(), "pedido próprio removido: {own:?}");
+        let pin = account.with(|a| a.control_mut().pin_of("Smith").map(|(c, i)| (c.to_string(), i))).await;
+        assert_eq!(pin, Some(("ach".to_string(), 0)), "pausar não derruba o pin");
+        let logs = crate::live_log::take_captured();
+        assert!(logs.iter().any(|l| l.contains("pausado")), "{logs:?}");
+    }
+
+    fn set_pinned_goal(
+        a: &mut crate::brain::account::AccountState,
+        who: &str,
+        goal: crate::planner::rank::Goal,
+        remaining: i32,
+        seconds: f64,
+    ) {
+        use crate::planner::cost::Estimate;
+        use crate::planner::rank::{Choice, Decision, Ranked, RankedObjective};
+        let ranked = Ranked {
+            code: goal.achievement.clone(),
+            points: 5,
+            value: 5.0,
+            seconds,
+            points_per_hour: 10.0,
+            priced_points_per_hour: 10.0,
+            objectives: vec![RankedObjective {
+                index: goal.objective,
+                estimate: Estimate::Work {
+                    seconds,
+                    executors: vec![who.to_string()],
+                    kind: goal.kind.clone(),
+                },
+                remaining,
+                total: remaining,
+            }],
+            blocked: None,
+        };
+        a.ranked = std::sync::Arc::new(vec![ranked]);
+        a.goals.insert(who.to_string(), goal);
+        a.choices.insert(who.to_string(), Choice {
+            value: 10.0,
+            runner_up: None,
+            decision: Decision::Pinned,
+            sharers: 1,
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_stuck_goal_never_skips_sets_telemetry_and_clears_on_progress() {
+        use crate::planner::cost::WorkKind;
+        use crate::planner::rank::Goal;
+        use crate::telemetry::Telemetry;
+
+        crate::live_log::take_captured();
+        // Meta fixada: Kill "dragon" (monstro inexistente/invencível → goal_stuck == true).
+        let k = board_world();
+        let mut ch = board_char("Hero", "iron_sword", 60, 1, 1);
+        ch.account = String::new(); // sem refresh de conquistas: controlamos a meta no teste
+        let sim = crate::client::SimClient::new(k, vec![ch], vec![]);
+        let t = Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        let p = prof();
+
+        let stuck_goal = Goal {
+            achievement: "slay_dragon".into(),
+            objective: 0,
+            kind: WorkKind::Kill { monster: "dragon".into() },
+            prerequisite: None,
+            value: 10.0,
+            since: 0,
+        };
+        account.with(|a| set_pinned_goal(a, "Hero", stuck_goal.clone(), 100, 600.0)).await;
+
+        // Roda 5 ticks (> ACH_STUCK_TICKS = 3): não pode pular, marca stuck e loga só 1 vez.
+        let out = live_loop_with_clock_shared(&sim, "Hero", k, &p, Some(5), &fixed_clock, &account).await;
+        assert_eq!(out.end, crate::supervisor::RunEnd::Finished);
+        let now_tick = account.with(|a| a.account_tick()).await;
+        assert!(
+            !account.with(|a| a.goal_skipped("Hero", &stuck_goal, now_tick)).await,
+            "meta fixada travada nunca pode chamar skip_goal"
+        );
+        let stuck_val = t.snapshot().unwrap().characters[0].stuck.clone();
+        assert!(stuck_val.is_some(), "CharacterView.stuck deve ser Some(...)");
+        let logs = crate::live_log::take_captured();
+        assert_eq!(
+            logs.iter().filter(|l| l.contains("meta fixada") && l.contains("travada")).count(),
+            1,
+            "deve logar 1 vez quando o motivo muda: {logs:?}"
+        );
+
+        // Dentro de UMA execução: travada por 4 ticks, depois trocada por meta executável → limpa stuck.
+        let runnable_goal = Goal {
+            achievement: "slay_chicken".into(),
+            objective: 0,
+            kind: WorkKind::Kill { monster: "chicken".into() },
+            prerequisite: None,
+            value: 10.0,
+            since: 0,
+        };
+        let sim2 = crate::client::SimClient::new(k, vec![{
+            let mut c = board_char("Hero", "iron_sword", 60, 1, 1);
+            c.account = String::new();
+            c
+        }], vec![]);
+        let t2 = Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let account2 = crate::brain::account::AccountHandle::with_telemetry(t2.clone());
+        account2.with(|a| set_pinned_goal(a, "Hero", stuck_goal.clone(), 100, 600.0)).await;
+
+        let acc_flip = account2.clone();
+        let t_check = t2.clone();
+        let saw_stuck = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_stuck_c = saw_stuck.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+            if t_check.snapshot().unwrap().characters[0].stuck.is_some() {
+                saw_stuck_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            acc_flip.with(|a| set_pinned_goal(a, "Hero", runnable_goal, 100, 600.0)).await;
+        });
+
+        let out2 = live_loop_with_clock_shared(&sim2, "Hero", k, &p, Some(10), &fixed_clock, &account2).await;
+        assert_eq!(out2.end, crate::supervisor::RunEnd::Finished);
+        assert!(saw_stuck.load(std::sync::atomic::Ordering::SeqCst), "ficou stuck durante os ticks travados");
+        assert_eq!(
+            t2.snapshot().unwrap().characters[0].stuck,
+            None,
+            "limpa stuck assim que a meta muda / progride"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_goal_api_refusal_never_skips_sets_stuck_and_clears_on_achieve_success() {
+        use crate::planner::cost::WorkKind;
+        use crate::planner::rank::Goal;
+        use crate::telemetry::Telemetry;
+
+        let k = world(); // copper_rocks (2,0), nível 1
+        let mut ch = character_full_hp(2, 0);
+        ch.name = "Hero".into();
+        ch.account = String::new();
+        ch.mining_level = 1;
+        let ch_after = ch.clone();
+        let mock = MockGameClient::new(ch);
+        mock.set_action_delay(std::time::Duration::from_secs(1));
+        // 1º gather recusado (493 skill/regra → is_gear_refusal == true), 2º gather OK.
+        mock.push_gather(Err(GameError::SkillLevelTooLow { message: "skill too low".into() }));
+        mock.push_gather(Ok(crate::models::GatherData { character: ch_after, ..gather_ok() }));
+
+        let t = Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        let goal = Goal {
+            achievement: "mine_copper".into(),
+            objective: 0,
+            kind: WorkKind::Gather { resource: "copper_rocks".into(), item: "copper_ore".into() },
+            prerequisite: None,
+            value: 5.0,
+            since: 0,
+        };
+        account.with(|a| set_pinned_goal(a, "Hero", goal.clone(), 100, 600.0)).await;
+
+        let t_obs = t.clone();
+        let saw_stuck = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_stuck_c = saw_stuck.clone();
+        tokio::spawn(async move {
+            // Logo após a 1ª recusa (durante o NOOP_TICK_SECS = 5s): stuck deve estar preenchido.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if t_obs.snapshot().unwrap().characters[0].stuck.is_some() {
+                saw_stuck_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let out = live_loop_with_clock_shared(&mock, "Hero", &k, &prof(), Some(1), &fixed_clock, &account).await;
+        assert_eq!(out.end, crate::supervisor::RunEnd::Finished);
+        let now_tick = account.with(|a| a.account_tick()).await;
+        assert!(!account.with(|a| a.goal_skipped("Hero", &goal, now_tick)).await, "recusa em meta fixada não chama skip_goal");
+        assert!(saw_stuck.load(std::sync::atomic::Ordering::SeqCst), "stuck foi publicado após a recusa");
+        assert_eq!(t.snapshot().unwrap().characters[0].stuck, None, "sucesso do passo Achieve limpa stuck");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_goal_budget_exhausted_never_skips_and_sets_stuck() {
+        use crate::planner::cost::WorkKind;
+        use crate::planner::rank::Goal;
+        use crate::telemetry::Telemetry;
+
+        let k = world(); // copper_rocks (2,0), nível 1
+        let mut ch = character_full_hp(2, 0);
+        ch.name = "Hero".into();
+        ch.account = String::new();
+        ch.mining_level = 1;
+        ch.inventory_max_items = 200;
+        let ch_after = ch.clone();
+        let mock = MockGameClient::new(ch);
+        // Orçamento mínimo de conquista = GEAR_BUDGET_MIN_ACTIONS (40); na 41ª ação sem progresso
+        // medido (remaining não cai porque account == ""), BudgetVerdict::Exhausted dispara.
+        let budget_limit = crate::brain::budget::GEAR_BUDGET_MIN_ACTIONS as usize;
+        for _ in 0..=budget_limit {
+            mock.push_gather(Ok(crate::models::GatherData { character: ch_after.clone(), ..gather_ok() }));
+        }
+
+        let t = Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        let goal = Goal {
+            achievement: "mine_copper".into(),
+            objective: 0,
+            kind: WorkKind::Gather { resource: "copper_rocks".into(), item: "copper_ore".into() },
+            prerequisite: None,
+            value: 5.0,
+            since: 0,
+        };
+        // seconds = 150.0 → ach_budget_for = 40 (GEAR_BUDGET_MIN_ACTIONS).
+        account.with(|a| set_pinned_goal(a, "Hero", goal.clone(), 100, 150.0)).await;
+
+        let out = live_loop_with_clock_shared(&mock, "Hero", &k, &prof(), Some(budget_limit + 1), &fixed_clock, &account).await;
+        assert_eq!(out.end, crate::supervisor::RunEnd::Finished);
+        let now_tick = account.with(|a| a.account_tick()).await;
+        assert!(
+            !account.with(|a| a.goal_skipped("Hero", &goal, now_tick)).await,
+            "orçamento esgotado em meta fixada não chama skip_goal"
+        );
+        let stuck = t.snapshot().unwrap().characters[0].stuck.clone();
+        assert!(
+            stuck.as_deref().is_some_and(|s| s.contains("orçamento")),
+            "deve marcar stuck por orçamento esgotado: {stuck:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_run_clears_stuck_left_by_previous_run() {
+        use crate::telemetry::Telemetry;
+
+        let k = world();
+        let mut ch = character_full_hp(2, 0);
+        ch.name = "Hero".into();
+        ch.account = String::new();
+        let mock = MockGameClient::new(ch);
+        let t = Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        // Marca deixada pela execução anterior (encerrada por circuit-breaker/idle).
+        t.character_stuck("Hero", Some("erro: antigo".into()));
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+
+        live_loop_with_clock_shared(&mock, "Hero", &k, &prof(), Some(0), &fixed_clock, &account).await;
+        assert_eq!(t.snapshot().unwrap().characters[0].stuck, None);
     }
 }

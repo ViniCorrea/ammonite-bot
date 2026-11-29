@@ -235,7 +235,8 @@ impl Telemetry {
     }
 
     /// Fora de `Running` não há ação em andamento: cooldown e step são limpos. Parado de vez
-    /// (`GivenUp`/`Finished`) também não persegue meta; dormindo, volta à mesma depois.
+    /// (`GivenUp`/`Finished`) ou pausado (`Paused`) também não persegue meta nem fica travado;
+    /// dormindo, volta à mesma depois.
     pub fn supervisor(&self, name: &str, view: SupervisorView) {
         let Some(mut state) = self.lock() else { return };
         state.update_character(name, |c| {
@@ -243,8 +244,9 @@ impl Telemetry {
                 c.cooldown = None;
                 c.step = None;
             }
-            if matches!(view.state, RunState::GivenUp | RunState::Finished) {
+            if matches!(view.state, RunState::Paused | RunState::GivenUp | RunState::Finished) {
                 c.goal = None;
+                c.stuck = None;
             }
             c.supervisor = view;
         });
@@ -615,6 +617,24 @@ mod tests {
 
         t.character_stuck("A", None);
         assert_eq!(t.snapshot().unwrap().characters[0].stuck, None);
+    }
+
+    #[test]
+    fn pausing_clears_cooldown_step_goal_and_stuck() {
+        let t = fleet();
+        t.cooldown("A", cooldown(), 40);
+        t.step_started("A", step());
+        t.goal("A", Some(GoalView::default()));
+        t.character_stuck("A", Some("sem passo possível".into()));
+
+        t.supervisor("A", SupervisorView { state: RunState::Paused, ..Default::default() });
+
+        let a = &t.snapshot().unwrap().characters[0];
+        assert_eq!(a.supervisor.state, RunState::Paused);
+        assert!(a.cooldown.is_none());
+        assert!(a.step.is_none());
+        assert!(a.goal.is_none(), "personagem pausado não persegue meta");
+        assert!(a.stuck.is_none(), "personagem pausado não fica marcado como travado");
     }
 
     #[test]

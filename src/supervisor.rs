@@ -33,15 +33,24 @@ pub enum RunEnd {
     // O personagem não existe na conta (498 na leitura inicial: nome errado/apagado): para de vez,
     // sem reinícios — repetir não muda nada.
     NotFound,
+    // Pausado pelo operador no limite do tick: entra em espera pausada sem contar reinício nem
+    // desistir; volta a rodar quando retomado.
+    Paused,
 }
 
 // Estado de cada personagem para o relatório da frota.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CharState { Running, Sleeping, GivenUp, Finished }
+pub enum CharState { Running, Sleeping, Paused, GivenUp, Finished }
 
 impl CharState {
     fn label(self) -> &'static str {
-        match self { CharState::Running => "rodando", CharState::Sleeping => "dormindo", CharState::GivenUp => "parado de vez", CharState::Finished => "terminado" }
+        match self {
+            CharState::Running => "rodando",
+            CharState::Sleeping => "dormindo",
+            CharState::Paused => "pausado",
+            CharState::GivenUp => "parado de vez",
+            CharState::Finished => "terminado",
+        }
     }
 }
 
@@ -92,6 +101,7 @@ impl Status<'_> {
         let state = match st {
             CharState::Running => RunState::Running,
             CharState::Sleeping => RunState::Sleeping,
+            CharState::Paused => RunState::Paused,
             CharState::GivenUp => RunState::GivenUp,
             CharState::Finished => RunState::Finished,
         };
@@ -126,6 +136,45 @@ where
     R: Fn(Vec<(String, CharState)>) -> RFut + Send + Sync + 'static,
     RFut: Future<Output = ()> + Send + 'static,
 {
+    supervise_fleet_controlled(
+        specs,
+        run_one,
+        policy,
+        on_give_up,
+        stop,
+        report,
+        telemetry,
+        |_: String| std::future::ready(false),
+        Arc::new(tokio::sync::Notify::new()),
+    )
+    .await
+}
+
+/// Como `supervise_fleet_observed`, com controle cooperativo de pausa (`is_paused` + `pause_notify`):
+/// personagem pausado aguarda sem iniciar `run_one` nem consumir reinícios, e pausa durante um
+/// sono (`Idle`/`Failure`/`RestartCap`) transita imediatamente para `CharState::Paused`.
+#[allow(clippy::too_many_arguments)]
+pub async fn supervise_fleet_controlled<F, Fut, G, GFut, R, RFut, P, PFut>(
+    specs: Vec<CharacterSpec>,
+    run_one: F,
+    policy: RestartPolicy,
+    on_give_up: G,
+    stop: Arc<AtomicBool>,
+    report: R,
+    telemetry: Telemetry,
+    is_paused: P,
+    pause_notify: Arc<tokio::sync::Notify>,
+)
+where
+    F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = RunEnd> + Send + 'static,
+    G: Fn(String) -> GFut + Send + Sync + Clone + 'static,
+    GFut: Future<Output = ()> + Send + 'static,
+    R: Fn(Vec<(String, CharState)>) -> RFut + Send + Sync + 'static,
+    RFut: Future<Output = ()> + Send + 'static,
+    P: Fn(String) -> PFut + Send + Sync + Clone + 'static,
+    PFut: Future<Output = bool> + Send + 'static,
+{
     let fleet: Fleet = Arc::new(std::sync::Mutex::new(specs.iter().map(|s| (s.name.clone(), CharState::Running)).collect()));
     let (f2, stop2) = (fleet.clone(), stop.clone());
     let reporter = tokio::spawn(async move {
@@ -136,7 +185,17 @@ where
         }
     });
     let handles: Vec<_> = specs.into_iter()
-        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(spec, run_one.clone(), policy, on_give_up.clone(), stop.clone(), fleet.clone(), telemetry.clone()))))
+        .map(|spec| (spec.name.clone(), tokio::spawn(supervise_one(
+            spec,
+            run_one.clone(),
+            policy,
+            on_give_up.clone(),
+            stop.clone(),
+            fleet.clone(),
+            telemetry.clone(),
+            is_paused.clone(),
+            pause_notify.clone(),
+        ))))
         .collect();
     for (name, h) in handles {
         // O laço por personagem não deveria falhar (o pânico da execução é pego dentro dele);
@@ -222,12 +281,112 @@ pub(crate) async fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) -> 
     }
 }
 
-async fn supervise_one<F, Fut, G, GFut>(spec: CharacterSpec, run_one: F, policy: RestartPolicy, on_give_up: G, stop: Arc<AtomicBool>, fleet: Fleet, telemetry: Telemetry)
+// Teto de cada fatia de espera durante pausa/sono: garante que `stop` seja observado em ≤ 500 ms.
+const PAUSE_POLL_SLICE: Duration = Duration::from_millis(500);
+
+// Como terminou uma espera interrompível por parada ou pausa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SleepEnd {
+    Elapsed,
+    Stopped,
+    Paused,
+}
+
+// Dorme `total`, acordando imediatamente se `pause_notify` disparar (e `is_paused(name)` ficar true)
+// ou a cada ≤ 500 ms para observar `stop`.
+// PERF: cada volta clona o nome (String) e consulta a pausa; um `watch` por personagem dispensaria
+// o polling e a alocação, mas são 2 voltas/s num caminho ocioso.
+pub(crate) async fn sleep_unless_stopped_or_paused<P, PFut>(
+    total: Duration,
+    name: &str,
+    is_paused: &P,
+    pause_notify: &tokio::sync::Notify,
+    stop: &AtomicBool,
+) -> SleepEnd
+where
+    P: Fn(String) -> PFut,
+    PFut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + total;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return SleepEnd::Stopped;
+        }
+        // Registra e habilita o waiter ANTES de checar `is_paused` para não perder um
+        // `notify_waiters()` concorrente disparado entre a checagem e o `.await`.
+        let notified = pause_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if is_paused(name.to_string()).await {
+            return SleepEnd::Paused;
+        }
+        if stop.load(Ordering::SeqCst) {
+            return SleepEnd::Stopped;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return SleepEnd::Elapsed;
+        }
+        let slice = (deadline - now).min(PAUSE_POLL_SLICE);
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(slice) => {}
+        }
+    }
+}
+
+// Espera enquanto `is_paused(name)` for true, acordando na hora via `pause_notify` ou a cada
+// ≤ 500 ms para checar `stop`. Devolve true se a parada foi pedida.
+async fn wait_while_paused<P, PFut>(
+    name: &str,
+    is_paused: &P,
+    pause_notify: &tokio::sync::Notify,
+    stop: &AtomicBool,
+) -> bool
+where
+    P: Fn(String) -> PFut,
+    PFut: Future<Output = bool>,
+{
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        // Registra e habilita o waiter ANTES de checar `is_paused`: evita wakeup perdido com `notify_waiters`.
+        let notified = pause_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !is_paused(name.to_string()).await {
+            return false;
+        }
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(PAUSE_POLL_SLICE) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_one<F, Fut, G, GFut, P, PFut>(
+    spec: CharacterSpec,
+    run_one: F,
+    policy: RestartPolicy,
+    on_give_up: G,
+    stop: Arc<AtomicBool>,
+    fleet: Fleet,
+    telemetry: Telemetry,
+    is_paused: P,
+    pause_notify: Arc<tokio::sync::Notify>,
+)
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = RunEnd> + Send + 'static,
     G: Fn(String) -> GFut + Send + Sync + 'static,
     GFut: Future<Output = ()> + Send + 'static,
+    P: Fn(String) -> PFut + Send + Sync + 'static,
+    PFut: Future<Output = bool> + Send + 'static,
 {
     let name = spec.name.clone();
     // Instantes dos reinícios recentes (janela deslizante de 1 h). Relógio do tokio: os
@@ -240,6 +399,17 @@ where
             crate::live_log::log_line_for(&name, "supervisor: parada pedida — não inicia");
             status.set(CharState::Finished, &restarts, None, None);
             return;
+        }
+        if is_paused(name.clone()).await {
+            crate::live_log::log_line_for(&name, "supervisor: pausado — aguardando retomada");
+            status.set(CharState::Paused, &restarts, None, None);
+            if wait_while_paused(&name, &is_paused, &pause_notify, &stop).await {
+                crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a pausa — sem reinício");
+                status.set(CharState::Finished, &restarts, None, None);
+                return;
+            }
+            crate::live_log::log_line_for(&name, "supervisor: retomado");
+            continue;
         }
         status.set(CharState::Running, &restarts, None, None);
         let end = tokio::spawn(run_one(spec.clone())).await;
@@ -261,17 +431,29 @@ where
                 on_give_up(name).await;
                 return;
             }
+            // Pausa cooperativa: não soma reinício, não é Idle nem GivenUp; o topo do laço entra em
+            // espera pausada (ou já retoma se o operador desfez a pausa antes).
+            Ok(RunEnd::Paused) => {
+                if stop.load(Ordering::SeqCst) {
+                    crate::live_log::log_line_for(&name, "supervisor: parada pedida — personagem parou limpo, sem reinício");
+                    status.set(CharState::Finished, &restarts, None, None);
+                    return;
+                }
+                continue;
+            }
             // Idle esgotado não é falha: dorme e volta (o mundo muda); não gasta o teto de reinícios.
             Ok(RunEnd::Idle) => {
                 if stop.load(Ordering::SeqCst) { status.set(CharState::Finished, &restarts, None, None); return; }
                 crate::live_log::log_line_for(&name, &format!("supervisor: idle esgotado — reinicia em {}s", IDLE_RESTART.as_secs()));
                 status.set(CharState::Sleeping, &restarts, Some(IDLE_RESTART), Some(SupervisorReason::Idle));
-                if sleep_unless_stopped(IDLE_RESTART, &stop).await {
-                    crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do idle — sem reinício");
-                    status.set(CharState::Finished, &restarts, None, None);
-                    return;
+                match sleep_unless_stopped_or_paused(IDLE_RESTART, &name, &is_paused, &pause_notify, &stop).await {
+                    SleepEnd::Elapsed | SleepEnd::Paused => continue,
+                    SleepEnd::Stopped => {
+                        crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do idle — sem reinício");
+                        status.set(CharState::Finished, &restarts, None, None);
+                        return;
+                    }
                 }
-                continue;
             }
             Ok(RunEnd::Stopped) => "parou (circuit-breaker / erro)".to_string(),
             Err(e) => join_error_text(e),
@@ -292,13 +474,21 @@ where
                 restarts.len(), policy.max_restarts_per_hour, CAP_SLEEP.as_secs() / 60
             ));
             on_give_up(name.clone()).await;
-            if sleep_unless_stopped(CAP_SLEEP, &stop).await {
-                crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do teto — sem reinício");
-                status.set(CharState::Finished, &restarts, None, None);
-                return;
+            match sleep_unless_stopped_or_paused(CAP_SLEEP, &name, &is_paused, &pause_notify, &stop).await {
+                SleepEnd::Elapsed => {
+                    restarts.clear();
+                    continue;
+                }
+                SleepEnd::Paused => {
+                    // Pausado durante o sono do teto: vai direto para CharState::Paused no topo do laço.
+                    continue;
+                }
+                SleepEnd::Stopped => {
+                    crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do teto — sem reinício");
+                    status.set(CharState::Finished, &restarts, None, None);
+                    return;
+                }
             }
-            restarts.clear();
-            continue;
         }
         let wait = backoff_secs(policy.base_backoff_secs, restarts.len() as u32);
         crate::live_log::log_line_for(&name, &format!(
@@ -306,13 +496,21 @@ where
             restarts.len() + 1, policy.max_restarts_per_hour
         ));
         status.set(CharState::Sleeping, &restarts, Some(Duration::from_secs(wait)), Some(SupervisorReason::Failure));
-        if sleep_unless_stopped(Duration::from_secs(wait), &stop).await {
-            crate::live_log::log_line_for(&name, "supervisor: parada pedida durante o backoff — sem reinício");
-            status.set(CharState::Finished, &restarts, None, None);
-            return;
+        match sleep_unless_stopped_or_paused(Duration::from_secs(wait), &name, &is_paused, &pause_notify, &stop).await {
+            SleepEnd::Elapsed => {
+                // Marca o reinício no instante em que ele acontece (depois do backoff).
+                restarts.push(tokio::time::Instant::now());
+            }
+            SleepEnd::Paused => {
+                // Pausado durante o backoff: não conta reinício; o topo do laço entra em Paused.
+                continue;
+            }
+            SleepEnd::Stopped => {
+                crate::live_log::log_line_for(&name, "supervisor: parada pedida durante o backoff — sem reinício");
+                status.set(CharState::Finished, &restarts, None, None);
+                return;
+            }
         }
-        // Marca o reinício no instante em que ele acontece (depois do backoff).
-        restarts.push(tokio::time::Instant::now());
     }
 }
 
@@ -652,7 +850,238 @@ mod tests {
     #[test]
     fn fleet_line_lists_state_and_last_tick() {
         let ticks = std::collections::HashMap::from([("A".to_string(), 120usize)]);
-        let line = fleet_line(&[("A".into(), CharState::Running), ("B".into(), CharState::Sleeping), ("C".into(), CharState::GivenUp)], &ticks);
-        assert_eq!(line, "frota: A rodando (tick 120); B dormindo (tick ?); C parado de vez (tick ?)");
+        let line = fleet_line(
+            &[
+                ("A".into(), CharState::Running),
+                ("B".into(), CharState::Sleeping),
+                ("C".into(), CharState::GivenUp),
+                ("D".into(), CharState::Paused),
+            ],
+            &ticks,
+        );
+        assert_eq!(
+            line,
+            "frota: A rodando (tick 120); B dormindo (tick ?); C parado de vez (tick ?); D pausado (tick ?)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_pauses_running_character_without_counting_restart_and_resumes() {
+        use protocol::RunState;
+        let paused = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let runs = Arc::new(Mutex::new(0u32));
+
+        let p_run = paused.clone();
+        let n_run = notify.clone();
+        let r_run = runs.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let (p, n, r) = (p_run.clone(), n_run.clone(), r_run.clone());
+            async move {
+                let k = { let mut g = r.lock().unwrap(); *g += 1; *g };
+                if k == 1 {
+                    loop {
+                        let notified = n.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if p.load(Ordering::SeqCst) {
+                            return RunEnd::Paused;
+                        }
+                        notified.await;
+                    }
+                }
+                RunEnd::Finished
+            }
+        };
+
+        let p_chk = paused.clone();
+        let is_paused = move |_: String| {
+            let p = p_chk.clone();
+            async move { p.load(Ordering::SeqCst) }
+        };
+        let t = crate::telemetry::Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let fleet = tokio::spawn(supervise_fleet_controlled(
+            specs(&["Hero"]),
+            run_one,
+            RestartPolicy::default(),
+            |_: String| std::future::ready(()),
+            Arc::new(AtomicBool::new(false)),
+            |_| std::future::ready(()),
+            t.clone(),
+            is_paused,
+            notify.clone(),
+        ));
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(*runs.lock().unwrap(), 1);
+        assert_eq!(t.snapshot().unwrap().characters[0].supervisor.state, RunState::Running);
+
+        // Pausa em execução: personagem sai com RunEnd::Paused → estado Paused, 0 reinícios.
+        paused.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+        assert_eq!(sup.state, RunState::Paused);
+        assert_eq!(sup.restarts_last_hour, 0);
+        assert_eq!(sup.next_restart_at, None);
+        assert_eq!(sup.reason, None);
+
+        // Passa tempo longo pausado: nunca reinicia sozinho.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(*runs.lock().unwrap(), 1, "não reinicia enquanto pausado");
+        assert_eq!(t.snapshot().unwrap().characters[0].supervisor.state, RunState::Paused);
+
+        // Retoma: reinicia imediatamente e conclui.
+        paused.store(false, Ordering::SeqCst);
+        notify.notify_waiters();
+        fleet.await.unwrap();
+        assert_eq!(*runs.lock().unwrap(), 2);
+        let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+        assert_eq!((sup.state, sup.restarts_last_hour, sup.reason), (RunState::Finished, 0, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_booting_paused_never_invokes_run_one_until_resumed() {
+        use protocol::RunState;
+        let paused = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let runs = Arc::new(Mutex::new(0u32));
+
+        let r = runs.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let r = r.clone();
+            async move {
+                *r.lock().unwrap() += 1;
+                RunEnd::Finished
+            }
+        };
+        let p_chk = paused.clone();
+        let is_paused = move |_: String| {
+            let p = p_chk.clone();
+            async move { p.load(Ordering::SeqCst) }
+        };
+        let t = crate::telemetry::Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let fleet = tokio::spawn(supervise_fleet_controlled(
+            specs(&["Hero"]),
+            run_one,
+            RestartPolicy::default(),
+            |_: String| std::future::ready(()),
+            Arc::new(AtomicBool::new(false)),
+            |_| std::future::ready(()),
+            t.clone(),
+            is_paused,
+            notify.clone(),
+        ));
+
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(*runs.lock().unwrap(), 0, "pausado no boot nunca chama run_one");
+        let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+        assert_eq!((sup.state, sup.restarts_last_hour, sup.next_restart_at, sup.reason), (RunState::Paused, 0, None, None));
+
+        paused.store(false, Ordering::SeqCst);
+        notify.notify_waiters();
+        fleet.await.unwrap();
+        assert_eq!(*runs.lock().unwrap(), 1);
+        assert_eq!(t.snapshot().unwrap().characters[0].supervisor.state, RunState::Finished);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_pausing_sleeping_character_switches_immediately_to_paused() {
+        use protocol::{RunState, SupervisorReason};
+        // Testa pausa durante cada sono: Idle (1ª), Failure (2ª), RestartCap (3ª com teto 0).
+        for (mode, end, max_restarts, expected_reason) in [
+            ("idle", RunEnd::Idle, 5u32, SupervisorReason::Idle),
+            ("failure", RunEnd::Stopped, 5u32, SupervisorReason::Failure),
+            ("cap", RunEnd::Stopped, 0u32, SupervisorReason::RestartCap),
+        ] {
+            let paused = Arc::new(AtomicBool::new(false));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let runs = Arc::new(Mutex::new(0u32));
+
+            let r = runs.clone();
+            let run_one = move |_spec: CharacterSpec| {
+                let r = r.clone();
+                async move {
+                    let k = { let mut g = r.lock().unwrap(); *g += 1; *g };
+                    if k == 1 { end } else { RunEnd::Finished }
+                }
+            };
+            let p_chk = paused.clone();
+            let is_paused = move |_: String| {
+                let p = p_chk.clone();
+                async move { p.load(Ordering::SeqCst) }
+            };
+            let t = crate::telemetry::Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+            let fleet = tokio::spawn(supervise_fleet_controlled(
+                specs(&["Hero"]),
+                run_one,
+                RestartPolicy { max_restarts_per_hour: max_restarts, base_backoff_secs: 30 },
+                |_: String| std::future::ready(()),
+                Arc::new(AtomicBool::new(false)),
+                |_| std::future::ready(()),
+                t.clone(),
+                is_paused,
+                notify.clone(),
+            ));
+
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+            assert_eq!((sup.state, sup.reason), (RunState::Sleeping, Some(expected_reason)), "{mode}");
+
+            // Pausa no meio do sono: troca imediatamente para Paused, sem somar reinício.
+            paused.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+            assert_eq!(
+                (sup.state, sup.restarts_last_hour, sup.next_restart_at, sup.reason),
+                (RunState::Paused, 0, None, None),
+                "{mode}"
+            );
+            assert_eq!(*runs.lock().unwrap(), 1, "{mode}: não reinicia enquanto pausado");
+
+            // Retoma: roda limpo e termina.
+            paused.store(false, Ordering::SeqCst);
+            notify.notify_waiters();
+            fleet.await.unwrap();
+            assert_eq!(*runs.lock().unwrap(), 2, "{mode}");
+            let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
+            assert_eq!((sup.state, sup.restarts_last_hour), (RunState::Finished, 0), "{mode}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_stop_exits_cleanly_while_paused() {
+        use protocol::RunState;
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let runs = Arc::new(Mutex::new(0u32));
+        let r = runs.clone();
+        let run_one = move |_spec: CharacterSpec| {
+            let r = r.clone();
+            async move { *r.lock().unwrap() += 1; RunEnd::Finished }
+        };
+        let t = crate::telemetry::Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let fleet = tokio::spawn(supervise_fleet_controlled(
+            specs(&["Hero"]),
+            run_one,
+            RestartPolicy::default(),
+            |_: String| std::future::ready(()),
+            stop.clone(),
+            |_| std::future::ready(()),
+            t.clone(),
+            |_: String| std::future::ready(true),
+            notify,
+        ));
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(t.snapshot().unwrap().characters[0].supervisor.state, RunState::Paused);
+
+        let t0 = tokio::time::Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        fleet.await.unwrap();
+        assert!(t0.elapsed() <= Duration::from_secs(1), "acordou rápido da pausa: {:?}", t0.elapsed());
+        assert_eq!(*runs.lock().unwrap(), 0);
+        assert_eq!(t.snapshot().unwrap().characters[0].supervisor.state, RunState::Finished);
     }
 }
