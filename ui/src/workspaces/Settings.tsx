@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { normalizeUrl, type Profile } from "@/connection/profiles";
 import { PROTOCOL_VERSION } from "@/connection/version";
+import { LANGUAGE_NAME, LANGUAGES, useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { useSettings, type ReducedMotion } from "@/state/settings";
 import { useBot } from "@/state/store";
@@ -23,11 +24,13 @@ function newId(): string {
 }
 
 export function Settings() {
+  const { t } = useI18n();
   return (
     <div className="h-full overflow-y-auto">
       <div className="mx-auto flex max-w-[680px] flex-col gap-8 px-8 pt-8 pb-12">
-        <h1 className="text-[17px] font-semibold tracking-[-0.015em] text-foreground">Settings</h1>
+        <h1 className="text-[17px] font-semibold tracking-[-0.015em] text-foreground">{t.settings.heading}</h1>
         <Connections />
+        <LanguageSection />
         <Motion />
         <About />
       </div>
@@ -62,13 +65,14 @@ function Section({
 
 function Connections() {
   const profiles = useSettings((s) => s.profiles);
+  const { t } = useI18n();
   const [editing, setEditing] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
 
   return (
     <Section
-      title="Connections"
-      description="Where the app finds the bot. Switching connection reconnects at once."
+      title={t.settings.connectionsTitle}
+      description={t.settings.connectionsDesc}
       action={
         <Button
           size="sm"
@@ -80,7 +84,7 @@ function Connections() {
           disabled={adding}
         >
           <Plus />
-          Add connection
+          {t.settings.addConnection}
         </Button>
       }
     >
@@ -129,6 +133,7 @@ function ProfileRow({
   const active = useSettings((s) => s.activeId === profile.id);
   const setActive = useSettings((s) => s.setActive);
   const remove = useSettings((s) => s.removeProfile);
+  const { t } = useI18n();
 
   return (
     <>
@@ -156,23 +161,25 @@ function ProfileRow({
           <div className="flex items-center gap-2">
             <span className="truncate font-medium text-foreground">{profile.name}</span>
             {active && (
-              <span className="rounded-full bg-accent-track px-1.5 py-px text-[10.5px] font-medium text-primary">Active</span>
+              <span className="rounded-full bg-accent-track px-1.5 py-px text-[10.5px] font-medium text-primary">
+                {t.settings.active}
+              </span>
             )}
           </div>
           <div className="mt-0.5 flex items-center gap-2 text-[12px] text-muted-foreground">
             <span className="truncate font-mono">{profile.url}</span>
             <span className="flex shrink-0 items-center gap-1">
               <KeyRound className="size-3" />
-              {profile.token === "" ? "no token" : "token set"}
+              {profile.token === "" ? t.settings.noToken : t.settings.tokenSet}
             </span>
           </div>
         </div>
         {!active && (
-          <Button size="xs" variant="outline" onClick={() => setActive(profile.id)} aria-label={`Use ${profile.name}`}>
-            Use
+          <Button size="xs" variant="outline" onClick={() => setActive(profile.id)} aria-label={t.settings.useAria(profile.name)}>
+            {t.settings.use}
           </Button>
         )}
-        <Button size="icon-xs" variant="ghost" onClick={editing ? onDone : onEdit} aria-label={`Edit ${profile.name}`}>
+        <Button size="icon-xs" variant="ghost" onClick={editing ? onDone : onEdit} aria-label={t.settings.editAria(profile.name)}>
           <Pencil />
         </Button>
         <DeleteButton name={profile.name} disabled={onlyOne} onConfirm={() => remove(profile.id)} />
@@ -193,10 +200,11 @@ const CONFIRM_MS = 3_000;
 
 function DeleteButton({ name, disabled, onConfirm }: { name: string; disabled: boolean; onConfirm(): void }) {
   const [armed, setArmed] = useState(false);
+  const { t } = useI18n();
   useEffect(() => {
     if (!armed) return;
-    const t = setTimeout(() => setArmed(false), CONFIRM_MS);
-    return () => clearTimeout(t);
+    const tId = setTimeout(() => setArmed(false), CONFIRM_MS);
+    return () => clearTimeout(tId);
   }, [armed]);
 
   if (armed) {
@@ -208,10 +216,10 @@ function DeleteButton({ name, disabled, onConfirm }: { name: string; disabled: b
           autoFocus
           onBlur={() => setArmed(false)}
           onClick={onConfirm}
-          aria-label={`Confirm delete ${name}`}
+          aria-label={t.settings.confirmDeleteAria(name)}
         >
           <Trash2 />
-          Delete?
+          {t.settings.deleteConfirm}
         </Button>
       </motion.span>
     );
@@ -226,20 +234,21 @@ function DeleteButton({ name, disabled, onConfirm }: { name: string; disabled: b
             variant="ghost"
             disabled={disabled}
             onClick={() => setArmed(true)}
-            aria-label={`Delete ${name}`}
+            aria-label={t.settings.deleteAria(name)}
             className="hover:text-status-critical"
           >
             <Trash2 />
           </Button>
         </span>
       </TooltipTrigger>
-      <TooltipContent>{disabled ? "Keep at least one connection" : "Delete"}</TooltipContent>
+      <TooltipContent>{disabled ? t.settings.keepAtLeastOne : t.settings.delete}</TooltipContent>
     </Tooltip>
   );
 }
 
 function ProfileForm({ initial, onDone }: { initial: Profile; onDone(): void }) {
   const save = useSettings((s) => s.saveProfile);
+  const { t } = useI18n();
   const [name, setName] = useState(initial.name);
   const [url, setUrl] = useState(initial.url);
   const [token, setToken] = useState(initial.token);
@@ -263,10 +272,10 @@ function ProfileForm({ initial, onDone }: { initial: Profile; onDone(): void }) 
       onKeyDown={(e) => e.key === "Escape" && onDone()}
       className="grid grid-cols-[88px_1fr] items-start gap-x-4 gap-y-3 bg-white/[0.015] px-4 py-4"
     >
-      <Label htmlFor={`${ids}-name`}>Name</Label>
+      <Label htmlFor={`${ids}-name`}>{t.settings.nameLabel}</Label>
       <Input id={`${ids}-name`} value={name} onChange={(e) => setName(e.target.value)} placeholder="VM" autoFocus />
 
-      <Label htmlFor={`${ids}-url`}>Address</Label>
+      <Label htmlFor={`${ids}-url`}>{t.settings.addressLabel}</Label>
       <div>
         <Input
           id={`${ids}-url`}
@@ -292,32 +301,32 @@ function ProfileForm({ initial, onDone }: { initial: Profile; onDone(): void }) 
               className="mt-1.5 flex items-center gap-1.5 text-[12px] text-status-critical"
             >
               <AlertCircle className="size-3.5 shrink-0" />
-              Enter an http:// or https:// address, like localhost:7878.
+              {t.settings.addressError}
             </motion.p>
           )}
         </AnimatePresence>
       </div>
 
-      <Label htmlFor={`${ids}-token`}>Token</Label>
+      <Label htmlFor={`${ids}-token`}>{t.settings.tokenLabel}</Label>
       <div>
         <Input
           id={`${ids}-token`}
           type="password"
           value={token}
           onChange={(e) => setToken(e.target.value)}
-          placeholder="optional"
+          placeholder={t.settings.tokenPlaceholder}
           autoComplete="off"
           className="font-mono"
         />
-        <p className="mt-1.5 text-[12px] text-muted-foreground">Stored in this browser. Leave empty if the bot needs none.</p>
+        <p className="mt-1.5 text-[12px] text-muted-foreground">{t.settings.tokenHelp}</p>
       </div>
 
       <div className="col-span-2 flex justify-end gap-2 pt-1">
         <Button type="button" size="sm" variant="ghost" onClick={onDone}>
-          Cancel
+          {t.settings.cancel}
         </Button>
         <Button type="submit" size="sm">
-          Save
+          {t.settings.save}
         </Button>
       </div>
     </form>
@@ -330,24 +339,63 @@ const Label = ({ htmlFor, children }: { htmlFor: string; children: React.ReactNo
   </label>
 );
 
-const MOTION_CHOICES: { value: ReducedMotion; label: string }[] = [
-  { value: "system", label: "System" },
-  { value: "on", label: "On" },
-  { value: "off", label: "Off" },
-];
+function LanguageSection() {
+  const value = useSettings((s) => s.language);
+  const set = useSettings((s) => s.setLanguage);
+  const { t } = useI18n();
+
+  return (
+    <Section title={t.settings.languageTitle} description={t.settings.languageDesc}>
+      <div
+        role="radiogroup"
+        aria-label={t.settings.languageTitle}
+        className="inline-flex w-fit gap-0.5 rounded-lg border border-border bg-card p-0.5"
+      >
+        {LANGUAGES.map((code) => (
+          <button
+            key={code}
+            type="button"
+            role="radio"
+            aria-checked={value === code}
+            onClick={() => set(code)}
+            className={cn(
+              "relative h-7 rounded-md px-3.5 transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring",
+              value === code ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {value === code && (
+              <motion.span
+                layoutId="language-choice"
+                transition={{ type: "spring", stiffness: 520, damping: 38 }}
+                className="absolute inset-0 rounded-md bg-white/[0.07] shadow-[inset_0_0_0_1px_rgb(255_255_255/0.06)]"
+              />
+            )}
+            <span className="relative">{LANGUAGE_NAME[code]}</span>
+          </button>
+        ))}
+      </div>
+    </Section>
+  );
+}
 
 function Motion() {
   const value = useSettings((s) => s.reducedMotion);
   const set = useSettings((s) => s.setReducedMotion);
+  const { t } = useI18n();
+  const choices: { value: ReducedMotion; label: string }[] = [
+    { value: "system", label: t.settings.motionSystem },
+    { value: "on", label: t.settings.motionOn },
+    { value: "off", label: t.settings.motionOff },
+  ];
 
   return (
-    <Section title="Reduce motion" description="Swap animations for instant changes. System follows your operating system.">
+    <Section title={t.settings.motionTitle} description={t.settings.motionDesc}>
       <div
         role="radiogroup"
-        aria-label="Reduce motion"
+        aria-label={t.settings.motionTitle}
         className="inline-flex w-fit gap-0.5 rounded-lg border border-border bg-card p-0.5"
       >
-        {MOTION_CHOICES.map((c) => (
+        {choices.map((c) => (
           <button
             key={c.value}
             type="button"
@@ -376,14 +424,15 @@ function Motion() {
 
 function About() {
   const bot = useBot((s) => s.hello?.bot_version);
+  const { t } = useI18n();
   return (
-    <Section title="About" description="Versions in use, for bug reports.">
+    <Section title={t.settings.aboutTitle} description={t.settings.aboutDesc}>
       <dl className="grid w-fit grid-cols-[auto_auto] gap-x-6 gap-y-1 text-[12px]">
-        <dt className="text-muted-foreground">App protocol</dt>
+        <dt className="text-muted-foreground">{t.settings.appProtocol}</dt>
         <dd className="font-mono text-foreground/85">v{PROTOCOL_VERSION}</dd>
         {bot !== undefined && (
           <>
-            <dt className="text-muted-foreground">Bot</dt>
+            <dt className="text-muted-foreground">{t.settings.bot}</dt>
             <dd className="font-mono text-foreground/85">{bot}</dd>
           </>
         )}

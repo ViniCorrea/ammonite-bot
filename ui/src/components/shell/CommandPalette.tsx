@@ -1,7 +1,7 @@
 // Paleta de comandos (Ctrl K): o jeito principal de dirigir o app pelo teclado. Funciona sem
 // conexão; só os personagens dependem de dados do bot.
 import { defaultFilter } from "cmdk";
-import { Link2, RefreshCw, Sparkles, UserRound, type LucideIcon } from "lucide-react";
+import { Languages, Link2, RefreshCw, Sparkles, UserRound, type LucideIcon } from "lucide-react";
 import { useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -15,6 +15,7 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
+import { stripAccents, useI18n } from "@/i18n";
 import { buildCommands, type PaletteCommand } from "@/lib/commands";
 import { useSettings, type Workspace } from "@/state/settings";
 import { useBot } from "@/state/store";
@@ -23,13 +24,6 @@ import { RAIL_ITEMS, SETTINGS_ITEM } from "./Rail";
 
 const GROUPS: PaletteCommand["group"][] = ["goTo", "characters", "connection", "view"];
 
-const GROUP_HEADING: Record<PaletteCommand["group"], string> = {
-  goTo: "Go to",
-  characters: "Characters",
-  connection: "Connection",
-  view: "View",
-};
-
 const WORKSPACE_ICON = Object.fromEntries(
   [...RAIL_ITEMS, SETTINGS_ITEM].map((i) => [`go:${i.workspace}`, i.icon]),
 ) as Record<`go:${Workspace}`, LucideIcon>;
@@ -37,17 +31,18 @@ const WORKSPACE_ICON = Object.fromEntries(
 function iconFor(c: PaletteCommand): LucideIcon {
   if (c.group === "goTo") return WORKSPACE_ICON[c.id as `go:${Workspace}`];
   if (c.group === "characters") return UserRound;
-  if (c.group === "view") return Sparkles;
+  if (c.group === "view") return c.id === "language" ? Languages : Sparkles;
   return c.id === "reconnect" ? RefreshCw : Link2;
 }
 
-/** Busca pelo texto visível (e o grupo), nunca pelo id: ids de perfil são aleatórios. */
+/** Busca pelo texto visível (e o grupo) ignorando acentos, nunca pelo id: ids de perfil são aleatórios. */
 const filter = (_id: string, search: string, keywords: string[] = []) =>
-  defaultFilter(keywords[0] ?? "", search, keywords.slice(1));
+  defaultFilter(stripAccents(keywords[0] ?? ""), stripAccents(search), keywords.slice(1).map(stripAccents));
 
 export function CommandPalette({ reconnect }: { reconnect(): void }) {
   const open = useSettings((s) => s.paletteOpen);
   const setOpen = useSettings((s) => s.setPaletteOpen);
+  const { t } = useI18n();
   // O radix devolveria o foco a um `DialogTrigger`, que aqui não existe (abre por atalho).
   const returnTo = useRef<Element | null>(null);
 
@@ -55,8 +50,8 @@ export function CommandPalette({ reconnect }: { reconnect(): void }) {
     <CommandDialog
       open={open}
       onOpenChange={setOpen}
-      title="Command palette"
-      description="Search for a command and press Enter to run it."
+      title={t.palette.title}
+      description={t.palette.description}
       className="top-[14%] gap-0 sm:max-w-[560px] shadow-[0_0_0_100vmax_rgb(0_0_0/0.4),0_24px_70px_rgb(0_0_0/0.55)] ring-white/10"
       contentProps={{
         onOpenAutoFocus: () => {
@@ -89,19 +84,23 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
   const focusCharacter = useSettings((s) => s.focusCharacter);
   const setActive = useSettings((s) => s.setActive);
   const setReducedMotion = useSettings((s) => s.setReducedMotion);
+  const setLanguage = useSettings((s) => s.setLanguage);
   const setOpen = useSettings((s) => s.setPaletteOpen);
   const reduced = useReducedMotionPref();
+  const { lang, t } = useI18n();
 
   const commands = buildCommands({
     characters,
     profiles,
     activeId,
     reducedMotion: reduced ? "on" : "off",
+    language: lang,
     go,
     focusCharacter,
     setActive,
     reconnect,
     setReducedMotion,
+    setLanguage,
   });
 
   const run = (c: PaletteCommand) => {
@@ -111,17 +110,17 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
 
   return (
     // `vimBindings` desligado: o Ctrl+K dele (subir) brigaria com o de fechar.
-    <Command label="Command palette" filter={filter} loop vimBindings={false} className="p-0">
+    <Command label={t.palette.title} filter={filter} loop vimBindings={false} className="p-0">
       <div className="border-b border-border p-1.5 pb-2.5">
-        <CommandInput placeholder="Type a command or search…" className="text-[14px]" />
+        <CommandInput placeholder={t.palette.placeholder} className="text-[14px]" />
       </div>
       <CommandList className="max-h-[min(420px,60vh)] scroll-py-2 p-1.5">
-        <CommandEmpty className="py-10 text-muted-foreground">No matching commands</CommandEmpty>
+        <CommandEmpty className="py-10 text-muted-foreground">{t.palette.empty}</CommandEmpty>
         {GROUPS.map((group) => {
           // PERF: um `filter` por grupo (quatro passagens); trivial neste tamanho.
           const items = commands.filter((c) => c.group === group);
           if (items.length === 0) return null;
-          const heading = GROUP_HEADING[group];
+          const heading = t.palette.groups[group];
           return (
             <CommandGroup key={group} heading={heading}>
               {items.map((c) => {
@@ -149,9 +148,9 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
         })}
       </CommandList>
       <div aria-hidden className="flex items-center gap-4 border-t border-border bg-chrome px-3 py-2 text-[11px] text-muted-foreground">
-        <Hint keys={["↑", "↓"]}>Navigate</Hint>
-        <Hint keys={["↵"]}>Run</Hint>
-        <Hint keys={["Esc"]}>Close</Hint>
+        <Hint keys={["↑", "↓"]}>{t.palette.hintNavigate}</Hint>
+        <Hint keys={["↵"]}>{t.palette.hintRun}</Hint>
+        <Hint keys={["Esc"]}>{t.palette.hintClose}</Hint>
       </div>
     </Command>
   );

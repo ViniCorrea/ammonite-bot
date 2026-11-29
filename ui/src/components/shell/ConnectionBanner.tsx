@@ -2,6 +2,7 @@ import { CloudOff, LoaderCircle, RotateCw } from "lucide-react";
 import { motion } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { useNow } from "@/hooks/useNow";
+import { useI18n } from "@/i18n";
 import { clockTime, failMessage, secondsUntil } from "@/lib/status";
 import type { ConnState } from "@/state/types";
 
@@ -22,15 +23,16 @@ export function ConnectionBanner({
   reconnectNow(): void;
 }) {
   const now = useNow(1_000);
+  const { lang, t } = useI18n();
 
   const retryIn = conn.phase === "down" ? secondsUntil(conn.retryAt, now) : null;
   const connecting = conn.phase === "connecting";
-  const message = conn.reason ? failMessage(conn.reason, url) : "Waiting for the bot to answer…";
+  const message = conn.reason ? failMessage(conn.reason, url, lang) : t.conn.waitingAnswer;
 
   return (
     <motion.div
       role="status"
-      aria-label="Connection"
+      aria-label={t.conn.bannerAria}
       initial={{ height: 0, opacity: 0 }}
       animate={{ height: "auto", opacity: 1 }}
       exit={{ height: 0, opacity: 0 }}
@@ -41,7 +43,7 @@ export function ConnectionBanner({
         <CloudOff className="size-4 shrink-0 text-status-warning" />
         <p className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5 text-foreground/90">
           <span className="font-medium text-foreground">
-            {staleSince === null ? "Stale data" : `Stale since ${clockTime(staleSince)}`}
+            {staleSince === null ? t.conn.staleData : t.conn.staleSince(clockTime(staleSince))}
           </span>
           <Dot />
           <span className="text-muted-foreground">{message}</span>
@@ -49,7 +51,7 @@ export function ConnectionBanner({
             <>
               <Dot />
               <span className="text-muted-foreground tabular-nums">
-                {retryIn === 0 ? "retrying now" : `retrying in ${retryIn}s`}
+                {retryIn === 0 ? t.conn.retryingNow : t.conn.retryingIn(retryIn)}
               </span>
             </>
           )}
@@ -58,7 +60,7 @@ export function ConnectionBanner({
             justamente quando o clique importa. O hook já segura cliques seguidos. */}
         <Button size="xs" variant="outline" onClick={reconnectNow} className="shrink-0">
           {connecting ? <LoaderCircle className="animate-spin" /> : <RotateCw />}
-          Reconnect now
+          {t.conn.reconnectNow}
         </Button>
       </div>
     </motion.div>

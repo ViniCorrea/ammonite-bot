@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { useNow } from "@/hooks/useNow";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
+import { useI18n } from "@/i18n";
 import { failMessage, secondsUntil } from "@/lib/status";
 import { activeProfile, useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
@@ -15,6 +16,7 @@ export function OfflineScreen({ reconnectNow }: { reconnectNow(): void }) {
   const go = useSettings((s) => s.go);
   const now = useNow(1_000);
   const reduced = useReducedMotionPref();
+  const { lang, t } = useI18n();
 
   const retryIn = conn.phase === "down" ? secondsUntil(conn.retryAt, now) : null;
   const retrying = conn.phase === "connecting";
@@ -22,15 +24,15 @@ export function OfflineScreen({ reconnectNow }: { reconnectNow(): void }) {
   return (
     <CenterCard
       icon={<Unplug className="size-5 text-status-critical" />}
-      title="Not connected"
-      body={conn.reason ? failMessage(conn.reason, profile.url) : "The bot is not answering."}
+      title={t.conn.notConnected}
+      body={conn.reason ? failMessage(conn.reason, profile.url, lang) : t.conn.botNotAnswering}
     >
       <p className="mt-1 flex items-center gap-1.5 text-[12px] text-muted-foreground tabular-nums">
         <span className="max-w-40 truncate text-foreground/80">{profile.name}</span>
         <span className="text-white/20">·</span>
         {retrying ? (
           reduced ? (
-            <span>trying again…</span>
+            <span>{t.conn.tryingAgain}</span>
           ) : (
             // Opacidade não é desligada pelo `MotionConfig` reduzido; por isso a troca explícita.
             <motion.span
@@ -38,24 +40,24 @@ export function OfflineScreen({ reconnectNow }: { reconnectNow(): void }) {
               animate={{ opacity: [0.5, 1, 0.5] }}
               transition={{ duration: 1.4, repeat: Infinity }}
             >
-              trying again…
+              {t.conn.tryingAgain}
             </motion.span>
           )
         ) : retryIn === null ? null : retryIn === 0 ? (
-          "retrying now"
+          t.conn.retryingNow
         ) : (
-          `retrying in ${retryIn}s`
+          t.conn.retryingIn(retryIn)
         )}
       </p>
       <div className="mt-5 flex gap-2">
         {/* Habilitado mesmo tentando: uma tentativa pode ficar pendurada; o hook segura repetições. */}
         <Button onClick={reconnectNow}>
           <RotateCw />
-          Retry now
+          {t.conn.retryNow}
         </Button>
         <Button variant="outline" onClick={() => go("settings")}>
           <Settings2 />
-          Connection settings
+          {t.conn.connectionSettings}
         </Button>
       </div>
     </CenterCard>

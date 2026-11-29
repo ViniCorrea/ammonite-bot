@@ -11,6 +11,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useBotConnection } from "@/hooks/useBotConnection";
 import { motionConfigValue, useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { useShortcuts } from "@/hooks/useShortcuts";
+import { useI18n } from "@/i18n";
 import { activeProfile, useSettings, type Workspace } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { ComingSoon } from "@/workspaces/ComingSoon";
@@ -33,6 +34,7 @@ function LiveApp() {
 
 function Shell({ demo = false, reconnectNow }: { demo?: boolean; reconnectNow(): void }) {
   const pref = useSettings((s) => s.reducedMotion);
+  const language = useSettings((s) => s.language);
   const reduced = useReducedMotionPref();
   useShortcuts();
 
@@ -40,6 +42,11 @@ function Shell({ demo = false, reconnectNow }: { demo?: boolean; reconnectNow():
   useEffect(() => {
     document.documentElement.dataset.motion = reduced ? "reduce" : "full";
   }, [reduced]);
+
+  // Mantém `<html lang>` alinhado com o idioma escolhido para leitores de tela e corretores.
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
 
   return (
     <MotionConfig reducedMotion={motionConfigValue(pref)}>
@@ -127,6 +134,7 @@ function WorkspaceView({ workspace }: { workspace: Workspace }) {
 /** Conectando pela primeira vez: um pulso discreto, não um erro. Aparece só se demorar. */
 function Connecting() {
   const name = useSettings((s) => activeProfile(s).name);
+  const { t } = useI18n();
   return (
     <div className="grid h-full place-items-center">
       <motion.div
@@ -139,7 +147,7 @@ function Connecting() {
           <span className="absolute inset-0 animate-ping rounded-full bg-primary/25 [animation-duration:1.6s]" />
           <span className="size-2.5 rounded-full bg-primary" />
         </span>
-        <span className="text-muted-foreground">Connecting to {name}…</span>
+        <span className="text-muted-foreground">{t.conn.connectingTo(name)}</span>
       </motion.div>
     </div>
   );

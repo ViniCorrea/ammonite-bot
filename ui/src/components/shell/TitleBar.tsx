@@ -10,8 +10,9 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { useI18n } from "@/i18n";
 import { connLabel } from "@/lib/status";
-import { activeProfile, useSettings, WORKSPACE_LABEL } from "@/state/settings";
+import { activeProfile, useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { ConnDot, Kbd } from "./bits";
 
@@ -19,6 +20,7 @@ import { ConnDot, Kbd } from "./bits";
 export function TitleBar() {
   const workspace = useSettings((s) => s.workspace);
   const setPaletteOpen = useSettings((s) => s.setPaletteOpen);
+  const { t } = useI18n();
 
   return (
     <header
@@ -43,7 +45,7 @@ export function TitleBar() {
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
             >
-              {WORKSPACE_LABEL[workspace]}
+              {t.workspaces[workspace]}
             </motion.span>
           </AnimatePresence>
         </span>
@@ -57,11 +59,11 @@ export function TitleBar() {
         type="button"
         whileTap={{ scale: 0.97 }}
         onClick={() => setPaletteOpen(true)}
-        aria-label="Search or run a command"
+        aria-label={t.titleBar.searchButtonAria}
         className="flex h-6 w-56 items-center gap-2 rounded-md border border-white/[0.07] bg-white/[0.03] pr-1 pl-2 text-[12px] text-muted-foreground transition-colors hover:border-white/[0.12] hover:bg-white/[0.05] hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         <Search className="size-3.5 opacity-70" />
-        <span className="flex-1 text-left">Search or run…</span>
+        <span className="flex-1 text-left">{t.titleBar.searchPlaceholder}</span>
         <Kbd>Ctrl K</Kbd>
       </motion.button>
     </header>
@@ -74,12 +76,13 @@ function ProfileMenu() {
   const setActive = useSettings((s) => s.setActive);
   const go = useSettings((s) => s.go);
   const phase = useBot((s) => s.conn.phase);
-  const label = useBot((s) => connLabel(s.conn, s.data !== null));
+  const { lang, t } = useI18n();
+  const label = useBot((s) => connLabel(s.conn, s.data !== null, lang));
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
-        aria-label={`Connection: ${profile.name}, ${label}`}
+        aria-label={t.titleBar.connectionAria(profile.name, label)}
         className="flex h-6 max-w-52 items-center gap-2 rounded-md px-2 text-[12px] text-muted-foreground transition-colors hover:bg-white/[0.05] hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring data-[state=open]:bg-white/[0.06] data-[state=open]:text-foreground"
       >
         <ConnDot phase={phase} />
@@ -87,7 +90,7 @@ function ProfileMenu() {
         <ChevronsUpDown className="size-3 shrink-0 opacity-60" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" sideOffset={6} className="w-64">
-        <DropdownMenuLabel>Connections</DropdownMenuLabel>
+        <DropdownMenuLabel>{t.titleBar.connections}</DropdownMenuLabel>
         <DropdownMenuRadioGroup value={profile.id} onValueChange={setActive}>
           {profiles.map((p) => (
             <DropdownMenuRadioItem key={p.id} value={p.id} className="py-1.5">
@@ -101,7 +104,7 @@ function ProfileMenu() {
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={() => go("settings")}>
           <Settings2 />
-          Manage connections…
+          {t.titleBar.manageConnections}
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

@@ -1,9 +1,10 @@
 import { Activity, Coins, HeartPulse, LayoutGrid, ListOrdered, Settings, type LucideIcon } from "lucide-react";
 import { motion } from "motion/react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useI18n } from "@/i18n";
 import { WORKSPACE_SHORTCUT } from "@/lib/commands";
 import { cn } from "@/lib/utils";
-import { useSettings, WORKSPACE_LABEL, type Workspace } from "@/state/settings";
+import { useSettings, type Workspace } from "@/state/settings";
 import { Kbd } from "./bits";
 
 type Item = { workspace: Workspace; icon: LucideIcon };
@@ -20,8 +21,9 @@ const ITEM =
   "relative grid size-9 place-items-center rounded-lg text-muted-foreground transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring";
 
 export function Rail() {
+  const { t } = useI18n();
   return (
-    <nav aria-label="Workspaces" className="flex w-12 shrink-0 flex-col items-center gap-1 border-r border-border bg-chrome py-2">
+    <nav aria-label={t.rail.workspacesAria} className="flex w-12 shrink-0 flex-col items-center gap-1 border-r border-border bg-chrome py-2">
       {RAIL_ITEMS.map((item) => (
         <RailButton key={item.workspace} item={item} />
       ))}
@@ -29,13 +31,13 @@ export function Rail() {
         <TooltipTrigger asChild>
           {/* Botão desabilitado não recebe ponteiro; o span segura a dica. */}
           <span tabIndex={0} className="rounded-lg focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring">
-            <button type="button" disabled aria-label="Economy" className={cn(ITEM, "opacity-35")}>
+            <button type="button" disabled aria-label={t.workspaces.economy} className={cn(ITEM, "opacity-35")}>
               <Coins className="size-[18px]" strokeWidth={1.75} />
             </button>
           </span>
         </TooltipTrigger>
         <TooltipContent side="right" sideOffset={8}>
-          Economy · Coming later
+          {t.comingSoon.economyTooltip}
         </TooltipContent>
       </Tooltip>
       <div className="flex-1" />
@@ -47,8 +49,9 @@ export function Rail() {
 function RailButton({ item }: { item: Item }) {
   const active = useSettings((s) => s.workspace === item.workspace);
   const go = useSettings((s) => s.go);
+  const { t } = useI18n();
   const Icon = item.icon;
-  const label = WORKSPACE_LABEL[item.workspace];
+  const label = t.workspaces[item.workspace];
 
   return (
     <Tooltip>
