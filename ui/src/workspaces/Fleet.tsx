@@ -3,6 +3,7 @@
 import { motion } from "motion/react";
 import { useCallback, useEffect, useRef } from "react";
 import { Kbd } from "@/components/shell/bits";
+import { useI18n } from "@/i18n";
 import { useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { CharacterCard } from "./fleet/CharacterCard";
@@ -18,6 +19,7 @@ export function Fleet() {
   const focused = useSettings((s) => s.focusedCharacter);
   const focusCharacter = useSettings((s) => s.focusCharacter);
   const focusRequest = useSettings((s) => s.focusRequest);
+  const { t } = useI18n();
   const cards = useRef(new Map<string, HTMLElement>());
   const grid = useRef<HTMLDivElement>(null);
 
@@ -80,21 +82,21 @@ export function Fleet() {
         <section aria-labelledby="fleet-characters" className="flex flex-col gap-3">
           <div className="flex items-baseline justify-between gap-4">
             <h2 id="fleet-characters" className="flex items-baseline gap-2 text-[13px] font-medium text-foreground">
-              Characters
+              {t.fleet.characters}
               <span className="text-[12px] font-normal text-muted-foreground tabular-nums">{characters.length}</span>
             </h2>
             <span aria-hidden className="hidden items-center gap-1.5 text-[11px] text-muted-foreground min-[900px]:flex">
               <Kbd>←</Kbd>
               <Kbd>→</Kbd>
-              <span className="mr-2">move</span>
+              <span className="mr-2">{t.fleet.hintMove}</span>
               <Kbd>Esc</Kbd>
-              <span>clear</span>
+              <span>{t.fleet.hintClear}</span>
             </span>
           </div>
           <motion.div
             ref={grid}
             role="group"
-            aria-label="Characters"
+            aria-label={t.fleet.characters}
             onKeyDown={onKeyDown}
             initial="hidden"
             animate="shown"

@@ -1,15 +1,21 @@
 // Número que desliza até o valor novo em vez de trocar de repente. O texto vem de um valor do
 // Motion: a interpolação não redesenha o React a cada quadro.
-import { animate, motion, useMotionValue, useTransform } from "motion/react";
+import { animate, motion, useMotionValue } from "motion/react";
 import { useEffect } from "react";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 
-/** `format` precisa ser estável (função de módulo): trocar de função refaz a transformação. */
+/** `format` deve ser estável por idioma: quando muda (troca de idioma), o texto atualiza na hora. */
 export function AnimatedNumber({ value, format, className }: { value: number; format(n: number): string; className?: string }) {
   const reduced = useReducedMotionPref();
   // Começa no valor final: a primeira aparição não conta de zero (seria um número falso).
   const mv = useMotionValue(value);
-  const text = useTransform(mv, format);
+  const text = useMotionValue(format(value));
+
+  // Atualiza o texto ao mudar o idioma e a cada passo da animação sem redesenhar o React.
+  useEffect(() => {
+    text.set(format(mv.get()));
+    return mv.on("change", (v) => text.set(format(v)));
+  }, [mv, text, format]);
 
   useEffect(() => {
     if (reduced) {

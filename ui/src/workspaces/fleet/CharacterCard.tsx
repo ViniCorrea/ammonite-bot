@@ -18,8 +18,8 @@ import { CooldownRing } from "@/components/viz/CooldownRing";
 import { ProgressBar } from "@/components/viz/ProgressBar";
 import { useNow } from "@/hooks/useNow";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
+import { translateBot, translateRole, useI18n } from "@/i18n";
 import { characterStatus, goalSummary, type Tone } from "@/lib/fleet";
-import { humanize, readable } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { StepKind } from "@/protocol/StepKind";
@@ -53,12 +53,13 @@ type Props = {
 // PERF: `memo` porque cada evento do bot troca só o personagem que mudou (o redutor preserva os
 // outros objetos); sem ele, todo evento redesenharia os cinco cartões.
 export const CharacterCard = memo(function CharacterCard({ c, anchor, live, clockOffsetMs, focused, tabbable, register, onFocus }: Props) {
+  const { lang, t } = useI18n();
   const running = c.supervisor.state === "running";
   // O relógio só bate em quem tem contagem regressiva, e só ao vivo (fora do ar ela congela).
   const counting = c.supervisor.state === "sleeping" && c.supervisor.next_restart_at !== null;
   const now = useNow(1_000, counting && live);
-  const status = characterStatus(c, now + clockOffsetMs);
-  const goal = goalSummary(c);
+  const status = characterStatus(c, now + clockOffsetMs, lang);
+  const goal = goalSummary(c, lang);
 
   return (
     <motion.article
@@ -84,7 +85,8 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
         <div className="min-w-0 pt-0.5">
           <h3 className="truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-foreground">{c.name}</h3>
           <p className="mt-0.5 truncate text-[12px] text-muted-foreground">
-            {humanize(c.role)} <span className="text-muted-foreground/60">·</span> Lv {c.loaded && c.level > 0 ? c.level : "—"}
+            {translateRole(c.role, lang)} <span className="text-muted-foreground/60">·</span>{" "}
+            {t.fleet.level(c.loaded && c.level > 0 ? c.level : null)}
           </p>
         </div>
         {/* Sem conexão, parado ou ainda não carregado, o anel não sabe nada: "—", nunca "ready". */}
@@ -97,7 +99,7 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
             sobra espaço: no rodapé ou ao lado da conquista ele cortaria texto no cartão estreito. */}
         {c.goal && (
           <span className="mt-[3px] ml-auto shrink-0 rounded-[5px] border border-white/[0.08] px-1.5 text-[10.5px] leading-[15px] text-muted-foreground">
-            auto
+            {t.fleet.auto}
           </span>
         )}
       </div>
@@ -113,7 +115,7 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
           <ProgressBar
             value={goal.progress}
             indeterminate={c.goal !== null}
-            label={`${c.name} goal progress`}
+            label={t.fleet.goalProgressAria(c.name)}
             className="mt-2.5"
           />
           {/* Se um dia não couber, quebra em vez de cortar. */}
@@ -144,8 +146,9 @@ const DOT: Record<Tone, string> = {
   critical: "bg-status-critical",
 };
 
-/** Só anima quando o estado muda de verdade, não a cada minuto da contagem ("9m" → "8m"). */
-const badgeKey = (label: string, tone: Tone) => `${tone}:${label.replace(/\d+[smhd]( \d+[smh])?/g, "")}`;
+/** Só anima quando o estado muda de verdade, não a cada batida da contagem ("9m"/"9 min" → "8m"/"8 min"). */
+export const badgeKey = (label: string, tone: Tone) =>
+  `${tone}:${label.replace(/\d+\s*(?:min|[smhd])(?:\s+\d+\s*(?:min|[smh]))?/g, "")}`;
 
 function StatusBadge({ label, tone }: { label: string; tone: Tone }) {
   // Movimento reduzido: só a opacidade troca; sem deslizar nem desfocar.
@@ -204,8 +207,9 @@ const STEP_COLOR: Record<StepKind, string> = {
 
 /** O passo atual troca com um fade cruzado curto; fora de execução não há passo atual. */
 function Step({ c, running }: { c: CharacterView; running: boolean }) {
+  const { lang, t } = useI18n();
   const step = running && c.loaded ? c.step : null;
-  const placeholder = !running ? "No current step" : c.loaded ? "Choosing the next step…" : "Loading character…";
+  const placeholder = !running ? t.fleet.noCurrentStep : c.loaded ? t.fleet.choosingNextStep : t.fleet.loadingCharacter;
   const Icon = step ? STEP_ICON[step.kind] : CircleDot;
   return (
     <div className="relative mt-2.5 h-5 overflow-hidden">
@@ -220,7 +224,7 @@ function Step({ c, running }: { c: CharacterView; running: boolean }) {
         >
           <Icon aria-hidden className={cn("size-3.5 shrink-0", step ? STEP_COLOR[step.kind] : "text-muted-foreground")} strokeWidth={2} />
           <span className={cn("truncate text-[12.5px]", step ? "text-foreground/85" : "text-muted-foreground")}>
-            {step ? readable(step.label) : placeholder}
+            {step ? translateBot(step.label, lang) : placeholder}
           </span>
         </motion.div>
       </AnimatePresence>

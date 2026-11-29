@@ -4,8 +4,8 @@ import { AlertTriangle } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
-import { readable } from "@/lib/format";
-import { ACTIVITY_LABEL, type Activity, type Segment } from "@/lib/timeline";
+import { translateBot, useI18n, type Language } from "@/i18n";
+import type { Activity, Segment } from "@/lib/timeline";
 import { cn } from "@/lib/utils";
 
 export const ACTIVITY_BG: Record<Activity, string> = {
@@ -42,25 +42,31 @@ type SetRef = React.Dispatch<React.SetStateAction<BlockRef | null>>;
 
 const sameRef = (a: BlockRef | null, lane: string, id: number) => a !== null && a.lane === lane && a.id === id;
 
-const TIME = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+// PERF: formatadores criados uma vez por idioma na carga do módulo.
+const TIME: Record<Language, Intl.DateTimeFormat> = {
+  en: new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }),
+  "pt-BR": new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }),
+};
 
-/** "45s", "2m 10s", "1h 2m": a duração de um bloco, sempre com a unidade menor ao lado. */
-export function span(ms: number): string {
+/** "45s" / "45 s", "2m 10s" / "2 min 10 s", "1h 2m" / "1 h 2 min": duração de um bloco. */
+export function span(ms: number, lang: Language = "en"): string {
+  const pt = lang === "pt-BR";
   const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
+  if (s < 60) return pt ? `${s} s` : `${s}s`;
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+  if (m < 60) return pt ? `${m} min ${s % 60} s` : `${m}m ${s % 60}s`;
+  return pt ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
 const TICKS = [
-  { at: 0, label: "−60m" },
-  { at: 25, label: "−45m" },
-  { at: 50, label: "−30m" },
-  { at: 75, label: "−15m" },
+  { at: 0, minutes: 60 },
+  { at: 25, minutes: 45 },
+  { at: 50, minutes: 30 },
+  { at: 75, minutes: 15 },
 ];
 
 export function Timeline({ lanes, from, to, clockOffsetMs, endLabel }: Props) {
+  const { t } = useI18n();
   // Mouse e teclado têm cada um o seu bloco: sair de um bloco com o mouse volta o balão para o
   // bloco com foco em vez de fechá-lo.
   const [hover, setHover] = useState<BlockRef | null>(null);
@@ -166,9 +172,9 @@ export function Timeline({ lanes, from, to, clockOffsetMs, endLabel }: Props) {
       <div aria-hidden className="mt-1.5 grid grid-cols-[var(--lane-name)_1fr]">
         <span />
         <div className="relative h-4 text-[11px] text-muted-foreground tabular-nums">
-          {TICKS.map((t) => (
-            <span key={t.at} className="absolute top-0" style={{ left: `${t.at}%`, transform: `translateX(-${t.at}%)` }}>
-              {t.label}
+          {TICKS.map((tick) => (
+            <span key={tick.at} className="absolute top-0" style={{ left: `${tick.at}%`, transform: `translateX(-${tick.at}%)` }}>
+              {t.timeline.tickMinus(tick.minutes)}
             </span>
           ))}
           <span className="absolute top-0 right-0">{endLabel}</span>
@@ -209,8 +215,9 @@ function sameLaneProps(a: LaneProps, b: LaneProps): boolean {
 // redesenham mesmo assim: algumas centenas de divs. Um `transform` único por faixa evitaria isso,
 // ao custo de recalcular as posições quando a janela pulasse.
 const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, shownId, focusedId, tipId, setHover, onFocusBlock }: LaneProps) {
+  const { t } = useI18n();
   const { segments, name } = lane;
-  const pct = (t: number) => ((t - from) / width) * 100;
+  const pct = (tMs: number) => ((tMs - from) / width) * 100;
   const shownIndex = shownId === null ? -1 : segments.findIndex((s) => s.id === shownId);
   const shownSeg = shownIndex === -1 ? null : segments[shownIndex];
   // Roving tabindex: um só bloco por faixa no Tab, o com foco ou, sem ele, o mais recente.
@@ -222,11 +229,11 @@ const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, 
       <div className="min-w-0 pr-3">
         <p className="truncate text-[12.5px] leading-4 font-medium text-foreground">{lane.name}</p>
         <p className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] leading-[14px] text-muted-foreground tabular-nums">
-          <span>{segments.length === 0 ? "idle" : `${Math.round(lane.activeMinutes)}m active`}</span>
+          <span>{segments.length === 0 ? t.timeline.laneIdle : t.timeline.laneActive(Math.round(lane.activeMinutes))}</span>
           {lane.errors > 0 && (
             <span className="inline-flex items-center gap-1 text-foreground/85">
               <Marker inline />
-              {`${lane.errors} ${lane.errors === 1 ? "error" : "errors"}`}
+              {t.timeline.laneErrors(lane.errors)}
             </span>
           )}
         </p>
@@ -241,7 +248,7 @@ const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, 
         </div>
         <div
           role="list"
-          aria-label={`${lane.name} activity`}
+          aria-label={t.timeline.laneActivityAria(lane.name)}
           className="relative mt-[3px] h-4 rounded-[4px] bg-act-idle"
         >
           {segments.map((s, i) => {
@@ -253,7 +260,7 @@ const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, 
                 role="listitem"
                 data-segment={i}
                 tabIndex={i === tabbable ? 0 : -1}
-                aria-label={`${ACTIVITY_LABEL[s.activity]}${s.ok ? "" : ", failed"}`}
+                aria-label={t.timeline.segmentAria(t.timeline.activities[s.activity], s.ok)}
                 aria-describedby={shownId === s.id ? tipId : undefined}
                 onPointerEnter={() => setHover({ lane: name, id: s.id })}
                 onPointerLeave={() => setHover((h) => (sameRef(h, name, s.id) ? null : h))}
@@ -326,10 +333,12 @@ function Marker({ inline = false, ...props }: React.ComponentProps<"span"> & { i
 }
 
 function Tip({ id, seg, center, clockOffsetMs }: { id: string; seg: Segment; center: number; clockOffsetMs: number }) {
+  const { lang, t } = useI18n();
   // O balão desliza pela própria largura conforme a posição: centrado no meio, encostado nas
   // pontas, nunca fora do trilho. A seta fica exatamente sobre o bloco pelo mesmo motivo.
   const anchor = Math.min(Math.max(center, 0), 100);
-  const label = readable(seg.label).trim();
+  const activityName = t.timeline.activities[seg.activity];
+  const label = translateBot(seg.label, lang).trim();
   return (
     <motion.div
       id={id}
@@ -344,20 +353,20 @@ function Tip({ id, seg, center, clockOffsetMs }: { id: string; seg: Segment; cen
       <div className="relative rounded-lg border border-white/[0.09] bg-popover px-3 py-2.5 shadow-[0_8px_24px_rgb(0_0_0/0.45)]">
         <div className="flex items-center gap-2">
           <span aria-hidden className={cn("size-2 shrink-0 rounded-[2px]", seg.ok ? ACTIVITY_BG[seg.activity] : "bg-status-critical")} />
-          <span className="text-[12.5px] font-medium text-foreground">{ACTIVITY_LABEL[seg.activity]}</span>
+          <span className="text-[12.5px] font-medium text-foreground">{activityName}</span>
           {!seg.ok && (
             <span className="ml-auto rounded-[4px] bg-status-critical/15 px-1.5 text-[10.5px] leading-4 font-medium text-[#ef5b5c]">
-              Failed
+              {t.timeline.failed}
             </span>
           )}
         </div>
         {/* "Fight" sob "Fight" não diz nada: a frase só aparece quando acrescenta algo. */}
-        {label.toLowerCase() !== ACTIVITY_LABEL[seg.activity].toLowerCase() && (
+        {label.toLowerCase() !== activityName.toLowerCase() && (
           <p className="mt-1 line-clamp-2 text-[12px] leading-4 text-foreground/85">{label}</p>
         )}
         <p className="mt-1.5 text-[11.5px] text-muted-foreground tabular-nums">
-          {TIME.format(seg.fullStart - clockOffsetMs)} · {span(seg.fullEnd - seg.fullStart)} · {seg.count}{" "}
-          {seg.count === 1 ? "action" : "actions"}
+          {TIME[lang].format(seg.fullStart - clockOffsetMs)} · {span(seg.fullEnd - seg.fullStart, lang)} ·{" "}
+          {t.timeline.actions(seg.count)}
         </p>
         {seg.message !== null && (
           <p className="mt-1.5 flex gap-1.5 border-t border-white/[0.06] pt-1.5 text-[11.5px] leading-4 text-foreground/85">
