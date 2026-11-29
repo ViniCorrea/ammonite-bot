@@ -125,7 +125,7 @@ function WindowControls() {
       <button
         type="button"
         aria-label={t.windowControls.minimize}
-        onClick={() => void getPlatform().minimizeWindow()}
+        onClick={() => void getPlatform().minimizeWindow().catch(() => {})}
         className={WIN_BTN}
       >
         <Minus className="size-3.5" />
@@ -133,7 +133,7 @@ function WindowControls() {
       <button
         type="button"
         aria-label={maximized ? t.windowControls.restore : t.windowControls.maximize}
-        onClick={() => void getPlatform().toggleMaximizeWindow()}
+        onClick={() => void getPlatform().toggleMaximizeWindow().catch(() => {})}
         className={WIN_BTN}
       >
         {maximized ? <Copy className="size-3" /> : <Square className="size-3" />}
@@ -141,7 +141,7 @@ function WindowControls() {
       <button
         type="button"
         aria-label={t.windowControls.close}
-        onClick={() => void getPlatform().closeWindow()}
+        onClick={() => void getPlatform().closeWindow().catch(() => {})}
         className="grid h-full w-11 place-items-center text-muted-foreground transition-colors hover:bg-status-critical/90 hover:text-white focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring"
       >
         <X className="size-3.5" />

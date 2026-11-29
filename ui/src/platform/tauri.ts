@@ -12,39 +12,59 @@ export const tauriAdapter: PlatformAdapter = {
   hasWindowControls: true,
   supportsAutostart: true,
   async minimizeWindow(): Promise<void> {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    await getCurrentWindow().minimize();
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().minimize();
+    } catch {
+      // Falha de IPC da janela não deve gerar rejeição não tratada.
+    }
   },
   async toggleMaximizeWindow(): Promise<void> {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    await getCurrentWindow().toggleMaximize();
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().toggleMaximize();
+    } catch {
+      // Falha de IPC da janela não deve gerar rejeição não tratada.
+    }
   },
   async isWindowMaximized(): Promise<boolean> {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    return await getCurrentWindow().isMaximized();
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      return await getCurrentWindow().isMaximized();
+    } catch {
+      return false;
+    }
   },
   async onWindowMaximizedChange(cb: (maximized: boolean) => void): Promise<() => void> {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    const win = getCurrentWindow();
-    let last = await win.isMaximized();
-    // Tauri v2 não emite um evento dedicado de maximização; observamos `onResized` e filtramos mudanças.
-    // PERF: durante arrasto de borda `onResized` dispara por quadro; se houver pressão de IPC, debouncar.
-    const unlisten = await win.onResized(async () => {
-      try {
-        const next = await win.isMaximized();
-        if (next !== last) {
-          last = next;
-          cb(next);
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const win = getCurrentWindow();
+      let last = await win.isMaximized();
+      // Tauri v2 não emite um evento dedicado de maximização; observamos `onResized` e filtramos mudanças.
+      // PERF: durante arrasto de borda `onResized` dispara por quadro; se houver pressão de IPC, debouncar.
+      const unlisten = await win.onResized(async () => {
+        try {
+          const next = await win.isMaximized();
+          if (next !== last) {
+            last = next;
+            cb(next);
+          }
+        } catch {
+          // Janela pode estar fechando durante o redimensionamento.
         }
-      } catch {
-        // Janela pode estar fechando durante o redimensionamento.
-      }
-    });
-    return unlisten;
+      });
+      return unlisten;
+    } catch {
+      return () => {};
+    }
   },
   async closeWindow(): Promise<void> {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    await getCurrentWindow().close();
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().close();
+    } catch {
+      // Falha de IPC da janela não deve gerar rejeição não tratada.
+    }
   },
   async notificationPermission(): Promise<NotificationPermissionState> {
     try {
@@ -81,6 +101,7 @@ export const tauriAdapter: PlatformAdapter = {
     }
   },
   async setAutostartEnabled(enabled: boolean): Promise<void> {
+    // Propaga falhas de registro no SO para o chamador manter o estado visual da chave intacto.
     const { enable, disable } = await import("@tauri-apps/plugin-autostart");
     if (enabled) await enable();
     else await disable();

@@ -380,6 +380,8 @@ function NotificationsSection() {
     try {
       const next = await getPlatform().requestNotificationPermission();
       setPermission(next);
+    } catch {
+      setPermission("unsupported");
     } finally {
       setRequesting(false);
     }
@@ -387,13 +389,17 @@ function NotificationsSection() {
 
   const handleTest = async () => {
     const platform = getPlatform();
-    let current = permission;
-    if (current === "default") {
-      current = await platform.requestNotificationPermission();
-      setPermission(current);
-    }
-    if (current === "granted") {
-      await platform.notify(t.notifications.testTitle, t.notifications.testBody);
+    try {
+      let current = permission;
+      if (current === "default") {
+        current = await platform.requestNotificationPermission();
+        setPermission(current);
+      }
+      if (current === "granted") {
+        await platform.notify(t.notifications.testTitle, t.notifications.testBody);
+      }
+    } catch {
+      // Falha silenciosa ao disparar notificação de teste.
     }
   };
 
@@ -512,6 +518,8 @@ function AutostartSection() {
     try {
       await getPlatform().setAutostartEnabled(next);
       setEnabled(next);
+    } catch {
+      // Se o registro de autostart no SO falhar (ex.: permissão negada), mantém o estado anterior.
     } finally {
       setSaving(false);
     }

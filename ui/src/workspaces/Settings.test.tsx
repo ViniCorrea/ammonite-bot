@@ -163,3 +163,36 @@ it("autostart_section_is_hidden_in_browser_and_interactive_in_desktop", async ()
   expect(setAutostartEnabled).toHaveBeenCalledWith(false);
   await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
 });
+
+it("failed_autostart_toggle_keeps_state_intact_without_unhandled_rejection", async () => {
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => {
+    rejections.push(reason);
+  };
+  process.on("unhandledRejection", onRejection);
+
+  try {
+    const setAutostartEnabled = vi.fn(async () => {
+      throw new Error("registry permission denied");
+    });
+    setPlatformForTest(
+      desktopAdapter({
+        isAutostartEnabled: async () => false,
+        setAutostartEnabled,
+      }),
+    );
+    const user = userEvent.setup();
+    renderSettings();
+
+    const toggle = screen.getByRole("switch", { name: "Launch on system startup" });
+    await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
+    await user.click(toggle);
+
+    await waitFor(() => expect(setAutostartEnabled).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(rejections).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onRejection);
+  }
+});
