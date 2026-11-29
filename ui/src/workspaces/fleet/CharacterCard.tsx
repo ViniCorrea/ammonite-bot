@@ -1,0 +1,221 @@
+// Cartão de um personagem: quem é, o cooldown, o estado do supervisor, o passo atual e o objetivo.
+import {
+  BedDouble,
+  CircleDot,
+  Footprints,
+  Hammer,
+  Landmark,
+  Pickaxe,
+  ScrollText,
+  Shirt,
+  Store,
+  Swords,
+  type LucideIcon,
+} from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { memo } from "react";
+import { CooldownRing } from "@/components/viz/CooldownRing";
+import { ProgressBar } from "@/components/viz/ProgressBar";
+import { useNow } from "@/hooks/useNow";
+import { characterStatus, goalSummary, type Tone } from "@/lib/fleet";
+import { humanize, readable } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import type { CharacterView } from "@/protocol/CharacterView";
+import type { StepKind } from "@/protocol/StepKind";
+import type { CooldownAnchor } from "@/state/types";
+
+export const CARD_VARIANTS = {
+  hidden: { opacity: 0, y: 10, scale: 0.985 },
+  shown: { opacity: 1, y: 0, scale: 1, transition: { type: "spring", stiffness: 320, damping: 30 } },
+} as const;
+
+const BORDER: Record<Tone, string> = {
+  good: "",
+  neutral: "",
+  warning: "border-status-warning/25",
+  serious: "border-status-serious/30",
+  critical: "border-status-critical/35",
+};
+
+type Props = {
+  c: CharacterView;
+  anchor: CooldownAnchor | undefined;
+  live: boolean;
+  /** Diferença relógio do bot − local, para as contagens de reinício. */
+  clockOffsetMs: number;
+  focused: boolean;
+  tabbable: boolean;
+  register(name: string, el: HTMLElement | null): void;
+  onFocus(name: string): void;
+};
+
+// PERF: `memo` porque cada evento do bot troca só o personagem que mudou (o redutor preserva os
+// outros objetos); sem ele, todo evento redesenharia os cinco cartões.
+export const CharacterCard = memo(function CharacterCard({ c, anchor, live, clockOffsetMs, focused, tabbable, register, onFocus }: Props) {
+  const running = c.supervisor.state === "running";
+  // O relógio só bate em quem tem contagem regressiva, e só ao vivo (fora do ar ela congela).
+  const counting = c.supervisor.state === "sleeping" && c.supervisor.next_restart_at !== null;
+  const now = useNow(1_000, counting && live);
+  const status = characterStatus(c, now + clockOffsetMs);
+  const goal = goalSummary(c);
+
+  return (
+    <motion.article
+      ref={(el: HTMLElement | null) => register(c.name, el)}
+      layout
+      variants={CARD_VARIANTS}
+      whileTap={{ scale: 0.985 }}
+      data-character-card={c.name}
+      data-focused={focused ? "" : undefined}
+      aria-label={c.name}
+      tabIndex={tabbable ? 0 : -1}
+      onFocus={() => onFocus(c.name)}
+      className={cn(
+        // O brilho de 1px no topo dá volume sem sombra pesada (o fundo já é quase preto).
+        "group relative flex min-w-0 flex-col rounded-xl border border-border bg-card px-4 pt-3.5 pb-3 shadow-[inset_0_1px_0_rgb(255_255_255/0.035)] transition-[border-color,background-color,box-shadow] duration-200",
+        "hover:border-white/[0.1] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+        BORDER[status.tone],
+        focused &&
+          "border-primary/60 bg-[color-mix(in_oklch,var(--primary)_6%,var(--card))] hover:border-primary/70",
+      )}
+    >
+      <header className="flex items-start justify-between gap-3">
+        <div className="min-w-0 pt-0.5">
+          <h3 className="truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-foreground">{c.name}</h3>
+          <p className="mt-0.5 truncate text-[12px] text-muted-foreground">
+            {humanize(c.role)} <span className="text-white/20">·</span> Lv {c.loaded && c.level > 0 ? c.level : "—"}
+          </p>
+        </div>
+        <CooldownRing anchor={anchor} frozen={!live || !running} size={38} />
+      </header>
+
+      <div className="mt-3 flex h-[22px]">
+        <StatusBadge label={status.label} tone={status.tone} />
+      </div>
+
+      <Step c={c} running={running} />
+
+      <div className="mt-3 flex flex-1 flex-col border-t border-white/[0.05] pt-3">
+        <div className="mt-auto">
+          <p className={cn("line-clamp-2 text-[13px] leading-[18px] font-medium", c.goal ? "text-foreground" : "text-muted-foreground")}>
+            {goal.headline}
+          </p>
+          <p className="mt-0.5 h-[17px] truncate text-[12px] text-muted-foreground">{goal.sub}</p>
+          <ProgressBar
+            value={goal.progress}
+            indeterminate={c.goal !== null}
+            label={`${c.name} goal progress`}
+            className="mt-2.5"
+          />
+          <div className="mt-2 flex h-[18px] items-center gap-2 text-[11.5px] text-muted-foreground">
+            {c.goal && (
+              <>
+                <span className="min-w-0 truncate tabular-nums">
+                  {[goal.progressLabel, goal.eta].filter((p) => p !== null).join(" · ")}
+                </span>
+                <span className="ml-auto shrink-0 rounded-[5px] border border-white/[0.08] px-1.5 text-[10.5px] leading-4 text-muted-foreground">
+                  auto
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </motion.article>
+  );
+});
+
+const BADGE: Record<Tone, string> = {
+  good: "bg-status-good/10 text-[#3cc954]",
+  neutral: "bg-white/[0.05] text-muted-foreground",
+  warning: "bg-status-warning/10 text-status-warning",
+  serious: "bg-status-serious/12 text-status-serious",
+  critical: "bg-status-critical/12 text-[#ef5b5c]",
+};
+
+const DOT: Record<Tone, string> = {
+  good: "bg-status-good",
+  neutral: "bg-muted-foreground/70",
+  warning: "bg-status-warning",
+  serious: "bg-status-serious",
+  critical: "bg-status-critical",
+};
+
+/** Só anima quando o estado muda de verdade, não a cada minuto da contagem ("9m" → "8m"). */
+const badgeKey = (label: string, tone: Tone) => `${tone}:${label.replace(/\d+[smhd]( \d+[smh])?/g, "")}`;
+
+function StatusBadge({ label, tone }: { label: string; tone: Tone }) {
+  return (
+    <AnimatePresence mode="popLayout" initial={false}>
+      <motion.span
+        key={badgeKey(label, tone)}
+        initial={{ opacity: 0, y: 4, filter: "blur(2px)" }}
+        animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+        exit={{ opacity: 0, y: -4, filter: "blur(2px)" }}
+        transition={{ duration: 0.22, ease: [0.2, 0, 0, 1] }}
+        className={cn("inline-flex h-[22px] max-w-full items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium", BADGE[tone])}
+      >
+        <span aria-hidden className="relative flex size-1.5 shrink-0">
+          {tone === "good" && (
+            <span className={cn("absolute inset-0 animate-ping rounded-full opacity-50 [animation-duration:2.2s]", DOT[tone])} />
+          )}
+          <span className={cn("relative size-1.5 rounded-full", DOT[tone])} />
+        </span>
+        <span className="truncate tabular-nums">{label}</span>
+      </motion.span>
+    </AnimatePresence>
+  );
+}
+
+const STEP_ICON: Record<StepKind, LucideIcon> = {
+  fight: Swords,
+  gather: Pickaxe,
+  craft: Hammer,
+  bank: Landmark,
+  move: Footprints,
+  rest: BedDouble,
+  equip: Shirt,
+  task: ScrollText,
+  market: Store,
+  other: CircleDot,
+};
+
+// As mesmas cores da linha do tempo, para o ícone e o bloco falarem a mesma língua.
+const STEP_COLOR: Record<StepKind, string> = {
+  fight: "text-act-fight",
+  gather: "text-act-gather",
+  craft: "text-act-craft",
+  bank: "text-act-bank",
+  move: "text-act-bank",
+  rest: "text-muted-foreground",
+  equip: "text-act-bank",
+  task: "text-act-bank",
+  market: "text-act-bank",
+  other: "text-act-bank",
+};
+
+/** O passo atual troca com um fade cruzado curto; fora de execução não há passo atual. */
+function Step({ c, running }: { c: CharacterView; running: boolean }) {
+  const step = running && c.loaded ? c.step : null;
+  const placeholder = !running ? "No current step" : c.loaded ? "Choosing the next step…" : "Loading character…";
+  const Icon = step ? STEP_ICON[step.kind] : CircleDot;
+  return (
+    <div className="relative mt-2.5 h-5 overflow-hidden">
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.div
+          key={step ? `${step.tick}:${step.label}` : placeholder}
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -6 }}
+          transition={{ duration: 0.2, ease: [0.2, 0, 0, 1] }}
+          className="absolute inset-0 flex items-center gap-2"
+        >
+          <Icon aria-hidden className={cn("size-3.5 shrink-0", step ? STEP_COLOR[step.kind] : "text-muted-foreground/50")} strokeWidth={2} />
+          <span className={cn("truncate text-[12.5px]", step ? "text-foreground/85" : "text-muted-foreground/70")}>
+            {step ? readable(step.label) : placeholder}
+          </span>
+        </motion.div>
+      </AnimatePresence>
+    </div>
+  );
+}

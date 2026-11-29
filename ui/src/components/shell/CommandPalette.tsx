@@ -58,7 +58,11 @@ export function CommandPalette({ reconnect }: { reconnect(): void }) {
         onCloseAutoFocus: (e) => {
           e.preventDefault();
           const el = returnTo.current;
-          if (!useSettings.getState().paletteOpen && el instanceof HTMLElement && el.isConnected) el.focus();
+          // Um comando que já pôs o foco em outro lugar (ex.: o cartão do personagem escolhido)
+          // vence: só devolve o foco se ele ficou perdido no body ou dentro da própria paleta.
+          const active = document.activeElement;
+          const lost = active === null || active === document.body || active.closest('[role="dialog"]') !== null;
+          if (lost && !useSettings.getState().paletteOpen && el instanceof HTMLElement && el.isConnected) el.focus();
         },
       }}
     >

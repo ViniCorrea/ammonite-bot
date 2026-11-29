@@ -14,6 +14,7 @@ import { useShortcuts } from "@/hooks/useShortcuts";
 import { activeProfile, useSettings, type Workspace } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { ComingSoon } from "@/workspaces/ComingSoon";
+import { Fleet } from "@/workspaces/Fleet";
 import { Settings } from "@/workspaces/Settings";
 
 const noop = () => {};
@@ -117,7 +118,7 @@ function WorkspaceView({ workspace }: { workspace: Workspace }) {
     case "settings":
       return <Settings />;
     case "fleet":
-      return <FleetInterim />;
+      return <Fleet />;
     default:
       return <ComingSoon workspace={workspace} />;
   }
@@ -140,25 +141,6 @@ function Connecting() {
         </span>
         <span className="text-muted-foreground">Connecting to {name}…</span>
       </motion.div>
-    </div>
-  );
-}
-
-// Provisório até a tela Fleet de verdade (próxima etapa): mostra que os dados chegam.
-function FleetInterim() {
-  const characters = useBot((s) => s.data?.characters ?? []);
-  return (
-    <div className="h-full overflow-y-auto p-6">
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3">
-        {characters.map((c) => (
-          <div key={c.name} className="rounded-xl border border-border bg-card px-4 py-3">
-            <div className="truncate font-medium text-foreground">{c.name}</div>
-            <div className="mt-0.5 text-muted-foreground">
-              {c.role} · Lv {c.level}
-            </div>
-          </div>
-        ))}
-      </div>
     </div>
   );
 }

@@ -3,6 +3,7 @@ import type { CharacterView } from "@/protocol/CharacterView";
 import type { Event } from "@/protocol/Event";
 import type { EventPayload } from "@/protocol/EventPayload";
 import type { GoalView } from "@/protocol/GoalView";
+import type { RankedView } from "@/protocol/RankedView";
 import type { Snapshot } from "@/protocol/Snapshot";
 import type { StepInfo } from "@/protocol/StepInfo";
 import type { StepKind } from "@/protocol/StepKind";
@@ -77,6 +78,10 @@ function goal(over: Partial<GoalView>): GoalView {
     why: null,
     ...over,
   };
+}
+
+function ranked(code: string, points: number, pointsPerHour: number, assigned: string[], blocked: string | null = null): RankedView {
+  return { code, points, points_per_hour: pointsPerHour, eta_seconds: null, assigned_to: assigned, blocked, objectives: [] };
 }
 
 const stepInfo = (tick: number, kind: StepKind, label: string, decision: string): StepInfo => ({
@@ -233,7 +238,12 @@ export function demoSnapshot(now: number): Snapshot {
       character({ name: "Edric", role: "generalist", level: 11, hp: 35, supervisor: sleeping("failure", 3, 2) }),
     ],
     planner: {
-      ranked: [],
+      // Só o necessário para a Fleet saber que já existe um plano; a tela Planner vem depois.
+      ranked: [
+        ranked("chicken_slayer", 1, 0.1, ["Ayla"]),
+        ranked("copper_collector", 2, 0.09, ["Cleo"]),
+        ranked("master_smith", 3, 0.0, ["Brom"], "Brom weaponcrafting to level 15"),
+      ],
       plan_ms: 38,
       generation: 6,
       next_refresh_tick: 1_300,

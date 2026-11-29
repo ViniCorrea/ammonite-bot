@@ -223,6 +223,23 @@
   opacity: 0.55;
 }
 
+/* Barra sem medida honesta (objetivo travado num pré-requisito): listras que andam devagar,
+   "em andamento" sem fingir uma porcentagem. Com movimento reduzido ficam paradas. */
+.progress-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in oklch, var(--primary) 55%, transparent) 0 3px,
+    transparent 3px 7px
+  );
+  background-size: 19.8px 19.8px;
+  animation: progress-hatch 1.6s linear infinite;
+}
+@keyframes progress-hatch {
+  to {
+    background-position: 19.8px 0;
+  }
+}
+
 /* Movimento reduzido (sistema ou ajuste): animações e transições em CSS viram instantâneas. */
 [data-motion="reduce"] *,
 [data-motion="reduce"] *::before,
