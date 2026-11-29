@@ -16,6 +16,7 @@ import { useI18n } from "@/i18n";
 import { activeProfile, useSettings, type Workspace } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { useToasts } from "@/state/toasts";
+import { Activity } from "@/workspaces/Activity";
 import { CharacterDetail } from "@/workspaces/CharacterDetail";
 import { ComingSoon } from "@/workspaces/ComingSoon";
 import { Fleet } from "@/workspaces/Fleet";
@@ -137,6 +138,8 @@ function WorkspaceView({ workspace }: { workspace: Workspace }) {
       return detail === null ? <Fleet /> : <CharacterDetail name={detail} />;
     case "planner":
       return <Planner />;
+    case "activity":
+      return <Activity />;
     default:
       return <ComingSoon workspace={workspace} />;
   }

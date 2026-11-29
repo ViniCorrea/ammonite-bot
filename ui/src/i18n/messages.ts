@@ -372,6 +372,28 @@ const en = {
     autoCharacter: (name: string) => `Automatic mode (${name})`,
     unpinCharacter: (name: string) => `Unpin (${name})`,
   },
+  activity: {
+    searchPlaceholder: "Search feed…",
+    characterAll: "All characters",
+    characterSystem: "System",
+    characterAria: "Filter by character",
+    kindAria: "Event type",
+    kindAll: "All",
+    kindSteps: "Steps",
+    kindLogs: "Logs",
+    kindAchievements: "Achievements",
+    errorsOnly: "Errors only",
+    clearFilters: "Clear filters",
+    count: (shown: string, total: string) =>
+      shown === total ? `${total} ${total === "1" ? "event" : "events"}` : `${shown} of ${total}`,
+    emptyFeed: "No activity recorded yet",
+    emptyFiltered: "No events match the current filters",
+    resumeAutoscroll: (pending: number) => (pending > 0 ? `+${pending} new · Jump to latest` : "Jump to latest"),
+    achievementEarned: (name: string, points: number) =>
+      `Achievement earned: ${name} (+${points} ${points === 1 ? "pt" : "pts"})`,
+    stepOk: "ok",
+    stepFailed: "failed",
+  },
 } as const;
 
 type Widen<T> = T extends string
@@ -751,6 +773,29 @@ const ptBR: Messages = {
     resumeCharacter: (name) => `Retomar ${name}`,
     autoCharacter: (name) => `Modo automático (${name})`,
     unpinCharacter: (name) => `Desafixar (${name})`,
+  },
+  activity: {
+    searchPlaceholder: "Buscar na atividade…",
+    characterAll: "Todos os personagens",
+    characterSystem: "Sistema",
+    characterAria: "Filtrar por personagem",
+    kindAria: "Tipo de evento",
+    kindAll: "Todos",
+    kindSteps: "Passos",
+    kindLogs: "Logs",
+    kindAchievements: "Conquistas",
+    errorsOnly: "Somente erros",
+    clearFilters: "Limpar filtros",
+    count: (shown, total) =>
+      shown === total ? `${total} ${total === "1" ? "evento" : "eventos"}` : `${shown} de ${total}`,
+    emptyFeed: "Nenhuma atividade registrada ainda",
+    emptyFiltered: "Nenhum evento corresponde aos filtros atuais",
+    resumeAutoscroll: (pending) =>
+      pending > 0 ? `+${pending} ${pending === 1 ? "novo" : "novos"} · Ir ao final` : "Ir ao final",
+    achievementEarned: (name, points) =>
+      `Conquista obtida: ${name} (+${points} ${points === 1 ? "pt" : "pts"})`,
+    stepOk: "ok",
+    stepFailed: "falhou",
   },
 };
 
