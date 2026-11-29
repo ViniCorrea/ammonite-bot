@@ -101,10 +101,14 @@ export function applyEvent(d: BotData, e: Event, clock: Clock): BotData {
   const next = { ...change(d, e, clock), seq: e.seq };
   if (isActivity(e)) next.activity = retain([...d.activity, e], clock);
   if (isFeedEvent(e)) {
-    // PERF: copia a referência do array do feed a cada evento vivo (até 20 mil itens) para manter
-    // imutabilidade nos seletores do Zustand; só fatia quando passa de `FEED_CAP`.
-    const combined = [...d.feed, e];
-    next.feed = combined.length > FEED_CAP ? combined.slice(-FEED_CAP) : combined;
+    // PERF: mantém imutabilidade nos seletores do Zustand sem cópia dupla ao atingir `FEED_CAP`.
+    if (d.feed.length >= FEED_CAP) {
+      const trimmed = d.feed.slice(-(FEED_CAP - 1));
+      trimmed.push(e);
+      next.feed = trimmed;
+    } else {
+      next.feed = [...d.feed, e];
+    }
   }
   return next;
 }

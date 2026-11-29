@@ -229,3 +229,68 @@ it("renders_pt_br_copy_cleanly", () => {
   // Nenhum vazamento dos rótulos em inglês da tela.
   expect(container.textContent).not.toMatch(/All characters|Errors only|Achievements|Steps|Search feed|\bevents\b/);
 });
+
+it("omits_empty_message_without_trailing_separator_on_failed_steps", () => {
+  seed([
+    stepFinished(1, "Brom", {
+      step: { kind: "gather", label: "Gather", decision: "Gather" },
+      ok: false,
+      error_code: 497,
+      message: "",
+    }),
+    stepFinished(2, "Ayla", {
+      step: { kind: "fight", label: "Fight", decision: "Fight" },
+      ok: false,
+      error_code: null,
+      message: "",
+    }),
+  ]);
+
+  const { container } = render(<Activity />);
+  const rows = container.querySelectorAll("[data-feed-row]");
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toHaveTextContent("497");
+  expect(rows[0].textContent).not.toContain("·");
+  expect(rows[1].querySelector("[data-selectable]")).toBeNull();
+});
+
+it("hides_resume_pill_and_resets_pause_on_empty_filter_or_bot_restart_seq_reset", async () => {
+  const user = userEvent.setup();
+  const initial = Array.from({ length: 20 }, (_, i) => logLine(i + 1, "Ayla", `linha ${i + 1}`));
+  seed(initial);
+
+  render(<Activity />);
+  const scroller = screen.getByTestId("activity-scroll");
+  Object.defineProperty(scroller, "scrollHeight", { value: 2000, configurable: true });
+  Object.defineProperty(scroller, "clientHeight", { value: 400, configurable: true });
+  scroller.scrollTop = 100;
+  fireEvent.scroll(scroller);
+
+  expect(screen.getByRole("button", { name: /Jump to latest/ })).toBeInTheDocument();
+
+  // Filtro que zera a lista esconde a pílula e reinicia o estado de pausa.
+  await user.type(screen.getByRole("searchbox"), "inexistente");
+  expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+
+  // Ao limpar o filtro, a pausa não volta presa.
+  await user.click(screen.getByRole("button", { name: "Clear filters" }));
+  expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+
+  // Pausa novamente e simula reinício do bot com novo snapshot de seq menor que pausedAtSeq.
+  scroller.scrollTop = 100;
+  fireEvent.scroll(scroller);
+  expect(screen.getByRole("button", { name: /Jump to latest/ })).toBeInTheDocument();
+
+  const now = Date.now();
+  act(() => {
+    useBot.getState().onSnapshot(
+      snapshot({
+        seq: 3,
+        characters: [character({ name: "Ayla" })],
+        recent_events: [logLine(1, "Ayla", "reiniciado 1"), logLine(2, "Ayla", "reiniciado 2")],
+      }),
+      now,
+    );
+  });
+  expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+});

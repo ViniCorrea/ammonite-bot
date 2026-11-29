@@ -103,13 +103,15 @@ export function filterFeed(feed: FeedEvent[], filters: ActivityFilters, lang: La
  * Devolve os `seq` recém-chegados após `prevLastSeq` que devem animar entrada.
  * Na carga inicial (`prevLastSeq === null`) devolve vazio; em rajadas limita aos últimos `cap`.
  */
-// PERF: percorre de trás para frente e para ao atingir `cap`, evitando copiar todo o feed em rajadas.
+// PERF: percorre de trás para frente e para ao atingir `cap` ou cruzar `prevLastSeq`,
+// mantendo atualizações ao vivo em O(novos) em vez de varrer até 20 mil itens.
 export function enteringSeqs(prevLastSeq: number | null, items: FeedEvent[], cap = 6): Set<number> {
   const out = new Set<number>();
   if (prevLastSeq === null || cap <= 0) return out;
   for (let i = items.length - 1; i >= 0 && out.size < cap; i--) {
     const seq = items[i].seq;
     if (seq > prevLastSeq) out.add(seq);
+    else break;
   }
   return out;
 }

@@ -238,3 +238,55 @@ it("renders_pt_br_copy_cleanly", () => {
     /Bot uptime|Supervisor stability|Waiting for more|No API errors|No circuit-breaker trips/,
   );
 });
+
+it("includes_fresh_errors_at_exact_minute_boundary_and_sorts_invalid_trip_timestamps_last", () => {
+  // NOW está exatamente na virada do minuto (12:00:00.000Z); um erro em 12:00:05.000Z não pode cair fora da janela.
+  const freshError = event(
+    1,
+    {
+      kind: "StepFinished",
+      character: "Ayla",
+      step: { tick: 1, kind: "fight", label: "Fight", decision: "Fight" },
+      ok: false,
+      error_code: 503,
+      message: "service unavailable",
+    },
+    iso(NOW + 5_000),
+  );
+
+  seed({
+    snap: {
+      characters: [character({ name: "Ayla", role: "fighter" })],
+      health: {
+        errors_by_code: [{ code: 503, count: 1 }],
+        rate: [],
+        latency_ms: null,
+        samples: [],
+        circuit_breaker_trips: [
+          { at: "not-a-date", character: "Ghost", reason: "corrupt timestamp" },
+          { at: iso(NOW - 10 * 60_000), character: "Brom", reason: "older valid trip" },
+          { at: "also-bad", character: "Echo", reason: "second corrupt timestamp" },
+          { at: iso(NOW - 2 * 60_000), character: "Ayla", reason: "newest valid trip" },
+        ],
+        circuit_breaker_total: 4,
+      },
+      recent_events: [freshError],
+    },
+  });
+
+  render(<Health />);
+
+  // Erro recém-chegado após a virada exata do minuto entra no gráfico (não cai no estado vazio da última hora).
+  expect(screen.queryByText("No API errors in the last hour")).toBeNull();
+
+  // Disparos válidos ficam ordenados do mais novo ao mais antigo, com timestamps inválidos ao final.
+  const items = screen.getAllByRole("listitem");
+  expect(items.map((el) => el.textContent)).toEqual([
+    expect.stringContaining("newest valid trip"),
+    expect.stringContaining("older valid trip"),
+    expect.stringContaining("corrupt timestamp"),
+    expect.stringContaining("second corrupt timestamp"),
+  ]);
+  // O KPI de último disparo mostra o disparo válido mais recente ("Ayla"), não o inválido.
+  expect(screen.getByText(/Ayla · /)).toBeInTheDocument();
+});

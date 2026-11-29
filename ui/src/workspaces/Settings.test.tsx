@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { setPlatformForTest, type PlatformAdapter } from "@/platform";
@@ -9,16 +9,20 @@ import { Settings } from "./Settings";
 beforeEach(resetStores);
 afterEach(() => setPlatformForTest(null));
 
-const renderSettings = () =>
-  render(
+const renderSettings = async () => {
+  const view = render(
     <TooltipProvider>
       <Settings />
     </TooltipProvider>,
   );
+  // Assenta os efeitos assíncronos de montagem (`notificationPermission` / `isAutostartEnabled`) dentro de `act`.
+  await act(async () => {});
+  return view;
+};
 
 async function addConnection(url: string) {
   const user = userEvent.setup();
-  renderSettings();
+  await renderSettings();
   await user.click(screen.getByRole("button", { name: "Add connection" }));
   await user.type(screen.getByLabelText("Name"), "VM");
   await user.type(screen.getByLabelText("Address"), url);
@@ -46,14 +50,14 @@ it("saved_profiles_survive_a_store_reload", async () => {
 
 it("the_token_is_a_password_field_kept_in_this_browser", async () => {
   const user = userEvent.setup();
-  renderSettings();
+  await renderSettings();
   await user.click(screen.getByRole("button", { name: "Add connection" }));
   expect(screen.getByLabelText("Token")).toHaveAttribute("type", "password");
   expect(screen.getByText(/stored in this browser/i)).toBeInTheDocument();
 });
 
-it("the_last_profile_cannot_be_deleted", () => {
-  renderSettings();
+it("the_last_profile_cannot_be_deleted", async () => {
+  await renderSettings();
   expect(screen.getByRole("button", { name: "Delete WSL" })).toBeDisabled();
 });
 
@@ -71,7 +75,7 @@ it("a_profile_can_be_made_active_and_deleted", async () => {
 
 it("reduced_motion_has_three_choices", async () => {
   const user = userEvent.setup();
-  renderSettings();
+  await renderSettings();
   await user.click(screen.getByRole("radio", { name: "On" }));
   expect(useSettings.getState().reducedMotion).toBe("on");
   expect(screen.getByRole("radio", { name: "On" })).toHaveAttribute("aria-checked", "true");
@@ -108,10 +112,12 @@ it("notifications_section_renders_toggles_permission_and_test_button", async () 
   const notify = vi.fn(async () => {});
   setPlatformForTest(desktopAdapter({ supportsAutostart: false, notify }));
   const user = userEvent.setup();
-  renderSettings();
+  await renderSettings();
 
-  // Status de permissão e botão de teste aparecem.
-  expect(await screen.findByText("Allowed")).toBeInTheDocument();
+  // Status de permissão (badge usando token status-good) e botão de teste aparecem.
+  const badge = await screen.findByText("Allowed");
+  expect(badge).toBeInTheDocument();
+  expect(badge).toHaveClass("bg-status-good/15", "text-status-good");
   const testBtn = screen.getByRole("button", { name: "Send test" });
   await user.click(testBtn);
   expect(notify).toHaveBeenCalledWith("Artifacts Control", "Notifications are working.");
@@ -142,7 +148,7 @@ it("notifications_section_renders_toggles_permission_and_test_button", async () 
 
 it("autostart_section_is_hidden_in_browser_and_interactive_in_desktop", async () => {
   // No navegador padrão, a seção não aparece.
-  const { unmount } = renderSettings();
+  const { unmount } = await renderSettings();
   expect(screen.queryByRole("switch", { name: "Launch on system startup" })).not.toBeInTheDocument();
   unmount();
 
@@ -155,7 +161,7 @@ it("autostart_section_is_hidden_in_browser_and_interactive_in_desktop", async ()
     }),
   );
   const user = userEvent.setup();
-  renderSettings();
+  await renderSettings();
 
   const toggle = screen.getByRole("switch", { name: "Launch on system startup" });
   await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
@@ -182,7 +188,7 @@ it("failed_autostart_toggle_keeps_state_intact_without_unhandled_rejection", asy
       }),
     );
     const user = userEvent.setup();
-    renderSettings();
+    await renderSettings();
 
     const toggle = screen.getByRole("switch", { name: "Launch on system startup" });
     await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
@@ -195,4 +201,43 @@ it("failed_autostart_toggle_keeps_state_intact_without_unhandled_rejection", asy
   } finally {
     process.off("unhandledRejection", onRejection);
   }
+});
+
+it("send_test_disables_buttons_while_requesting_permission_and_notifies_when_granted", async () => {
+  let resolvePermission!: (value: "granted" | "denied") => void;
+  const requestNotificationPermission = vi.fn(
+    () =>
+      new Promise<"granted" | "denied">((resolve) => {
+        resolvePermission = resolve;
+      }),
+  );
+  const notify = vi.fn(async () => {});
+  setPlatformForTest(
+    desktopAdapter({
+      supportsAutostart: false,
+      notificationPermission: async () => "default",
+      requestNotificationPermission,
+      notify,
+    }),
+  );
+  const user = userEvent.setup();
+  await renderSettings();
+
+  const allowBtn = await screen.findByRole("button", { name: "Allow notifications" });
+  const testBtn = screen.getByRole("button", { name: "Send test" });
+  expect(allowBtn).toBeEnabled();
+  expect(testBtn).toBeEnabled();
+
+  await user.click(testBtn);
+  expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
+  // Enquanto a permissão está pendente, ambos os botões ficam desabilitados.
+  expect(allowBtn).toBeDisabled();
+  expect(testBtn).toBeDisabled();
+
+  await act(async () => {
+    resolvePermission("granted");
+  });
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("Artifacts Control", "Notifications are working."));
+  expect(await screen.findByText("Allowed")).toBeInTheDocument();
+  expect(testBtn).toBeEnabled();
 });

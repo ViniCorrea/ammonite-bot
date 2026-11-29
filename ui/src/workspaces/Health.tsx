@@ -88,9 +88,9 @@ export function Health(): JSX.Element | null {
     [samples],
   );
 
-  // PERF: ancora a janela de 1 h no próximo minuto fechado para não varrer até 20 mil eventos a cada 15 s
-  // sem descartar erros recém-chegados no minuto corrente.
-  const errorWindowAnchor = Math.ceil(botNow / 60_000) * 60_000;
+  // PERF: ancora a janela de 1 h no próximo minuto fechado (inclusive na virada exata) para não varrer
+  // até 20 mil eventos a cada 15 s nem descartar erros recém-chegados no minuto corrente.
+  const errorWindowAnchor = Math.floor(botNow / 60_000) * 60_000 + 60_000;
   const { points: errorPoints, codes: errorCodes } = useMemo(
     () => (feed ? errorSeries(feed, errorWindowAnchor, ERROR_BUCKET_MS) : { points: [], codes: [] }),
     [feed, errorWindowAnchor],
@@ -98,13 +98,17 @@ export function Health(): JSX.Element | null {
 
   const tripMap = useMemo(() => (trips ? tripsByCharacter(trips) : {}), [trips]);
 
-  // Ordena disparos do mais novo para o mais antigo para exibição no painel.
+  // Ordena disparos do mais novo para o mais antigo; timestamps inválidos vão sempre para o fim (ordem transitiva).
   const recentTrips = useMemo(() => {
     if (!trips || trips.length === 0) return [];
     return trips.slice().sort((a, b) => {
       const ta = Date.parse(a.at);
       const tb = Date.parse(b.at);
-      if (Number.isNaN(ta) || Number.isNaN(tb)) return 0;
+      const aInvalid = Number.isNaN(ta);
+      const bInvalid = Number.isNaN(tb);
+      if (aInvalid && bInvalid) return 0;
+      if (aInvalid) return 1;
+      if (bInvalid) return -1;
       return tb - ta;
     });
   }, [trips]);

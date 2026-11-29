@@ -60,7 +60,7 @@ export function detectDataNotifications(
     if (prefs.pinnedStuck) {
       const prevStuck = prevChar.goal?.source === "pinned" ? prevChar.stuck : null;
       const nextStuck = nextChar.goal?.source === "pinned" ? nextChar.stuck : null;
-      if (nextStuck !== null && nextStuck !== prevStuck) {
+      if (nextStuck !== null && nextStuck !== "" && nextStuck !== prevStuck) {
         out.push({
           key: `pinned-stuck:${nextChar.name}:${nextStuck}`,
           title: m.pinnedStuckTitle(nextChar.name),

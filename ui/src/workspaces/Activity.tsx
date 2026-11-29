@@ -118,6 +118,11 @@ function ActivityView({ feed, characters }: { feed: FeedEvent[]; characters: Cha
     [feed, character, kind, errorsOnly, search, lang],
   );
 
+  // Reinicia a pausa se filtros zerarem a lista ou se um reinício do bot derrubar `seq` abaixo de `pausedAtSeq`.
+  if (pausedAtSeq !== null && (visible.length === 0 || feedLastSeq === null || pausedAtSeq > feedLastSeq)) {
+    setPausedAtSeq(null);
+  }
+
   // PERF: varredura reversa que para assim que `seq <= pausedAtSeq`, proporcional só aos novos itens.
   let unseenCount = 0;
   if (pausedAtSeq !== null) {
@@ -164,7 +169,7 @@ function ActivityView({ feed, characters }: { feed: FeedEvent[]; characters: Cha
 
   const onScroll = () => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || visible.length === 0) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD_PX;
     if (nearBottom) {
       if (pausedAtSeq !== null) setPausedAtSeq(null);
@@ -299,7 +304,7 @@ function ActivityView({ feed, characters }: { feed: FeedEvent[]; characters: Cha
         </div>
 
         <AnimatePresence>
-          {!atBottom && (
+          {!atBottom && visible.length > 0 && (
             <motion.div
               key="resume-pill"
               initial={reduced ? false : { opacity: 0, y: 8 }}
@@ -368,6 +373,10 @@ function FeedRow({
   const pillActive = activeCharacter === pillKey;
   const ms = Date.parse(event.at);
   const timeText = Number.isNaN(ms) ? "—" : clockTime(ms);
+  const failedDetail =
+    p.kind === "StepFinished" && !p.ok
+      ? [p.error_code, p.message].filter((v) => v !== null && v !== "").join(" · ")
+      : "";
 
   return (
     <motion.div
@@ -417,13 +426,9 @@ function FeedRow({
         <div className="min-w-0 flex-1 truncate">
           <span>{translateBot(p.step.label, lang)}</span>
           <span className="sr-only">, {p.ok ? t.activity.stepOk : t.activity.stepFailed}</span>
-          {!p.ok && (p.error_code !== null || p.message !== null) && (
-            <span
-              data-selectable
-              title={[p.error_code, p.message].filter((v) => v !== null).join(" · ")}
-              className="ml-2 text-status-critical"
-            >
-              {[p.error_code, p.message].filter((v) => v !== null).join(" · ")}
+          {failedDetail !== "" && (
+            <span data-selectable title={failedDetail} className="ml-2 text-status-critical">
+              {failedDetail}
             </span>
           )}
         </div>

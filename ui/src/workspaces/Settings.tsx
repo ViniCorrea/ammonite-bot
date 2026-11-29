@@ -392,8 +392,13 @@ function NotificationsSection() {
     try {
       let current = permission;
       if (current === "default") {
-        current = await platform.requestNotificationPermission();
-        setPermission(current);
+        setRequesting(true);
+        try {
+          current = await platform.requestNotificationPermission();
+          setPermission(current);
+        } finally {
+          setRequesting(false);
+        }
       }
       if (current === "granted") {
         await platform.notify(t.notifications.testTitle, t.notifications.testBody);
@@ -416,7 +421,7 @@ function NotificationsSection() {
               {t.notifications.requestPermission}
             </Button>
           )}
-          <Button size="sm" variant="outline" disabled={!canTest} onClick={() => void handleTest()}>
+          <Button size="sm" variant="outline" disabled={!canTest || requesting} onClick={() => void handleTest()}>
             <Bell />
             {t.notifications.testButton}
           </Button>
@@ -430,7 +435,7 @@ function NotificationsSection() {
             className={cn(
               "rounded-full px-2 py-0.5 text-[11px] font-medium",
               permission === "granted"
-                ? "bg-status-ok/15 text-status-ok"
+                ? "bg-status-good/15 text-status-good"
                 : permission === "denied"
                   ? "bg-status-critical/15 text-status-critical"
                   : "bg-white/[0.06] text-muted-foreground",

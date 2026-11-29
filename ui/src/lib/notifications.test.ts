@@ -176,6 +176,9 @@ it("fires_on_pinned_goal_stuck_transition_and_reason_change", () => {
 
   // Objetivo automático travado não dispara o alerta de objetivo fixado.
   expect(detectDataNotifications(mk(4, null, "auto"), mk(5, "sem progresso", "auto"), ALL_ON, "en")).toEqual([]);
+
+  // Motivo vazio ("") em objetivo fixado não dispara notificação sem corpo.
+  expect(detectDataNotifications(mk(5, null, "pinned"), mk(6, "", "pinned"), ALL_ON, "en")).toEqual([]);
 });
 
 it("respects_master_and_per_trigger_prefs", () => {

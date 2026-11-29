@@ -154,3 +154,18 @@ it("enteringSeqs_returns_empty_on_initial_load_and_caps_bursts", () => {
   // Teto customizado respeitado.
   expect(enteringSeqs(10, items, 3)).toEqual(new Set([38, 39, 40]));
 });
+
+it("enteringSeqs_stops_scanning_once_seq_reaches_prevLastSeq", () => {
+  const items = Array.from({ length: 1_000 }, (_, i) => logEvent(i + 1, null, `e${i + 1}`));
+  let reads = 0;
+  const tracked = new Proxy(items, {
+    get(target, prop, receiver) {
+      if (typeof prop === "string" && /^\d+$/.test(prop)) reads++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  // Apenas 2 eventos novos (999 e 1000) com teto 6: deve ler 1000, 999 e parar ao ver 998.
+  expect(enteringSeqs(998, tracked, 6)).toEqual(new Set([999, 1000]));
+  expect(reads).toBe(3);
+});
