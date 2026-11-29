@@ -29,6 +29,7 @@ Documento de arquitetura que originou estas decisões: [`../superpowers/specs/20
 | [0017](0017-estrategia-testes-dois-niveis.md) | Estratégia de testes em dois níveis (mocks de trait + `wiremock`) | Aceito | ✅ |
 | [0018](0018-politica-retry-rate-limit.md) | Política de retry para rate limit (429) na camada de transporte HTTP | Aceito | ✅ |
 | [0019](0019-estimador-de-combate.md) | Estimador de combate (`estimate_fight`) e seleção por gate de vitória (`best_fightable`) | Aceito | ✅ |
+| [0020](0020-bot-como-servidor-ui.md) | Bot como servidor da interface: crate `protocol`, snapshot + eventos por WebSocket, frontend pronto para web | Aceito | 🟡 |
 
 ## Status possíveis
 
