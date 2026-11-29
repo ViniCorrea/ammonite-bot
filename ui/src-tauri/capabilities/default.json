@@ -12,6 +12,8 @@
     "core:window:allow-start-dragging",
     "core:event:default",
     "notification:default",
-    "autostart:default"
+    "autostart:allow-enable",
+    "autostart:allow-disable",
+    "autostart:allow-is-enabled"
   ]
 }
