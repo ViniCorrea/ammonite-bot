@@ -52,6 +52,22 @@ fn to_sink(name: Option<&str>, msg: &str) {
     }
 }
 
+// Arquivo de log trocado em tempo de execução (só a 1ª chamada vale). Os testes do BINÁRIO
+// (src/main.rs) linkam esta lib sem `cfg(test)`, então sem isto escreveriam no logs/live.log real.
+static FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Redireciona o arquivo de log para `path` pelo resto do processo (só a 1ª chamada vale; as
+/// seguintes são ignoradas). Feito para testes do binário: em produção ninguém chama.
+pub fn set_log_file(path: std::path::PathBuf) {
+    let _ = FILE.set(path);
+}
+
+// PERF: um load atômico do OnceLock por linha; irrelevante perto da abertura do arquivo.
+#[cfg_attr(test, allow(dead_code))]
+fn log_path() -> &'static Path {
+    FILE.get().map_or(Path::new(LOG_PATH), |p| p.as_path())
+}
+
 // Linha explícita de um personagem (ex.: o supervisor, que roda fora do escopo da task).
 pub fn log_line_for(name: &str, msg: &str) {
     to_sink(Some(name), msg);
@@ -79,7 +95,7 @@ fn emit(msg: &str) {
         CAPTURED.with(|c| c.borrow_mut().push(line));
     }
     #[cfg(not(test))]
-    log_line_to(msg, Path::new(LOG_PATH));
+    log_line_to(msg, log_path());
 }
 
 // PERF: `log_line_to` abre o arquivo e roda `create_dir_all` de novo a cada
@@ -170,6 +186,15 @@ mod tests {
         log_line(&marca);
         let conteudo = std::fs::read_to_string(LOG_PATH).unwrap_or_default();
         assert!(!conteudo.contains(&marca));
+    }
+
+    #[test]
+    fn set_log_file_redirects_the_log_path_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.log");
+        set_log_file(first.clone());
+        set_log_file(dir.path().join("b.log"));
+        assert_eq!(log_path(), first.as_path(), "só a 1ª chamada vale");
     }
 
     #[test]
