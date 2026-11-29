@@ -11,3 +11,4 @@ pub mod supervisor;
 pub mod planner;
 pub mod plan_report;
 pub mod telemetry;
+pub mod server;
