@@ -703,6 +703,47 @@ impl AccountHandle {
         self.telemetry.control_changed(view);
     }
 
+    /// Quem nasce pausado (pausa persistida) não roda tick nenhum, então ninguém publicaria o
+    /// estado dele: sem isto `cmd_pin` responderia `cannot_execute` e o replanejamento não faria
+    /// nada. Só leituras (personagem e conquistas) e um plano; sem pausados, não faz nada.
+    /// Falha de leitura vira linha de log: o boot segue.
+    // PERF: leituras em série, uma vez no boot e só para os pausados (no máximo 5); paralelizar
+    // não pagaria a complexidade.
+    pub async fn seed_paused<C: crate::client::ActionClient + crate::client::DataClient>(
+        &self, client: &C, k: &Knowledge, names: &[String],
+    ) {
+        let mut seeded = false;
+        for name in names {
+            if !self.is_paused(name).await {
+                continue;
+            }
+            // Teto na leitura (sem contar a fila do limitador): uma leitura pendurada não pode
+            // segurar a partida dos outros personagens.
+            let read = crate::client::timeout_excluding_limiter(
+                crate::brain::economy::REFRESH_TIMEOUT,
+                client.get_character(name),
+            )
+            .await;
+            let character = match read {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    crate::live_log::log_line_for(name, &format!("controle: pausado sem estado inicial — {e}"));
+                    continue;
+                }
+                Err(_) => {
+                    crate::live_log::log_line_for(name, "controle: pausado sem estado inicial — tempo esgotado");
+                    continue;
+                }
+            };
+            self.with(|a| a.publish_character(&character)).await;
+            self.refresh_achievements(client, name, 0, &character.account).await;
+            seeded = true;
+        }
+        if seeded {
+            self.replan_now(k).await;
+        }
+    }
+
     /// `who` está pausado pelo operador?
     pub async fn is_paused(&self, who: &str) -> bool {
         self.with(|a| a.control.is_paused(who)).await
@@ -2925,6 +2966,25 @@ mod tests {
         assert!(h.cmd_resume(&k, CharacterRequest { character: "a".into() }).await.ok);
         let snap2 = t.snapshot().unwrap();
         assert_eq!(snap2.characters[0].goal.as_ref().unwrap().achievement, "ores");
+    }
+
+    #[tokio::test]
+    async fn seed_paused_loads_state_so_pin_works_without_any_tick() {
+        use protocol::{CharacterRequest, PinRequest};
+
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into()), ("b".into(), "miner".into())]);
+        let (h, k) = (AccountHandle::with_telemetry(t.clone()), plan_world());
+        let mock = MockGameClient::new(plan_char("a"));
+        mock.set_achievements(plan_achievements());
+        mock.set_account_achievements(plan_progress(0));
+        h.with(|a| a.control.set_paused("a".into(), true)).await;
+
+        h.seed_paused(&mock, &k, &["a".to_string(), "b".to_string()]).await;
+        assert_eq!(mock.calls().iter().filter(|c| c.starts_with("get_character")).count(), 1, "só quem está pausado");
+        assert!(!t.snapshot().unwrap().planner.ranked.is_empty(), "ranking publicado sem nenhum tick");
+        let pin = h.cmd_pin(&k, PinRequest { character: "a".into(), achievement: "ores".into(), objective: Some(0) }).await;
+        assert!(pin.ok, "{pin:?}");
+        assert!(h.cmd_resume(&k, CharacterRequest { character: "a".into() }).await.ok);
     }
 
     #[tokio::test]

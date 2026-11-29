@@ -1,10 +1,12 @@
 use artifactsmmo_bot::brain::profile::{parse_characters, CharacterProfile, CharacterSpec, Role};
 use artifactsmmo_bot::brain::account::AccountHandle;
+use artifactsmmo_bot::brain::control::CONTROL_PATH;
 use artifactsmmo_bot::client::{Bucket, HttpGameClient, RateBudget};
 use artifactsmmo_bot::live_log;
 use artifactsmmo_bot::repl;
 use artifactsmmo_bot::server::{self, ServerConfig};
 use artifactsmmo_bot::telemetry::Telemetry;
+use artifactsmmo_bot::world::knowledge::Knowledge;
 use artifactsmmo_bot::world::loader;
 use artifactsmmo_bot::supervisor::{self, RestartPolicy};
 use std::path::Path;
@@ -122,17 +124,14 @@ async fn main() {
     match boot_mode {
         BootMode::Live { max_ticks } => {
             // UI (opcional): qualquer falha aqui só desliga a interface; o bot segue igual.
-            let ui = match ui_addr(&args, std::env::var("ARTIFACTSMMO_UI_ADDR").ok().as_deref()) {
-                None => None,
-                Some(addr) => match start_ui(&addr, &specs).await {
-                    Ok(ui) => Some(ui),
-                    Err(e) => {
-                        live_log::log_line(&format!("ui: desligada — {e}"));
-                        None
-                    }
-                },
-            };
-            let telemetry = ui.as_ref().map_or_else(Telemetry::disabled, |ui| ui.telemetry.clone());
+            // Estado de CONTA (banco, ordens do GE, snapshot do mercado, teto diário, reserva,
+            // controle do operador): criado 1x por processo, FORA da closure reiniciável do
+            // supervisor — um reinício continua o mesmo teto, e todos os personagens dividem o
+            // mesmo estado (ver brain::account). Nasce ANTES do servidor, que o comanda; o
+            // control.json é carregado com ou sem UI (uma pausa persistida vale sempre).
+            let ui_addr = ui_addr(&args, std::env::var("ARTIFACTSMMO_UI_ADDR").ok().as_deref());
+            let (account, ui) = start_account_and_ui(ui_addr.as_deref(), &specs, &knowledge, Path::new(CONTROL_PATH)).await;
+            let telemetry = account.telemetry().clone();
             // Tasks da UI, abortadas quando a frota termina.
             let ui_tasks = ui.map(|ui| {
                 let sink = ui.telemetry.clone();
@@ -141,15 +140,15 @@ async fn main() {
                 live_log::log_line(&format!("ui: ouvindo em {}", ui.addr));
                 [ui.server, sampler]
             });
-            // Estado de CONTA (banco, ordens do GE, snapshot do mercado, teto diário, reserva):
-            // criado 1x por processo, FORA da closure reiniciável do supervisor — um reinício
-            // continua o mesmo teto, e todos os personagens dividem o mesmo estado (ver
-            // brain::account).
-            let account = AccountHandle::with_telemetry(telemetry.clone());
             // Folga de taxa no início (best-effort): só observabilidade — falha vira 1 linha de log.
             match client.get_raw_data("my/rates").await {
                 Ok(v) => live_log::log_line(&format!("live: taxas da API (GET /my/rates): {}", rates_summary(&v))),
                 Err(e) => live_log::log_line(&format!("live: GET /my/rates falhou (segue sem) — {}", e)),
+            }
+            // Só com UI há quem mande comandos para um personagem que nasceu pausado.
+            if telemetry.is_enabled() {
+                let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+                account.seed_paused(&*client, &knowledge, &names).await;
             }
             // Uma task por personagem sob o supervisor (reinício com backoff, desiste após o
             // teto/hora). O future do live_loop é Send com o cliente concreto (HttpGameClient):
@@ -236,17 +235,49 @@ struct Ui {
     server: JoinHandle<()>,
 }
 
-// Resolve a configuração (token e origens extras vêm do ambiente), cria a telemetria e sobe o
-// servidor. O Err é o motivo para o log; nenhuma mensagem carrega o token.
-async fn start_ui(addr: &str, specs: &[CharacterSpec]) -> Result<Ui, String> {
+// Conta com a telemetria dada e o controle do operador já carregado de `control_path`.
+async fn boot_account(telemetry: Telemetry, control_path: &Path) -> AccountHandle {
+    let account = AccountHandle::with_telemetry(telemetry);
+    account.load_control(control_path.to_path_buf()).await;
+    account
+}
+
+// Cria a conta e, com `addr`, sobe a UI ligada a ela. O controle é carregado ANTES do servidor
+// aceitar conexões, para um comando nunca ser sobrescrito pela carga. UI que falha = conta sem
+// telemetria (refeita, para não publicar num barramento que ninguém lê).
+async fn start_account_and_ui(
+    addr: Option<&str>,
+    specs: &[CharacterSpec],
+    knowledge: &Arc<Knowledge>,
+    control_path: &Path,
+) -> (AccountHandle, Option<Ui>) {
+    if let Some(addr) = addr {
+        match start_ui(addr, specs, knowledge, control_path).await {
+            Ok((account, ui)) => return (account, Some(ui)),
+            Err(e) => live_log::log_line(&format!("ui: desligada — {e}")),
+        }
+    }
+    (boot_account(Telemetry::disabled(), control_path).await, None)
+}
+
+// Resolve a configuração (token e origens extras vêm do ambiente), cria a telemetria e a conta e
+// sobe o servidor. O Err é o motivo para o log; nenhuma mensagem carrega o token.
+async fn start_ui(
+    addr: &str,
+    specs: &[CharacterSpec],
+    knowledge: &Arc<Knowledge>,
+    control_path: &Path,
+) -> Result<(AccountHandle, Ui), String> {
     let origins = std::env::var("ARTIFACTSMMO_UI_ORIGINS")
         .map(|csv| csv.split(',').map(str::to_string).collect())
         .unwrap_or_default();
     let config = ServerConfig::new(addr, std::env::var("ARTIFACTSMMO_UI_TOKEN").ok(), origins)?;
     let characters: Vec<(String, String)> = specs.iter().map(|s| (s.name.clone(), s.role.as_str().to_string())).collect();
     let telemetry = Telemetry::enabled(&characters);
-    let (addr, server) = server::start(telemetry.clone(), config).await?;
-    Ok(Ui { telemetry, addr, server })
+    let account = boot_account(telemetry.clone(), control_path).await;
+    let control = Some((account.clone(), knowledge.clone()));
+    let (addr, server) = server::start(telemetry.clone(), config, control).await?;
+    Ok((account, Ui { telemetry, addr, server }))
 }
 
 // Uso das janelas de 1 h do limitador (os baldes que têm janela horária: ação e dados).
@@ -465,6 +496,37 @@ mod tests {
             let e = parse_boot_mode(&args(v)).unwrap_err();
             assert!(e.contains(v[v.len() - 1]) && !e.contains('\n'), "{v:?}: {e}");
         }
+    }
+
+    #[tokio::test]
+    async fn boot_loads_control_with_or_without_ui_and_wires_the_server_to_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        std::fs::write(&path, r#"{"paused":["Aaa"]}"#).unwrap();
+        let knowledge = Arc::new(Knowledge::build(vec![], vec![], vec![], vec![]));
+        let who = specs("Aaa");
+
+        // Sem UI, e com UI que não sobe: a pausa persistida vale do mesmo jeito.
+        for addr in [None, Some("nada")] {
+            let (account, ui) = start_account_and_ui(addr, &who, &knowledge, &path).await;
+            assert!(ui.is_none() && !account.telemetry().is_enabled(), "{addr:?}");
+            assert!(account.is_paused("Aaa").await, "{addr:?}");
+        }
+
+        // Com UI: o comando HTTP chega NESTA conta.
+        let (account, ui) = start_account_and_ui(Some("127.0.0.1:0"), &who, &knowledge, &path).await;
+        let ui = ui.expect("ui no ar");
+        assert!(account.is_paused("Aaa").await);
+        let mut req = reqwest::Client::new()
+            .post(format!("http://{}/api/control/resume", ui.addr))
+            .json(&serde_json::json!({"character": "Aaa"}));
+        // O ambiente do teste pode ter um token da UI definido.
+        if let Ok(token) = std::env::var("ARTIFACTSMMO_UI_TOKEN") {
+            req = req.bearer_auth(token);
+        }
+        assert_eq!(req.send().await.unwrap().status(), 200);
+        assert!(!account.is_paused("Aaa").await);
+        ui.server.abort();
     }
 
     #[test]

@@ -4,6 +4,9 @@
 //! protege WebSocket. Por isso toda rota passa por um guarda que recusa `Origin` fora da lista
 //! (casamento exato) e, com bind em loopback, `Host` que não seja um nome de loopback (DNS
 //! rebinding). A URL nunca é logada: no WebSocket ela carrega `?token=`.
+//!
+//! As rotas `/api/control/*` comandam o bot AO VIVO: além do guarda, exigem o Bearer antes de
+//! olhar o corpo, só aceitam corpo JSON (o que força preflight num navegador) e com teto de tamanho.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,19 +15,24 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use protocol::{ClientMessage, Hello, PROTOCOL_VERSION, ServerMessage, Snapshot};
+use protocol::{
+    CharacterRequest, ClientMessage, CommandResult, Hello, PROTOCOL_VERSION, PinRequest, ServerMessage, SkipRequest,
+    Snapshot, UnpinRequest, UnskipRequest,
+};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+use crate::brain::account::AccountHandle;
 use crate::telemetry::Telemetry;
+use crate::world::knowledge::Knowledge;
 
 /// Intervalo entre pings: detecta cliente morto sem depender do TCP keepalive.
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -40,6 +48,8 @@ const MAX_CLIENT_MESSAGE: usize = 4 * 1024;
 const CLONE_EVERY: Duration = Duration::from_millis(200);
 /// Sessões WS simultâneas; a UI usa uma, sobra folga para ui_watch e abas extras.
 const MAX_SESSIONS: usize = 8;
+/// Corpo máximo de um comando de controle; os pedidos reais têm menos de 200 bytes.
+const MAX_CONTROL_BODY: usize = 16 * 1024;
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 pub const DEFAULT_ORIGINS: [&str; 5] = [
@@ -89,6 +99,12 @@ struct AppState {
     started_at: String,
     clone_gate: CloneGate,
     sessions: Arc<Semaphore>,
+    /// None = servidor sem conta (só observação): o controle responde 503.
+    control: Option<ControlDeps>,
+    /// Um comando por vez: a validação do pin e a aplicação não se intercalam com outro comando.
+    // PERF: comandos são manuais e raros; a fila também limita uma rajada de `replan` (cálculo
+    // síncrono) a UMA thread do runtime, sem roubar as outras dos loops dos personagens.
+    command_gate: Arc<Mutex<()>>,
 }
 
 /// Porta única para tudo que clona o estado: no máximo um clone a cada CLONE_EVERY, e quem
@@ -114,11 +130,11 @@ impl CloneGate {
     }
 }
 
-pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String) -> axum::Router {
+pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String, control: Option<ControlDeps>) -> axum::Router {
     let origins = cfg.origins();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins.iter().filter_map(|o| HeaderValue::from_str(o).ok())))
-        .allow_methods([Method::GET])
+        .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
     let state = Arc::new(AppState {
         telemetry: t,
@@ -128,7 +144,21 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String) -> axum::Rou
         started_at,
         clone_gate: CloneGate::new(),
         sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
+        control,
+        command_gate: Arc::default(),
     });
+    // `route_layer`: o Bearer é conferido antes de o corpo ser lido, e só nas rotas que existem.
+    let control_routes = Router::new()
+        .route("/api/control/pin", post(pin))
+        .route("/api/control/unpin", post(unpin))
+        .route("/api/control/skip", post(skip))
+        .route("/api/control/unskip", post(unskip))
+        .route("/api/control/pause", post(pause))
+        .route("/api/control/resume", post(resume))
+        .route("/api/control/auto", post(auto))
+        .route("/api/control/replan", post(replan))
+        .route_layer(DefaultBodyLimit::max(MAX_CONTROL_BODY))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer));
     // A última camada adicionada é a mais externa: o guarda roda antes do CORS, então nem o
     // preflight de uma origem estranha é respondido. O token fica nos handlers porque o
     // preflight (OPTIONS) não carrega `Authorization`.
@@ -136,17 +166,25 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String) -> axum::Rou
         .route("/api/health", get(health))
         .route("/api/snapshot", get(snapshot))
         .route("/api/ws", get(ws))
+        .merge(control_routes)
         .layer(cors)
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
 
+/// O que as rotas de controle precisam: a conta (que recebe os comandos) e o mundo.
+pub type ControlDeps = (AccountHandle, Arc<Knowledge>);
+
 /// Faz o bind e serve em uma task. Err (texto) se o bind falhar.
-pub async fn start(t: Telemetry, cfg: ServerConfig) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
+pub async fn start(
+    t: Telemetry,
+    cfg: ServerConfig,
+    control: Option<ControlDeps>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
     let listener =
         tokio::net::TcpListener::bind(cfg.addr).await.map_err(|e| format!("bind em {} falhou: {e}", cfg.addr))?;
     let addr = listener.local_addr().map_err(|e| format!("endereço local indisponível: {e}"))?;
-    let app = router(t, &cfg, chrono::Utc::now().to_rfc3339());
+    let app = router(t, &cfg, chrono::Utc::now().to_rfc3339(), control);
     let handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             crate::live_log::log_line(&format!("ui: servidor parou: {e}"));
@@ -215,21 +253,88 @@ async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"ok": true, "protocol_version": PROTOCOL_VERSION}))
 }
 
-async fn snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let bearer = headers
+/// Token do cabeçalho `Authorization: Bearer`.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
         // O esquema é case-insensitive (RFC 9110); o token, não.
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.trim_start_matches(' '));
-    if !authorized(&state, bearer) {
+        .map(|(_, token)| token.trim_start_matches(' '))
+}
+
+async fn snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !authorized(&state, bearer(&headers)) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.clone_gate.run(|| state.telemetry.snapshot()).await {
         Some(snap) => Json(snap).into_response(),
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+async fn require_bearer(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if !authorized(&state, bearer(req.headers())) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+/// Executa um comando na conta e devolve o `CommandResult` (recusa de regra = 200 com `ok:false`).
+///
+/// O comando roda numa task própria: se o cliente desconectar, o axum descarta o future do
+/// handler, e um comando cortado no meio ficaria aplicado em memória sem persistir nem replanejar.
+// PERF: um `spawn` e dois clones de `Arc` por comando manual; irrelevante.
+async fn command<F, Fut>(state: &AppState, run: F) -> Response
+where
+    F: FnOnce(AccountHandle, Arc<Knowledge>) -> Fut + Send + 'static,
+    Fut: Future<Output = CommandResult> + Send,
+{
+    let Some((account, knowledge)) = state.control.clone() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let gate = state.command_gate.clone();
+    let task = tokio::spawn(async move {
+        let _one_at_a_time = gate.lock().await;
+        run(account, knowledge).await
+    });
+    match task.await {
+        Ok(result) => Json(result).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn pin(State(state): State<Arc<AppState>>, Json(req): Json<PinRequest>) -> Response {
+    command(&state, |a, k| async move { a.cmd_pin(&k, req).await }).await
+}
+
+async fn unpin(State(state): State<Arc<AppState>>, Json(req): Json<UnpinRequest>) -> Response {
+    command(&state, |a, k| async move { a.cmd_unpin(&k, req).await }).await
+}
+
+async fn skip(State(state): State<Arc<AppState>>, Json(req): Json<SkipRequest>) -> Response {
+    command(&state, |a, k| async move { a.cmd_skip(&k, req).await }).await
+}
+
+async fn unskip(State(state): State<Arc<AppState>>, Json(req): Json<UnskipRequest>) -> Response {
+    command(&state, |a, k| async move { a.cmd_unskip(&k, req).await }).await
+}
+
+async fn pause(State(state): State<Arc<AppState>>, Json(req): Json<CharacterRequest>) -> Response {
+    command(&state, |a, k| async move { a.cmd_pause(&k, req).await }).await
+}
+
+async fn resume(State(state): State<Arc<AppState>>, Json(req): Json<CharacterRequest>) -> Response {
+    command(&state, |a, k| async move { a.cmd_resume(&k, req).await }).await
+}
+
+async fn auto(State(state): State<Arc<AppState>>, Json(req): Json<CharacterRequest>) -> Response {
+    command(&state, |a, k| async move { a.cmd_auto(&k, req).await }).await
+}
+
+async fn replan(State(state): State<Arc<AppState>>) -> Response {
+    command(&state, |a, k| async move { a.cmd_replan(&k).await }).await
 }
 
 #[derive(serde::Deserialize)]
@@ -352,7 +457,7 @@ mod tests {
     use super::*;
     use crate::telemetry::BUS_CAPACITY;
     use futures_util::{SinkExt, StreamExt};
-    use protocol::{ClientMessage, EventPayload, ServerMessage, PROTOCOL_VERSION};
+    use protocol::{ClientMessage, CommandResult, ControlState, EventPayload, ServerMessage, PROTOCOL_VERSION};
     use std::time::Duration;
     use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::HeaderValue, Message};
 
@@ -364,7 +469,7 @@ mod tests {
 
     async fn serve(t: Telemetry, token: Option<&str>) -> SocketAddr {
         let cfg = ServerConfig::new("127.0.0.1:0", token.map(str::to_string), vec![]).unwrap();
-        start(t, cfg).await.unwrap().0
+        start(t, cfg, None).await.unwrap().0
     }
 
     async fn connect(addr: SocketAddr, query: &str) -> Ws {
@@ -443,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn foreign_origin_and_foreign_host_get_403() {
         let cfg = ServerConfig::new("127.0.0.1:0", None, vec!["http://extra.local:1".into()]).unwrap();
-        let (addr, _) = start(fleet(), cfg).await.unwrap();
+        let (addr, _) = start(fleet(), cfg, None).await.unwrap();
         let http = reqwest::Client::new();
         let get = |origin: Option<&str>, host: Option<&str>| {
             let mut req = http.get(format!("http://{addr}/api/health"));
@@ -644,6 +749,241 @@ mod tests {
         let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = taken.local_addr().unwrap().to_string();
         let cfg = ServerConfig::new(&addr, None, vec![]).unwrap();
-        assert!(start(fleet(), cfg).await.is_err());
+        assert!(start(fleet(), cfg, None).await.is_err());
+    }
+
+    // --- rotas de controle (/api/control/*) ---
+
+    const ROUTES: [&str; 8] = ["pin", "unpin", "skip", "unskip", "pause", "resume", "auto", "replan"];
+
+    // Conta com um personagem publicado e o progresso lido, SEM nenhum tick de loop rodando.
+    async fn control_fixture(path: std::path::PathBuf) -> (Telemetry, ControlDeps) {
+        use crate::client::{character_at, MockGameClient};
+        use crate::world::models::{
+            Achievement, AccountAchievement, AccountObjective, DropRate, MapContent, MapInteractions, MapTile,
+            Monster, Objective, Resource,
+        };
+        let tile = |x, y, t: &str, c: &str| MapTile {
+            x,
+            y,
+            interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) },
+        };
+        let knowledge = Knowledge::build(
+            vec![Resource {
+                code: "copper_rocks".into(),
+                skill: "mining".into(),
+                level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }],
+            }],
+            vec![tile(3, 0, "monster", "chicken"), tile(2, 0, "resource", "copper_rocks"), tile(5, 5, "bank", "bank")],
+            vec![Monster {
+                critical_strike: 0, initiative: 0, effects: vec![], code: "chicken".into(), name: "chicken".into(),
+                level: 1, hp: 30, attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0, res_fire: 0,
+                res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
+            }],
+            vec![],
+        );
+        let defs = [
+            ("chickens", 2, "combat_kill", "chicken", 20),
+            ("ores", 1, "gathering", "copper_ore", 50),
+            ("altar", 5, "favor", "altar", 1),
+        ];
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.set_achievements(
+            defs.iter()
+                .map(|&(code, points, kind, target, total)| Achievement {
+                    code: code.into(),
+                    name: code.into(),
+                    points,
+                    objectives: vec![Objective { type_: kind.into(), target: Some(target.into()), total }],
+                })
+                .collect(),
+        );
+        mock.set_account_achievements(
+            defs.iter()
+                .map(|&(code, points, kind, target, total)| AccountAchievement {
+                    code: code.into(),
+                    name: code.into(),
+                    points,
+                    completed_at: None,
+                    objectives: vec![AccountObjective {
+                        type_: kind.into(),
+                        target: Some(target.into()),
+                        progress: 0,
+                        total,
+                    }],
+                })
+                .collect(),
+        );
+        let t = fleet();
+        let account = AccountHandle::with_telemetry(t.clone());
+        account.load_control(path).await;
+        let mut c = character_at(0, 0);
+        c.name = "A".into();
+        c.attack_earth = 60;
+        c.mining_level = 1;
+        c.account = "acc".into();
+        account.with(|a| a.publish_character(&c)).await;
+        account.refresh_achievements(&mock, "A", 0, "acc").await;
+        (t, (account, Arc::new(knowledge)))
+    }
+
+    async fn serve_control(t: Telemetry, deps: Option<ControlDeps>, token: Option<&str>) -> SocketAddr {
+        let cfg = ServerConfig::new("127.0.0.1:0", token.map(str::to_string), vec![]).unwrap();
+        start(t, cfg, deps).await.unwrap().0
+    }
+
+    async fn post(addr: SocketAddr, route: &str, body: serde_json::Value) -> CommandResult {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/control/{route}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{route}");
+        resp.json().await.unwrap()
+    }
+
+    // Lê eventos até um `ControlChanged` igual a `want` (o `next` falha por tempo se não vier).
+    async fn wait_control(ws: &mut Ws, want: &ControlState) {
+        loop {
+            if let ServerMessage::Event(e) = next(ws).await
+                && let EventPayload::ControlChanged { control } = e.payload
+                && control == *want
+            {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn control_endpoints_require_bearer_token_and_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, deps) = control_fixture(dir.path().join("control.json")).await;
+        let account = deps.0.clone();
+        let addr = serve_control(t, Some(deps), Some("s3cret")).await;
+        let http = reqwest::Client::new();
+        let body = serde_json::json!({"character": "A", "achievement": "ores", "objective": 0, "duration": "session"});
+        for route in ROUTES {
+            let req = || http.post(format!("http://{addr}/api/control/{route}")).json(&body);
+            let status = |r: reqwest::RequestBuilder| async move { r.send().await.unwrap().status().as_u16() };
+            assert_eq!(status(req()).await, 401, "{route} sem token");
+            assert_eq!(status(req().bearer_auth("errado")).await, 401, "{route} token errado");
+            // O token na query vale só para o WS.
+            let q = http.post(format!("http://{addr}/api/control/{route}?token=s3cret")).json(&body);
+            assert_eq!(status(q).await, 401, "{route} token na query");
+            let good = || req().bearer_auth("s3cret");
+            assert_eq!(status(good().header("Origin", "http://evil.com")).await, 403, "{route} origem");
+            assert_eq!(status(good().header("Sec-Fetch-Site", "cross-site")).await, 403, "{route} cross-site");
+            assert_eq!(status(good().header("Host", "evil.com")).await, 403, "{route} host");
+        }
+        // Nada acima pode ter mudado o estado.
+        assert_eq!(account.with(|a| a.plans_run()).await, 0);
+        assert!(!account.is_paused("A").await);
+        assert!(!dir.path().join("control.json").exists());
+
+        // O preflight não leva token e libera POST só para origem permitida.
+        let preflight = |origin: &'static str| {
+            http.request(reqwest::Method::OPTIONS, format!("http://{addr}/api/control/pause"))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Headers", "authorization,content-type")
+                .send()
+        };
+        let ok = preflight("http://localhost:5173").await.unwrap();
+        assert_eq!(ok.status(), 200);
+        let methods = ok.headers()["access-control-allow-methods"].to_str().unwrap();
+        assert!(methods.contains("POST") && methods.contains("GET"), "{methods}");
+        assert_eq!(preflight("http://evil.com").await.unwrap().status(), 403);
+    }
+
+    #[tokio::test]
+    async fn control_pause_resume_pin_skip_unskip_auto_replan_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        let (t, deps) = control_fixture(path.clone()).await;
+        let addr = serve_control(t, Some(deps), None).await;
+        let mut clients = [connect(addr, "").await, connect(addr, "").await];
+        for ws in &mut clients {
+            next(ws).await; // Hello
+            next(ws).await; // Snapshot
+        }
+        let who = serde_json::json!({"character": "A"});
+        let ores = serde_json::json!({"character": "A", "achievement": "ores", "objective": 0});
+        let skip = serde_json::json!({"character": "A", "achievement": "chickens", "objective": 0, "duration": "one_hour"});
+        let unskip = serde_json::json!({"character": "A", "achievement": "chickens", "objective": 0});
+        // (rota, corpo, pins, pulos, pausados) esperados depois de cada comando.
+        let steps = [
+            ("pause", &who, 0, 0, 1),
+            ("resume", &who, 0, 0, 0),
+            ("pin", &ores, 1, 0, 0),
+            ("skip", &skip, 1, 1, 0),
+            ("unskip", &unskip, 1, 0, 0),
+            ("unpin", &who, 0, 0, 0),
+            ("pin", &ores, 1, 0, 0),
+            ("skip", &skip, 1, 1, 0),
+            ("auto", &who, 0, 0, 0),
+        ];
+        for (route, body, pins, skips, paused) in steps {
+            let res = post(addr, route, body.clone()).await;
+            assert!(res.ok, "{route}: {res:?}");
+            let c = &res.control;
+            assert_eq!((c.pins.len(), c.skips.len(), c.paused.len()), (pins, skips, paused), "{route}");
+            for ws in &mut clients {
+                wait_control(ws, c).await;
+            }
+        }
+        // `replan` não leva corpo.
+        let resp = reqwest::Client::new().post(format!("http://{addr}/api/control/replan")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let res: CommandResult = resp.json().await.unwrap();
+        assert!(res.ok);
+        assert_eq!(res.control, ControlState::default());
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn control_pin_hard_blocked_returns_ok_false_with_error_and_leaves_control_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        let (t, deps) = control_fixture(path.clone()).await;
+        let addr = serve_control(t.clone(), Some(deps), None).await;
+        let res =
+            post(addr, "pin", serde_json::json!({"character": "A", "achievement": "altar", "objective": 0})).await;
+        assert!(!res.ok);
+        assert_eq!(res.error.unwrap().code, "hard_blocked");
+        assert_eq!(res.control, ControlState::default());
+        assert_eq!(t.snapshot().unwrap().control, ControlState::default());
+        assert!(!path.exists(), "recusa não persiste nada");
+    }
+
+    #[tokio::test]
+    async fn control_without_account_answers_503_after_auth() {
+        let addr = serve_control(fleet(), None, Some("s3cret")).await;
+        let http = reqwest::Client::new();
+        for route in ROUTES {
+            let req = || {
+                http.post(format!("http://{addr}/api/control/{route}")).json(&serde_json::json!({
+                    "character": "A", "achievement": "x", "objective": 0, "duration": "session"
+                }))
+            };
+            assert_eq!(req().send().await.unwrap().status(), 401, "{route}");
+            assert_eq!(req().bearer_auth("s3cret").send().await.unwrap().status(), 503, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn control_body_is_capped_and_must_be_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, deps) = control_fixture(dir.path().join("control.json")).await;
+        let addr = serve_control(t, Some(deps), None).await;
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/api/control/pause");
+        let huge = serde_json::json!({"character": "A".repeat(MAX_CONTROL_BODY)});
+        assert_eq!(http.post(&url).json(&huge).send().await.unwrap().status(), 413);
+        // Formulário/`text/plain` (o que uma página manda sem preflight) não é aceito.
+        let plain = http.post(&url).header("Content-Type", "text/plain").body(r#"{"character":"A"}"#);
+        assert_eq!(plain.send().await.unwrap().status(), 415);
+        assert_eq!(http.get(&url).send().await.unwrap().status(), 405);
     }
 }
