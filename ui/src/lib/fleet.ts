@@ -1,6 +1,9 @@
 // O que a tela Fleet diz sobre cada personagem e a frota. Funções puras sobre as views do bot.
+import { translateBot } from "@/i18n/bot";
+import { messages } from "@/i18n/messages";
+import type { Language } from "@/i18n/types";
 import type { CharacterView } from "@/protocol/CharacterView";
-import { duration, humanize, integer, readable, unblockHeadline } from "./format";
+import { duration, humanize, integer, unblockHeadline } from "./format";
 
 export type Tone = "good" | "neutral" | "warning" | "serious" | "critical";
 
@@ -8,31 +11,32 @@ export type Tone = "good" | "neutral" | "warning" | "serious" | "critical";
  * Texto e tom do estado do supervisor. `botNow` é o relógio do bot (local + diferença medida):
  * `next_restart_at` vem dele, e o relógio local pode estar minutos fora.
  */
-export function characterStatus(c: CharacterView, botNow: number): { label: string; tone: Tone } {
+export function characterStatus(c: CharacterView, botNow: number, lang: Language = "en"): { label: string; tone: Tone } {
+  const st = messages(lang).fleet.status;
   const s = c.supervisor;
-  if (s.reason === "not_found") return { label: "Character not found", tone: "critical" };
+  if (s.reason === "not_found") return { label: st.notFound, tone: "critical" };
   switch (s.state) {
     case "running":
-      return c.loaded ? { label: "Running", tone: "good" } : { label: "Starting…", tone: "neutral" };
+      return c.loaded ? { label: st.running, tone: "good" } : { label: st.starting, tone: "neutral" };
     case "finished":
-      return { label: "Finished", tone: "neutral" };
+      return { label: st.finished, tone: "neutral" };
     case "given_up":
-      return { label: "Stopped", tone: "critical" };
+      return { label: st.stopped, tone: "critical" };
     case "sleeping": {
       const wake = s.next_restart_at === null ? NaN : Date.parse(s.next_restart_at);
       // Sem prazo legível, só o motivo; prazo vencido (o bot ainda não reiniciou) é "agora".
       const left = Number.isNaN(wake) ? null : Math.ceil((wake - botNow) / 1000);
       if (left !== null && left <= 0) {
-        return { label: "Restarting now", tone: s.reason === "restart_cap" ? "serious" : s.reason === "failure" ? "warning" : "neutral" };
+        return { label: st.restartingNow, tone: s.reason === "restart_cap" ? "serious" : s.reason === "failure" ? "warning" : "neutral" };
       }
-      const inTime = left === null ? "" : duration(left);
+      const inTime = left === null ? "" : duration(left, lang);
       switch (s.reason) {
         case "failure":
-          return { label: inTime ? `Restarting in ${inTime}` : "Restarting", tone: "warning" };
+          return { label: inTime ? st.restartingIn(inTime) : st.restarting, tone: "warning" };
         case "restart_cap":
-          return { label: inTime ? `Too many restarts · back in ${inTime}` : "Too many restarts", tone: "serious" };
+          return { label: inTime ? st.tooManyRestartsIn(inTime) : st.tooManyRestarts, tone: "serious" };
         default:
-          return { label: inTime ? `Idle · back in ${inTime}` : "Idle", tone: "neutral" };
+          return { label: inTime ? st.idleIn(inTime) : st.idle, tone: "neutral" };
       }
     }
   }
@@ -47,23 +51,28 @@ export type GoalSummary = {
   eta: string;
 };
 
-const NO_ESTIMATE = "no estimate";
-
-export function goalSummary(c: CharacterView): GoalSummary {
+export function goalSummary(c: CharacterView, lang: Language = "en"): GoalSummary {
+  const gt = messages(lang).fleet.goal;
   const g = c.goal;
-  if (!g) return { headline: "No goal assigned", sub: null, progress: null, progressLabel: null, eta: NO_ESTIMATE };
-  const eta = g.eta_seconds !== null && Number.isFinite(g.eta_seconds) ? `~${duration(g.eta_seconds)}` : NO_ESTIMATE;
+  if (!g) return { headline: gt.noGoal, sub: null, progress: null, progressLabel: null, eta: gt.noEstimate };
+  const eta = g.eta_seconds !== null && Number.isFinite(g.eta_seconds) ? `~${duration(g.eta_seconds, lang)}` : gt.noEstimate;
   const achievement = humanize(g.achievement);
   if (g.prerequisite !== null) {
     // O progresso do objetivo não anda enquanto o pré-requisito não sai: mostrar 0 % enganaria.
-    return { headline: unblockHeadline(g.prerequisite, c.name), sub: `unblocks ${achievement}`, progress: null, progressLabel: null, eta };
+    return {
+      headline: unblockHeadline(g.prerequisite, c.name, lang),
+      sub: gt.unblocks(achievement),
+      progress: null,
+      progressLabel: null,
+      eta,
+    };
   }
   const measurable = g.total > 0 && Number.isFinite(g.done);
   return {
-    headline: readable(g.work),
+    headline: translateBot(g.work, lang),
     sub: achievement,
     progress: measurable ? Math.min(1, Math.max(0, g.done / g.total)) : null,
-    progressLabel: measurable ? `${integer(g.done)} / ${integer(g.total)}` : null,
+    progressLabel: measurable ? `${integer(g.done, lang)} / ${integer(g.total, lang)}` : null,
     eta,
   };
 }

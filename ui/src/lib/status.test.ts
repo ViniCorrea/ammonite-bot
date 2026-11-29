@@ -55,3 +55,17 @@ it("conn_label_tells_reconnecting_from_first_connect", () => {
   expect(connLabel({ phase: "down", reason: "lost" }, true)).toBe("Offline");
   expect(connLabel({ phase: "incompatible", botVersion: 1 }, false)).toBe("Incompatible");
 });
+
+it("uptime_fail_messages_and_conn_labels_support_portuguese", () => {
+  expect(uptime(30_000, "pt-BR")).toBe("<1 min");
+  expect(uptime(12 * 60_000, "pt-BR")).toBe("12 min");
+  expect(uptime((3 * 60 + 12) * 60_000, "pt-BR")).toBe("3 h 12 min");
+  expect(uptime((50 * 60 + 5) * 60_000, "pt-BR")).toBe("2 d 2 h");
+  expect(failMessage("lost", "http://localhost:7878", "pt-BR")).toBe("Conexão perdida.");
+  expect(failMessage("unreachable", "http://localhost:7878", "pt-BR")).toBe(
+    "Bot inacessível em http://localhost:7878. Ele está rodando com --ui?",
+  );
+  expect(connLabel({ phase: "live" }, true, "pt-BR")).toBe("Conectado");
+  expect(connLabel({ phase: "connecting" }, true, "pt-BR")).toBe("Reconectando");
+  expect(connLabel({ phase: "down", reason: "lost" }, true, "pt-BR")).toBe("Desconectado");
+});

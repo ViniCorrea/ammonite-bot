@@ -1,4 +1,6 @@
 // Textos e números da barra de status e dos avisos de conexão. Funções puras.
+import { messages } from "@/i18n/messages";
+import type { Language } from "@/i18n/types";
 import type { RateView } from "@/protocol/RateView";
 import type { ConnState, FailReason } from "@/state/types";
 
@@ -15,15 +17,16 @@ export function rateLeftPct(rate: RateView[]): number | null {
   return least;
 }
 
-/** "<1m" · "12m" · "3h 12m" · "2d 2h". Negativo (relógios diferentes) conta como agora. */
-export function uptime(ms: number): string {
+/** "<1m" / "<1 min" · "12m" / "12 min" · "3h 12m" / "3 h 12 min" · "2d 2h" / "2 d 2 h". */
+export function uptime(ms: number, lang: Language = "en"): string {
+  const pt = lang === "pt-BR";
   const minutes = Math.floor(Math.max(0, ms) / 60_000);
-  if (minutes < 1) return "<1m";
+  if (minutes < 1) return pt ? "<1 min" : "<1m";
   const hours = Math.floor(minutes / 60);
-  if (hours < 1) return `${minutes}m`;
+  if (hours < 1) return pt ? `${minutes} min` : `${minutes}m`;
   const days = Math.floor(hours / 24);
-  if (days < 1) return `${hours}h ${minutes % 60}m`;
-  return `${days}d ${hours % 24}h`;
+  if (days < 1) return pt ? `${hours} h ${minutes % 60} min` : `${hours}h ${minutes % 60}m`;
+  return pt ? `${days} d ${hours % 24} h` : `${days}d ${hours % 24}h`;
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -34,36 +37,36 @@ export function clockTime(ms: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-export function failMessage(reason: FailReason, url: string): string {
+export function failMessage(reason: FailReason, url: string, lang: Language = "en"): string {
+  const f = messages(lang).conn.fail;
   switch (reason) {
     case "unreachable":
-      return `Bot not reachable at ${url}. Is it running with --ui?`;
+      return f.unreachable(url);
     case "origin_refused":
-      return "The bot refused this page's address. Open the app at http://localhost:5173, or add this address to ARTIFACTSMMO_UI_ORIGINS.";
+      return f.origin_refused;
     case "unauthorized":
-      return "Wrong or missing token. Check the connection settings.";
+      return f.unauthorized;
     case "ws_refused":
-      return "The bot refused the live connection (too many open sessions?).";
+      return f.ws_refused;
     case "lost":
-      return "Connection lost.";
+      return f.lost;
     case "timeout":
-      return "The bot stopped answering.";
+      return f.timeout;
   }
 }
 
-export type ConnLabel = "Connected" | "Reconnecting" | "Connecting" | "Offline" | "Incompatible";
-
 /** "Reconnecting" quando já houve dados ou uma falha antes; "Connecting" só na primeira tentativa. */
-export function connLabel(conn: ConnState, hasData: boolean): ConnLabel {
+export function connLabel(conn: ConnState, hasData: boolean, lang: Language = "en"): string {
+  const l = messages(lang).conn.labels;
   switch (conn.phase) {
     case "live":
-      return "Connected";
+      return l.connected;
     case "connecting":
-      return hasData || conn.reason !== undefined ? "Reconnecting" : "Connecting";
+      return hasData || conn.reason !== undefined ? l.reconnecting : l.connecting;
     case "down":
-      return "Offline";
+      return l.offline;
     case "incompatible":
-      return "Incompatible";
+      return l.incompatible;
   }
 }
 

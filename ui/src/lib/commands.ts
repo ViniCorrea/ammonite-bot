@@ -1,10 +1,14 @@
 // Os comandos da paleta, como dados puros: a tela só desenha e chama `run`.
 import type { Profile } from "@/connection/profiles";
-import { WORKSPACE_LABEL, type SettingsStore, type Workspace } from "@/state/settings";
+import { messages } from "@/i18n/messages";
+import { LANGUAGE_NAME, type Language } from "@/i18n/types";
+import type { SettingsStore, Workspace } from "@/state/settings";
+
+export type CommandGroup = "goTo" | "characters" | "connection" | "view";
 
 export type PaletteCommand = {
   id: string;
-  group: "Go to" | "Characters" | "Connection" | "View";
+  group: CommandGroup;
   label: string;
   shortcut?: string;
   run(): void;
@@ -25,21 +29,26 @@ export function buildCommands(a: {
   activeId: string;
   /** Aqui já vale o efeito: quem chama resolve "system" para "on" ou "off". */
   reducedMotion: SettingsStore["reducedMotion"];
+  language?: Language;
   go(w: Workspace): void;
   focusCharacter(n: string): void;
   setActive(id: string): void;
   reconnect(): void;
   setReducedMotion(v: SettingsStore["reducedMotion"]): void;
+  setLanguage?(v: Language): void;
 }): PaletteCommand[] {
+  const lang = a.language ?? "en";
+  const t = messages(lang);
   const reduceNext = a.reducedMotion === "on" ? "off" : "on";
+  const otherLang: Language = lang === "pt-BR" ? "en" : "pt-BR";
   // PERF: a lista inteira é remontada a cada render da paleta aberta; são poucas dezenas de
   // itens, então memorizar custaria mais código do que o tempo que pouparia.
-  return [
+  const commands: PaletteCommand[] = [
     ...(Object.keys(WORKSPACE_SHORTCUT) as Workspace[]).map(
       (w): PaletteCommand => ({
         id: `go:${w}`,
-        group: "Go to",
-        label: `Go to ${WORKSPACE_LABEL[w]}`,
+        group: "goTo",
+        label: t.palette.goTo(t.workspaces[w]),
         shortcut: WORKSPACE_SHORTCUT[w],
         run: () => a.go(w),
       }),
@@ -47,8 +56,8 @@ export function buildCommands(a: {
     ...a.characters.map(
       (name): PaletteCommand => ({
         id: `character:${name}`,
-        group: "Characters",
-        label: `Show ${name}`,
+        group: "characters",
+        label: t.palette.showCharacter(name),
         run: () => {
           a.go("fleet");
           a.focusCharacter(name);
@@ -60,17 +69,27 @@ export function buildCommands(a: {
       .map(
         (p): PaletteCommand => ({
           id: `profile:${p.id}`,
-          group: "Connection",
-          label: `Switch to ${p.name}`,
+          group: "connection",
+          label: t.palette.switchProfile(p.name),
           run: () => a.setActive(p.id),
         }),
       ),
-    { id: "reconnect", group: "Connection", label: "Reconnect now", run: () => a.reconnect() },
+    { id: "reconnect", group: "connection", label: t.palette.reconnectNow, run: () => a.reconnect() },
     {
       id: "motion",
-      group: "View",
-      label: `Turn reduced motion ${reduceNext}`,
+      group: "view",
+      label: reduceNext === "on" ? t.palette.turnReducedMotionOn : t.palette.turnReducedMotionOff,
       run: () => a.setReducedMotion(reduceNext),
     },
   ];
+  if (a.setLanguage) {
+    const setLanguage = a.setLanguage;
+    commands.push({
+      id: "language",
+      group: "view",
+      label: t.palette.switchLanguage(LANGUAGE_NAME[otherLang]),
+      run: () => setLanguage(otherLang),
+    });
+  }
+  return commands;
 }

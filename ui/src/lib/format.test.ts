@@ -44,3 +44,19 @@ it("unblock_headline_reads_the_bots_prerequisites", () => {
   // Formato desconhecido passa adiante, só sem sublinhados.
   expect(unblockHeadline("Unlock some_thing", "Vang")).toBe("Unlock some thing");
 });
+
+it("formats_numbers_durations_and_prerequisites_in_portuguese", () => {
+  expect(integer(15_155, "pt-BR")).toBe("15.155");
+  expect(pointsPerHour(0.19, "pt-BR")).toBe("0,19");
+  expect(pointsPerHour(0.004, "pt-BR")).toBe("<0,01");
+  expect(pointsPerHour(1.6, "pt-BR")).toBe("1,60");
+  expect(duration(45, "pt-BR")).toBe("45 s");
+  expect(duration(765, "pt-BR")).toBe("12 min");
+  expect(duration(71_436, "pt-BR")).toBe("19 h 50 min");
+  expect(duration(630_703, "pt-BR")).toBe("7 d 7 h");
+  expect(unblockHeadline("Vang to level 16", "Vang", "pt-BR")).toBe("Alcançar o nível 16");
+  expect(unblockHeadline("Vang_Miner mining to level 13", "Vang_Miner", "pt-BR")).toBe("Treinar mining até o nível 13");
+  expect(unblockHeadline("Gear for Vang_Blade against skeleton_mage", "Vang_Blade", "pt-BR")).toBe(
+    "Equipar-se para vencer skeleton mage",
+  );
+});

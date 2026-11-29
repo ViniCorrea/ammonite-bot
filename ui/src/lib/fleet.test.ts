@@ -137,3 +137,25 @@ it("spend_tone_thresholds", () => {
   expect(spendTone(200, 200)).toBe("critical");
   expect(spendTone(260, 200)).toBe("critical");
 });
+
+it("character_status_and_goal_summary_translate_to_portuguese", () => {
+  expect(characterStatus(character({ supervisor: sup({ state: "sleeping", reason: "failure", next_restart_at: at(BOT + 2 * 60_000) }) }), BOT, "pt-BR")).toEqual({
+    label: "Reiniciando em 2 min",
+    tone: "warning",
+  });
+  const c = character({
+    name: "Vang",
+    goal: goal({ work: "Gather copper_ore at copper_rocks", done: 2_359, total: 6_000, eta_seconds: 71_436 }),
+  });
+  expect(goalSummary(c, "pt-BR")).toEqual({
+    headline: "Coletar copper ore em copper rocks",
+    sub: "Art of teleportation",
+    progress: 2_359 / 6_000,
+    progressLabel: "2.359 / 6.000",
+    eta: "~19 h 50 min",
+  });
+  expect(goalSummary(character({ goal: null }), "pt-BR")).toMatchObject({
+    headline: "Sem objetivo definido",
+    eta: "sem estimativa",
+  });
+});

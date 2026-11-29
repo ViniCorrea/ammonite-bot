@@ -1,5 +1,7 @@
 // A linha do tempo da última hora: transforma os eventos de passo em blocos por personagem.
 // Funções puras, todos os instantes em ms epoch no relógio do bot.
+import { messages } from "@/i18n/messages";
+import type { Language } from "@/i18n/types";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { StepInfo } from "@/protocol/StepInfo";
 import type { StepKind } from "@/protocol/StepKind";
@@ -41,6 +43,10 @@ export const ACTIVITY_LABEL: Record<Activity, string> = {
   logistics: "Bank & move",
   rest: "Rest",
 };
+
+export function activityLabel(a: Activity, lang: Language = "en"): string {
+  return messages(lang).timeline.activities[a];
+}
 
 /** Banco, viagem, equipar, tarefas e mercado são todos logística: o tempo entre o trabalho. */
 export function activityOf(kind: StepKind): Activity {

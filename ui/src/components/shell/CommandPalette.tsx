@@ -21,16 +21,23 @@ import { useBot } from "@/state/store";
 import { Kbd } from "./bits";
 import { RAIL_ITEMS, SETTINGS_ITEM } from "./Rail";
 
-const GROUPS: PaletteCommand["group"][] = ["Go to", "Characters", "Connection", "View"];
+const GROUPS: PaletteCommand["group"][] = ["goTo", "characters", "connection", "view"];
+
+const GROUP_HEADING: Record<PaletteCommand["group"], string> = {
+  goTo: "Go to",
+  characters: "Characters",
+  connection: "Connection",
+  view: "View",
+};
 
 const WORKSPACE_ICON = Object.fromEntries(
   [...RAIL_ITEMS, SETTINGS_ITEM].map((i) => [`go:${i.workspace}`, i.icon]),
 ) as Record<`go:${Workspace}`, LucideIcon>;
 
 function iconFor(c: PaletteCommand): LucideIcon {
-  if (c.group === "Go to") return WORKSPACE_ICON[c.id as `go:${Workspace}`];
-  if (c.group === "Characters") return UserRound;
-  if (c.group === "View") return Sparkles;
+  if (c.group === "goTo") return WORKSPACE_ICON[c.id as `go:${Workspace}`];
+  if (c.group === "characters") return UserRound;
+  if (c.group === "view") return Sparkles;
   return c.id === "reconnect" ? RefreshCw : Link2;
 }
 
@@ -114,15 +121,16 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
           // PERF: um `filter` por grupo (quatro passagens); trivial neste tamanho.
           const items = commands.filter((c) => c.group === group);
           if (items.length === 0) return null;
+          const heading = GROUP_HEADING[group];
           return (
-            <CommandGroup key={group} heading={group}>
+            <CommandGroup key={group} heading={heading}>
               {items.map((c) => {
                 const Icon = iconFor(c);
                 return (
                   <CommandItem
                     key={c.id}
                     value={c.id}
-                    keywords={[c.label, c.group]}
+                    keywords={[c.label, heading]}
                     onSelect={() => run(c)}
                     className="h-9 gap-2.5 px-2.5 text-foreground/80 data-selected:bg-white/[0.06] data-selected:text-foreground"
                   >

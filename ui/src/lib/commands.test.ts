@@ -10,11 +10,13 @@ const args = (over: Partial<Parameters<typeof buildCommands>[0]> = {}) => ({
   profiles,
   activeId: "wsl",
   reducedMotion: "off" as const,
+  language: "en" as const,
   go: vi.fn(),
   focusCharacter: vi.fn(),
   setActive: vi.fn(),
   reconnect: vi.fn(),
   setReducedMotion: vi.fn(),
+  setLanguage: vi.fn(),
   ...over,
 });
 
@@ -27,16 +29,17 @@ const byLabel = (a: Parameters<typeof buildCommands>[0], label: string) => {
 it("lists_every_command_in_group_order_with_unique_ids", () => {
   const commands = buildCommands(args());
   expect(commands.map((c) => [c.group, c.label, c.shortcut])).toEqual([
-    ["Go to", "Go to Fleet", "1"],
-    ["Go to", "Go to Planner", "2"],
-    ["Go to", "Go to Activity", "3"],
-    ["Go to", "Go to Health", "4"],
-    ["Go to", "Go to Settings", ","],
-    ["Characters", "Show Ana", undefined],
-    ["Characters", "Show Bia", undefined],
-    ["Connection", "Switch to VM", undefined],
-    ["Connection", "Reconnect now", undefined],
-    ["View", "Turn reduced motion on", undefined],
+    ["goTo", "Go to Fleet", "1"],
+    ["goTo", "Go to Planner", "2"],
+    ["goTo", "Go to Activity", "3"],
+    ["goTo", "Go to Health", "4"],
+    ["goTo", "Go to Settings", ","],
+    ["characters", "Show Ana", undefined],
+    ["characters", "Show Bia", undefined],
+    ["connection", "Switch to VM", undefined],
+    ["connection", "Reconnect now", undefined],
+    ["view", "Turn reduced motion on", undefined],
+    ["view", "Language: Português (Brasil)", undefined],
   ]);
   expect(new Set(commands.map((c) => c.id)).size).toBe(commands.length);
 });
@@ -62,4 +65,14 @@ it("reconnect_and_motion_call_through", () => {
   expect(a.reconnect).toHaveBeenCalledOnce();
   byLabel(a, "Turn reduced motion off").run();
   expect(a.setReducedMotion).toHaveBeenCalledWith("off");
+});
+
+it("builds_portuguese_commands_and_switches_language", () => {
+  const a = args({ language: "pt-BR" });
+  const commands = buildCommands(a);
+  expect(commands.find((c) => c.id === "go:health")?.label).toBe("Ir para Saúde");
+  const langCmd = commands.find((c) => c.id === "language");
+  expect(langCmd?.label).toBe("Idioma: English");
+  langCmd?.run();
+  expect(a.setLanguage).toHaveBeenCalledWith("en");
 });
