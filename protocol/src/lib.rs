@@ -1,0 +1,277 @@
+//! Tipos do fio entre o bot e a UI: só dados, sem lógica e sem tokio.
+//!
+//! Inteiros são sempre `i32`/`u32`/`f64`, nunca `u64`/`i64`: no TypeScript estes
+//! virariam `bigint`, que o `JSON.parse` não produz. Contadores que só crescem
+//! (`seq`, `tick`, `generation`) usam `f64`, exato até 2^53.
+//!
+//! Depois de mudar um tipo, regenere os bindings com
+//! `UPDATE_BINDINGS=1 cargo test -p artifactsmmo-protocol`.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+// PERF: todos os textos são `String` própria, então montar um snapshot clona cada
+// nome e código. `Arc<str>` ou `Cow<'static, str>` evitariam as cópias, mas o
+// volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
+
+/// Versão do protocolo anunciada no `Hello`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Mensagem do bot para a UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type")]
+pub enum ServerMessage {
+    Hello(Hello),
+    // `Box` para o enum não ter o tamanho do snapshot em toda mensagem.
+    Snapshot(Box<Snapshot>),
+    // PERF: `Event` (com `EventPayload`) é a maior variante inline; as cargas
+    // grandes já estão em `Box`, o resto não compensa a alocação extra.
+    Event(Event),
+}
+
+/// Mensagem da UI para o bot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type")]
+pub enum ClientMessage {
+    Resync,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Hello {
+    pub protocol_version: u32,
+    pub bot_version: String,
+    pub started_at: String,
+    pub server_time: String,
+}
+
+/// Estado completo num instante; `seq` é o último evento já refletido.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Snapshot {
+    pub seq: f64,
+    pub account: AccountView,
+    pub characters: Vec<CharacterView>,
+    pub planner: PlannerView,
+    pub health: HealthView,
+    pub recent_events: Vec<Event>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Event {
+    pub seq: f64,
+    pub at: String,
+    pub payload: EventPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind")]
+pub enum EventPayload {
+    CharacterUpdated {
+        character: Box<CharacterView>,
+    },
+    AccountUpdated {
+        account: AccountView,
+    },
+    PlanUpdated {
+        planner: Box<PlannerView>,
+    },
+    HealthUpdated {
+        health: HealthView,
+    },
+    StepStarted {
+        character: String,
+        step: StepInfo,
+    },
+    StepFinished {
+        character: String,
+        step: StepInfo,
+        ok: bool,
+        /// `None` também em erro sem código da API.
+        error_code: Option<u32>,
+        message: Option<String>,
+    },
+    Log {
+        character: Option<String>,
+        line: String,
+    },
+    AchievementEarned {
+        code: String,
+        points: u32,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct CharacterView {
+    pub name: String,
+    pub role: String,
+    pub loaded: bool,
+    pub level: i32,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub x: i32,
+    pub y: i32,
+    pub gold: i32,
+    pub inventory_used: i32,
+    pub inventory_max: i32,
+    pub skills: Vec<SkillView>,
+    pub equipment: Vec<EquipView>,
+    pub cooldown: Option<CooldownView>,
+    pub supervisor: SupervisorView,
+    pub goal: Option<GoalView>,
+    pub step: Option<StepInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct SkillView {
+    pub name: String,
+    pub level: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct EquipView {
+    pub slot: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct CooldownView {
+    pub expires_at: String,
+    pub total_seconds: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct SupervisorView {
+    pub state: RunState,
+    pub restarts_last_hour: u32,
+    pub next_restart_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    #[default]
+    Running,
+    Sleeping,
+    GivenUp,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct StepInfo {
+    pub tick: u32,
+    pub kind: StepKind,
+    pub label: String,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    Fight,
+    Gather,
+    Craft,
+    Bank,
+    Move,
+    Rest,
+    Equip,
+    Task,
+    Market,
+    Other,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct GoalView {
+    pub achievement: String,
+    pub objective: u32,
+    pub work: String,
+    pub prerequisite: Option<String>,
+    pub points: u32,
+    pub done: i32,
+    pub total: i32,
+    pub eta_seconds: f64,
+    pub why: Option<GoalWhy>,
+}
+
+/// Por que este objetivo foi escolhido.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GoalWhy {
+    pub points_per_hour: f64,
+    pub runner_up: Option<RunnerUp>,
+    pub decision: GoalDecision,
+    pub sharers: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RunnerUp {
+    pub achievement: String,
+    pub points_per_hour: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalDecision {
+    /// A melhor opção disponível.
+    Best,
+    /// Existe uma melhor, mas abaixo de `SWITCH_FACTOR`.
+    Kept,
+    /// Substituiu o objetivo anterior.
+    Switched,
+    /// As opções melhores estavam lotadas.
+    SlotsTaken,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct PlannerView {
+    pub ranked: Vec<RankedView>,
+    pub plan_ms: u32,
+    pub generation: f64,
+    pub next_refresh_tick: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct RankedView {
+    pub code: String,
+    pub points: u32,
+    pub points_per_hour: f64,
+    pub eta_seconds: Option<f64>,
+    pub assigned_to: Vec<String>,
+    pub blocked: Option<String>,
+    pub objectives: Vec<ObjectiveView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct ObjectiveView {
+    pub index: u32,
+    pub remaining: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct AccountView {
+    pub account: String,
+    pub points_earned: u32,
+    pub points_total: u32,
+    pub bank_gold: i32,
+    pub spent_today: i32,
+    pub daily_cap: i32,
+    pub tick: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct HealthView {
+    pub errors_by_code: Vec<ErrorCount>,
+    pub rate: Vec<RateView>,
+    pub latency_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ErrorCount {
+    pub code: u32,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct RateView {
+    pub bucket: String,
+    pub used: u32,
+    pub limit: u32,
+}

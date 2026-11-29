@@ -1,0 +1,92 @@
+//! Contrato do fio: formato JSON e bindings TypeScript commitados em `ui/src/protocol/`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use artifactsmmo_protocol::{ClientMessage, Event, EventPayload, RunState, ServerMessage};
+use ts_rs::{Config, TS};
+
+const HINT: &str = "rode UPDATE_BINDINGS=1 cargo test -p artifactsmmo-protocol";
+
+/// Exporta as duas raízes do protocolo (e dependências) para `dir`.
+fn export_into(dir: &Path) {
+    // `Config::new` ignora as variáveis TS_RS_*: a saída não depende do ambiente.
+    let cfg = Config::new().with_out_dir(dir);
+    ServerMessage::export_all(&cfg).expect("exportar ServerMessage");
+    ClientMessage::export_all(&cfg).expect("exportar ClientMessage");
+}
+
+/// Nome -> conteúdo de todo `.ts` em `dir`; diretório ausente conta como vazio.
+fn ts_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    // PERF: lê todos os arquivos inteiros na memória; daria para comparar em fluxo,
+    // mas são poucas dezenas de arquivos minúsculos e isto só roda em teste.
+    let Ok(entries) = fs::read_dir(dir) else {
+        return BTreeMap::new();
+    };
+    entries
+        .map(|e| e.expect("entrada de diretório").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ts"))
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            (name, fs::read(&p).expect("ler .ts"))
+        })
+        .collect()
+}
+
+#[test]
+fn bindings_are_up_to_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    export_into(tmp.path());
+    let generated = ts_files(tmp.path());
+    assert!(!generated.is_empty());
+    let committed_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/src/protocol");
+
+    if std::env::var("UPDATE_BINDINGS").is_ok_and(|v| v == "1") {
+        fs::create_dir_all(&committed_dir).unwrap();
+        for name in ts_files(&committed_dir).keys() {
+            fs::remove_file(committed_dir.join(name)).unwrap();
+        }
+        for (name, body) in &generated {
+            fs::write(committed_dir.join(name), body).unwrap();
+        }
+        return;
+    }
+
+    let committed = ts_files(&committed_dir);
+    // Compara primeiro os nomes (pega sobra e falta), depois byte a byte.
+    assert_eq!(
+        generated.keys().collect::<Vec<_>>(),
+        committed.keys().collect::<Vec<_>>(),
+        "bindings desatualizados: {HINT}"
+    );
+    for (name, body) in &generated {
+        assert!(committed[name] == *body, "{name} desatualizado: {HINT}");
+    }
+}
+
+#[test]
+fn wire_shape_is_tagged_and_numbers_are_js_safe() {
+    let m = ServerMessage::Event(Event {
+        seq: 7.0,
+        at: "2026-11-28T00:00:00Z".into(),
+        payload: EventPayload::Log {
+            character: None,
+            line: "x".into(),
+        },
+    });
+    let v = serde_json::to_value(&m).unwrap();
+    assert_eq!(v["type"], "Event");
+    assert_eq!(v["payload"]["kind"], "Log");
+    assert_eq!(serde_json::to_value(RunState::GivenUp).unwrap(), "given_up");
+
+    // Nenhum .ts gerado pode conter "bigint" (u64/i64 no fio).
+    let tmp = tempfile::tempdir().unwrap();
+    export_into(tmp.path());
+    for (name, body) in ts_files(tmp.path()) {
+        assert!(
+            !String::from_utf8(body).unwrap().contains("bigint"),
+            "{name}"
+        );
+    }
+}
