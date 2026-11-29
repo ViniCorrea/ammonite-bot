@@ -75,6 +75,7 @@ export function KpiTiles({ data }: { data: BotData }) {
         {healthKnown && (
           <span className="flex flex-wrap items-baseline gap-x-3.5 gap-y-1">
             <Count n={health.running} word={t.fleet.healthRunning} tone="good" />
+            <Count n={health.paused} word={t.fleet.healthPaused(health.paused)} tone="neutral" />
             <Count n={health.waiting} word={t.fleet.healthWaiting} tone="neutral" />
             <Count n={health.restarting} word={t.fleet.healthRestarting} tone="warning" />
             <Count n={health.stopped} word={t.fleet.healthStopped(health.stopped)} tone="critical" />

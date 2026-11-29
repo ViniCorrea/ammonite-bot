@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use protocol::{
-    CharacterView, EquipView, GoalDecision, GoalView, GoalWhy, ObjectiveView, PlannerView,
-    RankedView, RunnerUp, SkillView, StepInfo, StepKind,
+    CharacterView, EquipView, GoalDecision, GoalSource, GoalView, GoalWhy, ObjectiveView,
+    PlannerView, RankedView, RunnerUp, SkillView, StepInfo, StepKind,
 };
 
 use crate::brain::step::Step;
@@ -15,8 +15,8 @@ use crate::brain::utility::Candidate;
 use crate::client::GameError;
 use crate::gear::Slot;
 use crate::models::{Character, Skills};
-use crate::planner::cost::{Prereq, WorkKind};
-use crate::planner::rank::{Choice, Decision, Goal, Ranked};
+use crate::planner::cost::{Estimate, Prereq, WorkKind};
+use crate::planner::rank::{Choice, Decision, Goal, Ranked, RankedObjective};
 
 // NaN/∞ → 0.0 (campos obrigatórios do fio).
 fn finite(v: f64) -> f64 {
@@ -196,6 +196,14 @@ fn prerequisite_label(p: &Prereq) -> String {
     }
 }
 
+fn prereq_char(p: &Prereq) -> &str {
+    match p {
+        Prereq::LevelCharacter { name, .. }
+        | Prereq::TrainSkill { name, .. }
+        | Prereq::GetGear { name, .. } => name,
+    }
+}
+
 fn goal_why(choice: &Choice) -> GoalWhy {
     GoalWhy {
         points_per_hour: finite(choice.value),
@@ -233,17 +241,19 @@ pub(crate) fn goal_view(
         total,
         eta_seconds: Some(eta_seconds).filter(|s| s.is_finite()),
         why: choice.map(goal_why),
+        source: GoalSource::Auto,
     }
 }
 
 pub(crate) fn planner_view(
     ranked: &[Ranked],
     goals: &HashMap<String, Goal>,
+    pins: &HashMap<String, (String, usize)>,
     plan_ms: u32,
     generation: u64,
     next_refresh_tick: u64,
 ) -> PlannerView {
-    let ranked: Vec<RankedView> = ranked.iter().map(|r| ranked_view(r, goals)).collect();
+    let ranked: Vec<RankedView> = ranked.iter().map(|r| ranked_view(r, goals, pins)).collect();
     // Uma parcela por conquista com alguém (não por personagem). As parcelas já vêm finitas de
     // `ranked_view`; o `finite` cobre o estouro da soma.
     let planned: f64 = ranked.iter().filter(|r| !r.assigned_to.is_empty()).map(|r| r.points_per_hour).sum();
@@ -258,8 +268,37 @@ pub(crate) fn planner_view(
     }
 }
 
-fn ranked_view(r: &Ranked, goals: &HashMap<String, Goal>) -> RankedView {
-    // PERF: varre todas as metas para cada conquista, O(conquistas × personagens) ≈ 91 × 5.
+fn objective_view(o: &RankedObjective) -> ObjectiveView {
+    let (work, prerequisite, eta_seconds, executors, blocked) = match &o.estimate {
+        Estimate::Work { seconds, executors, kind } => (
+            work_label(kind),
+            None,
+            Some(*seconds).filter(|s| s.is_finite()),
+            executors.clone(),
+            None,
+        ),
+        Estimate::Blocked { reason, prerequisite, prerequisite_seconds, locked_seconds } => (
+            String::new(),
+            prerequisite.as_ref().map(prerequisite_label),
+            prerequisite_seconds.zip(*locked_seconds).map(|(a, b)| a + b).filter(|s| s.is_finite()),
+            prerequisite.as_ref().map(|p| vec![prereq_char(p).to_string()]).unwrap_or_default(),
+            Some(format!("{reason:?}")),
+        ),
+    };
+    ObjectiveView {
+        index: saturate(o.index),
+        remaining: o.remaining,
+        total: o.total,
+        work,
+        prerequisite,
+        eta_seconds,
+        executors,
+        blocked,
+    }
+}
+
+fn ranked_view(r: &Ranked, goals: &HashMap<String, Goal>, pins: &HashMap<String, (String, usize)>) -> RankedView {
+    // PERF: varre todas as metas e fixações para cada conquista, O(conquistas × personagens) ≈ 91 × 5.
     // Um índice conquista → nomes evitaria, mas só roda a cada replanejamento.
     let mut assigned_to: Vec<String> = goals
         .iter()
@@ -268,18 +307,21 @@ fn ranked_view(r: &Ranked, goals: &HashMap<String, Goal>) -> RankedView {
         .collect();
     // Ordem do HashMap é aleatória; ordenar evita eventos de "mudança" sem mudança.
     assigned_to.sort_unstable();
+    let mut pinned_by: Vec<String> = pins
+        .iter()
+        .filter(|(_, (ach, _))| *ach == r.code)
+        .map(|(name, _)| name.clone())
+        .collect();
+    pinned_by.sort_unstable();
     RankedView {
         code: r.code.clone(),
         points: non_negative(r.points),
         points_per_hour: finite(r.points_per_hour),
         eta_seconds: Some(r.seconds).filter(|s| s.is_finite()),
         assigned_to,
+        pinned_by,
         blocked: r.blocked.map(|reason| format!("{reason:?}")),
-        objectives: r
-            .objectives
-            .iter()
-            .map(|o| ObjectiveView { index: saturate(o.index), remaining: o.remaining })
-            .collect(),
+        objectives: r.objectives.iter().map(objective_view).collect(),
     }
 }
 
@@ -314,6 +356,7 @@ mod tests {
                 index: 1,
                 estimate: Estimate::Work { seconds: 1.0, executors: vec![], kind: WorkKind::Tasks },
                 remaining: 7,
+                total: 10,
             }],
             blocked,
         }
@@ -401,7 +444,7 @@ mod tests {
 
             let mut r = ranked("a", bad, None);
             r.points_per_hour = bad;
-            let p = planner_view(&[r], &HashMap::new(), 1, 1, 1);
+            let p = planner_view(&[r], &HashMap::new(), &HashMap::new(), 1, 1, 1);
             assert_eq!((p.ranked[0].eta_seconds, p.ranked[0].points_per_hour), (None, 0.0));
         }
     }
@@ -411,12 +454,28 @@ mod tests {
         let goals: HashMap<String, Goal> =
             [("Bia", "a"), ("Ana", "a"), ("Caio", "other")].map(|(n, a)| (n.to_string(), goal(a))).into();
         let list = [ranked("a", 120.0, None), ranked("b", f64::INFINITY, Some(BlockReason::NoSource))];
-        let p = planner_view(&list, &goals, 12, 3, 150);
+        let p = planner_view(&list, &goals, &HashMap::new(), 12, 3, 150);
         assert_eq!((p.plan_ms, p.generation, p.next_refresh_tick), (12, 3.0, 150.0));
         let a = &p.ranked[0];
         assert_eq!((a.code.as_str(), a.points, a.points_per_hour, a.eta_seconds), ("a", 5, 2.5, Some(120.0)));
         assert_eq!(a.assigned_to, vec!["Ana".to_string(), "Bia".to_string()]);
-        assert_eq!((a.blocked.as_deref(), a.objectives.clone()), (None, vec![ObjectiveView { index: 1, remaining: 7 }]));
+        assert!(a.pinned_by.is_empty());
+        assert_eq!(
+            (a.blocked.as_deref(), a.objectives.clone()),
+            (
+                None,
+                vec![ObjectiveView {
+                    index: 1,
+                    remaining: 7,
+                    total: 10,
+                    work: "Do tasks".into(),
+                    prerequisite: None,
+                    eta_seconds: Some(1.0),
+                    executors: vec![],
+                    blocked: None,
+                }]
+            )
+        );
         let b = &p.ranked[1];
         assert_eq!((b.eta_seconds, b.blocked.as_deref()), (None, Some("NoSource")));
         assert!(b.assigned_to.is_empty());
@@ -428,12 +487,123 @@ mod tests {
             [("Ana", "a"), ("Bia", "a"), ("Caio", "c")].map(|(n, g)| (n.to_string(), goal(g))).into();
         let mut list = [ranked("a", 1.0, None), ranked("b", 1.0, None), ranked("c", 1.0, None)];
         (list[0].points_per_hour, list[1].points_per_hour, list[2].points_per_hour) = (2.5, 100.0, 4.0);
-        let p = planner_view(&list, &goals, 1, 1, 1);
+        let p = planner_view(&list, &goals, &HashMap::new(), 1, 1, 1);
         assert_eq!(p.planned_points_per_hour, 6.5);
         assert!(p.trend.is_empty(), "a tendência é da telemetria");
 
         list[2].points_per_hour = f64::INFINITY;
-        assert_eq!(planner_view(&list, &goals, 1, 1, 1).planned_points_per_hour, 2.5);
+        assert_eq!(planner_view(&list, &goals, &HashMap::new(), 1, 1, 1).planned_points_per_hour, 2.5);
+    }
+
+    #[test]
+    fn ranked_view_populates_enriched_objectives_and_pinned_by() {
+        let work_obj = RankedObjective {
+            index: 0,
+            estimate: Estimate::Work {
+                seconds: 420.0,
+                executors: vec!["Ana".into(), "Bia".into()],
+                kind: WorkKind::Kill { monster: "chicken".into() },
+            },
+            remaining: 12,
+            total: 50,
+        };
+        let blocked_obj = RankedObjective {
+            index: 1,
+            estimate: Estimate::Blocked {
+                reason: BlockReason::SkillTooLow,
+                prerequisite: Some(Prereq::TrainSkill {
+                    name: "Bia".into(),
+                    skill: "mining".into(),
+                    level: 15,
+                }),
+                prerequisite_seconds: Some(300.0),
+                locked_seconds: Some(120.0),
+            },
+            remaining: 40,
+            total: 100,
+        };
+        let inf_obj = RankedObjective {
+            index: 2,
+            estimate: Estimate::Work {
+                seconds: f64::INFINITY,
+                executors: vec!["Cid".into()],
+                kind: WorkKind::Tasks,
+            },
+            remaining: 5,
+            total: 5,
+        };
+        let blocked_no_prereq = RankedObjective {
+            index: 3,
+            estimate: Estimate::Blocked {
+                reason: BlockReason::NoSource,
+                prerequisite: None,
+                prerequisite_seconds: Some(100.0),
+                locked_seconds: None,
+            },
+            remaining: 3,
+            total: 3,
+        };
+        let r = Ranked {
+            code: "mixed".into(),
+            points: 5,
+            value: 5.0,
+            seconds: 840.0,
+            points_per_hour: 2.5,
+            priced_points_per_hour: 2.5,
+            objectives: vec![work_obj, blocked_obj, inf_obj, blocked_no_prereq],
+            blocked: Some(BlockReason::SkillTooLow),
+        };
+        let pins: HashMap<String, (String, usize)> = [
+            ("Cid".to_string(), ("mixed".to_string(), 0)),
+            ("Ana".to_string(), ("mixed".to_string(), 1)),
+            ("Eva".to_string(), ("other".to_string(), 0)),
+        ]
+        .into();
+
+        let p = planner_view(&[r], &HashMap::new(), &pins, 5, 2, 100);
+        let rv = &p.ranked[0];
+        assert_eq!(rv.pinned_by, vec!["Ana".to_string(), "Cid".to_string()]);
+        assert_eq!(rv.objectives.len(), 4);
+        assert_eq!(
+            rv.objectives[0],
+            ObjectiveView {
+                index: 0,
+                remaining: 12,
+                total: 50,
+                work: "Kill chicken".into(),
+                prerequisite: None,
+                eta_seconds: Some(420.0),
+                executors: vec!["Ana".into(), "Bia".into()],
+                blocked: None,
+            }
+        );
+        assert_eq!(
+            rv.objectives[1],
+            ObjectiveView {
+                index: 1,
+                remaining: 40,
+                total: 100,
+                work: String::new(),
+                prerequisite: Some("Bia mining to level 15".into()),
+                eta_seconds: Some(420.0),
+                executors: vec!["Bia".into()],
+                blocked: Some("SkillTooLow".into()),
+            }
+        );
+        assert_eq!(rv.objectives[2].eta_seconds, None);
+        assert_eq!(
+            rv.objectives[3],
+            ObjectiveView {
+                index: 3,
+                remaining: 3,
+                total: 3,
+                work: String::new(),
+                prerequisite: None,
+                eta_seconds: None,
+                executors: vec![],
+                blocked: Some("NoSource".into()),
+            }
+        );
     }
 
     #[test]

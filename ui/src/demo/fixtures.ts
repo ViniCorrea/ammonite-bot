@@ -27,6 +27,7 @@ export function character(over: Partial<CharacterView> = {}): CharacterView {
     supervisor: { state: "running", restarts_last_hour: 0, next_restart_at: null, reason: null },
     goal: null,
     step: null,
+    stuck: null,
     ...over,
   };
 }
@@ -54,6 +55,7 @@ export function snapshot(over: Partial<Snapshot> = {}): Snapshot {
       trend: [],
     },
     health: { errors_by_code: [], rate: [], latency_ms: null },
+    control: { pins: [], skips: [], paused: [] },
     recent_events: [],
     ...over,
   };
@@ -76,12 +78,13 @@ function goal(over: Partial<GoalView>): GoalView {
     total: 100,
     eta_seconds: null,
     why: null,
+    source: "auto",
     ...over,
   };
 }
 
 function ranked(code: string, points: number, pointsPerHour: number, assigned: string[], blocked: string | null = null): RankedView {
-  return { code, points, points_per_hour: pointsPerHour, eta_seconds: null, assigned_to: assigned, blocked, objectives: [] };
+  return { code, points, points_per_hour: pointsPerHour, eta_seconds: null, assigned_to: assigned, pinned_by: [], blocked, objectives: [] };
 }
 
 const stepInfo = (tick: number, kind: StepKind, label: string, decision: string): StepInfo => ({

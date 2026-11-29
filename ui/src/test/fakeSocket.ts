@@ -1,3 +1,4 @@
+import { PROTOCOL_VERSION } from "@/connection/version";
 import { snapshot } from "@/demo/fixtures";
 import type { Snapshot } from "@/protocol/Snapshot";
 
@@ -43,7 +44,7 @@ export class FakeSocket {
   }
 }
 
-export const hello = (protocol_version = 2) => ({
+export const hello = (protocol_version = PROTOCOL_VERSION) => ({
   type: "Hello",
   protocol_version,
   bot_version: "0.1.0",

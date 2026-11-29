@@ -1,4 +1,5 @@
 import { render, screen } from "@testing-library/react";
+import { PROTOCOL_VERSION } from "@/connection/version";
 import { snapshot } from "@/demo/fixtures";
 import { useBot } from "@/state/store";
 import { resetStores } from "@/test/stores";
@@ -6,7 +7,7 @@ import { StatusBar } from "./StatusBar";
 
 const NOW = Date.now();
 const hello = {
-  protocol_version: 2,
+  protocol_version: PROTOCOL_VERSION,
   bot_version: "0.1.0",
   started_at: new Date(NOW - (3 * 60 + 12) * 60_000 - 5_000).toISOString(),
   server_time: new Date(NOW).toISOString(),

@@ -18,6 +18,8 @@ export function characterStatus(c: CharacterView, botNow: number, lang: Language
   switch (s.state) {
     case "running":
       return c.loaded ? { label: st.running, tone: "good" } : { label: st.starting, tone: "neutral" };
+    case "paused":
+      return { label: st.paused, tone: "neutral" };
     case "finished":
       return { label: st.finished, tone: "neutral" };
     case "given_up":
@@ -77,15 +79,16 @@ export function goalSummary(c: CharacterView, lang: Language = "en"): GoalSummar
   };
 }
 
-export type FleetHealth = { running: number; waiting: number; restarting: number; stopped: number; restartsLastHour: number };
+export type FleetHealth = { running: number; waiting: number; paused: number; restarting: number; stopped: number; restartsLastHour: number };
 
 /** "Finished" e "not found" contam como parados: nenhum dos dois volta sozinho. */
 export function fleetHealth(cs: CharacterView[]): FleetHealth {
-  const h: FleetHealth = { running: 0, waiting: 0, restarting: 0, stopped: 0, restartsLastHour: 0 };
+  const h: FleetHealth = { running: 0, waiting: 0, paused: 0, restarting: 0, stopped: 0, restartsLastHour: 0 };
   for (const { supervisor: s } of cs) {
     h.restartsLastHour += Number.isFinite(s.restarts_last_hour) ? s.restarts_last_hour : 0;
     if (s.reason === "not_found" || s.state === "given_up" || s.state === "finished") h.stopped++;
     else if (s.state === "running") h.running++;
+    else if (s.state === "paused") h.paused++;
     else if (s.reason === "failure" || s.reason === "restart_cap") h.restarting++;
     else h.waiting++;
   }

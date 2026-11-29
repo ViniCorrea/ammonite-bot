@@ -123,7 +123,7 @@ mod tests {
     // 100 restantes estimados em 3000 s → 30 s por unidade.
     fn ranked(code: &str) -> Ranked {
         Ranked { code: code.into(), points: 1, value: 1.0, seconds: 3000.0, points_per_hour: 1.2, priced_points_per_hour: 1.2,
-            objectives: vec![RankedObjective { index: 0, remaining: 100,
+            objectives: vec![RankedObjective { index: 0, remaining: 100, total: 1000,
                 estimate: Estimate::Work { seconds: 3000.0, executors: vec!["Ana".into()], kind: goal(code).kind } }],
             blocked: None }
     }

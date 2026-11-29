@@ -1,5 +1,6 @@
 import type { AccountView } from "@/protocol/AccountView";
 import type { CharacterView } from "@/protocol/CharacterView";
+import type { ControlState } from "@/protocol/ControlState";
 import type { Event } from "@/protocol/Event";
 import type { EventPayload } from "@/protocol/EventPayload";
 import type { HealthView } from "@/protocol/HealthView";
@@ -30,6 +31,7 @@ export type BotData = {
   characters: CharacterView[];
   planner: PlannerView;
   health: HealthView;
+  control: ControlState;
   activity: ActivityEvent[];
   cooldowns: Record<string, CooldownAnchor>;
   seq: number;

@@ -151,6 +151,7 @@ const en = {
     spentToday: (spent: string) => `spent today ${spent}`,
     spentTodayAria: "Spent today",
     healthRunning: "running",
+    healthPaused: (n: number) => (n === 1 ? "paused" : "paused"),
     healthWaiting: "waiting",
     healthRestarting: "restarting",
     healthStopped: (n: number) => (n === 1 ? "stopped" : "stopped"),
@@ -167,6 +168,7 @@ const en = {
     status: {
       notFound: "Character not found",
       running: "Running",
+      paused: "Paused",
       starting: "Starting…",
       finished: "Finished",
       stopped: "Stopped",
@@ -379,6 +381,7 @@ const ptBR: Messages = {
     spentToday: (spent) => `gasto hoje ${spent}`,
     spentTodayAria: "Gasto hoje",
     healthRunning: "rodando",
+    healthPaused: (n) => (n === 1 ? "pausado" : "pausados"),
     healthWaiting: "aguardando",
     healthRestarting: "reiniciando",
     healthStopped: (n) => (n === 1 ? "parado" : "parados"),
@@ -395,6 +398,7 @@ const ptBR: Messages = {
     status: {
       notFound: "Personagem não encontrado",
       running: "Rodando",
+      paused: "Pausado",
       starting: "Iniciando…",
       finished: "Finalizado",
       stopped: "Parado",

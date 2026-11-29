@@ -52,6 +52,7 @@ pub struct RankedObjective {
     pub index: usize,
     pub estimate: Estimate,
     pub remaining: i32,
+    pub total: i32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,7 +139,7 @@ pub fn rank(
                 continue;
             }
             let estimate = sanitize(estimate(a, i, remaining));
-            objectives.push(RankedObjective { index: i, estimate, remaining });
+            objectives.push(RankedObjective { index: i, estimate, remaining, total: o.total });
             obj_keys.push((o.type_.as_str(), o.target.as_deref()));
         }
         if objectives.is_empty() {

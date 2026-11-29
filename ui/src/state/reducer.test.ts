@@ -109,9 +109,13 @@ it("account_plan_and_health_updates_replace", () => {
   let d = applyEvent(base(), event(11, { kind: "AccountUpdated", account: a }), clock);
   d = applyEvent(d, event(12, { kind: "PlanUpdated", planner: p }), clock);
   d = applyEvent(d, event(13, { kind: "HealthUpdated", health: h }), clock);
+  const c = { pins: [{ character: "Ayla", achievement: "hunter", objective: 0 }], skips: [], paused: ["Ayla"] };
+  d = applyEvent(d, event(14, { kind: "ControlChanged", control: c }), clock);
   expect(d.account).toEqual(a);
   expect(d.planner).toEqual(p);
   expect(d.health).toEqual(h);
+  expect(d.control).toEqual(c);
+  expect(d.activity).toEqual([]);
 });
 
 it("logs_are_not_kept", () => {

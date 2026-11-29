@@ -161,7 +161,7 @@ mod tests {
         let prerequisite = Some(Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 10 });
         let r = Ranked { code: "x".into(), points: 1, value: 1.0, seconds: 7200.0, points_per_hour: 0.5,
             priced_points_per_hour: 0.5, blocked: Some(BlockReason::SkillTooLow),
-            objectives: vec![RankedObjective { index: 0, remaining: 1, estimate: Estimate::Blocked {
+            objectives: vec![RankedObjective { index: 0, remaining: 1, total: 1, estimate: Estimate::Blocked {
                 reason: BlockReason::SkillTooLow, prerequisite, prerequisite_seconds: Some(7200.0), locked_seconds: None } }] };
         assert_eq!(blocked_text(&r), "SkillTooLow → próximo passo: Ana mining 10 (caminho todo: 2.0h)");
     }

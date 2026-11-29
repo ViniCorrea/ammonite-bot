@@ -15,7 +15,7 @@ use ts_rs::TS;
 // volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
 
 /// Versão do protocolo anunciada no `Hello`.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Mensagem do bot para a UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -52,6 +52,7 @@ pub struct Snapshot {
     pub characters: Vec<CharacterView>,
     pub planner: PlannerView,
     pub health: HealthView,
+    pub control: ControlState,
     /// Só histórico de atividade (passos, logs, conquistas), do mais antigo ao mais novo. Os
     /// eventos de estado não entram aqui (o estado atual já está nos campos acima), então os
     /// `seq` têm buracos: não use esta lista para detectar evento perdido nem para reaplicar
@@ -80,6 +81,9 @@ pub enum EventPayload {
     },
     HealthUpdated {
         health: HealthView,
+    },
+    ControlChanged {
+        control: ControlState,
     },
     StepStarted {
         character: String,
@@ -122,6 +126,8 @@ pub struct CharacterView {
     pub supervisor: SupervisorView,
     pub goal: Option<GoalView>,
     pub step: Option<StepInfo>,
+    /// Motivo quando o personagem está travado sem progresso; `None` normal.
+    pub stuck: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -171,6 +177,7 @@ pub enum RunState {
     #[default]
     Running,
     Sleeping,
+    Paused,
     GivenUp,
     Finished,
 }
@@ -198,6 +205,14 @@ pub enum StepKind {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalSource {
+    #[default]
+    Auto,
+    Pinned,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 pub struct GoalView {
     pub achievement: String,
@@ -210,6 +225,7 @@ pub struct GoalView {
     /// `None` sem estimativa finita (igual a `RankedView.eta_seconds`).
     pub eta_seconds: Option<f64>,
     pub why: Option<GoalWhy>,
+    pub source: GoalSource,
 }
 
 /// Por que este objetivo foi escolhido.
@@ -238,6 +254,8 @@ pub enum GoalDecision {
     Switched,
     /// As opções melhores estavam lotadas.
     SlotsTaken,
+    /// Fixado pelo operador.
+    Pinned,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -259,6 +277,7 @@ pub struct RankedView {
     pub points_per_hour: f64,
     pub eta_seconds: Option<f64>,
     pub assigned_to: Vec<String>,
+    pub pinned_by: Vec<String>,
     pub blocked: Option<String>,
     pub objectives: Vec<ObjectiveView>,
 }
@@ -267,6 +286,12 @@ pub struct RankedView {
 pub struct ObjectiveView {
     pub index: u32,
     pub remaining: i32,
+    pub total: i32,
+    pub work: String,
+    pub prerequisite: Option<String>,
+    pub eta_seconds: Option<f64>,
+    pub executors: Vec<String>,
+    pub blocked: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -301,4 +326,80 @@ pub struct RateView {
     pub bucket: String,
     pub used: u32,
     pub limit: u32,
+}
+
+/// Estado de direção manual do operador (fixações, pulos e pausas ativas).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ControlState {
+    pub pins: Vec<PinView>,
+    pub skips: Vec<SkipView>,
+    pub paused: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PinView {
+    pub character: String,
+    pub achievement: String,
+    pub objective: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipDuration {
+    OneHour,
+    Session,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkipView {
+    pub character: String,
+    pub achievement: String,
+    pub objective: u32,
+    pub duration: SkipDuration,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PinRequest {
+    pub character: String,
+    pub achievement: String,
+    pub objective: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UnpinRequest {
+    pub character: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkipRequest {
+    pub character: String,
+    pub achievement: String,
+    pub objective: u32,
+    pub duration: SkipDuration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UnskipRequest {
+    pub character: String,
+    pub achievement: String,
+    pub objective: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CharacterRequest {
+    pub character: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CommandError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CommandResult {
+    pub ok: bool,
+    pub error: Option<CommandError>,
+    pub control: ControlState,
 }

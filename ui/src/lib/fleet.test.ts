@@ -36,6 +36,7 @@ it("character_status_labels", () => {
   expect(status({ state: "given_up", reason: "not_found" })).toEqual({ label: "Character not found", tone: "critical" });
   expect(status({ state: "given_up", reason: null })).toEqual({ label: "Stopped", tone: "critical" });
   expect(status({ state: "finished" })).toEqual({ label: "Finished", tone: "neutral" });
+  expect(status({ state: "paused" })).toEqual({ label: "Paused", tone: "neutral" });
 });
 
 it("a_restart_time_already_past_on_the_bot_clock_reads_now", () => {
@@ -60,6 +61,7 @@ const goal = (over: Partial<GoalView>): GoalView => ({
   total: 100,
   eta_seconds: null,
   why: null,
+  source: "auto",
   ...over,
 });
 
@@ -114,12 +116,13 @@ it("fleet_health_counts_every_state", () => {
     character({ supervisor: sup({ restarts_last_hour: 1 }) }),
     character({ loaded: false }),
     character({ supervisor: sup({ state: "sleeping", reason: "idle" }) }),
+    character({ supervisor: sup({ state: "paused" }) }),
     character({ supervisor: sup({ state: "sleeping", reason: "failure", restarts_last_hour: 3 }) }),
     character({ supervisor: sup({ state: "sleeping", reason: "restart_cap", restarts_last_hour: 5 }) }),
     character({ supervisor: sup({ state: "given_up", reason: "not_found" }) }),
     character({ supervisor: sup({ state: "finished" }) }),
   ];
-  expect(fleetHealth(cs)).toEqual({ running: 2, waiting: 1, restarting: 2, stopped: 2, restartsLastHour: 9 });
+  expect(fleetHealth(cs)).toEqual({ running: 2, waiting: 1, paused: 1, restarting: 2, stopped: 2, restartsLastHour: 9 });
 });
 
 it("total_gold_is_unknown_until_a_character_loads", () => {
@@ -142,6 +145,10 @@ it("character_status_and_goal_summary_translate_to_portuguese", () => {
   expect(characterStatus(character({ supervisor: sup({ state: "sleeping", reason: "failure", next_restart_at: at(BOT + 2 * 60_000) }) }), BOT, "pt-BR")).toEqual({
     label: "Reiniciando em 2 min",
     tone: "warning",
+  });
+  expect(characterStatus(character({ supervisor: sup({ state: "paused" }) }), BOT, "pt-BR")).toEqual({
+    label: "Pausado",
+    tone: "neutral",
   });
   const c = character({
     name: "Vang",

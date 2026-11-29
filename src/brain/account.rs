@@ -873,7 +873,14 @@ impl AccountState {
     fn planner_view(&self, ms: u128) -> protocol::PlannerView {
         // O plano seguinte vence quando a próxima leitura de progresso vencer.
         let next = self.progress_read_at.map_or(0, |t| t + PLAN_REFRESH_TICKS) as u64;
-        crate::telemetry::convert::planner_view(&self.ranked, &self.goals, u32::try_from(ms).unwrap_or(u32::MAX), self.goals_gen, next)
+        crate::telemetry::convert::planner_view(
+            &self.ranked,
+            &self.goals,
+            &HashMap::new(),
+            u32::try_from(ms).unwrap_or(u32::MAX),
+            self.goals_gen,
+            next,
+        )
     }
 
     /// Vistas da meta de `who` e da conta para a UI. `units` = unidades contadas localmente

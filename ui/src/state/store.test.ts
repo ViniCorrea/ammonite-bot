@@ -1,9 +1,10 @@
+import { PROTOCOL_VERSION } from "@/connection/version";
 import { character, event, snapshot } from "@/demo/fixtures";
 import { useBot } from "./store";
 
 const NOW = Date.parse("2026-11-29T12:00:00Z");
 const hello = {
-  protocol_version: 2,
+  protocol_version: PROTOCOL_VERSION,
   bot_version: "0.1.0",
   started_at: "2026-11-29T09:00:00+00:00",
   server_time: "2026-11-29T12:03:00+00:00",

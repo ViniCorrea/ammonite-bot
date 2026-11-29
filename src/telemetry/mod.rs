@@ -10,8 +10,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use protocol::{
-    AccountView, CharacterView, CooldownView, ErrorCount, Event, EventPayload, GoalView,
-    HealthView, PlannerView, RateView, RunState, Snapshot, StepInfo, SupervisorView,
+    AccountView, CharacterView, ControlState, CooldownView, ErrorCount, Event, EventPayload,
+    GoalView, HealthView, PlannerView, RateView, RunState, Snapshot, StepInfo, SupervisorView,
 };
 use tokio::sync::broadcast;
 
@@ -41,6 +41,7 @@ struct State {
     characters: Vec<CharacterView>,
     planner: PlannerView,
     health: HealthView,
+    control: ControlState,
     // PERF: anel `VecDeque`: descartar o mais antigo é O(1), sem deslocar os demais. Cresce
     // sob demanda até RING_CAPACITY e depois não realoca mais.
     ring: VecDeque<Event>,
@@ -58,7 +59,8 @@ fn is_activity(payload: &EventPayload) -> bool {
         EventPayload::CharacterUpdated { .. }
         | EventPayload::AccountUpdated { .. }
         | EventPayload::PlanUpdated { .. }
-        | EventPayload::HealthUpdated { .. } => false,
+        | EventPayload::HealthUpdated { .. }
+        | EventPayload::ControlChanged { .. } => false,
     }
 }
 
@@ -115,6 +117,7 @@ impl State {
             characters: self.characters.clone(),
             planner: self.planner.clone(),
             health: self.health.clone(),
+            control: self.control.clone(),
             recent_events: self.ring.iter().cloned().collect(),
         }
     }
@@ -139,6 +142,7 @@ impl Telemetry {
             characters,
             planner: PlannerView::default(),
             health: HealthView::default(),
+            control: ControlState::default(),
             ring: VecDeque::new(),
             tx,
         };
@@ -165,7 +169,7 @@ impl Telemetry {
         self.lock().map(|s| s.snapshot())
     }
 
-    /// Atualiza o que vem do jogo; cooldown, supervisor, goal, step e role são de outros
+    /// Atualiza o que vem do jogo; cooldown, supervisor, goal, step, stuck e role são de outros
     /// produtores e ficam como estavam.
     pub fn character(&self, view: CharacterView) {
         let Some(mut state) = self.lock() else { return };
@@ -178,9 +182,15 @@ impl Telemetry {
                 supervisor: std::mem::take(&mut c.supervisor),
                 goal: c.goal.take(),
                 step: c.step.take(),
+                stuck: c.stuck.take(),
                 ..view
             };
         });
+    }
+
+    pub fn character_stuck(&self, name: &str, stuck: Option<String>) {
+        let Some(mut state) = self.lock() else { return };
+        state.update_character(name, |c| c.stuck = stuck);
     }
 
     pub fn goal(&self, name: &str, goal: Option<GoalView>) {
@@ -287,6 +297,15 @@ impl Telemetry {
     pub fn achievement(&self, code: &str, points: u32) {
         let Some(mut state) = self.lock() else { return };
         state.emit(EventPayload::AchievementEarned { code: code.to_string(), points });
+    }
+
+    pub fn control_changed(&self, control: ControlState) {
+        let Some(mut state) = self.lock() else { return };
+        if state.control == control {
+            return;
+        }
+        state.control = control.clone();
+        state.emit(EventPayload::ControlChanged { control });
     }
 }
 
@@ -554,6 +573,48 @@ mod tests {
         let snap = t.snapshot().unwrap();
         assert_eq!(snap.health.errors_by_code, [ErrorCount { code: 499, count: 2 }]);
         assert_eq!(snap.characters[0].step, Some(step()));
+    }
+
+    #[test]
+    fn control_changed_updates_snapshot_and_is_not_activity() {
+        let t = fleet();
+        let (initial, mut rx) = t.subscribe().unwrap();
+        assert_eq!(initial.control, ControlState::default());
+
+        let control = ControlState {
+            pins: vec![PinView { character: "A".into(), achievement: "hunter".into(), objective: 0 }],
+            skips: vec![],
+            paused: vec!["B".into()],
+        };
+        t.control_changed(control.clone());
+        // Sem mudança não emite novamente.
+        t.control_changed(control.clone());
+
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.control, control);
+        assert_eq!(snap.seq, 1.0);
+        assert!(snap.recent_events.is_empty(), "ControlChanged é estado, não atividade");
+        assert_eq!(rx.try_recv().unwrap().payload, EventPayload::ControlChanged { control });
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn character_stuck_updates_and_survives_character_refresh() {
+        let t = fleet();
+        let (_, mut rx) = t.subscribe().unwrap();
+
+        t.character_stuck("A", Some("sem progresso".into()));
+        t.character_stuck("A", Some("sem progresso".into()));
+        assert_eq!(t.snapshot().unwrap().characters[0].stuck.as_deref(), Some("sem progresso"));
+        assert!(matches!(rx.try_recv().unwrap().payload, EventPayload::CharacterUpdated { .. }));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+        // Atualização vinda do jogo não pode apagar `stuck`.
+        t.character(CharacterView { name: "A".into(), level: 5, ..Default::default() });
+        assert_eq!(t.snapshot().unwrap().characters[0].stuck.as_deref(), Some("sem progresso"));
+
+        t.character_stuck("A", None);
+        assert_eq!(t.snapshot().unwrap().characters[0].stuck, None);
     }
 
     #[test]
