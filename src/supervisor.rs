@@ -146,6 +146,7 @@ where
         telemetry,
         |_: String| std::future::ready(false),
         Arc::new(tokio::sync::Notify::new()),
+        |_: String| std::future::ready(()),
     )
     .await
 }
@@ -153,8 +154,9 @@ where
 /// Como `supervise_fleet_observed`, com controle cooperativo de pausa (`is_paused` + `pause_notify`):
 /// personagem pausado aguarda sem iniciar `run_one` nem consumir reinícios, e pausa durante um
 /// sono (`Idle`/`Failure`/`RestartCap`) transita imediatamente para `CharState::Paused`.
+/// `on_pause(name)` roda ao entrar na espera pausada.
 #[allow(clippy::too_many_arguments)]
-pub async fn supervise_fleet_controlled<F, Fut, G, GFut, R, RFut, P, PFut>(
+pub async fn supervise_fleet_controlled<F, Fut, G, GFut, R, RFut, P, PFut, H, HFut>(
     specs: Vec<CharacterSpec>,
     run_one: F,
     policy: RestartPolicy,
@@ -164,6 +166,7 @@ pub async fn supervise_fleet_controlled<F, Fut, G, GFut, R, RFut, P, PFut>(
     telemetry: Telemetry,
     is_paused: P,
     pause_notify: Arc<tokio::sync::Notify>,
+    on_pause: H,
 )
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
@@ -174,6 +177,8 @@ where
     RFut: Future<Output = ()> + Send + 'static,
     P: Fn(String) -> PFut + Send + Sync + Clone + 'static,
     PFut: Future<Output = bool> + Send + 'static,
+    H: Fn(String) -> HFut + Send + Sync + Clone + 'static,
+    HFut: Future<Output = ()> + Send + 'static,
 {
     let fleet: Fleet = Arc::new(std::sync::Mutex::new(specs.iter().map(|s| (s.name.clone(), CharState::Running)).collect()));
     let (f2, stop2) = (fleet.clone(), stop.clone());
@@ -195,6 +200,7 @@ where
             telemetry.clone(),
             is_paused.clone(),
             pause_notify.clone(),
+            on_pause.clone(),
         ))))
         .collect();
     for (name, h) in handles {
@@ -369,7 +375,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn supervise_one<F, Fut, G, GFut, P, PFut>(
+async fn supervise_one<F, Fut, G, GFut, P, PFut, H, HFut>(
     spec: CharacterSpec,
     run_one: F,
     policy: RestartPolicy,
@@ -379,6 +385,7 @@ async fn supervise_one<F, Fut, G, GFut, P, PFut>(
     telemetry: Telemetry,
     is_paused: P,
     pause_notify: Arc<tokio::sync::Notify>,
+    on_pause: H,
 )
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + 'static,
@@ -387,6 +394,8 @@ where
     GFut: Future<Output = ()> + Send + 'static,
     P: Fn(String) -> PFut + Send + Sync + 'static,
     PFut: Future<Output = bool> + Send + 'static,
+    H: Fn(String) -> HFut + Send + Sync + 'static,
+    HFut: Future<Output = ()> + Send + 'static,
 {
     let name = spec.name.clone();
     // Instantes dos reinícios recentes (janela deslizante de 1 h). Relógio do tokio: os
@@ -402,6 +411,9 @@ where
         }
         if is_paused(name.clone()).await {
             crate::live_log::log_line_for(&name, "supervisor: pausado — aguardando retomada");
+            // Todo caminho de pausa passa por aqui (boot, sono ou fim do loop): libera o quadro.
+            // Idempotente quando o live_loop já liberou.
+            on_pause(name.clone()).await;
             status.set(CharState::Paused, &restarts, None, None);
             if wait_while_paused(&name, &is_paused, &pause_notify, &stop).await {
                 crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a pausa — sem reinício");
@@ -910,6 +922,7 @@ mod tests {
             t.clone(),
             is_paused,
             notify.clone(),
+            |_: String| std::future::ready(()),
         ));
 
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -946,6 +959,8 @@ mod tests {
         let paused = Arc::new(AtomicBool::new(true));
         let notify = Arc::new(tokio::sync::Notify::new());
         let runs = Arc::new(Mutex::new(0u32));
+        let released = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rel = released.clone();
 
         let r = runs.clone();
         let run_one = move |_spec: CharacterSpec| {
@@ -971,10 +986,15 @@ mod tests {
             t.clone(),
             is_paused,
             notify.clone(),
+            move |who: String| {
+                let r = rel.clone();
+                async move { r.lock().unwrap().push(who) }
+            },
         ));
 
         tokio::time::sleep(Duration::from_secs(600)).await;
         assert_eq!(*runs.lock().unwrap(), 0, "pausado no boot nunca chama run_one");
+        assert_eq!(*released.lock().unwrap(), ["Hero"], "pausa no boot libera o quadro");
         let sup = t.snapshot().unwrap().characters[0].supervisor.clone();
         assert_eq!((sup.state, sup.restarts_last_hour, sup.next_restart_at, sup.reason), (RunState::Paused, 0, None, None));
 
@@ -997,6 +1017,8 @@ mod tests {
             let paused = Arc::new(AtomicBool::new(false));
             let notify = Arc::new(tokio::sync::Notify::new());
             let runs = Arc::new(Mutex::new(0u32));
+            let released = Arc::new(Mutex::new(Vec::<String>::new()));
+            let rel = released.clone();
 
             let r = runs.clone();
             let run_one = move |_spec: CharacterSpec| {
@@ -1022,6 +1044,10 @@ mod tests {
                 t.clone(),
                 is_paused,
                 notify.clone(),
+                move |who: String| {
+                    let r = rel.clone();
+                    async move { r.lock().unwrap().push(who) }
+                },
             ));
 
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1039,6 +1065,7 @@ mod tests {
                 "{mode}"
             );
             assert_eq!(*runs.lock().unwrap(), 1, "{mode}: não reinicia enquanto pausado");
+            assert_eq!(*released.lock().unwrap(), ["Hero"], "{mode}: pausa no sono libera o quadro");
 
             // Retoma: roda limpo e termina.
             paused.store(false, Ordering::SeqCst);
@@ -1072,6 +1099,7 @@ mod tests {
             t.clone(),
             |_: String| std::future::ready(true),
             notify,
+            |_: String| std::future::ready(()),
         ));
 
         tokio::time::sleep(Duration::from_secs(2)).await;

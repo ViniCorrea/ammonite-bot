@@ -164,6 +164,7 @@ async fn main() {
             let account_for_report = account.clone();
             let account_for_pause = account.clone();
             let pause_notify = account.pause_notify();
+            let account_for_release = account.clone();
             let stop_for_loops = stop.clone();
             let run_one = move |spec: CharacterSpec| {
                 let (client, knowledge, account, stop) = (client.clone(), knowledge.clone(), account.clone(), stop_for_loops.clone());
@@ -197,7 +198,13 @@ async fn main() {
                 let account = account_for_pause.clone();
                 async move { account.is_paused(&name).await }
             };
-            supervisor::supervise_fleet_controlled(specs, run_one, RestartPolicy::default(), forget, stop.clone(), report, telemetry, is_paused, pause_notify).await;
+            // Pausa que pega o personagem dormindo (ou já no boot) não passa pelo live_loop: o
+            // supervisor libera o quadro (idempotente; pin e chars_seen ficam).
+            let on_pause = move |name: String| {
+                let account = account_for_release.clone();
+                async move { account.release_for_pause(&name).await }
+            };
+            supervisor::supervise_fleet_controlled(specs, run_one, RestartPolicy::default(), forget, stop.clone(), report, telemetry, is_paused, pause_notify, on_pause).await;
             for task in ui_tasks.into_iter().flatten() {
                 task.abort();
             }

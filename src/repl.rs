@@ -673,6 +673,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // chave de meta vista — evita spam de log e limpa `CharacterView.stuck` ao progredir/trocar.
     let mut stuck_reason: Option<String> = None;
     let mut last_ach_key: Option<String> = None;
+    // Motivo de orçamento esgotado da meta fixada: sobrevive a passos bem-sucedidos (o orçamento é
+    // recriado e eles não medem progresso); só cai com progresso medido, troca de meta ou desfixação.
+    let mut budget_stuck: Option<String> = None;
     // A telemetria sobrevive a reinícios do supervisor e `stuck_reason` não: sem isto, a marca da
     // execução anterior nunca seria limpa.
     account.telemetry().character_stuck(name, None);
@@ -825,6 +828,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let pinned_now = assigned.as_ref().is_some_and(|g| g.pinned);
         if ach_key != last_ach_key || !pinned_now {
             clear_stuck(telemetry, name, &mut stuck_reason);
+            budget_stuck = None;
             if ach_key != last_ach_key {
                 ach_stuck = 0;
             }
@@ -840,6 +844,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     budget.forget_owned(|k| k == key);
                     e.1 = g.remaining;
                     clear_stuck(telemetry, name, &mut stuck_reason);
+                    budget_stuck = None;
                 }
                 Some(_) => {}
                 None => ach_starts.push((key.clone(), g.remaining)),
@@ -930,7 +935,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             } else {
                 ach_stuck = 0;
                 if stuck_reason.as_deref() == Some(STUCK_NO_STEP) {
-                    clear_stuck(telemetry, name, &mut stuck_reason);
+                    match (&budget_stuck, &ach_key) {
+                        (Some(r), Some(key)) => report_stuck(telemetry, name, &mut stuck_reason, tick, key, r.clone()),
+                        _ => clear_stuck(telemetry, name, &mut stuck_reason),
+                    }
                 }
             }
         } else {
@@ -1266,14 +1274,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         budget.record(key, achieve_step)
                     {
                         if g.pinned {
-                            report_stuck(
-                                telemetry,
-                                name,
-                                &mut stuck_reason,
-                                tick,
-                                key,
-                                format!("orçamento esgotado ({spent}/{limit} ações sem progresso medido)"),
-                            );
+                            let reason = format!("orçamento esgotado ({spent}/{limit} ações sem progresso medido)");
+                            budget_stuck = Some(reason.clone());
+                            report_stuck(telemetry, name, &mut stuck_reason, tick, key, reason);
                         } else {
                             crate::live_log::log_line(&format!(
                                 "[{}] orçamento da meta de conquista {} esgotado ({} de {} ações sem progresso medido) — pulada por {} ticks da conta",
@@ -1282,7 +1285,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                             ach_starts.retain(|(k, _)| k != key);
                         }
                     } else if achieve_step {
-                        clear_stuck(telemetry, name, &mut stuck_reason);
+                        // Passo OK limpa erro/recusa; o de orçamento permanece.
+                        // PERF: clona a String do motivo por passo enquanto travada; caminho frio.
+                        match &budget_stuck {
+                            Some(r) => report_stuck(telemetry, name, &mut stuck_reason, tick, key, r.clone()),
+                            None => clear_stuck(telemetry, name, &mut stuck_reason),
+                        }
                     }
                 }
                 // Derrota: o passo foi SUCESSO (não conta para o circuit-breaker), mas o par
@@ -4692,7 +4700,7 @@ mod tests {
         // Orçamento mínimo de conquista = GEAR_BUDGET_MIN_ACTIONS (40); na 41ª ação sem progresso
         // medido (remaining não cai porque account == ""), BudgetVerdict::Exhausted dispara.
         let budget_limit = crate::brain::budget::GEAR_BUDGET_MIN_ACTIONS as usize;
-        for _ in 0..=budget_limit {
+        for _ in 0..budget_limit + 6 {
             mock.push_gather(Ok(crate::models::GatherData { character: ch_after.clone(), ..gather_ok() }));
         }
 
@@ -4709,7 +4717,7 @@ mod tests {
         // seconds = 150.0 → ach_budget_for = 40 (GEAR_BUDGET_MIN_ACTIONS).
         account.with(|a| set_pinned_goal(a, "Hero", goal.clone(), 100, 150.0)).await;
 
-        let out = live_loop_with_clock_shared(&mock, "Hero", &k, &prof(), Some(budget_limit + 1), &fixed_clock, &account).await;
+        let out = live_loop_with_clock_shared(&mock, "Hero", &k, &prof(), Some(budget_limit + 6), &fixed_clock, &account).await;
         assert_eq!(out.end, crate::supervisor::RunEnd::Finished);
         let now_tick = account.with(|a| a.account_tick()).await;
         assert!(
@@ -4719,7 +4727,7 @@ mod tests {
         let stuck = t.snapshot().unwrap().characters[0].stuck.clone();
         assert!(
             stuck.as_deref().is_some_and(|s| s.contains("orçamento")),
-            "deve marcar stuck por orçamento esgotado: {stuck:?}"
+            "stuck de orçamento persiste após passos sem progresso medido: {stuck:?}"
         );
     }
 
