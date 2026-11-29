@@ -159,7 +159,8 @@ it("rail_opens_planner_activity_and_health_while_economy_stays_disabled", async 
   expect(screen.getByRole("searchbox", { name: "Search feed…" })).toBeInTheDocument();
   expect(screen.queryByText("Coming later")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Health" }));
-  expect(await screen.findByText("Coming later")).toBeInTheDocument();
+  expect(await screen.findByRole("table", { name: "Supervisor stability" })).toBeInTheDocument();
+  expect(screen.queryByText("Coming later")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Economy" })).toBeDisabled();
 });
 

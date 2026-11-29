@@ -18,8 +18,8 @@ import { useBot } from "@/state/store";
 import { useToasts } from "@/state/toasts";
 import { Activity } from "@/workspaces/Activity";
 import { CharacterDetail } from "@/workspaces/CharacterDetail";
-import { ComingSoon } from "@/workspaces/ComingSoon";
 import { Fleet } from "@/workspaces/Fleet";
+import { Health } from "@/workspaces/Health";
 import { Planner } from "@/workspaces/Planner";
 import { Settings } from "@/workspaces/Settings";
 
@@ -140,8 +140,8 @@ function WorkspaceView({ workspace }: { workspace: Workspace }) {
       return <Planner />;
     case "activity":
       return <Activity />;
-    default:
-      return <ComingSoon workspace={workspace} />;
+    case "health":
+      return <Health />;
   }
 }
 
