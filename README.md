@@ -277,6 +277,8 @@ Variáveis de ambiente (opcionais):
 - `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot` (`Authorization: Bearer`) e `/api/ws` (`?token=`); obrigatório fora de loopback. `/api/health` não exige.
 - `ARTIFACTSMMO_UI_ORIGINS` — origens extras aceitas, separadas por vírgula (as do Vite e do Tauri locais já entram).
 
+O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a frota em tempo real (indicadores, cartões com cooldown e linha do tempo da última hora), em português brasileiro por padrão com troca para inglês. Veja [`ui/README.md`](ui/README.md) para rodar localmente, usar o modo demo, testar e regenerar os tipos do protocolo.
+
 ---
 
 ## Invariantes da API (resumo)
