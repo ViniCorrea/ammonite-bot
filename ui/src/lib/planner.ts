@@ -30,11 +30,18 @@ export function blockReason(reason: string, lang: Language): string {
 }
 
 /**
- * O objetivo de `r` que o personagem pode trabalhar: o da meta atual, se for esta conquista, ou o
- * primeiro que o tem entre os executores. `null` = não pode (o bot recusaria o pin).
+ * Se vale oferecer o pin. Só nega quando ninguém consegue: todo objetivo está feito ou bloqueado
+ * sem pré-requisito. `executors` NÃO serve para isso: é da conta inteira (só o mais barato aparece
+ * em treino ou pré-requisito), e o bot valida por personagem; o resto ele mesmo recusa.
  */
+export function canPin(r: RankedView): boolean {
+  return r.objectives.some((o) => o.remaining > 0 && (o.blocked === null || o.prerequisite !== null));
+}
+
+/** Objetivo a pular: o da meta atual, um que liste o personagem, ou o primeiro que falta. */
 // PERF: buscas lineares em poucos objetivos e cinco personagens, só ao desenhar menus e inspetor.
-export function targetObjective(r: RankedView, c: CharacterView): number | null {
+export function skipObjective(r: RankedView, c: CharacterView): number | null {
   if (c.goal?.achievement === r.code) return c.goal.objective;
-  return r.objectives.find((o) => o.executors.includes(c.name))?.index ?? null;
+  const left = r.objectives.filter((o) => o.remaining > 0);
+  return (left.find((o) => o.executors.includes(c.name)) ?? left[0])?.index ?? null;
 }

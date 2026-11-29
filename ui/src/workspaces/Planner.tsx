@@ -19,7 +19,7 @@ import { Input } from "@/components/ui/input";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { translateBot, useI18n } from "@/i18n";
 import { duration, humanize, integer, pointsPerHour, unblockHeadline } from "@/lib/format";
-import { blockReason, filterRanked, targetObjective, type PlannerFilter } from "@/lib/planner";
+import { blockReason, canPin, filterRanked, skipObjective, type PlannerFilter } from "@/lib/planner";
 import { clockTime } from "@/lib/status";
 import { cn } from "@/lib/utils";
 import type { ObjectiveView } from "@/protocol/ObjectiveView";
@@ -263,14 +263,16 @@ function useChoices(r: RankedView): { pin: Choice[]; skip: Choice[] } {
   const { lang, t } = useI18n();
   const characters = useBot((s) => s.data?.characters) ?? [];
   const live = useBot((s) => s.conn.phase === "live");
-  const why = r.blocked === null ? t.planner.ineligible : `${t.planner.ineligible} · ${blockReason(r.blocked, lang)}`;
+  const pinnable = canPin(r);
+  // O motivo só aparece quando se sabe que ninguém consegue.
+  const why = pinnable || r.blocked === null ? "" : ` · ${blockReason(r.blocked, lang)}`;
   // PERF: refeito a cada evento com o menu ou o inspetor abertos; cinco personagens.
-  const targets = characters.map((c) => ({ name: c.name, objective: targetObjective(r, c) }));
+  const targets = characters.map((c) => ({ name: c.name, objective: skipObjective(r, c) }));
   return {
-    pin: targets.map(({ name, objective }) => ({
+    pin: characters.map(({ name }) => ({
       key: name,
-      label: objective === null ? `${name} · ${why}` : name,
-      disabled: !live || objective === null,
+      label: `${name}${why}`,
+      disabled: !live || !pinnable,
       run: () => void runSteeringCommand({ type: "pin", character: name, achievement: r.code, objective: null }),
     })),
     skip: DURATIONS.flatMap((d) =>

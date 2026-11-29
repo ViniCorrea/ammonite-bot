@@ -143,7 +143,8 @@ it("pin_skip_unskip_and_replan_send_commands_with_undo", async () => {
 
   await user.click(row(/Chicken slayer/));
   await user.click(within(inspector()).getByRole("button", { name: "Pin to…" }));
-  expect(await screen.findByRole("menuitem", { name: /Brom.*cannot do this/ })).toHaveAttribute("data-disabled");
+  // Brom não está em `executors`, mas o bot valida por personagem: fica habilitado.
+  expect(await screen.findByRole("menuitem", { name: "Brom" })).not.toHaveAttribute("data-disabled");
   await user.click(screen.getByRole("menuitem", { name: "Ayla" }));
   expect(pin).toHaveBeenCalledWith({ character: "Ayla", achievement: "chicken_slayer", objective: null });
   expect(await screen.findByText("chicken_slayer pinned to Ayla")).toBeInTheDocument();
@@ -172,6 +173,18 @@ it("right_click_on_a_row_offers_pin_and_skip", async () => {
   act(() => screen.getByRole("menuitem", { name: "Ayla · Until the bot restarts" }).focus());
   await user.keyboard("{Enter}");
   expect(skip).toHaveBeenCalledWith({ character: "Ayla", achievement: "chicken_slayer", objective: 0, duration: "session" });
+});
+
+it("pin_is_disabled_only_when_nobody_can_work_on_it", async () => {
+  const user = userEvent.setup();
+  mount();
+  await user.click(row(/Dragon slayer/));
+  await user.click(within(inspector()).getByRole("button", { name: "Pin to…" }));
+  for (const name of ["Ayla", "Brom"]) {
+    expect(await screen.findByRole("menuitem", { name: `${name} · No one can beat the monster` })).toHaveAttribute(
+      "data-disabled",
+    );
+  }
 });
 
 it("controls_are_disabled_while_not_live", async () => {
