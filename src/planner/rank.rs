@@ -430,13 +430,14 @@ fn options_for(ranked: &[Ranked], prereqs: &[(PrereqKey, Opt)], who: &str) -> Ve
 /// Por que a meta de um personagem foi escolhida.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// A melhor opção do personagem.
+    /// Nenhuma opção vale estritamente mais (empate conta como a melhor). "Melhor" é entre as
+    /// opções disponíveis para este personagem: metas puladas ficam de fora.
     Best,
-    /// Manteve a meta atual: a alternativa livre melhor não chegou a SWITCH_FACTOR × ela.
+    /// Manteve a meta atual: a alternativa livre que vale mais não chegou a SWITCH_FACTOR × ela.
     Kept,
     /// Trocou a meta atual (ainda válida) por uma que vale ≥ SWITCH_FACTOR × ela.
     Switched,
-    /// Todas as opções melhores estavam com a vaga cheia.
+    /// Todas as opções que valem estritamente mais estavam com a vaga cheia.
     SlotsTaken,
 }
 
@@ -444,7 +445,9 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
     pub value: f64,
-    pub runner_up: Option<(String, f64)>, // melhor OUTRA opção deste personagem (livre ou não)
+    /// Melhor opção de OUTRA conquista deste personagem (livre ou não). Em Kept: a melhor LIVRE de
+    /// outra conquista que vale mais e a histerese recusou (None se só havia da própria conquista).
+    pub runner_up: Option<(String, f64)>,
     pub decision: Decision,
     pub sharers: usize,                   // personagens na mesma vaga, contando este
 }
@@ -486,31 +489,41 @@ pub fn assign_explained<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: 
     }
     // 2. Escolha.
     let mut out = HashMap::new();
-    // (personagem, índice da opção escolhida, motivo), para explicar depois do laço.
-    let mut picked: Vec<(usize, usize, Decision)> = Vec::with_capacity(names.len());
+    // (personagem, índice da opção escolhida, motivo, alternativa recusada em Kept), para explicar
+    // depois do laço.
+    let mut picked: Vec<(usize, usize, Decision, Option<usize>)> = Vec::with_capacity(names.len());
     for (ci, n) in names.iter().enumerate() {
         let mine = held[ci].map(|oi| (oi, &opts[ci][oi]));
-        let best = opts[ci].iter().enumerate().find(|(_, o)| {
+        let free = |used: &HashMap<Slot, usize>, o: &Opt| {
             mine.is_some_and(|(_, m)| m.slot == o.slot) || used.get(&o.slot).copied().unwrap_or(0) < o.slot.cap()
-        });
+        };
+        let best = opts[ci].iter().enumerate().find(|(_, o)| free(&used, o));
         let pick = match (mine, best) {
             (Some((mi, m)), Some((bi, b))) if bi != mi && b.value >= SWITCH_FACTOR * m.value => {
                 *used.get_mut(&m.slot).expect("vaga reservada") -= 1;
                 *used.entry(b.slot.clone()).or_insert(0) += 1;
-                picked.push((ci, bi, Decision::Switched));
+                picked.push((ci, bi, Decision::Switched, None));
                 Some(b.goal(now_tick))
             }
             (Some((mi, m)), b) => {
-                // As opções estão ordenadas: índice 0 = a melhor; uma livre ANTES da atual = histerese.
-                let decision = if mi == 0 { Decision::Best }
-                    else if b.is_some_and(|(bi, _)| bi < mi) { Decision::Kept }
-                    else { Decision::SlotsTaken };
-                picked.push((ci, mi, decision));
+                // Por VALOR estrito, não por posição: empate não é "recusada" nem "sem vaga".
+                // opts está em ordem decrescente, então opts[0] tem o maior valor.
+                let (decision, rejected) = if b.is_some_and(|(_, b)| b.value > m.value) {
+                    // PERF: segunda varredura das opções só quando a histerese segurou a meta.
+                    let other = opts[ci].iter().position(|o| o.value > m.value && o.code != m.code && free(&used, o));
+                    (Decision::Kept, other)
+                } else if opts[ci][0].value > m.value {
+                    (Decision::SlotsTaken, None)
+                } else {
+                    (Decision::Best, None)
+                };
+                picked.push((ci, mi, decision, rejected));
                 Some(m.goal(current[*n].since))
             }
             (None, Some((bi, b))) => {
                 *used.entry(b.slot.clone()).or_insert(0) += 1;
-                picked.push((ci, bi, if bi == 0 { Decision::Best } else { Decision::SlotsTaken }));
+                let decision = if opts[ci][0].value > b.value { Decision::SlotsTaken } else { Decision::Best };
+                picked.push((ci, bi, decision, None));
                 Some(b.goal(now_tick))
             }
             (None, None) => None,
@@ -521,9 +534,14 @@ pub fn assign_explained<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: 
     }
     // 3. Explicações: só agora `used` tem a ocupação final de cada vaga.
     // PERF: 2 Strings por personagem por refresh; irrelevante.
-    let choices = picked.into_iter().map(|(ci, oi, decision)| {
+    let choices = picked.into_iter().map(|(ci, oi, decision, rejected)| {
         let o = &opts[ci][oi];
-        let runner_up = opts[ci].iter().enumerate().find(|(i, _)| *i != oi).map(|(_, r)| (r.code.clone(), r.value));
+        // Em Kept só vale a alternativa recusada; nos demais, a melhor de outra conquista.
+        let other = match decision {
+            Decision::Kept => rejected.map(|i| &opts[ci][i]),
+            _ => opts[ci].iter().find(|r| r.code != o.code),
+        };
+        let runner_up = other.map(|r| (r.code.clone(), r.value));
         (names[ci].to_string(), Choice { value: o.value, runner_up, decision, sharers: used[&o.slot] })
     }).collect();
     (out, choices)
@@ -1086,5 +1104,51 @@ mod tests {
         assert_eq!(choices["Ana"].sharers, MAX_SHARERS);
         assert_eq!(choices["Eva"].sharers, ALL.len() - MAX_SHARERS);
         assert_eq!(choices["Eva"].decision, Decision::SlotsTaken);
+    }
+
+    #[test]
+    fn kept_runner_up_is_the_free_alternative_hysteresis_rejected() {
+        // Ana leva "buy" (10,0; vaga de 1). Bia tem "old" (1,0): "buy" está sem vaga e "new" (1,1) livre.
+        let r = ranked(vec![
+            single("buy", 10, work(3600.0, &["Ana", "Bia"], WorkKind::NpcBuy { item: "x".into(), npc: "n".into() })),
+            single("old", 1, work(3600.0, &["Bia"], kill("cow"))),
+            single("new", 1100, work(3_600_000.0, &["Bia"], kill("chicken"))),
+        ]);
+        let current = [("Bia".to_string(),
+            Goal { achievement: "old".into(), objective: 0, kind: kill("cow"), prerequisite: None, value: 1.0, since: 3 })].into();
+        let (goals, choices) = explained(&r, &["Ana", "Bia"], &current);
+        assert_eq!(goals["Bia"].achievement, "old");
+        assert_eq!(choices["Bia"].decision, Decision::Kept);
+        let (code, v) = choices["Bia"].runner_up.as_ref().unwrap();
+        assert_eq!(code, "new");
+        assert!((v - 1.1).abs() < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn ties_are_best_and_runner_up_is_another_achievement() {
+        // "two" tem dois objetivos de mesmo valor (2,0); "cow" vale 1,0.
+        let two = ach("two", 4, vec![obj("combat_kill", Some("chicken"), 10), obj("combat_kill", Some("wolf"), 10)]);
+        let cow = ach("cow", 1, vec![obj("combat_kill", Some("cow"), 10)]);
+        let t = table(&[
+            ("two", 0, work(3600.0, &["Ana"], kill("chicken"))),
+            ("two", 1, work(3600.0, &["Ana"], kill("wolf"))),
+            ("cow", 0, work(3600.0, &["Ana"], kill("cow"))),
+        ]);
+        let r = run(&[two, cow], &[], &t);
+        // Meta atual no objetivo 1: o objetivo 0 vem antes na lista, mas empata → Best.
+        let current = [("Ana".to_string(),
+            Goal { achievement: "two".into(), objective: 1, kind: kill("wolf"), prerequisite: None, value: 2.0, since: 3 })].into();
+        let (goals, choices) = explained(&r, &["Ana"], &current);
+        assert_eq!(goals["Ana"].objective, 1);
+        assert_eq!(choices["Ana"], Choice { value: 2.0, runner_up: Some(("cow".into(), 1.0)), decision: Decision::Best, sharers: 1 });
+        // Empate com a vaga da primeira opção cheia (escolha nova): também é Best.
+        let buy = |item: &str| WorkKind::NpcBuy { item: item.into(), npc: "n".into() };
+        let r = ranked(vec![
+            single("a", 1, work(3600.0, &["Ana", "Bia"], buy("x"))),
+            single("b", 1, work(3600.0, &["Ana", "Bia"], buy("y"))),
+        ]);
+        let (goals, choices) = explained(&r, &["Ana", "Bia"], &HashMap::new());
+        assert_eq!(goals["Bia"].achievement, "b");
+        assert_eq!(choices["Bia"].decision, Decision::Best);
     }
 }
