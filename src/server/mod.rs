@@ -20,6 +20,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use protocol::{ClientMessage, Hello, PROTOCOL_VERSION, ServerMessage, Snapshot};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -34,6 +35,11 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const RESUBSCRIBE_EVERY: Duration = Duration::from_secs(1);
 /// O cliente só manda `Resync`; nada legítimo chega perto disso.
 const MAX_CLIENT_MESSAGE: usize = 4 * 1024;
+/// Intervalo mínimo entre dois clones do estado no servidor inteiro (snapshot HTTP, conexão
+/// WS, resync, lag): o limite por sessão sozinho não segura muitos clientes juntos.
+const CLONE_EVERY: Duration = Duration::from_millis(200);
+/// Sessões WS simultâneas; a UI usa uma, sobra folga para ui_watch e abas extras.
+const MAX_SESSIONS: usize = 8;
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 pub const DEFAULT_ORIGINS: [&str; 5] = [
@@ -81,6 +87,31 @@ struct AppState {
     origins: Vec<String>,
     loopback: bool,
     started_at: String,
+    clone_gate: CloneGate,
+    sessions: Arc<Semaphore>,
+}
+
+/// Porta única para tudo que clona o estado: no máximo um clone a cada CLONE_EVERY, e quem
+/// chega antes espera (assíncrono, sem ocupar thread). O clone em si segura o lock dos
+/// produtores; sem esta porta, requisições hostis o repetiriam em laço.
+struct CloneGate {
+    // Mutex do tokio: é segurado através do `sleep`, enfileirando os chamadores em ordem.
+    next: Mutex<Instant>,
+}
+
+impl CloneGate {
+    fn new() -> Self {
+        Self { next: Mutex::new(Instant::now()) }
+    }
+
+    async fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        let mut next = self.next.lock().await;
+        tokio::time::sleep_until(*next).await;
+        let out = f();
+        // Contado do fim do clone: um clone lento não encurta o intervalo do seguinte.
+        *next = Instant::now() + CLONE_EVERY;
+        out
+    }
 }
 
 pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String) -> axum::Router {
@@ -95,6 +126,8 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String) -> axum::Rou
         origins,
         loopback: cfg.addr.ip().is_loopback(),
         started_at,
+        clone_gate: CloneGate::new(),
+        sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
     });
     // A última camada adicionada é a mais externa: o guarda roda antes do CORS, então nem o
     // preflight de uma origem estranha é respondido. O token fica nos handlers porque o
@@ -130,11 +163,23 @@ async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> 
         if !state.origins.iter().any(|o| o.as_bytes() == origin.as_bytes()) {
             return StatusCode::FORBIDDEN.into_response();
         }
+    } else if is_cross_site_fetch(headers) {
+        // Sem `Origin` mas o navegador diz que veio de outro site: `<img>`, `no-cors` e afins.
+        // Com origem permitida (Vite, Tauri) a requisição é legítima mesmo sendo cross/same-site.
+        return StatusCode::FORBIDDEN.into_response();
     }
     if state.loopback && !headers.get(header::HOST).is_some_and(is_loopback_host) {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await
+}
+
+/// `Sec-Fetch-Site` de outro site. Ausente (curl, ferramentas), `same-origin` e `none` passam.
+fn is_cross_site_fetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .map(HeaderValue::as_bytes)
+        .is_some_and(|v| v.eq_ignore_ascii_case(b"cross-site") || v.eq_ignore_ascii_case(b"same-site"))
 }
 
 /// `localhost`, `127.0.0.1` ou `[::1]`, com qualquer porta (ou nenhuma).
@@ -174,11 +219,14 @@ async fn snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+        .and_then(|v| v.split_once(' '))
+        // O esquema é case-insensitive (RFC 9110); o token, não.
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim_start_matches(' '));
     if !authorized(&state, bearer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match state.telemetry.snapshot() {
+    match state.clone_gate.run(|| state.telemetry.snapshot()).await {
         Some(snap) => Json(snap).into_response(),
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -205,8 +253,15 @@ async fn ws(
     if !state.telemetry.is_enabled() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    // A vaga vai para dentro da sessão e é devolvida quando ela termina (drop do permit).
+    let Ok(permit) = state.sessions.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     // Uma task por sessão (o próprio `on_upgrade` a cria): um cliente lento só atrasa a si.
-    upgrade.max_message_size(MAX_CLIENT_MESSAGE).on_upgrade(move |socket| session(socket, state))
+    upgrade
+        .max_message_size(MAX_CLIENT_MESSAGE)
+        .max_frame_size(MAX_CLIENT_MESSAGE)
+        .on_upgrade(move |socket| session(socket, state, permit))
 }
 
 /// Serializa e envia; `false` encerra a sessão (erro ou envio acima de `SEND_TIMEOUT`).
@@ -223,8 +278,8 @@ async fn send_raw(socket: &mut WebSocket, msg: Message) -> bool {
     matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(msg)).await, Ok(Ok(())))
 }
 
-async fn session(mut socket: WebSocket, state: Arc<AppState>) {
-    let Some((snap, mut rx)) = state.telemetry.subscribe() else { return };
+async fn session(mut socket: WebSocket, state: Arc<AppState>, _permit: OwnedSemaphorePermit) {
+    let Some((snap, mut rx)) = state.clone_gate.run(|| state.telemetry.subscribe()).await else { return };
     let mut last_subscribe = Instant::now();
     let hello = ServerMessage::Hello(Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -270,11 +325,14 @@ async fn session(mut socket: WebSocket, state: Arc<AppState>) {
                     return;
                 }
             }
+            // PERF: cada volta do laço cria um `Sleep` novo (mesmo com o ramo desligado, o
+            // futuro é construído). É barato e só registra timer quando sondado; guardar um
+            // `Sleep` fixo com `reset` evitaria a recriação, ao custo de pin e estado extra.
             // `sleep_until` num instante passado completa na hora: resync sem espera se a
             // última inscrição já tem mais de RESUBSCRIBE_EVERY.
             _ = tokio::time::sleep_until(resync_at.unwrap_or_else(Instant::now)), if resync_at.is_some() => {
                 resync_at = None;
-                let Some((snap, fresh)) = state.telemetry.subscribe() else { return };
+                let Some((snap, fresh)) = state.clone_gate.run(|| state.telemetry.subscribe()).await else { return };
                 rx = fresh;
                 last_subscribe = Instant::now();
                 if !send_snapshot(&mut socket, snap).await {
@@ -366,6 +424,12 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let snap: protocol::Snapshot = resp.json().await.unwrap();
         assert_eq!((snap.seq, snap.characters.len()), (1.0, 1));
+        // O esquema não diferencia maiúsculas; o token sim.
+        let auth = |v: &str| http.get(&url).header("Authorization", v.to_string()).send();
+        assert_eq!(auth("bearer s3cret").await.unwrap().status(), 200);
+        assert_eq!(auth("BEARER s3cret").await.unwrap().status(), 200);
+        assert_eq!(auth("Bearer S3CRET").await.unwrap().status(), 401);
+        assert_eq!(auth("Basic s3cret").await.unwrap().status(), 401);
 
         // WS: o token vem na query.
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws")).await.unwrap_err();
@@ -418,6 +482,77 @@ mod tests {
         assert_eq!(upgrade("Origin", "http://localhost:5173").await, 101);
         assert_eq!(upgrade("Origin", "http://evil.com").await, 403);
         assert_eq!(upgrade("Host", "evil.com").await, 403);
+    }
+
+    #[tokio::test]
+    async fn cross_site_fetch_without_origin_gets_403() {
+        let addr = serve(fleet(), None).await;
+        let http = reqwest::Client::new();
+        let get = |site: &str, origin: Option<&str>| {
+            let mut req = http.get(format!("http://{addr}/api/health")).header("Sec-Fetch-Site", site.to_string());
+            if let Some(o) = origin {
+                req = req.header("Origin", o.to_string());
+            }
+            async move { req.send().await.unwrap().status().as_u16() }
+        };
+        // `<img src>` / `fetch(no-cors)` de outra página: sem Origin, mas o navegador conta.
+        assert_eq!(get("cross-site", None).await, 403);
+        assert_eq!(get("same-site", None).await, 403);
+        assert_eq!(get("same-origin", None).await, 200);
+        assert_eq!(get("none", None).await, 200);
+        // Vite e Tauri são cross/same-site legítimos e mandam Origin permitido.
+        assert_eq!(get("cross-site", Some("http://localhost:5173")).await, 200);
+        assert_eq!(get("same-site", Some("http://tauri.localhost")).await, 200);
+        assert_eq!(get("cross-site", Some("http://evil.com")).await, 403);
+
+        let mut req = format!("ws://{addr}/api/ws").into_client_request().unwrap();
+        req.headers_mut().insert("Sec-Fetch-Site", HeaderValue::from_static("cross-site"));
+        let err = tokio_tungstenite::connect_async(req).await.unwrap_err();
+        assert!(matches!(err, tungstenite::Error::Http(r) if r.status() == 403));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clone_gate_spaces_clones_across_callers() {
+        let gate = Arc::new(CloneGate::new());
+        let start = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let gate = gate.clone();
+            tasks.push(tokio::spawn(async move { gate.run(Instant::now).await }));
+        }
+        let mut at: Vec<Duration> = Vec::new();
+        for t in tasks {
+            at.push(t.await.unwrap() - start);
+        }
+        at.sort();
+        // O primeiro passa na hora; os outros esperam CLONE_EVERY cada, sem se sobrepor.
+        assert_eq!(at, [Duration::ZERO, CLONE_EVERY, CLONE_EVERY * 2]);
+    }
+
+    #[tokio::test]
+    async fn ws_sessions_are_capped() {
+        let addr = serve(fleet(), None).await;
+        let mut open = Vec::new();
+        for _ in 0..MAX_SESSIONS {
+            let mut ws = connect(addr, "").await;
+            next(&mut ws).await;
+            open.push(ws);
+        }
+        let err = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws")).await.unwrap_err();
+        assert!(matches!(err, tungstenite::Error::Http(r) if r.status() == 503));
+
+        // Fechar uma sessão devolve a vaga (a task percebe o Close de forma assíncrona).
+        open.pop().unwrap().close(None).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws")).await {
+                Ok(_) => break,
+                Err(tungstenite::Error::Http(r)) if r.status() == 503 && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
     }
 
     #[tokio::test]
