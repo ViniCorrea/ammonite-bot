@@ -255,7 +255,7 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 
 ## Interface (UI)
 
-`live --ui` sobe, junto do bot, um servidor HTTP + WebSocket somente-leitura com o estado dos personagens, os eventos recentes, o plano e a saúde (uso do limitador, erros, latência). Sem a flag (e sem `ARTIFACTSMMO_UI_ADDR`) o bot roda como antes; se o servidor não subir, o log traz `ui: desligada — <motivo>` e o bot segue sem ele.
+`live --ui` sobe, junto do bot, um servidor HTTP + WebSocket com o estado dos personagens, os eventos recentes, o plano e a saúde (uso do limitador, erros, latência), além dos comandos de controle descritos abaixo. Sem a flag (e sem `ARTIFACTSMMO_UI_ADDR`) o bot roda como antes; se o servidor não subir, o log traz `ui: desligada — <motivo>` e o bot segue sem ele.
 
 ```bash
 cargo run -- live --ui                  # escuta em 127.0.0.1:7878
@@ -274,8 +274,29 @@ ssh -L 7878:localhost:7878 vm
 Variáveis de ambiente (opcionais):
 
 - `ARTIFACTSMMO_UI_ADDR` — liga a UI neste `IP:porta` sem a flag (a flag vence).
-- `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot` (`Authorization: Bearer`) e `/api/ws` (`?token=`); obrigatório fora de loopback. `/api/health` não exige.
+- `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot` (`Authorization: Bearer`) `/api/ws` (`?token=`) e `/api/control/*` (`Authorization: Bearer`); obrigatório fora de loopback. `/api/health` não exige. **Recomendado mesmo em loopback**: sem token, qualquer processo local ou página numa origem permitida consegue comandar o bot.
 - `ARTIFACTSMMO_UI_ORIGINS` — origens extras aceitas, separadas por vírgula (as do Vite e do Tauri locais já entram).
+
+### Controles do planejador
+
+Rotas `POST`, sempre com corpo JSON (`Content-Type: application/json`) e, com `ARTIFACTSMMO_UI_TOKEN` definido, `Authorization: Bearer <token>`:
+
+| Rota | Corpo | Efeito |
+|------|-------|--------|
+| `/api/control/pin` | `{"character", "achievement", "objective"}` (`objective` pode ser `null`: o bot escolhe) | fixa o personagem num objetivo (o bot valida e pode recusar); remove o pulo do mesmo alvo |
+| `/api/control/unpin` | `{"character"}` | remove a fixação |
+| `/api/control/skip` | `{"character", "achievement", "objective", "duration": "one_hour" \| "session"}` | pula o objetivo; se era o fixado, desfaz a fixação |
+| `/api/control/unskip` | `{"character", "achievement", "objective"}` | remove o pulo |
+| `/api/control/pause` | `{"character"}` | pausa o personagem |
+| `/api/control/resume` | `{"character"}` | retoma |
+| `/api/control/auto` | `{"character"}` | remove a fixação e os pulos do personagem (a pausa fica) |
+| `/api/control/replan` | `{}` | replaneja imediatamente |
+
+A resposta é `{"ok", "error": {"code", "message"} | null, "control": {"pins", "skips", "paused"}}`; uma recusa por regra vem como HTTP 200 com `ok: false`.
+
+Fixações, pausas e pulos de 1 h são gravados em `control.json` (ignorado pelo git), no diretório de onde o bot roda, e carregados no `live` mesmo sem a UI. Pulos de sessão não são gravados. Arquivo ausente ou corrompido resulta em estado vazio, com uma linha no log.
+
+A versão atual do protocolo é a **3**: bot e interface precisam usar a mesma.
 
 O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a frota em tempo real (indicadores, cartões com cooldown e linha do tempo da última hora), em português brasileiro por padrão com troca para inglês. Veja [`ui/README.md`](ui/README.md) para rodar localmente, usar o modo demo, testar e regenerar os tipos do protocolo.
 
