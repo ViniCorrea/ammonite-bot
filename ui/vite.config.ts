@@ -9,10 +9,24 @@ export default defineConfig({
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },
   // O bot só aceita origens na porta 5173; strictPort falha em vez de trocar de porta.
-  // PERF: um bundle só (~530 kB, ~175 kB gzip) passa do aviso padrão de 500 kB. É servido da
-  // própria máquina, então dividir em pedaços não muda nada que se sinta; o limite sobe em vez
-  // de esconder o aviso de vez, para um salto de tamanho ainda aparecer.
-  build: { chunkSizeWarningLimit: 800 },
+  // PERF: separa `recharts` (e dependências d3/victory) no chunk "charts" para manter o bundle
+  // principal bem abaixo de `chunkSizeWarningLimit`. O restante continua junto porque a UI roda
+  // localmente; o limite de 800 kB ainda avisa se o bundle principal der um salto inesperado.
+  build: {
+    chunkSizeWarningLimit: 800,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "charts",
+              test: /[\\/]node_modules[\\/](recharts|victory-vendor|d3-)/,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: { host: "127.0.0.1", port: 5173, strictPort: true },
   test: {
     environment: "jsdom",

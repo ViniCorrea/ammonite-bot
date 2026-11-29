@@ -20,6 +20,11 @@ export type ActivityEvent = Event & {
   payload: Extract<EventPayload, { kind: "StepStarted" | "StepFinished" | "AchievementEarned" }>;
 };
 
+/** Eventos do feed completo (tela Atividade): retém passos concluídos, logs e conquistas. */
+export type FeedEvent = Event & {
+  payload: Extract<EventPayload, { kind: "StepFinished" | "Log" | "AchievementEarned" }>;
+};
+
 /** `endsAt` é no relógio local (ms epoch); `expiresAt` é o texto do jogo, usado como identidade. */
 export type CooldownAnchor = { expiresAt: string; endsAt: number; totalMs: number };
 
@@ -33,6 +38,7 @@ export type BotData = {
   health: HealthView;
   control: ControlState;
   activity: ActivityEvent[];
+  feed: FeedEvent[];
   cooldowns: Record<string, CooldownAnchor>;
   seq: number;
 };

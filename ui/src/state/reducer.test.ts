@@ -1,6 +1,6 @@
 import { character, event, snapshot } from "@/demo/fixtures";
 import type { StepInfo } from "@/protocol/StepInfo";
-import { ACTIVITY_CAP, ACTIVITY_RETENTION_MS, applyEvent, fromSnapshot } from "./reducer";
+import { ACTIVITY_CAP, ACTIVITY_RETENTION_MS, FEED_CAP, applyEvent, fromSnapshot } from "./reducer";
 import { useBot } from "./store";
 
 const NOW = Date.parse("2026-11-29T12:00:00Z");
@@ -168,4 +168,60 @@ it("applying_a_command_answer_keeps_seq_and_loses_to_a_newer_control", () => {
   expect(useBot.getState().data).toMatchObject({ seq: 10, control: next });
   useBot.getState().applyControl({ pins: [], skips: [], paused: [] }, before);
   expect(useBot.getState().data?.control).toBe(next);
+});
+
+it("fromSnapshot_retains_logs_steps_and_achievements_in_feed_beyond_75_minutes", () => {
+  const fourHoursAgo = iso(-4 * 60 * 60_000);
+  const oldLog = event(1, { kind: "Log", character: null, line: "bot iniciado" }, fourHoursAgo);
+  const oldFinished = event(
+    2,
+    { kind: "StepFinished", character: "Ayla", step, ok: true, error_code: null, message: null },
+    fourHoursAgo,
+  );
+  const recentStarted = event(3, { kind: "StepStarted", character: "Ayla", step }, iso(-10_000));
+  const recentFinished = event(
+    4,
+    { kind: "StepFinished", character: "Ayla", step, ok: true, error_code: null, message: null },
+    iso(-5_000),
+  );
+  const earned = event(5, { kind: "AchievementEarned", code: "first_blood", points: 1 }, iso(-1_000));
+
+  const d = fromSnapshot(
+    snapshot({
+      seq: 5,
+      recent_events: [oldLog, oldFinished, recentStarted, recentFinished, earned],
+    }),
+    clock,
+  );
+
+  // Feed retém Log, StepFinished e AchievementEarned sem corte de 75 min, omitindo StepStarted.
+  expect(d.feed.map((e) => e.seq)).toEqual([1, 2, 4, 5]);
+  // Activity continua com janela de 75 min e exclui Log.
+  expect(d.activity.map((e) => e.seq)).toEqual([3, 4, 5]);
+});
+
+it("applyEvent_appends_live_log_to_feed_and_caps_at_FEED_CAP", () => {
+  const before = base();
+  const liveLog = event(11, { kind: "Log", character: "Ayla", line: "worker pronto" }, iso(0));
+  const afterLog = applyEvent(before, liveLog, clock);
+  expect(afterLog.feed).toEqual([liveLog]);
+  expect(afterLog.activity).toBe(before.activity);
+
+  // Eventos fora do feed não trocam a referência do array.
+  const started = event(12, { kind: "StepStarted", character: "Ayla", step }, iso(1_000));
+  const afterStart = applyEvent(afterLog, started, clock);
+  expect(afterStart.feed).toBe(afterLog.feed);
+
+  // Teto FEED_CAP vale no snapshot e em eventos vivos.
+  const many = Array.from({ length: FEED_CAP + 3 }, (_, i) =>
+    event(i, { kind: "Log", character: null, line: `l${i}` }, iso(0)),
+  );
+  const full = fromSnapshot(snapshot({ recent_events: many }), clock);
+  expect(full.feed).toHaveLength(FEED_CAP);
+  expect(full.feed[0].seq).toBe(3);
+
+  const oneMore = applyEvent(full, event(999_999, { kind: "Log", character: null, line: "fim" }, iso(1_000)), clock);
+  expect(oneMore.feed).toHaveLength(FEED_CAP);
+  expect(oneMore.feed[0].seq).toBe(4);
+  expect(oneMore.feed.at(-1)?.seq).toBe(999_999);
 });

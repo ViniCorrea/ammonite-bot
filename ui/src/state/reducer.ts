@@ -2,14 +2,20 @@ import { anchorCooldown } from "@/lib/time";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { Event } from "@/protocol/Event";
 import type { Snapshot } from "@/protocol/Snapshot";
-import type { ActivityEvent, BotData, Clock, CooldownAnchor } from "./types";
+import type { ActivityEvent, BotData, Clock, CooldownAnchor, FeedEvent } from "./types";
 
 export const ACTIVITY_RETENTION_MS = 75 * 60_000;
 export const ACTIVITY_CAP = 5_000;
+export const FEED_CAP = 20_000;
 
 function isActivity(e: Event): e is ActivityEvent {
   const { kind } = e.payload;
   return kind === "StepStarted" || kind === "StepFinished" || kind === "AchievementEarned";
+}
+
+function isFeedEvent(e: Event): e is FeedEvent {
+  const { kind } = e.payload;
+  return kind === "StepFinished" || kind === "Log" || kind === "AchievementEarned";
 }
 
 // Um `at` ilegível vira NaN, a comparação dá falso e o evento sai.
@@ -39,6 +45,7 @@ export function fromSnapshot(s: Snapshot, clock: Clock): BotData {
     // PERF: o anel do bot pode trazer até 20 mil eventos; filtrar de trás para frente e parar no
     // teto evitaria percorrer o excesso, mas isto só roda ao conectar ou num resync.
     activity: retain(s.recent_events.filter(isActivity), clock),
+    feed: s.recent_events.filter(isFeedEvent).slice(-FEED_CAP),
     cooldowns,
     seq: s.seq,
   };
@@ -93,5 +100,11 @@ export function applyEvent(d: BotData, e: Event, clock: Clock): BotData {
   // mantêm a referência, então seletores por campo não redesenham.
   const next = { ...change(d, e, clock), seq: e.seq };
   if (isActivity(e)) next.activity = retain([...d.activity, e], clock);
+  if (isFeedEvent(e)) {
+    // PERF: copia a referência do array do feed a cada evento vivo (até 20 mil itens) para manter
+    // imutabilidade nos seletores do Zustand; só fatia quando passa de `FEED_CAP`.
+    const combined = [...d.feed, e];
+    next.feed = combined.length > FEED_CAP ? combined.slice(-FEED_CAP) : combined;
+  }
   return next;
 }
