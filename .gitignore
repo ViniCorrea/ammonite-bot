@@ -13,6 +13,8 @@ cache/
 logs/
 *.swp
 nohup.out
+control.json
+.control.json.tmp
 
 # Interface (ui/)
 ui/node_modules/

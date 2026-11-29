@@ -2,6 +2,7 @@ pub mod account;
 pub mod achieve;
 pub mod action;
 pub mod budget;
+pub mod control;
 pub mod economy;
 pub mod executor;
 pub mod loadout;
