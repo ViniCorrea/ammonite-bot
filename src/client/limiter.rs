@@ -33,6 +33,11 @@ impl Bucket {
     pub fn label(self) -> &'static str {
         match self { Bucket::Action => "ação", Bucket::Data => "dados", Bucket::Account => "conta" }
     }
+    /// Identificador estável (ASCII) para máquinas, como `RateView.bucket`; o `label` é só do log
+    /// e pode mudar de texto sem quebrar a UI.
+    pub fn id(self) -> &'static str {
+        match self { Bucket::Action => "action", Bucket::Data => "data", Bucket::Account => "account" }
+    }
 }
 
 // Margem contra arredondamento de ponto flutuante na recarga (evita micro-sonos em laço).
@@ -358,6 +363,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::time::Instant;
+
+    #[test]
+    fn bucket_id_is_stable_ascii_apart_from_the_log_label() {
+        let ids: Vec<_> = [Bucket::Action, Bucket::Data, Bucket::Account].map(Bucket::id).into();
+        assert_eq!(ids, ["action", "data", "account"]);
+        assert_eq!(Bucket::Action.label(), "ação", "o rótulo do log segue em português");
+    }
 
     // Maior número de concessões em qualquer intervalo semiaberto [t, t+span) — basta testar os
     // intervalos que começam numa concessão (o máximo sempre começa numa).

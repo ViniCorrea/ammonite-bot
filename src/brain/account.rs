@@ -713,6 +713,23 @@ impl AccountHandle {
         for l in lines { crate::live_log::log_line(&l); }
     }
 
+    /// UI: vistas da meta de `who` e da conta (ver `telemetry_views`), montadas E publicadas sob o
+    /// lock da conta, como em `refresh_plan`. Publicar depois de soltar o lock deixaria dois
+    /// personagens publicarem `AccountUpdated` fora da ordem em que leram o estado (a UI ficaria
+    /// com a vista mais velha). Com a telemetria desligada não trava nada.
+    // PERF: o lock da conta passa a cobrir também o lock curto da telemetria (ordem fixa conta →
+    // telemetria; a telemetria nunca toma o da conta, então não há ciclo). 1x por tick, só ligada.
+    pub async fn publish_views(
+        &self, who: &str, assigned: Option<&crate::planner::AssignedGoal>, units: i32, account: &str, now: DateTime<Utc>,
+    ) {
+        if !self.1.is_enabled() { return; }
+        self.with(|a| {
+            let (goal, view) = a.telemetry_views(who, assigned, units, account, now);
+            self.1.goal(who, goal);
+            self.1.account(view);
+        }).await;
+    }
+
     /// Roda `f` com o estado travado. A closure é síncrona: o lock é solto ao retornar e nunca
     /// atravessa um `.await`. Um pânico dentro de `f` solta o lock no unwind (o Mutex do tokio
     /// não envenena).
@@ -2070,6 +2087,13 @@ mod tests {
         assert!(goal.total > 0 && goal.why.is_some(), "{goal:?}");
         assert_eq!((acct.account.as_str(), acct.daily_cap), ("acc", DAILY_SPEND_CAP));
         assert!(acct.points_total > 0);
+
+        h.publish_views("a", Some(&g), 0, "acc", now_utc()).await;
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.characters[0].goal.as_ref().map(|v| v.achievement.as_str()), Some(g.goal.achievement.as_str()));
+        assert_eq!(snap.account, acct);
+        // Sem telemetria ligada, nem trava a conta para montar as vistas.
+        AccountHandle::new().publish_views("a", Some(&g), 0, "acc", now_utc()).await;
     }
 
     fn now_utc() -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap() }

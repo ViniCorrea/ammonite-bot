@@ -260,7 +260,10 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 ```bash
 cargo run -- live --ui                  # escuta em 127.0.0.1:7878
 cargo run -- live --ui=127.0.0.1:9000   # outro endereço (IP:porta, não nome de host)
+cargo run -- live 50 --ui               # 50 ticks com a UI (`--ui 50` também; `--ui 9000` é erro de boot)
 ```
+
+Argumento desconhecido depois de `live` é erro de boot (linha em `logs/live.log`), não é ignorado.
 
 Com o bot numa VM, mantenha o bind em loopback e abra um túnel SSH da sua máquina:
 

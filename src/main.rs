@@ -28,7 +28,13 @@ async fn main() {
     // panicaria pro stderr, que pode nem estar redirecionado. Mesmo espírito do
     // tratamento de erro já usado no início do `live_loop` (ver src/repl.rs).
     let args: Vec<String> = std::env::args().collect();
-    let boot_mode = parse_boot_mode(&args);
+    let boot_mode = match parse_boot_mode(&args) {
+        Ok(m) => m,
+        Err(e) => {
+            live_log::log_line(&format!("live: erro de boot — {e}"));
+            std::process::exit(1);
+        }
+    };
     let token = match std::env::var("ARTIFACTSMMO_TOKEN") {
         Ok(t) => t,
         Err(_) => {
@@ -199,7 +205,8 @@ async fn main() {
     }
 }
 
-/// `--ui`, `--ui=host:porta` ou ARTIFACTSMMO_UI_ADDR (flag vence). None = UI desligada.
+/// `--ui`, `--ui=IP:porta` ou ARTIFACTSMMO_UI_ADDR (flag vence). None = UI desligada. Só IP
+/// literal: nome de host (`localhost:7878`) não é resolvido e desliga a UI no `start_ui`.
 fn ui_addr(args: &[String], env: Option<&str>) -> Option<String> {
     args.iter()
         .skip(1)
@@ -235,7 +242,7 @@ fn rate_views(budget: &RateBudget) -> Vec<RateView> {
         .into_iter()
         .filter_map(|b| {
             let (used, limit) = budget.hourly_used(b)?;
-            Some(RateView { bucket: b.label().to_string(), used: used as u32, limit: limit as u32 })
+            Some(RateView { bucket: b.id().to_string(), used: used as u32, limit: limit as u32 })
         })
         .collect()
 }
@@ -354,15 +361,43 @@ enum BootMode {
     Plan,
 }
 
-fn parse_boot_mode(args: &[String]) -> BootMode {
+/// Primeira porta que não exige privilégio: um número a partir daqui logo depois de `--ui` é
+/// lido como porta (ambíguo), não como contagem de ticks.
+const FIRST_UNPRIVILEGED_PORT: usize = 1024;
+
+const LIVE_USAGE: &str = "uso: live [ticks] [--ui | --ui=IP:porta]";
+
+// Err = linha pronta para o log de boot. Depois de `live` só valem uma contagem de ticks e
+// `--ui`/`--ui=…`, em qualquer ordem; o resto é erro, nunca ignorado em silêncio (antes
+// `--ui 9000` virava max_ticks=9000 na porta padrão e `--ui 127.0.0.1:9000` perdia o endereço).
+// O valor de `--ui=` não é validado aqui: endereço ruim só desliga a UI (ver start_ui).
+fn parse_boot_mode(args: &[String]) -> Result<BootMode, String> {
     match args.get(1).map(String::as_str) {
-        Some("plan") => BootMode::Plan,
+        Some("plan") => Ok(BootMode::Plan),
         Some("live") => {
-            // 1º argumento numérico depois de `live`: `--ui` pode vir antes ou depois.
-            let max_ticks = args.iter().skip(2).find_map(|s| s.parse::<usize>().ok());
-            BootMode::Live { max_ticks }
+            let mut max_ticks = None;
+            let mut after_bare_ui = false;
+            for a in args.iter().skip(2) {
+                let follows_ui = std::mem::take(&mut after_bare_ui);
+                if a == "--ui" {
+                    after_bare_ui = true;
+                } else if a.starts_with("--ui=") {
+                    // tratado em ui_addr
+                } else if follows_ui && (a.parse::<std::net::SocketAddr>().is_ok()
+                    || a.parse::<usize>().is_ok_and(|n| n >= FIRST_UNPRIVILEGED_PORT))
+                {
+                    return Err(format!(
+                        "`--ui {a}` é ambíguo (porta/endereço ou ticks?) — use --ui=IP:porta para o endereço, ou ponha os ticks antes de --ui ({LIVE_USAGE})"
+                    ));
+                } else if let (Ok(n), None) = (a.parse::<usize>(), max_ticks) {
+                    max_ticks = Some(n);
+                } else {
+                    return Err(format!("argumento desconhecido depois de live: `{a}` ({LIVE_USAGE})"));
+                }
+            }
+            Ok(BootMode::Live { max_ticks })
         }
-        _ => BootMode::Interactive,
+        _ => Ok(BootMode::Interactive),
     }
 }
 
@@ -390,16 +425,38 @@ mod tests {
     #[test]
     fn max_ticks_survives_the_ui_flag_in_any_order() {
         for v in [["prog", "live", "--ui", "50"], ["prog", "live", "50", "--ui"]] {
-            assert_eq!(parse_boot_mode(&args(&v)), BootMode::Live { max_ticks: Some(50) }, "{v:?}");
+            assert_eq!(parse_boot_mode(&args(&v)), Ok(BootMode::Live { max_ticks: Some(50) }), "{v:?}");
         }
-        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui=127.0.0.1:9"])), BootMode::Live { max_ticks: None });
+        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui=127.0.0.1:9"])), Ok(BootMode::Live { max_ticks: None }));
+        assert_eq!(parse_boot_mode(&args(&["prog", "live", "9000", "--ui"])), Ok(BootMode::Live { max_ticks: Some(9000) }));
+    }
+
+    #[test]
+    fn a_port_or_address_after_bare_ui_is_a_boot_error() {
+        // Antes: `--ui 9000` ligava a porta padrão e virava max_ticks=9000; `--ui 127.0.0.1:9000`
+        // ignorava o endereço. Ambíguo → erro que manda usar a forma com `=`.
+        for v in [["prog", "live", "--ui", "9000"], ["prog", "live", "--ui", "1024"], ["prog", "live", "--ui", "127.0.0.1:9000"]] {
+            let e = parse_boot_mode(&args(&v)).unwrap_err();
+            assert!(e.contains("--ui=IP:porta") && e.contains(v[3]), "{v:?}: {e}");
+        }
+        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui", "1023"])), Ok(BootMode::Live { max_ticks: Some(1023) }));
+    }
+
+    #[test]
+    fn unknown_live_arguments_are_a_boot_error() {
+        for v in [&["prog", "live", "abc"][..], &["prog", "live", "--ui", "localhost:9000"], &["prog", "live", "50", "60"],
+            &["prog", "live", "--iu"], &["prog", "live", "-5"]]
+        {
+            let e = parse_boot_mode(&args(v)).unwrap_err();
+            assert!(e.contains(v[v.len() - 1]) && !e.contains('\n'), "{v:?}: {e}");
+        }
     }
 
     #[test]
     fn rate_views_report_the_hourly_action_and_data_windows() {
         let v = rate_views(&RateBudget::new());
         let got: Vec<_> = v.iter().map(|r| (r.bucket.as_str(), r.used, r.limit)).collect();
-        assert_eq!(got, [("ação", 0, 3950), ("dados", 0, 1580)]);
+        assert_eq!(got, [("action", 0, 3950), ("data", 0, 1580)], "id estável, não o rótulo do log");
     }
 
     #[test]
@@ -471,27 +528,27 @@ mod tests {
 
     #[test]
     fn no_args_is_interactive() {
-        assert_eq!(parse_boot_mode(&["prog".to_string()]), BootMode::Interactive);
+        assert_eq!(parse_boot_mode(&["prog".to_string()]), Ok(BootMode::Interactive));
     }
 
     #[test]
     fn unknown_first_arg_is_interactive() {
         assert_eq!(
             parse_boot_mode(&["prog".to_string(), "bogus".to_string()]),
-            BootMode::Interactive
+            Ok(BootMode::Interactive)
         );
     }
 
     #[test]
     fn plan_is_a_boot_mode() {
-        assert_eq!(parse_boot_mode(&["prog".to_string(), "plan".to_string()]), BootMode::Plan);
+        assert_eq!(parse_boot_mode(&["prog".to_string(), "plan".to_string()]), Ok(BootMode::Plan));
     }
 
     #[test]
     fn live_without_count() {
         assert_eq!(
             parse_boot_mode(&["prog".to_string(), "live".to_string()]),
-            BootMode::Live { max_ticks: None }
+            Ok(BootMode::Live { max_ticks: None })
         );
     }
 
@@ -499,18 +556,8 @@ mod tests {
     fn live_with_count() {
         assert_eq!(
             parse_boot_mode(&["prog".to_string(), "live".to_string(), "50".to_string()]),
-            BootMode::Live { max_ticks: Some(50) }
+            Ok(BootMode::Live { max_ticks: Some(50) })
         );
     }
 
-    #[test]
-    fn live_with_non_numeric_count_ignores_the_count() {
-        // Espelha o REPL: um valor não-numérico não é erro de parse aqui (não há
-        // onde reportar um erro num boot não-interativo) — cai em None, mesmo
-        // efeito de "live" sozinho.
-        assert_eq!(
-            parse_boot_mode(&["prog".to_string(), "live".to_string(), "abc".to_string()]),
-            BootMode::Live { max_ticks: None }
-        );
-    }
 }

@@ -52,6 +52,10 @@ pub struct Snapshot {
     pub characters: Vec<CharacterView>,
     pub planner: PlannerView,
     pub health: HealthView,
+    /// Só histórico de atividade (passos, logs, conquistas), do mais antigo ao mais novo. Os
+    /// eventos de estado não entram aqui (o estado atual já está nos campos acima), então os
+    /// `seq` têm buracos: não use esta lista para detectar evento perdido nem para reaplicar
+    /// estado; o stream segue a partir de `Snapshot.seq`.
     pub recent_events: Vec<Event>,
 }
 
@@ -188,7 +192,8 @@ pub struct GoalView {
     pub points: u32,
     pub done: i32,
     pub total: i32,
-    pub eta_seconds: f64,
+    /// `None` sem estimativa finita (igual a `RankedView.eta_seconds`).
+    pub eta_seconds: Option<f64>,
     pub why: Option<GoalWhy>,
 }
 
@@ -271,6 +276,7 @@ pub struct ErrorCount {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 pub struct RateView {
+    /// Id estável em ASCII (`"action"`, `"data"`), independente do rótulo dos logs.
     pub bucket: String,
     pub used: u32,
     pub limit: u32,

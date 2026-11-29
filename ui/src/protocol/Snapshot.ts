@@ -8,4 +8,11 @@ import type { PlannerView } from "./PlannerView";
 /**
  * Estado completo num instante; `seq` é o último evento já refletido.
  */
-export type Snapshot = { seq: number, account: AccountView, characters: Array<CharacterView>, planner: PlannerView, health: HealthView, recent_events: Array<Event>, };
+export type Snapshot = { seq: number, account: AccountView, characters: Array<CharacterView>, planner: PlannerView, health: HealthView, 
+/**
+ * Só histórico de atividade (passos, logs, conquistas), do mais antigo ao mais novo. Os
+ * eventos de estado não entram aqui (o estado atual já está nos campos acima), então os
+ * `seq` têm buracos: não use esta lista para detectar evento perdido nem para reaplicar
+ * estado; o stream segue a partir de `Snapshot.seq`.
+ */
+recent_events: Array<Event>, };

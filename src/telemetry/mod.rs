@@ -15,7 +15,7 @@ use protocol::{
 };
 use tokio::sync::broadcast;
 
-/// Eventos recentes guardados para quem conecta depois.
+/// Eventos de atividade recentes guardados para quem conecta depois (ver `is_activity`).
 pub const RING_CAPACITY: usize = 20_000;
 /// Folga de um receptor antes de começar a perder eventos.
 pub const BUS_CAPACITY: usize = 1_024;
@@ -45,17 +45,37 @@ struct State {
     tx: broadcast::Sender<Event>,
 }
 
+// Sem braço `_`: um payload novo obriga a decidir se é histórico ou estado.
+// PERF: teste de discriminante; zero alocação.
+fn is_activity(payload: &EventPayload) -> bool {
+    match payload {
+        EventPayload::StepStarted { .. }
+        | EventPayload::StepFinished { .. }
+        | EventPayload::Log { .. }
+        | EventPayload::AchievementEarned { .. } => true,
+        EventPayload::CharacterUpdated { .. }
+        | EventPayload::AccountUpdated { .. }
+        | EventPayload::PlanUpdated { .. }
+        | EventPayload::HealthUpdated { .. } => false,
+    }
+}
+
 impl State {
     fn emit(&mut self, payload: EventPayload) {
         self.seq += 1;
         let event = Event { seq: self.seq as f64, at: chrono::Utc::now().to_rfc3339(), payload };
-        if self.ring.len() == RING_CAPACITY {
-            self.ring.pop_front();
+        // O anel é histórico de ATIVIDADE. Eventos de estado continuam indo ao vivo (com o seu
+        // `seq`), mas não entram nele: o snapshot já traz o estado atual, e guardá-los só
+        // empurraria a atividade para fora do anel (o `seq` do anel fica com buracos).
+        if is_activity(&event.payload) {
+            if self.ring.len() == RING_CAPACITY {
+                self.ring.pop_front();
+            }
+            // PERF: uma cópia para o anel e o `broadcast` ainda clona uma vez por receptor.
+            // `Arc<Event>` trocaria isso por contadores atômicos, mas o tipo do fio é `Event` e
+            // há no máximo um punhado de clientes.
+            self.ring.push_back(event.clone());
         }
-        // PERF: uma cópia para o anel e o `broadcast` ainda clona uma vez por receptor.
-        // `Arc<Event>` trocaria isso por contadores atômicos, mas o tipo do fio é `Event` e
-        // há no máximo um punhado de clientes.
-        self.ring.push_back(event.clone());
         // `send` nunca bloqueia; o erro só significa que não há ninguém ouvindo.
         let _ = self.tx.send(event);
     }
@@ -202,13 +222,17 @@ impl Telemetry {
         state.emit_health();
     }
 
-    /// Fora de `Running` não há ação em andamento: cooldown e step são limpos.
+    /// Fora de `Running` não há ação em andamento: cooldown e step são limpos. Parado de vez
+    /// (`GivenUp`/`Finished`) também não persegue meta; dormindo, volta à mesma depois.
     pub fn supervisor(&self, name: &str, view: SupervisorView) {
         let Some(mut state) = self.lock() else { return };
         state.update_character(name, |c| {
             if view.state != RunState::Running {
                 c.cooldown = None;
                 c.step = None;
+            }
+            if matches!(view.state, RunState::GivenUp | RunState::Finished) {
+                c.goal = None;
             }
             c.supervisor = view;
         });
@@ -454,6 +478,40 @@ mod tests {
         let a = &t.snapshot().unwrap().characters[0];
         assert_eq!(a.supervisor.state, RunState::Sleeping);
         assert!(a.cooldown.is_none() && a.step.is_none());
+    }
+
+    #[test]
+    fn stopping_for_good_also_clears_the_goal() {
+        let t = fleet();
+        t.goal("A", Some(GoalView::default()));
+        t.supervisor("A", SupervisorView { state: RunState::Sleeping, ..Default::default() });
+        assert!(t.snapshot().unwrap().characters[0].goal.is_some(), "dormindo volta à mesma meta");
+        for state in [RunState::GivenUp, RunState::Finished] {
+            t.goal("A", Some(GoalView::default()));
+            t.supervisor("A", SupervisorView { state, ..Default::default() });
+            assert!(t.snapshot().unwrap().characters[0].goal.is_none(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn ring_keeps_only_activity_but_state_events_are_still_broadcast() {
+        let t = fleet();
+        let (_, mut rx) = t.subscribe().unwrap();
+        t.log(None, "1");
+        t.account(AccountView { account: "acc".into(), ..Default::default() });
+        t.character(CharacterView { name: "A".into(), level: 2, ..Default::default() });
+        t.planner(PlannerView { plan_ms: 3, ..Default::default() });
+        t.rate(vec![RateView { bucket: "action".into(), used: 1, limit: 2 }]);
+        t.step_started("A", step());
+        t.step_finished("A", true, None, None);
+        t.achievement("x", 1);
+
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.seq, 8.0, "seq continua sendo o último emitido");
+        let kept: Vec<f64> = snap.recent_events.iter().map(|e| e.seq).collect();
+        assert_eq!(kept, [1.0, 6.0, 7.0, 8.0]);
+        let live: Vec<f64> = std::iter::from_fn(|| rx.try_recv().ok()).map(|e| e.seq).collect();
+        assert_eq!(live, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     }
 
     #[test]

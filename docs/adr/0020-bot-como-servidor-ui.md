@@ -17,7 +17,7 @@ Restrições que decidem a forma:
 
 ## Decisão
 
-1. **O bot é o servidor; a interface é um cliente de rede.** Um servidor axum embutido no processo, no runtime tokio existente, ligado só com `live --ui[=IP:porta]` ou `ARTIFACTSMMO_UI_ADDR` (padrão `127.0.0.1:7878`). Se a configuração ou o bind falhar, só a interface fica desligada; o bot segue.
+1. **O bot é o servidor; a interface é um cliente de rede.** Um servidor axum embutido no processo, no runtime tokio existente, ligado só com `live --ui[=IP:porta]` ou `ARTIFACTSMMO_UI_ADDR` (padrão `127.0.0.1:7878`; só IP literal, nome de host não é resolvido). Se a configuração ou o bind falhar, só a interface fica desligada; o bot segue. Já um argumento de `live` que não seja contagem de ticks nem `--ui[=…]` é erro de boot, assim como uma porta (≥ 1024) ou um endereço logo depois de um `--ui` sem `=` (ambíguo: `live --ui 50` continua sendo 50 ticks).
 
 2. **Crate `protocol` com os tipos do fio** (serde + `ts-rs`, sem lógica e sem tokio). Os tipos TypeScript são gerados em `ui/src/protocol/` e commitados; um teste falha se divergirem (`UPDATE_BINDINGS=1 cargo test -p artifactsmmo-protocol` regenera). Inteiros no fio são `i32`/`u32`/`f64` (nada de `bigint`), instantes são texto ISO-8601, uniões são discriminadas por tag, e `PROTOCOL_VERSION` vai no `Hello`.
 
@@ -25,7 +25,7 @@ Restrições que decidem a forma:
 
 4. **Comandos irão por HTTP** (`POST`), separados do stream: têm requisição, resposta e erro próprios. *Decidido, ainda não construído:* hoje o servidor é somente leitura e o CORS só libera `GET`.
 
-5. **Telemetria que nunca bloqueia o produtor.** Estado materializado, anel de eventos recentes (20 mil) e `broadcast` (capacidade 1024) sob um `Mutex` std curto, o que torna snapshot + inscrição atômicos (sem buraco nem repetição de `seq`). Com a interface desligada, o handle é um no-op.
+5. **Telemetria que nunca bloqueia o produtor.** Estado materializado, anel de eventos recentes (20 mil; só atividade: passos, logs e conquistas, pois os eventos de estado já estão no snapshot e só empurrariam a atividade para fora, então os `seq` do anel têm buracos) e `broadcast` (capacidade 1024, com todos os eventos) sob um `Mutex` std curto, o que torna snapshot + inscrição atômicos (sem buraco nem repetição de `seq`). Com a interface desligada, o handle é um no-op.
 
 6. **Frontend pronto para web.** Todo dado (e, depois, todo comando) passa por `fetch`/`WebSocket`; nada de estado ou lógica do bot atrás do `invoke` do Tauri. A pilha escolhida para as próximas etapas é Tauri v2 + React + TypeScript, com `ui/src-tauri` fora do workspace cargo.
 

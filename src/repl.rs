@@ -654,11 +654,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             let last_now = last_id.and_then(|id| a.requests.get(id).cloned());
             (a.requests.view(name, now), ev, now, reserved, last_now)
         }).await;
-        // UI: o mesmo estado que o planejador acabou de receber.
+        // UI: o mesmo estado que o planejador acabou de receber, com o nome da SPEC (`name`, o
+        // mesmo com que a telemetria conhece o personagem), não o `character.name` da API.
         // PERF: a vista (skills, equipamento) só é montada com a telemetria ligada.
         let telemetry = account.telemetry();
         if telemetry.is_enabled() {
-            telemetry.character(crate::telemetry::convert::character_view(&character));
+            let mut view = crate::telemetry::convert::character_view(&character);
+            view.name = name.to_string();
+            telemetry.character(view);
         }
         for ev in &board_events {
             match ev {
@@ -771,14 +774,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             goal: &g.goal, remaining: g.remaining - ach_units,
         });
         let spent_today = economy.spent_today(clock()).await;
-        // UI: meta deste personagem (None sem meta) e a conta. Um lock a mais por tick, só ligada.
-        if telemetry.is_enabled() {
-            let (goal_view, account_view) = account
-                .with(|a| a.telemetry_views(name, assigned.as_ref(), ach_units, &character.account, clock()))
-                .await;
-            telemetry.goal(name, goal_view);
-            telemetry.account(account_view);
-        }
+        // UI: meta deste personagem (None sem meta) e a conta, publicadas sob o lock da conta.
+        // Um lock a mais por tick, só ligada.
+        account.publish_views(name, assigned.as_ref(), ach_units, &character.account, clock()).await;
         let stale = economy.stale_order(tick);
         let recent = economy.recently_bought(tick);
         let blocked = economy.buy_blocked(&character.inventory, tick);
@@ -1998,6 +1996,22 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(steps, vec![(1, true, None), (1, false, Some(true)), (2, true, None), (2, false, Some(true))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_loop_publishes_the_character_under_the_spec_name() {
+        // A telemetria conhece o personagem pelo nome da spec; a API pode devolver outra grafia.
+        // Só o 1º tick: o Move falha (sem resposta para publicar), então o que chega à UI é a
+        // leitura do início do tick, na grafia da API.
+        let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
+        let mock = MockGameClient::new(Character { name: "HERO".into(), ..character_at(0, 0) });
+        // Uma por tentativa do retry do executor (folga; o que sobrar fica na fila).
+        for _ in 0..10 { mock.push_move(Err(GameError::Api { code: 999, message: "falha de teste".into() })); }
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        live_loop_shared(&mock, "hero", &world(), &crate::brain::profile::CharacterProfile::default(), Some(1), &account).await;
+
+        let hero = &t.snapshot().unwrap().characters[0];
+        assert_eq!((hero.name.as_str(), hero.loaded), ("hero", true));
     }
 
     #[tokio::test]

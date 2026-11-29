@@ -213,7 +213,7 @@ fn goal_why(choice: &Choice) -> GoalWhy {
     }
 }
 
-/// `eta_seconds` é obrigatório no fio: sem estimativa finita vai 0.
+/// Sem estimativa finita, `eta_seconds` vai `None` (0 diria "pronto agora").
 pub(crate) fn goal_view(
     g: &Goal,
     choice: Option<&Choice>,
@@ -231,7 +231,7 @@ pub(crate) fn goal_view(
         // `max(0)` no teto: `clamp` entra em pânico se max < min.
         done: total.saturating_sub(remaining).clamp(0, total.max(0)),
         total,
-        eta_seconds: finite(eta_seconds),
+        eta_seconds: Some(eta_seconds).filter(|s| s.is_finite()),
         why: choice.map(goal_why),
     }
 }
@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(goal_view(&g, None, -5, 50, 5, 10.0).done, 50);
         let v = goal_view(&g, None, 20, 50, 5, 10.0);
         assert_eq!((v.achievement.as_str(), v.objective, v.points, v.done, v.total), ("hunter", 1, 5, 30, 50));
-        assert_eq!((v.work.as_str(), v.prerequisite, v.eta_seconds, v.why), ("Kill chicken", None, 10.0, None));
+        assert_eq!((v.work.as_str(), v.prerequisite, v.eta_seconds, v.why), ("Kill chicken", None, Some(10.0), None));
     }
 
     #[test]
@@ -387,7 +387,7 @@ mod tests {
         for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             let choice = Choice { value: bad, runner_up: Some(("miner".into(), bad)), decision: Decision::Best, sharers: 1 };
             let v = goal_view(&goal("hunter"), Some(&choice), 1, 2, 5, bad);
-            assert_eq!(v.eta_seconds, 0.0);
+            assert_eq!(v.eta_seconds, None, "sem estimativa finita não há ETA");
             let why = v.why.unwrap();
             assert_eq!(why.points_per_hour, 0.0);
             assert_eq!(why.runner_up.unwrap().points_per_hour, 0.0);

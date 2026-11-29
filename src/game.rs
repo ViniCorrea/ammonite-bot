@@ -58,6 +58,22 @@ pub async fn wait_for_cooldown(cooldown: &Cooldown, rtt: Duration) {
     }
 }
 
+// UI: o personagem que a resposta da ação acabou de trazer, publicado ANTES da espera do
+// cooldown — senão, durante uma ação longa, a UI mostraria HP/posição/ouro de antes até o
+// próximo tick. A vista vai com o nome do ESCOPO (o nome da spec, o mesmo com que a telemetria
+// conhece o personagem), não com o `c.name` da API. Fora de um escopo de telemetria ligada, nada.
+// PERF: a vista (skills, equipamento) só é montada com a telemetria ligada; o `c.name` clonado
+// por `character_view` é descartado na troca pelo nome do escopo (1 String por ação, irrelevante).
+fn publish_character(c: &Character) {
+    crate::telemetry::current(|t, name| {
+        if t.is_enabled() {
+            let mut view = crate::telemetry::convert::character_view(c);
+            view.name = name.to_string();
+            t.character(view);
+        }
+    });
+}
+
 pub async fn status<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {
     client.get_character(name).await
 }
@@ -70,6 +86,7 @@ pub async fn move_to<C: ActionClient>(client: &C, name: &str, x: i32, y: i32) ->
     let sent = Instant::now();
     let move_data = client.move_character(name, x, y).await?;
     let rtt = sent.elapsed();
+    publish_character(&move_data.character);
     wait_for_cooldown(&move_data.cooldown, rtt).await;
     Ok(move_data.character)
 }
@@ -78,6 +95,7 @@ pub async fn gather<C: ActionClient>(client: &C, name: &str) -> Result<Character
     let sent = Instant::now();
     let gather_data = client.gather(name).await?;
     let rtt = sent.elapsed();
+    publish_character(&gather_data.character);
     wait_for_cooldown(&gather_data.cooldown, rtt).await;
     Ok(gather_data.character)
 }
@@ -89,6 +107,7 @@ pub async fn rest<C: ActionClient>(client: &C, name: &str) -> Result<Character, 
     let sent = Instant::now();
     let rest_data = client.rest(name).await?;
     let rtt = sent.elapsed();
+    publish_character(&rest_data.character);
     wait_for_cooldown(&rest_data.cooldown, rtt).await;
     Ok(rest_data.character)
 }
@@ -157,6 +176,7 @@ pub async fn deposit_keeping_report<C: ActionClient>(client: &C, name: &str, kee
             Err(e) => return Err(e),
         };
         let rtt = sent.elapsed();
+        publish_character(&data.character);
         wait_for_cooldown(&data.cooldown, rtt).await;
         character = data.character;
         deposited += quantity;
@@ -171,6 +191,10 @@ pub async fn fight<C: ActionClient>(client: &C, name: &str) -> Result<FightData,
     let sent = Instant::now();
     let data = client.fight(name).await?;
     let rtt = sent.elapsed();
+    // A resposta traz a party inteira: só ESTE personagem é deste escopo.
+    if let Some(c) = data.characters.iter().find(|c| c.name == name) {
+        publish_character(c);
+    }
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data)
 }
@@ -179,6 +203,7 @@ pub async fn craft<C: ActionClient>(client: &C, name: &str, code: &str, quantity
     let sent = Instant::now();
     let data = client.craft(name, code, quantity).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data)
 }
@@ -187,6 +212,7 @@ pub async fn withdraw<C: ActionClient>(client: &C, name: &str, code: &str, quant
     let sent = Instant::now();
     let data = client.withdraw(name, code, quantity).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data)
 }
@@ -206,6 +232,7 @@ pub async fn withdraw_many<C: ActionClient>(
         let sent = Instant::now();
         let data = client.withdraw(name, code, *quantity).await?;
         let rtt = sent.elapsed();
+        publish_character(&data.character);
         wait_for_cooldown(&data.cooldown, rtt).await;
         character = Some(data.character);
     }
@@ -216,6 +243,7 @@ pub async fn recycle<C: ActionClient>(client: &C, name: &str, code: &str, quanti
     let sent = Instant::now();
     let data = client.recycle(name, code, quantity).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data)
 }
@@ -226,6 +254,7 @@ pub async fn use_item<C: ActionClient>(client: &C, name: &str, code: &str, quant
     let sent = Instant::now();
     let data = client.use_item(name, code, quantity).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data)
 }
@@ -235,6 +264,7 @@ pub async fn equip<C: ActionClient>(client: &C, name: &str, code: &str, slot: &s
     let sent = Instant::now();
     let data = client.equip(name, code, slot, quantity).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data.character)
 }
@@ -244,6 +274,7 @@ pub async fn unequip<C: ActionClient>(client: &C, name: &str, slot: &str, quanti
     let sent = Instant::now();
     let data = client.unequip(name, slot, quantity).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data.character)
 }
@@ -253,6 +284,7 @@ pub async fn task_new<C: ActionClient>(client: &C, name: &str) -> Result<Charact
     let sent = Instant::now();
     let data = client.task_new(name).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data.character)
 }
@@ -261,6 +293,7 @@ pub async fn task_complete<C: ActionClient>(client: &C, name: &str) -> Result<Ch
     let sent = Instant::now();
     let data = client.task_complete(name).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data.character)
 }
@@ -269,6 +302,7 @@ pub async fn task_trade<C: ActionClient>(client: &C, name: &str, code: &str, qua
     let sent = Instant::now();
     let data = client.task_trade(name, code, quantity).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data.character)
 }
@@ -277,6 +311,7 @@ pub async fn task_cancel<C: ActionClient>(client: &C, name: &str) -> Result<Char
     let sent = Instant::now();
     let data = client.task_cancel(name).await?;
     let rtt = sent.elapsed();
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, rtt).await;
     Ok(data.character)
 }
@@ -300,6 +335,7 @@ pub async fn bank_items<C: ActionClient>(client: &C, item_code: &str) -> Result<
 pub async fn ge_buy<C: ActionClient>(client: &C, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
     let sent = Instant::now();
     let data = client.ge_buy(name, id, quantity).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -307,6 +343,7 @@ pub async fn ge_buy<C: ActionClient>(client: &C, name: &str, id: &str, quantity:
 pub async fn ge_create_sell_order<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError> {
     let sent = Instant::now();
     let data = client.ge_create_sell_order(name, code, quantity, price).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -314,6 +351,7 @@ pub async fn ge_create_sell_order<C: ActionClient>(client: &C, name: &str, code:
 pub async fn ge_create_buy_order<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32, price: i32) -> Result<GeOrderCreatedData, GameError> {
     let sent = Instant::now();
     let data = client.ge_create_buy_order(name, code, quantity, price).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -321,6 +359,7 @@ pub async fn ge_create_buy_order<C: ActionClient>(client: &C, name: &str, code: 
 pub async fn ge_cancel<C: ActionClient>(client: &C, name: &str, id: &str) -> Result<GeTransactionData, GameError> {
     let sent = Instant::now();
     let data = client.ge_cancel(name, id).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -328,6 +367,7 @@ pub async fn ge_cancel<C: ActionClient>(client: &C, name: &str, id: &str) -> Res
 pub async fn ge_fill<C: ActionClient>(client: &C, name: &str, id: &str, quantity: i32) -> Result<GeTransactionData, GameError> {
     let sent = Instant::now();
     let data = client.ge_fill(name, id, quantity).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -335,6 +375,7 @@ pub async fn ge_fill<C: ActionClient>(client: &C, name: &str, id: &str, quantity
 pub async fn npc_buy<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
     let sent = Instant::now();
     let data = client.npc_buy(name, code, quantity).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -342,6 +383,7 @@ pub async fn npc_buy<C: ActionClient>(client: &C, name: &str, code: &str, quanti
 pub async fn npc_sell<C: ActionClient>(client: &C, name: &str, code: &str, quantity: i32) -> Result<NpcTransactionData, GameError> {
     let sent = Instant::now();
     let data = client.npc_sell(name, code, quantity).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -349,6 +391,7 @@ pub async fn npc_sell<C: ActionClient>(client: &C, name: &str, code: &str, quant
 pub async fn deposit_gold<C: ActionClient>(client: &C, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
     let sent = Instant::now();
     let data = client.deposit_gold(name, quantity).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -356,6 +399,7 @@ pub async fn deposit_gold<C: ActionClient>(client: &C, name: &str, quantity: i32
 pub async fn withdraw_gold<C: ActionClient>(client: &C, name: &str, quantity: i32) -> Result<BankGoldData, GameError> {
     let sent = Instant::now();
     let data = client.withdraw_gold(name, quantity).await?;
+    publish_character(&data.character);
     wait_for_cooldown(&data.cooldown, sent.elapsed()).await;
     Ok(data)
 }
@@ -580,5 +624,69 @@ mod use_item_tests {
         let d = use_item(&mock, "hero", "apple", 2).await.unwrap();
         assert_eq!(mock.calls(), vec!["use(hero,apple,2)".to_string()]);
         assert_eq!(d.cooldown.reason, "use");
+    }
+}
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+    use crate::client::{character_at, move_ok, MockGameClient};
+    use crate::models::FightResult;
+    use crate::telemetry::{scope, Telemetry};
+
+    fn long_cooldown(reason: &str) -> Cooldown {
+        Cooldown { total_seconds: 30, remaining_seconds: 30, expiration: "2999-01-01T00:00:00Z".into(), reason: reason.into() }
+    }
+
+    fn fleet() -> Telemetry {
+        Telemetry::enabled(&[("hero".into(), "fighter".into()), ("ally".into(), "miner".into())])
+    }
+
+    // O timeout derruba a ação no meio da espera do cooldown (30 s): o que a UI vê ali é o que
+    // ela mostraria durante a ação longa.
+    #[tokio::test(start_paused = true)]
+    async fn action_response_is_published_before_the_cooldown_wait() {
+        let t = fleet();
+        let mock = MockGameClient::new(character_at(0, 0));
+        let mut d = move_ok(3, 4);
+        d.cooldown = long_cooldown("movement");
+        d.character.hp = 42;
+        mock.push_move(Ok(d));
+
+        let waiting = tokio::time::timeout(Duration::from_secs(5), scope(t.clone(), "hero", move_to(&mock, "hero", 3, 4))).await;
+
+        assert!(waiting.is_err(), "ainda na espera do cooldown");
+        let hero = &t.snapshot().unwrap().characters[0];
+        assert!(hero.loaded);
+        assert_eq!((hero.x, hero.y, hero.hp, hero.role.as_str()), (3, 4, 42, "fighter"));
+        assert!(hero.cooldown.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fight_publishes_only_this_character_from_the_party() {
+        let t = fleet();
+        let mock = MockGameClient::new(character_at(0, 0));
+        let ally = Character { name: "ally".into(), hp: 1, ..character_at(0, 0) };
+        let hero = Character { hp: 7, ..character_at(0, 0) };
+        mock.push_fight(Ok(FightData {
+            cooldown: long_cooldown("fight"),
+            fight: FightResult { result: "win".into(), turns: 1, opponent: "dummy".into(), logs: vec![], characters: vec![] },
+            characters: vec![ally, hero],
+        }));
+
+        let waiting = tokio::time::timeout(Duration::from_secs(5), scope(t.clone(), "hero", fight(&mock, "hero"))).await;
+
+        assert!(waiting.is_err());
+        let snap = t.snapshot().unwrap();
+        assert_eq!((snap.characters[0].loaded, snap.characters[0].hp), (true, 7));
+        assert!(!snap.characters[1].loaded, "o outro membro da party não é publicado por este personagem");
+    }
+
+    #[tokio::test]
+    async fn without_enabled_telemetry_actions_publish_nothing() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Ok(move_ok(1, 1)));
+        move_to(&mock, "hero", 1, 1).await.unwrap(); // fora de escopo
+        mock.push_move(Ok(move_ok(2, 2)));
+        scope(Telemetry::disabled(), "hero", move_to(&mock, "hero", 2, 2)).await.unwrap();
     }
 }
