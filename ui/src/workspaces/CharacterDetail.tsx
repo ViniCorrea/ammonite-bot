@@ -1,16 +1,17 @@
 // Detalhe de um personagem: cabeçalho com os controles, objetivo e explicações à esquerda,
 // atividade, equipamento e habilidades à direita. ↑/↓ troca de personagem; Esc volta à Frota.
 import { ArrowLeft, Check, LoaderCircle, Pause, Pin, PinOff, Play, RotateCcw, SkipForward, TriangleAlert, X } from "lucide-react";
-import { motion, useAnimate } from "motion/react";
-import { useEffect, useId, useRef, useState } from "react";
+import { motion } from "motion/react";
+import { useEffect, useId, useRef } from "react";
 import { SplitPane } from "@/components/shell/SplitPane";
+import { SteeringButton } from "@/components/shell/SteeringButton";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { CooldownRing } from "@/components/viz/CooldownRing";
 import { Meter } from "@/components/viz/Meter";
 import { ProgressBar } from "@/components/viz/ProgressBar";
 import { useNow } from "@/hooks/useNow";
-import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
+import { useRefusalShake } from "@/hooks/useRefusalShake";
 import { translateBot, translateRole, useI18n } from "@/i18n";
 import { characterStatus, goalSummary } from "@/lib/fleet";
 import { humanize, integer, readable } from "@/lib/format";
@@ -18,7 +19,7 @@ import { clockTime } from "@/lib/status";
 import { nextSteps, whySentences } from "@/lib/why";
 import type { CharacterView } from "@/protocol/CharacterView";
 import { useSettings } from "@/state/settings";
-import { commandKey, runSteeringCommand, useSteering, type SteeringCommand } from "@/state/steering";
+import { useSteering } from "@/state/steering";
 import { useBot } from "@/state/store";
 
 const ACTIVITY_SHOWN = 50;
@@ -182,12 +183,12 @@ function Controls({ c }: { c: CharacterView }) {
 
   return (
     <div role="group" aria-label={t.detail.controlsAria} className="ml-auto flex flex-wrap gap-1.5">
-      <Control
+      <SteeringButton
         label={paused ? st.resume : st.pause}
         icon={paused ? <Play /> : <Pause />}
         command={{ type: paused ? "resume" : "pause", character }}
       />
-      <Control
+      <SteeringButton
         label={st.skip}
         icon={<SkipForward />}
         title={`${st.skipCurrent} · ${st.skipOneHour}`}
@@ -199,64 +200,12 @@ function Controls({ c }: { c: CharacterView }) {
         }
       />
       {pinned ? (
-        <Control label={st.unpin} icon={<PinOff />} command={{ type: "unpin", character }} />
+        <SteeringButton label={st.unpin} icon={<PinOff />} command={{ type: "unpin", character }} />
       ) : (
         <PinMenu character={character} ranked={ranked ?? []} live={live} />
       )}
-      <Control label={st.auto} icon={<RotateCcw />} title={st.autoMode} command={{ type: "auto", character }} />
+      <SteeringButton label={st.auto} icon={<RotateCcw />} title={st.autoMode} command={{ type: "auto", character }} />
     </div>
-  );
-}
-
-/** Roda um comando e chacoalha o botão (`scope`) se o bot recusar. */
-function useRefusalShake() {
-  const reduced = useReducedMotionPref();
-  const [scope, animate] = useAnimate<HTMLSpanElement>();
-  const [refused, setRefused] = useState(false);
-  const run = async (command: SteeringCommand) => {
-    // Clique repetido com o mesmo comando em andamento também resolve `false`: não é recusa.
-    if (useSteering.getState().pending[commandKey(command)]) return;
-    const ok = await runSteeringCommand(command);
-    setRefused(!ok);
-    // Com movimento reduzido fica parado; o aviso de erro já diz o que houve.
-    if (!ok && !reduced && scope.current) void animate(scope.current, { x: [0, -4, 4, -3, 3, 0] }, { duration: 0.3 });
-  };
-  return { scope, refused, run, tap: reduced ? undefined : { scale: 0.96 } };
-}
-
-function Control({
-  label,
-  icon,
-  title,
-  command,
-  disabled = false,
-}: {
-  label: string;
-  icon: React.ReactNode;
-  title?: string;
-  command: SteeringCommand | null;
-  disabled?: boolean;
-}) {
-  const { t } = useI18n();
-  const live = useBot((s) => s.conn.phase === "live");
-  const pending = useSteering((s) => (command ? s.pending[commandKey(command)] === true : false));
-  const { scope, refused, run, tap } = useRefusalShake();
-
-  return (
-    <motion.span ref={scope} whileTap={tap} className="inline-flex">
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={!live || disabled}
-        aria-busy={pending || undefined}
-        data-refused={refused ? "" : undefined}
-        title={live ? title : t.steering.disconnectedHint}
-        onClick={() => command && void run(command)}
-      >
-        {pending ? <LoaderCircle aria-hidden className="animate-spin" /> : icon}
-        {label}
-      </Button>
-    </motion.span>
   );
 }
 

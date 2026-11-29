@@ -1,7 +1,7 @@
 // Paleta de comandos (Ctrl K): o jeito principal de dirigir o app pelo teclado. Funciona sem
 // conexão; só os personagens dependem de dados do bot.
 import { defaultFilter } from "cmdk";
-import { Languages, Link2, RefreshCw, Sparkles, UserRound, type LucideIcon } from "lucide-react";
+import { Languages, Link2, Pause, PinOff, Play, RefreshCw, RotateCcw, Sparkles, UserRound, type LucideIcon } from "lucide-react";
 import { useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -18,11 +18,12 @@ import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { stripAccents, useI18n } from "@/i18n";
 import { buildCommands, type PaletteCommand } from "@/lib/commands";
 import { useSettings, type Workspace } from "@/state/settings";
+import { runSteeringCommand } from "@/state/steering";
 import { useBot } from "@/state/store";
 import { Kbd } from "./bits";
 import { RAIL_ITEMS, SETTINGS_ITEM } from "./Rail";
 
-const GROUPS: PaletteCommand["group"][] = ["goTo", "characters", "connection", "view"];
+const GROUPS: PaletteCommand["group"][] = ["goTo", "characters", "control", "connection", "view"];
 
 const WORKSPACE_ICON = Object.fromEntries(
   [...RAIL_ITEMS, SETTINGS_ITEM].map((i) => [`go:${i.workspace}`, i.icon]),
@@ -31,9 +32,12 @@ const WORKSPACE_ICON = Object.fromEntries(
 function iconFor(c: PaletteCommand): LucideIcon {
   if (c.group === "goTo") return WORKSPACE_ICON[c.id as `go:${Workspace}`];
   if (c.group === "characters") return UserRound;
+  if (c.group === "control") return CONTROL_ICON[c.id.split(":")[0]] ?? RotateCcw;
   if (c.group === "view") return c.id === "language" ? Languages : Sparkles;
   return c.id === "reconnect" ? RefreshCw : Link2;
 }
+
+const CONTROL_ICON: Record<string, LucideIcon> = { replan: RefreshCw, pause: Pause, resume: Play, unpin: PinOff };
 
 /** Busca pelo texto visível (e o grupo) ignorando acentos, nunca pelo id: ids de perfil são aleatórios. */
 const filter = (_id: string, search: string, keywords: string[] = []) =>
@@ -78,6 +82,8 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
   // PERF: `useShallow` evita redesenhar a cada evento do bot; o `map` ainda roda a cada um,
   // o que é irrelevante para um punhado de personagens.
   const characters = useBot(useShallow((s) => s.data?.characters.map((c) => c.name) ?? []));
+  // Com dados velhos não se oferece comando: o estado de pausa e fixação pode já ser outro.
+  const control = useBot((s) => (s.conn.phase === "live" ? s.data?.control : undefined));
   const profiles = useSettings((s) => s.profiles);
   const activeId = useSettings((s) => s.activeId);
   const go = useSettings((s) => s.go);
@@ -101,6 +107,7 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
     reconnect,
     setReducedMotion,
     setLanguage,
+    steer: control && { control, run: (cmd) => void runSteeringCommand(cmd) },
   });
 
   const run = (c: PaletteCommand) => {
@@ -117,10 +124,10 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
       <CommandList className="max-h-[min(420px,60vh)] scroll-py-2 p-1.5">
         <CommandEmpty className="py-10 text-muted-foreground">{t.palette.empty}</CommandEmpty>
         {GROUPS.map((group) => {
-          // PERF: um `filter` por grupo (quatro passagens); trivial neste tamanho.
+          // PERF: um `filter` por grupo (cinco passagens); trivial neste tamanho.
           const items = commands.filter((c) => c.group === group);
           if (items.length === 0) return null;
-          const heading = t.palette.groups[group];
+          const heading = group === "control" ? t.menu.controlGroup : t.palette.groups[group];
           return (
             <CommandGroup key={group} heading={heading}>
               {items.map((c) => {

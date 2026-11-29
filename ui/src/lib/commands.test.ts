@@ -76,3 +76,34 @@ it("builds_portuguese_commands_and_switches_language", () => {
   langCmd?.run();
   expect(a.setLanguage).toHaveBeenCalledWith("en");
 });
+
+it("offers_steering_commands_in_the_control_group", () => {
+  const run = vi.fn();
+  const control = { pins: [{ character: "Bia", achievement: "x", objective: 0 }], skips: [], paused: ["Bia"] };
+  const steer = { control, run };
+  const cmds = buildCommands(args({ steer })).filter((c) => c.group === "control");
+  expect(cmds.map((c) => c.label)).toEqual([
+    "Re-plan now",
+    "Pause Ana",
+    "Automatic mode (Ana)",
+    "Resume Bia",
+    "Automatic mode (Bia)",
+    "Unpin (Bia)",
+  ]);
+  cmds.forEach((c) => c.run());
+  expect(run.mock.calls.map(([c]) => c)).toEqual([
+    { type: "replan" },
+    { type: "pause", character: "Ana" },
+    { type: "auto", character: "Ana" },
+    { type: "resume", character: "Bia" },
+    { type: "auto", character: "Bia" },
+    { type: "unpin", character: "Bia" },
+  ]);
+  const pt = buildCommands(args({ steer, language: "pt-BR" })).filter((c) => c.group === "control");
+  expect(pt.map((c) => c.label)).toContain("Retomar Bia");
+  expect(pt[0].label).toBe("Replanejar agora");
+});
+
+it("without_steering_there_is_no_control_group", () => {
+  expect(buildCommands(args()).some((c) => c.group === "control")).toBe(false);
+});

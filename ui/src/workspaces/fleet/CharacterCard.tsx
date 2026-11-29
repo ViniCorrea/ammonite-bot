@@ -10,10 +10,12 @@ import {
   Shirt,
   Store,
   Swords,
+  TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { memo } from "react";
+import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { CooldownRing } from "@/components/viz/CooldownRing";
 import { ProgressBar } from "@/components/viz/ProgressBar";
 import { useNow } from "@/hooks/useNow";
@@ -24,6 +26,7 @@ import { cn } from "@/lib/utils";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { StepKind } from "@/protocol/StepKind";
 import type { CooldownAnchor } from "@/state/types";
+import { CardMenu } from "./CardMenu";
 
 export const CARD_VARIANTS = {
   hidden: { opacity: 0, y: 10, scale: 0.985 },
@@ -62,73 +65,95 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
   const status = characterStatus(c, now + clockOffsetMs, lang);
   const goal = goalSummary(c, lang);
 
+  const pinned = c.goal?.source === "pinned";
+
   return (
-    <motion.article
-      ref={(el: HTMLElement | null) => register(c.name, el)}
-      layout
-      variants={CARD_VARIANTS}
-      whileTap={{ scale: 0.985 }}
-      data-character-card={c.name}
-      data-focused={focused ? "" : undefined}
-      aria-label={c.name}
-      tabIndex={tabbable ? 0 : -1}
-      onFocus={() => onFocus(c.name)}
-      onClick={() => onOpen?.(c.name)}
-      className={cn(
-        // O brilho de 1px no topo dá volume sem sombra pesada (o fundo já é quase preto).
-        "group relative flex min-w-0 flex-col rounded-xl border border-border bg-card px-4 pt-3.5 pb-3 shadow-[inset_0_1px_0_rgb(255_255_255/0.035)] transition-[border-color,background-color,box-shadow] duration-200",
-        "hover:border-white/[0.1] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
-        BORDER[status.tone],
-        focused &&
-          "border-primary/60 bg-[color-mix(in_oklch,var(--primary)_6%,var(--card))] hover:border-primary/70",
-      )}
-    >
-      <header className="flex items-start justify-between gap-3">
-        <div className="min-w-0 pt-0.5">
-          <h3 className="truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-foreground">{c.name}</h3>
-          <p className="mt-0.5 truncate text-[12px] text-muted-foreground">
-            {translateRole(c.role, lang)} <span className="text-muted-foreground/60">·</span>{" "}
-            {t.fleet.level(c.loaded && c.level > 0 ? c.level : null)}
-          </p>
-        </div>
-        {/* Sem conexão, parado ou ainda não carregado, o anel não sabe nada: "—", nunca "ready". */}
-        <CooldownRing anchor={anchor} frozen={!live || !running || !c.loaded} size={38} />
-      </header>
+    // O conteúdo do menu fica fora do `article`: o clique num item não borbulha até o `onClick`
+    // que abre o detalhe.
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <motion.article
+          ref={(el: HTMLElement | null) => register(c.name, el)}
+          layout
+          variants={CARD_VARIANTS}
+          whileTap={{ scale: 0.985 }}
+          data-character-card={c.name}
+          data-focused={focused ? "" : undefined}
+          aria-label={c.name}
+          tabIndex={tabbable ? 0 : -1}
+          onFocus={() => onFocus(c.name)}
+          onClick={() => onOpen?.(c.name)}
+          className={cn(
+            // O brilho de 1px no topo dá volume sem sombra pesada (o fundo já é quase preto).
+            "group relative flex min-w-0 flex-col rounded-xl border border-border bg-card px-4 pt-3.5 pb-3 shadow-[inset_0_1px_0_rgb(255_255_255/0.035)] transition-[border-color,background-color,box-shadow] duration-200",
+            "hover:border-white/[0.1] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+            BORDER[status.tone],
+            focused &&
+              "border-primary/60 bg-[color-mix(in_oklch,var(--primary)_6%,var(--card))] hover:border-primary/70",
+          )}
+        >
+          <header className="flex items-start justify-between gap-3">
+            <div className="min-w-0 pt-0.5">
+              <h3 className="truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-foreground">{c.name}</h3>
+              <p className="mt-0.5 truncate text-[12px] text-muted-foreground">
+                {translateRole(c.role, lang)} <span className="text-muted-foreground/60">·</span>{" "}
+                {t.fleet.level(c.loaded && c.level > 0 ? c.level : null)}
+              </p>
+            </div>
+            {/* Sem conexão, parado ou ainda não carregado, o anel não sabe nada: "—", nunca "ready". */}
+            <CooldownRing anchor={anchor} frozen={!live || !running || !c.loaded} size={38} />
+          </header>
 
-      <div className="mt-3 flex min-h-[22px] items-start gap-2">
-        <StatusBadge label={status.label} tone={status.tone} />
-        {/* O modo de direção (automático; "pinned" virá com os comandos) fica junto do estado, onde
-            sobra espaço: no rodapé ou ao lado da conquista ele cortaria texto no cartão estreito. */}
-        {c.goal && (
-          <span className="mt-[3px] ml-auto shrink-0 rounded-[5px] border border-white/[0.08] px-1.5 text-[10.5px] leading-[15px] text-muted-foreground">
-            {t.fleet.auto}
-          </span>
-        )}
-      </div>
-
-      <Step c={c} running={running} />
-
-      <div className="mt-3 flex flex-1 flex-col border-t border-white/[0.05] pt-3">
-        <div className="mt-auto">
-          <p className={cn("line-clamp-2 text-[13px] leading-[18px] font-medium", c.goal ? "text-foreground" : "text-muted-foreground")}>
-            {goal.headline}
-          </p>
-          <p className="mt-0.5 h-[17px] truncate text-[12px] text-muted-foreground">{goal.sub}</p>
-          <ProgressBar
-            value={goal.progress}
-            indeterminate={c.goal !== null}
-            label={t.fleet.goalProgressAria(c.name)}
-            className="mt-2.5"
-          />
-          {/* Se um dia não couber, quebra em vez de cortar. */}
-          <div className="mt-2 flex min-h-[18px] flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
-            {c.goal && (
-              <span className="tabular-nums">{[goal.progressLabel, goal.eta].filter((p) => p !== null).join(" · ")}</span>
-            )}
+          <div className="mt-3 flex min-h-[22px] items-start gap-2">
+            <StatusBadge label={status.label} tone={status.tone} />
+            {/* O modo de direção e o aviso de travado ficam junto do estado, onde sobra espaço: no
+                rodapé ou ao lado da conquista cortariam texto no cartão estreito. */}
+            <div className="mt-[3px] ml-auto flex shrink-0 flex-col items-end gap-1 text-[10.5px] leading-[15px]">
+              {c.goal && (
+                <span
+                  className={cn(
+                    "rounded-[5px] border px-1.5",
+                    pinned ? "border-primary/40 bg-primary/15 text-primary" : "border-white/[0.08] text-muted-foreground",
+                  )}
+                >
+                  {pinned ? t.fleet.pinned : t.fleet.auto}
+                </span>
+              )}
+              {c.stuck !== null && (
+                <span title={c.stuck} className="flex items-center gap-1 rounded-[5px] bg-status-warning/10 px-1.5 text-status-warning">
+                  <TriangleAlert aria-hidden className="size-3" />
+                  {t.steering.stuck}
+                </span>
+              )}
+            </div>
           </div>
-        </div>
-      </div>
-    </motion.article>
+
+          <Step c={c} running={running} />
+
+          <div className="mt-3 flex flex-1 flex-col border-t border-white/[0.05] pt-3">
+            <div className="mt-auto">
+              <p className={cn("line-clamp-2 text-[13px] leading-[18px] font-medium", c.goal ? "text-foreground" : "text-muted-foreground")}>
+                {goal.headline}
+              </p>
+              <p className="mt-0.5 h-[17px] truncate text-[12px] text-muted-foreground">{goal.sub}</p>
+              <ProgressBar
+                value={goal.progress}
+                indeterminate={c.goal !== null}
+                label={t.fleet.goalProgressAria(c.name)}
+                className="mt-2.5"
+              />
+              {/* Se um dia não couber, quebra em vez de cortar. */}
+              <div className="mt-2 flex min-h-[18px] flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
+                {c.goal && (
+                  <span className="tabular-nums">{[goal.progressLabel, goal.eta].filter((p) => p !== null).join(" · ")}</span>
+                )}
+              </div>
+            </div>
+          </div>
+        </motion.article>
+      </ContextMenuTrigger>
+      <CardMenu c={c} onOpen={onOpen} />
+    </ContextMenu>
   );
 });
 

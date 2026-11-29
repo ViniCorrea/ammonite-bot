@@ -1,9 +1,11 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "@/App";
 import { character, demoSnapshot, snapshot } from "@/demo/fixtures";
 import type { Snapshot } from "@/protocol/Snapshot";
+import { createDemoCommandApi } from "@/demo/commands";
 import { useSettings } from "@/state/settings";
+import { setCommandApiFactory } from "@/state/steering";
 import { useBot } from "@/state/store";
 import { resetStores } from "@/test/stores";
 import { Fleet } from "./Fleet";
@@ -216,4 +218,56 @@ it("show_for_the_already_focused_character_still_focuses_its_card", async () => 
   await user.keyboard("{Enter}");
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   await waitFor(() => expect(card("Dara")).toHaveFocus());
+});
+
+function steered(): Snapshot {
+  const goal = demoSnapshot(Date.now()).characters[0].goal!;
+  return snapshot({
+    characters: [
+      character({ name: "Ayla", goal: { ...goal, source: "pinned" }, stuck: "sem progresso" }),
+      character({ name: "Brom", supervisor: { state: "paused", restarts_last_hour: 0, next_restart_at: null, reason: null } }),
+    ],
+    control: { pins: [{ character: "Ayla", achievement: goal.achievement, objective: 0 }], skips: [], paused: ["Brom"] },
+  });
+}
+
+it("cards_show_pinned_paused_and_stuck", () => {
+  load(steered());
+  render(<Fleet />);
+  expect(within(card("Ayla")).getByText("pinned")).toBeInTheDocument();
+  expect(within(card("Ayla")).getByText("Stuck")).toHaveAttribute("title", "sem progresso");
+  expect(within(card("Brom")).getByText("Paused")).toBeInTheDocument();
+  expect(tile("Fleet health")).toHaveTextContent("1 paused");
+  act(() => useSettings.getState().setLanguage("pt-BR"));
+  expect(within(card("Ayla")).getByText("fixado")).toBeInTheDocument();
+  expect(within(card("Ayla")).getByText("Travado")).toBeInTheDocument();
+  expect(within(card("Brom")).getByText("Pausado")).toBeInTheDocument();
+  expect(tile("Saúde da frota")).toHaveTextContent("1 pausado");
+});
+
+it("right_click_on_a_card_opens_its_menu_and_steers_without_opening_details", async () => {
+  const user = userEvent.setup();
+  const api = createDemoCommandApi();
+  const resume = vi.spyOn(api, "resume");
+  setCommandApiFactory(() => api);
+  onTestFinished(() => setCommandApiFactory(null));
+  load(steered());
+  render(<Fleet />);
+
+  fireEvent.contextMenu(card("Ayla"));
+  for (const name of ["Open details", "Pause", "Skip current goal", "Unpin", "Automatic mode"]) {
+    expect(await screen.findByRole("menuitem", { name })).toBeInTheDocument();
+  }
+  await user.keyboard("{Escape}");
+
+  fireEvent.contextMenu(card("Brom"));
+  expect(await screen.findByRole("menuitem", { name: "Skip current goal" })).toHaveAttribute("data-disabled");
+  expect(screen.queryByRole("menuitem", { name: "Unpin" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("menuitem", { name: "Resume" }));
+  expect(resume).toHaveBeenCalledWith("Brom");
+  expect(useSettings.getState().detailCharacter).toBeNull();
+
+  fireEvent.contextMenu(card("Brom"));
+  await user.click(await screen.findByRole("menuitem", { name: "Open details" }));
+  expect(useSettings.getState().detailCharacter).toBe("Brom");
 });

@@ -19,6 +19,7 @@ import { useToasts } from "@/state/toasts";
 import { CharacterDetail } from "@/workspaces/CharacterDetail";
 import { ComingSoon } from "@/workspaces/ComingSoon";
 import { Fleet } from "@/workspaces/Fleet";
+import { Planner } from "@/workspaces/Planner";
 import { Settings } from "@/workspaces/Settings";
 
 const noop = () => {};
@@ -134,6 +135,8 @@ function WorkspaceView({ workspace }: { workspace: Workspace }) {
       return <Settings />;
     case "fleet":
       return detail === null ? <Fleet /> : <CharacterDetail name={detail} />;
+    case "planner":
+      return <Planner />;
     default:
       return <ComingSoon workspace={workspace} />;
   }

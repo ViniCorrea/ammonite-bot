@@ -149,12 +149,14 @@ it("settings_stay_reachable_while_offline", async () => {
   expect(screen.getByRole("button", { name: "Add connection" })).toBeInTheDocument();
 });
 
-it("rail_planner_shows_coming_later_and_economy_is_disabled", async () => {
+it("rail_opens_planner_activity_is_coming_later_and_economy_is_disabled", async () => {
   const user = userEvent.setup();
   renderApp();
   act(() => socket().goLive());
   await user.click(screen.getByRole("button", { name: "Planner" }));
-  expect(screen.getByText("Coming later")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Re-plan now" })).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Activity" }));
+  expect(await screen.findByText("Coming later")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Economy" })).toBeDisabled();
 });
 

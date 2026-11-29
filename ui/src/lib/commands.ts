@@ -2,9 +2,11 @@
 import type { Profile } from "@/connection/profiles";
 import { messages } from "@/i18n/messages";
 import { LANGUAGE_NAME, type Language } from "@/i18n/types";
+import type { ControlState } from "@/protocol/ControlState";
 import type { SettingsStore, Workspace } from "@/state/settings";
+import type { SteeringCommand } from "@/state/steering";
 
-export type CommandGroup = "goTo" | "characters" | "connection" | "view";
+export type CommandGroup = "goTo" | "characters" | "control" | "connection" | "view";
 
 export type PaletteCommand = {
   id: string;
@@ -36,6 +38,8 @@ export function buildCommands(a: {
   reconnect(): void;
   setReducedMotion(v: SettingsStore["reducedMotion"]): void;
   setLanguage?(v: Language): void;
+  /** Só ao vivo: sem isto o grupo de controle não aparece. */
+  steer?: { control: ControlState; run(cmd: SteeringCommand): void };
 }): PaletteCommand[] {
   const lang = a.language ?? "en";
   const t = messages(lang);
@@ -64,6 +68,7 @@ export function buildCommands(a: {
         },
       }),
     ),
+    ...steeringCommands(a.characters, a.steer, lang),
     ...a.profiles
       .filter((p) => p.id !== a.activeId)
       .map(
@@ -92,4 +97,36 @@ export function buildCommands(a: {
     });
   }
   return commands;
+}
+
+// PERF: duas buscas lineares por personagem nas listas de pausa e fixação; cinco personagens.
+function steeringCommands(
+  characters: string[],
+  steer: { control: ControlState; run(cmd: SteeringCommand): void } | undefined,
+  lang: Language,
+): PaletteCommand[] {
+  if (!steer) return [];
+  const { control, run } = steer;
+  const t = messages(lang);
+  const command = (label: string, cmd: SteeringCommand): PaletteCommand => ({
+    id: cmd.type === "replan" ? "replan" : `${cmd.type}:${cmd.character}`,
+    group: "control",
+    label,
+    run: () => run(cmd),
+  });
+  return [
+    command(t.steering.replanNow, { type: "replan" }),
+    ...characters.flatMap((character) => {
+      const paused = control.paused.includes(character);
+      return [
+        paused
+          ? command(t.menu.resumeCharacter(character), { type: "resume", character })
+          : command(t.menu.pauseCharacter(character), { type: "pause", character }),
+        command(t.menu.autoCharacter(character), { type: "auto", character }),
+        ...(control.pins.some((p) => p.character === character)
+          ? [command(t.menu.unpinCharacter(character), { type: "unpin", character })]
+          : []),
+      ];
+    }),
+  ];
 }
