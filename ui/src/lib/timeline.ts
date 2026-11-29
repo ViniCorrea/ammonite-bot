@@ -7,8 +7,16 @@ import type { ActivityEvent } from "@/state/types";
 
 export type Activity = "fight" | "gather" | "craft" | "logistics" | "rest";
 
-/** Um bloco da faixa; `count` passos seguidos da mesma atividade e do mesmo desfecho. */
+/**
+ * Um bloco da faixa; `count` passos seguidos da mesma atividade e do mesmo desfecho. `start` e
+ * `end` são a parte visível (cortada na janela); `fullStart` e `fullEnd` são o bloco inteiro.
+ * `id` é o `seq` do `StepStarted` do primeiro passo: não muda com a janela andando nem quando
+ * o bloco cresce, então serve de chave estável para o React e para o balão.
+ */
 export type Segment = {
+  id: number;
+  fullStart: number;
+  fullEnd: number;
   start: number;
   end: number;
   activity: Activity;
@@ -47,10 +55,20 @@ export function activityOf(kind: StepKind): Activity {
   }
 }
 
-type Open = { start: number; step: StepInfo };
-type Raw = { start: number; end: number; activity: Activity; ok: boolean; labels: string[]; count: number; message: string | null };
+type Open = { start: number; step: StepInfo; seq: number };
+type Raw = {
+  id: number;
+  start: number;
+  end: number;
+  activity: Activity;
+  ok: boolean;
+  labels: string[];
+  count: number;
+  message: string | null;
+};
 
 const raw = (open: Open, end: number, ok: boolean, message: string | null): Raw => ({
+  id: open.seq,
   start: open.start,
   // Relógio torto não pode dar bloco de largura negativa.
   end: Math.max(open.start, end),
@@ -93,7 +111,7 @@ export function buildLanes(activity: ActivityEvent[], characters: CharacterView[
     const current = open.get(p.character);
     if (p.kind === "StepStarted") {
       if (current) lane.push(raw(current, Math.min(t, current.start + MAX_OPEN_MS), true, null));
-      open.set(p.character, { start: t, step: p.step });
+      open.set(p.character, { start: t, step: p.step, seq: e.seq });
     } else if (current && current.step.tick === p.step.tick) {
       lane.push(raw(current, t, p.ok, p.message));
       open.delete(p.character);
@@ -107,22 +125,26 @@ export function buildLanes(activity: ActivityEvent[], characters: CharacterView[
     if (current && c.supervisor.state === "running") {
       lane.push(raw(current, Math.min(botNow, current.start + MAX_OPEN_MS), true, null));
     }
-    lanes[c.name] = merge(clip(lane, from, botNow));
+    // Junta antes de cortar: um bloco juntado mantém o `id` do primeiro passo mesmo depois que
+    // esse passo sai da janela.
+    lanes[c.name] = clip(merge(lane.sort((a, b) => a.start - b.start)), from, botNow);
   }
   return lanes;
 }
 
-function clip(lane: Raw[], from: number, to: number): Raw[] {
-  const out: Raw[] = [];
+/** Corta só a geometria visível; `fullStart`/`fullEnd` guardam o bloco inteiro para o balão. */
+function clip(lane: Segment[], from: number, to: number): Segment[] {
+  const out: Segment[] = [];
   for (const s of lane) {
     if (s.end < from || s.start > to) continue;
     // Um bloco de largura zero na borda esquerda é só o fim de algo que já saiu da janela.
     if (s.end === from && s.start < from) continue;
     out.push({ ...s, start: Math.max(s.start, from), end: Math.min(s.end, to) });
   }
-  return out.sort((a, b) => a.start - b.start);
+  return out;
 }
 
+/** `lane` em ordem de início. */
 function merge(lane: Raw[]): Segment[] {
   const out: Raw[] = [];
   for (const s of lane) {
@@ -136,7 +158,18 @@ function merge(lane: Raw[]): Segment[] {
       out.push({ ...s, labels: [...s.labels] });
     }
   }
-  return out.map(({ labels, ...s }) => ({ ...s, label: joinLabels(labels) }));
+  return out.map(({ labels, ...s }) => ({ ...s, fullStart: s.start, fullEnd: s.end, label: joinLabels(labels) }));
+}
+
+/** O instante do evento mais novo (relógio do bot), ou -Infinity sem nenhum legível. */
+// PERF: um `Date.parse` por evento, só quando a lista muda (eventos de atividade).
+export function latestAt(activity: ActivityEvent[]): number {
+  let latest = -Infinity;
+  for (const e of activity) {
+    const t = Date.parse(e.at);
+    if (t > latest) latest = t;
+  }
+  return latest;
 }
 
 /** Minutos por atividade e falhas (contando cada passo de um bloco juntado). */

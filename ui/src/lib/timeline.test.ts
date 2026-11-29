@@ -1,7 +1,7 @@
 import { character } from "@/demo/fixtures";
 import type { StepKind } from "@/protocol/StepKind";
 import type { ActivityEvent } from "@/state/types";
-import { activityOf, buildLanes, laneSummary, MAX_OPEN_MS, WINDOW_MS, type Segment } from "./timeline";
+import { activityOf, buildLanes, latestAt, laneSummary, MAX_OPEN_MS, WINDOW_MS, type Segment } from "./timeline";
 
 // Relógio do bot 5 min à frente do local: tudo aqui está no relógio do bot.
 const LOCAL = Date.parse("2026-11-29T12:00:00Z");
@@ -175,6 +175,35 @@ it("a_block_straddling_the_left_edge_is_trimmed", () => {
   expect(lanes.Ayla.map(pick)).toEqual([[left, left + 30 * S, "fight", true, 1]]);
 });
 
+it("a_trimmed_block_keeps_its_full_extent", () => {
+  const left = NOW - WINDOW_MS;
+  const lanes = buildLanes([started("Ayla", 1, left - 60 * S), finished("Ayla", 1, left + 30 * S)], [running], NOW);
+  expect(lanes.Ayla[0]).toMatchObject({ start: left, fullStart: left - 60 * S, fullEnd: left + 30 * S });
+});
+
+it("ids_are_stable_as_the_window_slides_even_when_the_first_merged_step_leaves", () => {
+  const left = NOW - WINDOW_MS;
+  const events = [
+    started("Ayla", 1, left + 10 * S),
+    finished("Ayla", 1, left + 50 * S),
+    started("Ayla", 2, left + 52 * S),
+    finished("Ayla", 2, left + 90 * S),
+    started("Ayla", 3, left + 30 * 60_000, "craft", "Craft"),
+    finished("Ayla", 3, left + 31 * 60_000, true, "craft"),
+  ];
+  const before = buildLanes(events, [running], NOW);
+  // 60 s depois o primeiro passo do bloco juntado já saiu da janela.
+  const after = buildLanes(events, [running], NOW + 60 * S);
+  expect(before.Ayla.map((s) => s.id)).toEqual([events[0].seq, events[4].seq]);
+  expect(after.Ayla.map((s) => s.id)).toEqual([events[0].seq, events[4].seq]);
+  expect(after.Ayla[0]).toMatchObject({ start: left + 60 * S, fullStart: left + 10 * S, count: 2 });
+});
+
+it("latest_at_finds_the_newest_event", () => {
+  expect(latestAt([])).toBe(-Infinity);
+  expect(latestAt([started("Ayla", 1, NOW - 5 * S), started("Ayla", 2, NOW + 3 * S), started("Ayla", 3, NOW)])).toBe(NOW + 3 * S);
+});
+
 it("bot_clock_ahead_of_local_still_places_events_in_the_window", () => {
   // Eventos dos últimos minutos no relógio do bot, que está 5 min à frente do local.
   const lanes = buildLanes([started("Ayla", 1, NOW - 2 * 60_000), finished("Ayla", 1, NOW - 60 * S)], [running], NOW);
@@ -211,6 +240,9 @@ it("activity_of_every_kind", () => {
 
 it("lane_summary_adds_minutes_and_errors", () => {
   const seg = (activity: Segment["activity"], minutes: number, ok = true, count = 1): Segment => ({
+    id: 1,
+    fullStart: 0,
+    fullEnd: minutes * 60_000,
     start: 0,
     end: minutes * 60_000,
     activity,

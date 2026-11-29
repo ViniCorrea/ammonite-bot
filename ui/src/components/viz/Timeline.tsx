@@ -2,7 +2,7 @@
 // um trilho "parado". Um só balão de detalhes para a tela inteira, não um por bloco.
 import { AlertTriangle } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { memo, useId, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { readable } from "@/lib/format";
 import { ACTIVITY_LABEL, type Activity, type Segment } from "@/lib/timeline";
@@ -36,7 +36,11 @@ type Props = {
   endLabel: string;
 };
 
-type Active = { lane: number; index: number; via: "hover" | "focus" };
+/** Um bloco pela identidade estável: o nome da faixa e o `id` do segmento, nunca o índice. */
+type BlockRef = { lane: string; id: number };
+type SetRef = React.Dispatch<React.SetStateAction<BlockRef | null>>;
+
+const sameRef = (a: BlockRef | null, lane: string, id: number) => a !== null && a.lane === lane && a.id === id;
 
 const TIME = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 
@@ -57,14 +61,41 @@ const TICKS = [
 ];
 
 export function Timeline({ lanes, from, to, clockOffsetMs, endLabel }: Props) {
-  const [active, setActive] = useState<Active | null>(null);
+  // Mouse e teclado têm cada um o seu bloco: sair de um bloco com o mouse volta o balão para o
+  // bloco com foco em vez de fechá-lo.
+  const [hover, setHover] = useState<BlockRef | null>(null);
+  const [focused, setFocused] = useState<BlockRef | null>(null);
+  // Esc fecha o balão do foco sem tirar o foco do bloco; voltar a focar reabre.
+  const [focusTipHidden, setFocusTipHidden] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const tipId = useId();
   const reduced = useReducedMotionPref();
   const width = Math.max(1, to - from);
 
-  // Um balão aberto por um bloco que sumiu (saiu da janela, foi juntado) fecha sozinho.
-  const shown = active && lanes[active.lane]?.segments[active.index] ? active : null;
+  // Um bloco que saiu da janela não tem balão.
+  const present = (r: BlockRef | null) =>
+    r !== null && lanes.some((l) => l.name === r.lane && l.segments.some((s) => s.id === r.id)) ? r : null;
+  const hoverShown = present(hover);
+  const shown = hoverShown ?? (focusTipHidden ? null : present(focused));
+  const shownKey = shown ? `${shown.lane}:${shown.id}` : null;
+  const hoverOpen = hoverShown !== null;
+
+  // Esc vale com o foco em qualquer lugar: o balão do mouse não depende do foco do teclado.
+  useEffect(() => {
+    if (shownKey === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (hoverOpen) setHover(null);
+      else setFocusTipHidden(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [shownKey, hoverOpen]);
+
+  const onFocusBlock = useCallback((r: BlockRef | null) => {
+    setFocused(r);
+    if (r) setFocusTipHidden(false);
+  }, []);
 
   const focusBlock = (lane: number, index: number) =>
     root.current?.querySelector<HTMLElement>(`[data-lane="${lane}"] [data-segment="${index}"]`)?.focus();
@@ -76,10 +107,6 @@ export function Timeline({ lanes, from, to, clockOffsetMs, endLabel }: Props) {
     const lane = Number(el.closest<HTMLElement>("[data-lane]")?.dataset.lane);
     const index = Number(el.dataset.segment);
     const segs = lanes[lane]?.segments ?? [];
-    if (e.key === "Escape") {
-      setActive(null);
-      return;
-    }
     let target: [number, number] | null = null;
     if (e.key === "ArrowLeft") target = [lane, Math.max(0, index - 1)];
     else if (e.key === "ArrowRight") target = [lane, Math.min(segs.length - 1, index + 1)];
@@ -127,9 +154,11 @@ export function Timeline({ lanes, from, to, clockOffsetMs, endLabel }: Props) {
             width={width}
             clockOffsetMs={clockOffsetMs}
             reduced={reduced}
-            active={shown?.lane === l ? shown.index : null}
+            shownId={shown?.lane === lane.name ? shown.id : null}
+            focusedId={focused?.lane === lane.name ? focused.id : null}
             tipId={tipId}
-            setActive={setActive}
+            setHover={setHover}
+            onFocusBlock={onFocusBlock}
           />
         ))}
       </div>
@@ -156,23 +185,37 @@ type LaneProps = {
   width: number;
   clockOffsetMs: number;
   reduced: boolean;
-  /** Índice do bloco com o balão nesta faixa. */
-  active: number | null;
+  /** `id` do bloco com o balão nesta faixa. */
+  shownId: number | null;
+  /** `id` do bloco com o foco do teclado nesta faixa. */
+  focusedId: number | null;
   tipId: string;
-  setActive: React.Dispatch<React.SetStateAction<Active | null>>;
+  setHover: SetRef;
+  onFocusBlock(r: BlockRef | null): void;
 };
 
-// PERF: `memo` com props primitivas para que passar o mouse numa faixa não redesenhe os blocos
-// das outras. A cada batida do relógio todas mudam mesmo assim (a janela anda): são algumas
-// centenas de divs a cada 2 s. Um `transform` único por faixa evitaria isso, ao custo de
-// recalcular as posições quando a janela pulasse.
-const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, active, tipId, setActive }: LaneProps) {
-  const { segments } = lane;
+// O relógio local só entra no balão: sem balão na faixa, uma diferença nova não a redesenha.
+function sameLaneProps(a: LaneProps, b: LaneProps): boolean {
+  for (const k of Object.keys(a) as (keyof LaneProps)[]) {
+    if (k === "clockOffsetMs" && a.shownId === null && b.shownId === null) continue;
+    if (!Object.is(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+// PERF: `memo` para que um evento sem atividade (log, estado de um personagem) ou o mouse numa
+// faixa não redesenhe as outras: o painel só refaz as faixas quando a atividade, os personagens
+// em execução ou o "agora" quantizado mudam. A cada 2 s (ou passo novo) a janela anda e todas
+// redesenham mesmo assim: algumas centenas de divs. Um `transform` único por faixa evitaria isso,
+// ao custo de recalcular as posições quando a janela pulasse.
+const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, shownId, focusedId, tipId, setHover, onFocusBlock }: LaneProps) {
+  const { segments, name } = lane;
   const pct = (t: number) => ((t - from) / width) * 100;
-  // Roving tabindex: um só bloco por faixa no Tab, o mais recente (ou o que está com o balão).
-  const tabbable = active ?? segments.length - 1;
-  const clearHover = () => setActive((a) => (a?.via === "hover" && a.lane === l ? null : a));
-  const clearFocus = () => setActive((a) => (a?.via === "focus" && a.lane === l ? null : a));
+  const shownIndex = shownId === null ? -1 : segments.findIndex((s) => s.id === shownId);
+  const shownSeg = shownIndex === -1 ? null : segments[shownIndex];
+  // Roving tabindex: um só bloco por faixa no Tab, o com foco ou, sem ele, o mais recente.
+  const focusedIndex = focusedId === null ? -1 : segments.findIndex((s) => s.id === focusedId);
+  const tabbable = focusedIndex === -1 ? segments.length - 1 : focusedIndex;
 
   return (
     <div data-lane={l} className="grid max-h-[64px] min-h-[40px] flex-1 grid-cols-[var(--lane-name)_1fr] items-center">
@@ -206,23 +249,24 @@ const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, 
             const size = pct(s.end) - left;
             return (
               <div
-                key={`${s.start}:${i}`}
+                key={s.id}
                 role="listitem"
                 data-segment={i}
                 tabIndex={i === tabbable ? 0 : -1}
                 aria-label={`${ACTIVITY_LABEL[s.activity]}${s.ok ? "" : ", failed"}`}
-                aria-describedby={active === i ? tipId : undefined}
-                onPointerEnter={() => setActive({ lane: l, index: i, via: "hover" })}
-                onPointerLeave={clearHover}
-                onFocus={() => setActive({ lane: l, index: i, via: "focus" })}
-                onBlur={clearFocus}
+                aria-describedby={shownId === s.id ? tipId : undefined}
+                onPointerEnter={() => setHover({ lane: name, id: s.id })}
+                onPointerLeave={() => setHover((h) => (sameRef(h, name, s.id) ? null : h))}
+                onFocus={() => onFocusBlock({ lane: name, id: s.id })}
+                // Indo para outro bloco, o `onFocus` dele vem logo depois e fica valendo.
+                onBlur={() => onFocusBlock(null)}
                 className={cn(
                   // A borda da cor do cartão abre 2 px entre dois blocos vizinhos; com o mínimo de
                   // 4 px de largura sobram 2 px de cor num passo curtíssimo.
                   "absolute inset-y-0 rounded-[3px] border-x border-card bg-clip-padding transition-[filter] duration-150",
                   "hover:brightness-125 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-foreground",
                   s.ok ? ACTIVITY_BG[s.activity] : "bg-status-critical",
-                  active === i && "brightness-125",
+                  shownId === s.id && "brightness-125",
                 )}
                 // Encosta no fim do trilho em vez de passar dele quando o mínimo de 4 px empurra.
                 style={{ left: `min(${left}%, calc(100% - 4px))`, width: `max(${size}%, 4px)` }}
@@ -253,12 +297,12 @@ const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, 
           />
         )}
         <AnimatePresence>
-          {active !== null && (
+          {shownSeg && (
             <Tip
               key="tip"
               id={tipId}
-              seg={segments[active]}
-              center={pct((segments[active].start + segments[active].end) / 2)}
+              seg={shownSeg}
+              center={pct((shownSeg.start + shownSeg.end) / 2)}
               clockOffsetMs={clockOffsetMs}
             />
           )}
@@ -266,7 +310,7 @@ const Lane = memo(function Lane({ lane, l, from, width, clockOffsetMs, reduced, 
       </div>
     </div>
   );
-});
+}, sameLaneProps);
 
 /** Triângulo vermelho apontando para o bloco que falhou; `inline` ao lado do texto de erros. */
 function Marker({ inline = false, ...props }: React.ComponentProps<"span"> & { inline?: boolean }) {
@@ -312,7 +356,7 @@ function Tip({ id, seg, center, clockOffsetMs }: { id: string; seg: Segment; cen
           <p className="mt-1 line-clamp-2 text-[12px] leading-4 text-foreground/85">{label}</p>
         )}
         <p className="mt-1.5 text-[11.5px] text-muted-foreground tabular-nums">
-          {TIME.format(seg.start - clockOffsetMs)} · {span(seg.end - seg.start)} · {seg.count}{" "}
+          {TIME.format(seg.fullStart - clockOffsetMs)} · {span(seg.fullEnd - seg.fullStart)} · {seg.count}{" "}
           {seg.count === 1 ? "action" : "actions"}
         </p>
         {seg.message !== null && (

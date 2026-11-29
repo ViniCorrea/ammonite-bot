@@ -5,7 +5,7 @@ import { motion } from "motion/react";
 import { useMemo, useState } from "react";
 import { ACTIVITY_BG, Timeline, type LaneView } from "@/components/viz/Timeline";
 import { useNow } from "@/hooks/useNow";
-import { ACTIVITIES, ACTIVITY_LABEL, buildLanes, laneSummary, WINDOW_MS, type Activity } from "@/lib/timeline";
+import { ACTIVITIES, ACTIVITY_LABEL, buildLanes, latestAt, laneSummary, WINDOW_MS, type Activity } from "@/lib/timeline";
 import { cn } from "@/lib/utils";
 import { useBot } from "@/state/store";
 
@@ -14,6 +14,9 @@ type PanelLane = LaneView & { minutes: Record<Activity, number> };
 
 /** Mais que o tempo de um pixel numa hora de ~1200 px (3 s): andar mais vezes não se veria. */
 const TICK_MS = 2_000;
+/** "Agora" anda em degraus deste tamanho: a diferença de relógio, refeita a cada evento, não
+ *  muda o "agora" entre duas batidas, e as faixas memorizadas continuam valendo. */
+const QUANTUM_MS = 2_000;
 /** Um passo que termina até aqui antes de "agora" ainda conta como em andamento. */
 const LIVE_EDGE_MS = 1_500;
 
@@ -29,13 +32,25 @@ export function TimelinePanel() {
   const [view, setView] = useState<View>("chart");
 
   const tick = useNow(TICK_MS, live);
-  const botNow = (live ? tick : (staleSince ?? tick)) + clockOffsetMs;
+  const latest = useMemo(() => latestAt(activity), [activity]);
+  // Ao vivo: em degraus, mas nunca antes do evento mais novo, senão um passo ou erro que acabou de
+  // chegar ficaria fora da janela até a próxima batida. Fora do ar: parado onde os dados pararam.
+  const botNow = live
+    ? Math.max(Math.floor((tick + clockOffsetMs) / QUANTUM_MS) * QUANTUM_MS, latest)
+    : Math.max((staleSince ?? tick) + clockOffsetMs, latest);
 
-  // PERF: refaz as faixas a cada evento e a cada batida (ver `buildLanes`); o `useMemo` só evita
-  // refazê-las quando a tela redesenha por outro motivo, como trocar de visão.
+  // Só o nome e o estado do supervisor importam às faixas: uma mudança de HP, ouro ou posição
+  // (CharacterUpdated) não as refaz.
+  const rosterKey = characters.map((c) => `${c.name}\u0000${c.supervisor.state}`).join("\n");
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- de propósito: muda só com a chave acima
+  const roster = useMemo(() => characters, [rosterKey]);
+
+  // PERF: refaz todas as faixas quando chega atividade, quando o elenco muda e a cada degrau de
+  // 2 s do "agora" (ver `buildLanes`). Log e estado de personagem não refazem nada; o `memo` das
+  // faixas depende disso.
   const lanes = useMemo<PanelLane[]>(() => {
-    const built = buildLanes(activity, characters, botNow);
-    return characters.map((c) => {
+    const built = buildLanes(activity, roster, botNow);
+    return roster.map((c) => {
       const segments = built[c.name] ?? [];
       const { minutes, errors } = laneSummary(segments);
       const last = segments.at(-1);
@@ -48,7 +63,7 @@ export function TimelinePanel() {
         pulsing: live && c.supervisor.state === "running" && last !== undefined && botNow - last.end < LIVE_EDGE_MS,
       };
     });
-  }, [activity, characters, botNow, live]);
+  }, [activity, roster, botNow, live]);
 
   const empty = lanes.every((l) => l.segments.length === 0);
   // Ocupação da frota: minutos com algum passo sobre minutos possíveis na janela.

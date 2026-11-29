@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { character, demoSnapshot, snapshot } from "@/demo/fixtures";
 import type { Event } from "@/protocol/Event";
@@ -115,4 +115,115 @@ it("now_freezes_when_the_data_goes_stale", async () => {
   act(() => document.querySelector<HTMLElement>('[data-segment][tabindex="0"]')!.focus());
   expect(await screen.findByRole("tooltip")).toHaveTextContent("1m 0s");
   expect(screen.getByText(/^frozen at /)).toBeInTheDocument();
+});
+
+type Step = { tick: number; kind: "fight" | "gather" | "craft"; label: string; decision: string };
+const step = (tick: number, kind: Step["kind"], label: string): Step => ({ tick, kind, label, decision: "d" });
+function pair(seq: number, name: string, s: Step, from: number, to: number, message: string | null = null): Event[] {
+  return [
+    { seq, at: iso(from), payload: { kind: "StepStarted", character: name, step: s } },
+    {
+      seq: seq + 1,
+      at: iso(to),
+      payload: { kind: "StepFinished", character: name, step: s, ok: message === null, error_code: null, message },
+    },
+  ];
+}
+const tabbable = (lane = 0) => document.querySelector<HTMLElement>(`[data-lane="${lane}"] [data-segment][tabindex="0"]`)!;
+
+it("focus_and_tooltip_stay_on_the_same_step_as_the_window_slides", () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const now = Date.now();
+  const min = 60_000;
+  load(
+    snapshot({
+      characters: [character({ name: "Ayla" })],
+      recent_events: [
+        // O mais velho sai da janela em 30 s.
+        ...pair(1, "Ayla", step(1, "fight", "Fight"), now - 60 * min - 30_000, now - 60 * min + 30_000),
+        ...pair(3, "Ayla", step(2, "gather", "Gather"), now - 40 * min, now - 39 * min),
+        ...pair(5, "Ayla", step(3, "craft", "Craft copper_bar"), now - 20 * min, now - 19 * min),
+      ],
+    }),
+    now,
+  );
+  render(<TimelinePanel />);
+  expect(document.querySelectorAll("[data-segment]")).toHaveLength(3);
+  const block = tabbable();
+  act(() => block.focus());
+  // Vai para o bloco do meio (Gather) com a seta.
+  act(() => {
+    block.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+  });
+  const gather = document.activeElement as HTMLElement;
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Gather");
+  act(() => {
+    vi.advanceTimersByTime(60_000);
+  });
+  expect(document.querySelectorAll("[data-segment]")).toHaveLength(2);
+  expect(document.activeElement).toBe(gather);
+  expect(gather.isConnected).toBe(true);
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Gather");
+  expect(screen.getByRole("tooltip")).not.toHaveTextContent("Craft");
+});
+
+it("a_step_newer_than_the_clock_shows_at_once_while_live", () => {
+  const now = Date.now();
+  load(
+    snapshot({
+      characters: [character({ name: "Ayla" })],
+      // O relógio do bot deu um passo à frente do medido: o evento é "do futuro".
+      recent_events: [{ seq: 1, at: iso(now + 5_000), payload: { kind: "StepStarted", character: "Ayla", step: step(1, "fight", "Fight") } }],
+    }),
+    now,
+  );
+  render(<TimelinePanel />);
+  expect(document.querySelectorAll("[data-segment]")).toHaveLength(1);
+});
+
+it("tooltip_shows_the_full_extent_of_a_block_cut_by_the_left_edge", () => {
+  const now = Date.now();
+  load(
+    snapshot({
+      characters: [character({ name: "Ayla" })],
+      recent_events: pair(1, "Ayla", step(1, "fight", "Fight"), now - 61 * 60_000, now - 59 * 60_000),
+    }),
+    now,
+  );
+  render(<TimelinePanel />);
+  act(() => tabbable().focus());
+  expect(screen.getByRole("tooltip")).toHaveTextContent("2m 0s");
+});
+
+it("leaving_another_block_with_the_pointer_keeps_the_focused_tooltip_and_escape_closes_hover", async () => {
+  const user = userEvent.setup();
+  const now = Date.now();
+  load(
+    snapshot({
+      characters: [character({ name: "Ayla" })],
+      recent_events: [
+        ...pair(1, "Ayla", step(1, "gather", "Gather"), now - 40 * 60_000, now - 39 * 60_000),
+        ...pair(3, "Ayla", step(2, "craft", "Craft copper_bar"), now - 20 * 60_000, now - 19 * 60_000),
+      ],
+    }),
+    now,
+  );
+  render(<TimelinePanel />);
+  const [gather, craft] = Array.from(document.querySelectorAll<HTMLElement>("[data-segment]"));
+  act(() => craft.focus());
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Craft copper bar");
+  await user.hover(gather);
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Gather");
+  await user.unhover(gather);
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Craft copper bar");
+  expect(craft).toHaveFocus();
+  // Esc fecha o balão do mouse mesmo com o foco fora da linha do tempo.
+  act(() => craft.blur());
+  await user.hover(gather);
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Gather");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("tooltip")).not.toBeInTheDocument());
 });
