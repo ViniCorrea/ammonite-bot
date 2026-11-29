@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "protocol"]
+default-members = [".", "protocol"]
 exclude = ["ui/src-tauri"]
 
 [package]
