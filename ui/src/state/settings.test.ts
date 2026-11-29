@@ -99,3 +99,31 @@ it("switching_or_deleting_the_active_profile_drops_the_focused_character", () =>
   store.getState().removeProfile("vm");
   expect(store.getState().focusedCharacter).toBeNull();
 });
+
+it("starts_with_portuguese_by_default", () => {
+  expect(createSettings(memory()).getState().language).toBe("pt-BR");
+});
+
+it("language_persists_alongside_reduced_motion", () => {
+  const storage = memory();
+  const store = createSettings(storage);
+  store.getState().setLanguage("en");
+  store.getState().setReducedMotion("on");
+  const reloaded = createSettings(storage).getState();
+  expect(reloaded.language).toBe("en");
+  expect(reloaded.reducedMotion).toBe("on");
+  // Trocar o idioma depois não pode apagar o movimento reduzido salvo.
+  const second = createSettings(storage);
+  second.getState().setLanguage("pt-BR");
+  const third = createSettings(storage).getState();
+  expect(third.language).toBe("pt-BR");
+  expect(third.reducedMotion).toBe("on");
+});
+
+it("legacy_prefs_without_language_keeps_motion_and_defaults_to_pt_br", () => {
+  const storage = memory();
+  storage.setItem("artifacts-control.prefs", JSON.stringify({ reducedMotion: "on" }));
+  const state = createSettings(storage).getState();
+  expect(state.reducedMotion).toBe("on");
+  expect(state.language).toBe("pt-BR");
+});

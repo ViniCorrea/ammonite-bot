@@ -1,7 +1,8 @@
-// Preferências da interface: perfis de conexão, movimento reduzido e a navegação atual.
-// Só perfis e movimento vão para o armazenamento do navegador; o resto vale por sessão.
+// Preferências da interface: perfis de conexão, movimento reduzido, idioma e a navegação atual.
+// Perfis, movimento e idioma vão para o armazenamento do navegador; o resto vale por sessão.
 import { create } from "zustand";
 import { loadProfiles, normalizeUrl, saveProfiles, type Profile } from "@/connection/profiles";
+import { DEFAULT_LANGUAGE, LANGUAGES, type Language } from "@/i18n/types";
 
 export type Workspace = "fleet" | "planner" | "activity" | "health" | "settings";
 export type ReducedMotion = "system" | "on" | "off";
@@ -18,6 +19,7 @@ export type SettingsStore = {
   profiles: Profile[];
   activeId: string;
   reducedMotion: ReducedMotion;
+  language: Language;
   workspace: Workspace;
   focusedCharacter: string | null;
   /** Sobe a cada pedido de foco num personagem, mesmo repetido: "Show Ayla" com a Ayla já em foco
@@ -28,29 +30,36 @@ export type SettingsStore = {
   removeProfile(id: string): void;
   setActive(id: string): void;
   setReducedMotion(v: ReducedMotion): void;
+  setLanguage(v: Language): void;
   go(w: Workspace): void;
   focusCharacter(name: string | null): void;
   setPaletteOpen(v: boolean): void;
 };
 
 type KeyValue = Pick<Storage, "getItem" | "setItem">;
+type SavedPrefs = { reducedMotion: ReducedMotion; language: Language };
 
 const PREFS_KEY = "artifacts-control.prefs";
 const MOTION: readonly ReducedMotion[] = ["system", "on", "off"];
 
-function loadMotion(storage: KeyValue): ReducedMotion {
+function loadPrefs(storage: KeyValue): SavedPrefs {
   try {
     const raw = storage.getItem(PREFS_KEY);
-    const v: unknown = raw === null ? null : (JSON.parse(raw) as { reducedMotion?: unknown }).reducedMotion;
-    return MOTION.includes(v as ReducedMotion) ? (v as ReducedMotion) : "system";
+    if (raw === null) return { reducedMotion: "system", language: DEFAULT_LANGUAGE };
+    const parsed = JSON.parse(raw) as { reducedMotion?: unknown; language?: unknown };
+    const reducedMotion = MOTION.includes(parsed.reducedMotion as ReducedMotion)
+      ? (parsed.reducedMotion as ReducedMotion)
+      : "system";
+    const language = LANGUAGES.includes(parsed.language as Language) ? (parsed.language as Language) : DEFAULT_LANGUAGE;
+    return { reducedMotion, language };
   } catch {
-    return "system";
+    return { reducedMotion: "system", language: DEFAULT_LANGUAGE };
   }
 }
 
-function saveMotion(storage: KeyValue, reducedMotion: ReducedMotion) {
+function savePrefs(storage: KeyValue, prefs: SavedPrefs) {
   try {
-    storage.setItem(PREFS_KEY, JSON.stringify({ reducedMotion }));
+    storage.setItem(PREFS_KEY, JSON.stringify(prefs));
   } catch {
     // Sem onde guardar; vale só nesta sessão.
   }
@@ -66,15 +75,21 @@ const nameOr = (name: string, url: string) => name.trim() || new URL(url).host;
  */
 export function createSettings(storage: KeyValue) {
   const { profiles, activeId } = loadProfiles(storage);
+  const prefs = loadPrefs(storage);
   return create<SettingsStore>()((set, get) => {
     const persistProfiles = () => {
       const s = get();
       saveProfiles(storage, { profiles: s.profiles, activeId: s.activeId });
     };
+    const persistPrefs = () => {
+      const s = get();
+      savePrefs(storage, { reducedMotion: s.reducedMotion, language: s.language });
+    };
     return {
       profiles,
       activeId,
-      reducedMotion: loadMotion(storage),
+      reducedMotion: prefs.reducedMotion,
+      language: prefs.language,
       workspace: "fleet",
       focusedCharacter: null,
       focusRequest: 0,
@@ -112,7 +127,11 @@ export function createSettings(storage: KeyValue) {
       },
       setReducedMotion(reducedMotion) {
         set({ reducedMotion });
-        saveMotion(storage, reducedMotion);
+        persistPrefs();
+      },
+      setLanguage(language) {
+        set({ language });
+        persistPrefs();
       },
       go: (workspace) => set({ workspace }),
       focusCharacter: (focusedCharacter) => set((s) => ({ focusedCharacter, focusRequest: s.focusRequest + 1 })),
