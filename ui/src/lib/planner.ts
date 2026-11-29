@@ -3,6 +3,7 @@ import { messages, stripAccents } from "@/i18n/messages";
 import type { Language } from "@/i18n/types";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { RankedView } from "@/protocol/RankedView";
+import type { SkipView } from "@/protocol/SkipView";
 import { humanize } from "./format";
 
 export type PlannerFilter = "all" | "active" | "blocked" | "pinned";
@@ -44,4 +45,18 @@ export function skipObjective(r: RankedView, c: CharacterView): number | null {
   if (c.goal?.achievement === r.code) return c.goal.objective;
   const left = r.objectives.filter((o) => o.remaining > 0);
   return (left.find((o) => o.executors.includes(c.name)) ?? left[0])?.index ?? null;
+}
+
+/**
+ * Pulos ainda valendo em `botNow` (relógio do bot). O bot só poda os de 1 h vencidos no próximo
+ * plano, então a lista pode trazer um que já acabou: mostrá-lo como ativo seria dado velho na tela.
+ * "Até reiniciar" sempre fica; expiração ilegível também (não dá para afirmar que venceu).
+ */
+// PERF: um `Date.parse` por pulo a cada batida do relógio do inspetor; são poucos pulos.
+export function activeSkips(skips: SkipView[], botNow: number): SkipView[] {
+  return skips.filter((s) => {
+    if (s.expires_at === null) return true;
+    const until = Date.parse(s.expires_at);
+    return Number.isNaN(until) || until > botNow;
+  });
 }

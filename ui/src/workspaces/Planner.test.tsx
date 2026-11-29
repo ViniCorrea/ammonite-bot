@@ -126,6 +126,31 @@ it("selection_and_arrows_drive_the_inspector", async () => {
   expect(row(/Chicken slayer/)).toHaveFocus();
 });
 
+it("inspector_hides_one_hour_skips_that_already_expired_on_the_bot_clock", async () => {
+  const user = userEvent.setup();
+  const now = Date.now();
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const skip = (character: string, expires_at: string | null) => ({
+    character,
+    achievement: "chicken_slayer",
+    objective: 0,
+    duration: expires_at === null ? ("session" as const) : ("one_hour" as const),
+    expires_at,
+  });
+  const snap = data();
+  snap.control.skips = [skip("Ayla", iso(now - 60_000)), skip("Brom", iso(now + 30 * 60_000))];
+  act(() => {
+    useBot.getState().onSnapshot(snap, now);
+    useBot.getState().onConn({ phase: "live" }, now);
+  });
+  useSettings.setState({ reducedMotion: "on", workspace: "planner" });
+  render(<App demo />);
+  await user.click(row(/Chicken slayer/));
+  expect(within(inspector()).getByRole("button", { name: "Stop skipping (Brom)" })).toBeInTheDocument();
+  expect(within(inspector()).queryByRole("button", { name: "Stop skipping (Ayla)" })).toBeNull();
+  expect(inspector()).toHaveTextContent("Skips");
+});
+
 it("pin_skip_unskip_and_replan_send_commands_with_undo", async () => {
   const user = userEvent.setup();
   const api = createDemoCommandApi();

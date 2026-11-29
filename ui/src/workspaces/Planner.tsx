@@ -16,10 +16,11 @@ import {
 } from "@/components/ui/context-menu";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { useNow } from "@/hooks/useNow";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { translateBot, useI18n } from "@/i18n";
 import { duration, humanize, integer, pointsPerHour, unblockHeadline } from "@/lib/format";
-import { blockReason, canPin, filterRanked, skipObjective, type PlannerFilter } from "@/lib/planner";
+import { activeSkips, blockReason, canPin, filterRanked, skipObjective, type PlannerFilter } from "@/lib/planner";
 import { clockTime } from "@/lib/status";
 import { cn } from "@/lib/utils";
 import type { ObjectiveView } from "@/protocol/ObjectiveView";
@@ -343,12 +344,19 @@ function ChoiceButton({ label, items }: { label: string; items: Choice[] }) {
   );
 }
 
+// Batida do relógio que esconde pulos de 1 h vencidos no inspetor.
+// PERF: um render do inspetor por batida; 5 s basta para um prazo em minutos.
+const SKIP_CLOCK_MS = 5_000;
+
 function Inspector({ r }: { r: RankedView }) {
   const { lang, t } = useI18n();
   const choices = useChoices(r);
   const control = useBot((s) => s.data?.control);
   const pins = control?.pins.filter((p) => p.achievement === r.code) ?? [];
-  const skips = control?.skips.filter((s) => s.achievement === r.code) ?? [];
+  const clockOffsetMs = useBot((s) => s.clockOffsetMs);
+  // Relógio do bot (local + diferença medida), na mesma noção dos cartões da frota.
+  const botNow = useNow(SKIP_CLOCK_MS) + clockOffsetMs;
+  const skips = activeSkips(control?.skips.filter((s) => s.achievement === r.code) ?? [], botNow);
   const stat = (label: string, value: string) => (
     <div>
       <dt className="text-[11px] text-muted-foreground">{label}</dt>

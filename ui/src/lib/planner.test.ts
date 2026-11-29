@@ -1,7 +1,8 @@
 import { character, demoSnapshot } from "@/demo/fixtures";
 import type { ObjectiveView } from "@/protocol/ObjectiveView";
 import type { RankedView } from "@/protocol/RankedView";
-import { canPin, skipObjective } from "./planner";
+import type { SkipView } from "@/protocol/SkipView";
+import { activeSkips, canPin, skipObjective } from "./planner";
 
 const o = (index: number, over: Partial<ObjectiveView> = {}): ObjectiveView => ({
   index,
@@ -42,4 +43,22 @@ it("skip_prefers_the_current_goal_then_executors_then_the_first_remaining", () =
   expect(skipObjective(view, character({ name: "Ayla" }))).toBe(2);
   expect(skipObjective(view, character({ name: "Brom" }))).toBe(1);
   expect(skipObjective(r([o(0, { remaining: 0 })]), character())).toBeNull();
+});
+
+it("expired_one_hour_skips_are_hidden_by_bot_time_session_and_unreadable_stay", () => {
+  const botNow = Date.parse("2026-11-29T12:00:00Z");
+  const skip = (expires_at: string | null, over: Partial<SkipView> = {}): SkipView => ({
+    character: "Ayla",
+    achievement: "a",
+    objective: 0,
+    duration: "one_hour",
+    expires_at,
+    ...over,
+  });
+  const live = skip("2026-11-29T12:30:00Z");
+  const expired = skip("2026-11-29T11:59:59Z");
+  const exact = skip("2026-11-29T12:00:00Z");
+  const session = skip(null, { duration: "session" });
+  const unreadable = skip("nope");
+  expect(activeSkips([live, expired, exact, session, unreadable], botNow)).toEqual([live, session, unreadable]);
 });
