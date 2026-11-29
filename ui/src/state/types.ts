@@ -1,0 +1,36 @@
+import type { AccountView } from "@/protocol/AccountView";
+import type { CharacterView } from "@/protocol/CharacterView";
+import type { Event } from "@/protocol/Event";
+import type { EventPayload } from "@/protocol/EventPayload";
+import type { HealthView } from "@/protocol/HealthView";
+import type { PlannerView } from "@/protocol/PlannerView";
+
+export type FailReason = "unreachable" | "origin_refused" | "unauthorized" | "ws_refused" | "lost" | "timeout";
+
+export type ConnState = {
+  phase: "connecting" | "live" | "down" | "incompatible";
+  reason?: FailReason;
+  retryAt?: number;
+  botVersion?: number;
+};
+
+/** Eventos que contam como histórico; os de estado só substituem o estado atual. */
+export type ActivityEvent = Event & {
+  payload: Extract<EventPayload, { kind: "StepStarted" | "StepFinished" | "AchievementEarned" }>;
+};
+
+/** `endsAt` é no relógio local (ms epoch); `expiresAt` é o texto do jogo, usado como identidade. */
+export type CooldownAnchor = { expiresAt: string; endsAt: number; totalMs: number };
+
+/** O mesmo instante nos dois relógios, em ms epoch. */
+export type Clock = { local: number; bot: number };
+
+export type BotData = {
+  account: AccountView;
+  characters: CharacterView[];
+  planner: PlannerView;
+  health: HealthView;
+  activity: ActivityEvent[];
+  cooldowns: Record<string, CooldownAnchor>;
+  seq: number;
+};

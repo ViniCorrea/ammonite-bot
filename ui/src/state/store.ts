@@ -1,0 +1,52 @@
+import { create } from "zustand";
+import { clockOffset } from "@/lib/time";
+import type { Event } from "@/protocol/Event";
+import type { Hello } from "@/protocol/Hello";
+import type { Snapshot } from "@/protocol/Snapshot";
+import { applyEvent, fromSnapshot } from "./reducer";
+import type { BotData, Clock, ConnState } from "./types";
+
+export type BotStore = {
+  hello: Hello | null;
+  data: BotData | null;
+  conn: ConnState;
+  /** Instante local em que a conexão deixou de estar ao vivo; `null` ao vivo ou antes disso. */
+  staleSince: number | null;
+  /** Relógio do bot menos o local. */
+  clockOffsetMs: number;
+  onHello(h: Hello, now: number): void;
+  onSnapshot(s: Snapshot, now: number): void;
+  onEvent(e: Event, now: number): void;
+  onConn(c: ConnState, now: number): void;
+  reset(): void;
+};
+
+const initial = {
+  hello: null,
+  data: null,
+  conn: { phase: "connecting" } as ConnState,
+  staleSince: null,
+  clockOffsetMs: 0,
+};
+
+const clockAt = (now: number, offset: number): Clock => ({ local: now, bot: now + offset });
+
+// PERF: cada evento é um `set` e notifica todos os assinantes. Numa rajada, juntar eventos por
+// quadro reduziria os renders; o volume é limitado pelo cooldown do jogo.
+export const useBot = create<BotStore>()((set) => ({
+  ...initial,
+  onHello: (hello, now) => set({ hello, clockOffsetMs: clockOffset(hello.server_time, now) }),
+  onSnapshot: (s, now) => set((st) => ({ data: fromSnapshot(s, clockAt(now, st.clockOffsetMs)) })),
+  onEvent: (e, now) =>
+    set((st) => {
+      // Um `at` ilegível mantém a diferença já medida em vez de zerá-la.
+      const offset = Number.isNaN(Date.parse(e.at)) ? st.clockOffsetMs : clockOffset(e.at, now);
+      return { clockOffsetMs: offset, data: st.data && applyEvent(st.data, e, clockAt(now, offset)) };
+    }),
+  onConn: (conn, now) =>
+    set((st) => ({
+      conn,
+      staleSince: conn.phase === "live" ? null : st.conn.phase === "live" ? now : st.staleSince,
+    })),
+  reset: () => set(initial),
+}));
