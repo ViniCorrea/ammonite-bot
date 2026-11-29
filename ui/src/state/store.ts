@@ -44,9 +44,14 @@ export const useBot = create<BotStore>()((set) => ({
       return { clockOffsetMs: offset, data: st.data && applyEvent(st.data, e, clockAt(now, offset)) };
     }),
   onConn: (conn, now) =>
-    set((st) => ({
-      conn,
-      staleSince: conn.phase === "live" ? null : st.conn.phase === "live" ? now : st.staleSince,
-    })),
+    set((st) => {
+      // A nova tentativa a cada 30 s de um bot incompatível passa por "connecting" sem motivo;
+      // a tela de bloqueio fica até entrar ao vivo ou aparecer outra falha, em vez de piscar.
+      if (st.conn.phase === "incompatible" && conn.phase === "connecting" && conn.reason === undefined) return {};
+      return {
+        conn,
+        staleSince: conn.phase === "live" ? null : st.conn.phase === "live" ? now : st.staleSince,
+      };
+    }),
   reset: () => set(initial),
 }));

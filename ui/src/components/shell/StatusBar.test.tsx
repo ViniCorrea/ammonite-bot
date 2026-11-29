@@ -63,6 +63,8 @@ it("says_reconnecting_while_data_is_stale", () => {
   useBot.getState().onConn({ phase: "connecting", reason: "lost" }, NOW + 1);
   render(<StatusBar />);
   expect(screen.getByText("Reconnecting")).toBeInTheDocument();
+  // Sem notícias do bot, o tempo no ar não pode continuar contando.
+  expect(screen.queryByText(/bot up/)).not.toBeInTheDocument();
 });
 
 it("tags_demo_data", () => {

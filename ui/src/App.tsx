@@ -59,9 +59,12 @@ type Screen = "workspace" | "incompatible" | "offline" | "connecting";
 
 function Content({ reconnectNow }: { reconnectNow(): void }) {
   const workspace = useSettings((s) => s.workspace);
-  const phase = useBot((s) => s.conn.phase);
-  const failed = useBot((s) => s.conn.reason !== undefined);
+  const conn = useBot((s) => s.conn);
+  const staleSince = useBot((s) => s.staleSince);
   const hasData = useBot((s) => s.data !== null);
+  const url = useSettings((s) => activeProfile(s).url);
+  const phase = conn.phase;
+  const failed = conn.reason !== undefined;
 
   // Ajustes ficam sempre ao alcance: é lá que se conserta um endereço ou token errado.
   const screen: Screen =
@@ -81,7 +84,9 @@ function Content({ reconnectNow }: { reconnectNow(): void }) {
   return (
     <>
       <AnimatePresence initial={false}>
-        {stale && <ConnectionBanner key="banner" reconnectNow={reconnectNow} />}
+        {stale && (
+          <ConnectionBanner key="banner" conn={conn} staleSince={staleSince} url={url} reconnectNow={reconnectNow} />
+        )}
       </AnimatePresence>
       <motion.div
         // Troca de tela é um fade curto, sem deslizar: não deve parecer navegação de site.

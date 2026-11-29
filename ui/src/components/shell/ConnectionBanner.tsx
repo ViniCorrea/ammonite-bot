@@ -3,14 +3,24 @@ import { motion } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { useNow } from "@/hooks/useNow";
 import { clockTime, failMessage, secondsUntil } from "@/lib/status";
-import { activeProfile, useSettings } from "@/state/settings";
-import { useBot } from "@/state/store";
+import type { ConnState } from "@/state/types";
 
-/** Aviso sobre a tela com dados velhos: desde quando, por quê e quando tenta de novo. */
-export function ConnectionBanner({ reconnectNow }: { reconnectNow(): void }) {
-  const conn = useBot((s) => s.conn);
-  const staleSince = useBot((s) => s.staleSince);
-  const url = useSettings((s) => activeProfile(s).url);
+/**
+ * Aviso sobre a tela com dados velhos: desde quando, por quê e quando tenta de novo.
+ * Recebe o estado por props, não da loja: ao sair (conexão voltou) o `AnimatePresence` mantém
+ * as últimas props, e o aviso some mostrando o que mostrava, não "Stale data · Waiting…".
+ */
+export function ConnectionBanner({
+  conn,
+  staleSince,
+  url,
+  reconnectNow,
+}: {
+  conn: ConnState;
+  staleSince: number | null;
+  url: string;
+  reconnectNow(): void;
+}) {
   const now = useNow(1_000);
 
   const retryIn = conn.phase === "down" ? secondsUntil(conn.retryAt, now) : null;
@@ -44,16 +54,11 @@ export function ConnectionBanner({ reconnectNow }: { reconnectNow(): void }) {
             </>
           )}
         </p>
-        <Button
-          size="xs"
-          variant="outline"
-          disabled={connecting}
-          onClick={reconnectNow}
-          className="shrink-0"
-          aria-label="Reconnect now"
-        >
+        {/* Sempre habilitado: uma tentativa pendurada (socket meio aberto ao acordar) é
+            justamente quando o clique importa. O hook já segura cliques seguidos. */}
+        <Button size="xs" variant="outline" onClick={reconnectNow} className="shrink-0">
           {connecting ? <LoaderCircle className="animate-spin" /> : <RotateCw />}
-          {connecting ? "Reconnecting…" : "Reconnect now"}
+          Reconnect now
         </Button>
       </div>
     </motion.div>

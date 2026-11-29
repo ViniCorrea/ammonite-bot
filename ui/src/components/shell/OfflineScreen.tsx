@@ -2,6 +2,7 @@ import { RotateCw, Settings2, Unplug } from "lucide-react";
 import { motion } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { useNow } from "@/hooks/useNow";
+import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { failMessage, secondsUntil } from "@/lib/status";
 import { activeProfile, useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
@@ -13,6 +14,7 @@ export function OfflineScreen({ reconnectNow }: { reconnectNow(): void }) {
   const profile = useSettings(activeProfile);
   const go = useSettings((s) => s.go);
   const now = useNow(1_000);
+  const reduced = useReducedMotionPref();
 
   const retryIn = conn.phase === "down" ? secondsUntil(conn.retryAt, now) : null;
   const retrying = conn.phase === "connecting";
@@ -27,9 +29,18 @@ export function OfflineScreen({ reconnectNow }: { reconnectNow(): void }) {
         <span className="max-w-40 truncate text-foreground/80">{profile.name}</span>
         <span className="text-white/20">·</span>
         {retrying ? (
-          <motion.span animate={{ opacity: [0.5, 1, 0.5] }} transition={{ duration: 1.4, repeat: Infinity }}>
-            trying again…
-          </motion.span>
+          reduced ? (
+            <span>trying again…</span>
+          ) : (
+            // Opacidade não é desligada pelo `MotionConfig` reduzido; por isso a troca explícita.
+            <motion.span
+              data-pulse
+              animate={{ opacity: [0.5, 1, 0.5] }}
+              transition={{ duration: 1.4, repeat: Infinity }}
+            >
+              trying again…
+            </motion.span>
+          )
         ) : retryIn === null ? null : retryIn === 0 ? (
           "retrying now"
         ) : (
@@ -37,7 +48,8 @@ export function OfflineScreen({ reconnectNow }: { reconnectNow(): void }) {
         )}
       </p>
       <div className="mt-5 flex gap-2">
-        <Button onClick={reconnectNow} disabled={retrying}>
+        {/* Habilitado mesmo tentando: uma tentativa pode ficar pendurada; o hook segura repetições. */}
+        <Button onClick={reconnectNow}>
           <RotateCw />
           Retry now
         </Button>

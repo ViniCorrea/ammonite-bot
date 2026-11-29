@@ -45,6 +45,8 @@ it("strict_mode_leaves_exactly_one_socket_open", () => {
 it("switching_profile_closes_the_socket_and_opens_one_new", () => {
   renderApp();
   const first = socket();
+  act(() => first.goLive());
+  expect(useBot.getState().data).not.toBeNull();
   const before = FakeSocket.instances.length;
   act(() => {
     useSettings.getState().saveProfile(vm);
@@ -53,6 +55,9 @@ it("switching_profile_closes_the_socket_and_opens_one_new", () => {
   expect(first.closed).toBe(true);
   expect(FakeSocket.instances.length).toBe(before + 1);
   expect(socket().url).toBe("ws://vm:7878/api/ws");
+  // Os dados do bot antigo não podem aparecer sob o perfil novo.
+  expect(useBot.getState().data).toBeNull();
+  expect(useBot.getState().hello).toBeNull();
 });
 
 it("waking_the_tab_after_silence_resyncs_at_once", () => {
@@ -93,6 +98,22 @@ it("connecting_with_data_is_stale_too", () => {
   expect(document.querySelector("[data-stale]")).not.toBeNull();
   expect(screen.getByText("Waiting for the bot to answer…")).toBeInTheDocument();
   expect(screen.getByText("Reconnecting")).toBeInTheDocument();
+  // Tentativa pendurada (socket meio aberto ao acordar): é quando o botão mais importa.
+  expect(screen.getByRole("button", { name: "Reconnect now" })).toBeEnabled();
+});
+
+it("the_banner_leaves_without_flashing_a_placeholder", () => {
+  renderApp();
+  const s = socket();
+  act(() => s.goLive());
+  act(() => s.drop());
+  expect(screen.getByText("Connection lost.")).toBeInTheDocument();
+  act(() => useBot.getState().onConn({ phase: "live" }, Date.now()));
+  // Enquanto sai animando, o aviso mantém o texto de antes.
+  expect(screen.getByRole("status", { name: "Connection" })).toBeInTheDocument();
+  expect(screen.getByText("Connection lost.")).toBeInTheDocument();
+  expect(screen.queryByText(/Stale data|Waiting for the bot/)).not.toBeInTheDocument();
+  expect(document.querySelector("[data-stale]")).toBeNull();
 });
 
 it("down_without_data_shows_the_offline_screen", async () => {

@@ -16,7 +16,7 @@ export const RAIL_ITEMS: Item[] = [
 const SETTINGS: Item = { workspace: "settings", icon: Settings, shortcut: "," };
 
 const ITEM =
-  "relative grid size-9 place-items-center rounded-lg text-muted-foreground outline-none transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring";
+  "relative grid size-9 place-items-center rounded-lg text-muted-foreground transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring";
 
 export function Rail() {
   return (
@@ -27,7 +27,7 @@ export function Rail() {
       <Tooltip>
         <TooltipTrigger asChild>
           {/* Botão desabilitado não recebe ponteiro; o span segura a dica. */}
-          <span tabIndex={0} className="rounded-lg outline-none focus-visible:outline-2 focus-visible:outline-ring">
+          <span tabIndex={0} className="rounded-lg focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring">
             <button type="button" disabled aria-label="Economy" className={cn(ITEM, "opacity-35")}>
               <Coins className="size-[18px]" strokeWidth={1.75} />
             </button>

@@ -15,10 +15,11 @@ export function StatusBar({ demo = false }: { demo?: boolean }) {
   const hello = useBot((s) => s.hello);
   const offset = useBot((s) => s.clockOffsetMs);
   const profile = useSettings(activeProfile);
-  // Tempo no ar em minutos: bater a cada 15 s basta, e só com o Hello em mãos.
-  const now = useNow(15_000, hello !== null);
-
   const live = conn.phase === "live";
+  // Tempo no ar em minutos: bater a cada 15 s basta, e só ao vivo (fora do ar ele é omitido:
+  // contar sem notícias do bot seria inventar; o bot pode ter reiniciado nesse meio tempo).
+  const now = useNow(15_000, live && hello !== null);
+
   const label = connLabel(conn, data !== null);
   const left = data && rateLeftPct(data.health.rate);
   const latency = data?.health.latency_ms;
@@ -49,7 +50,7 @@ export function StatusBar({ demo = false }: { demo?: boolean }) {
           <span className={cn(left < 10 && "text-status-serious")}>hourly budget {Math.floor(left)}% left</span>
         )}
         {latency !== null && latency !== undefined && Number.isFinite(latency) && <span>{Math.round(latency)} ms</span>}
-        {!Number.isNaN(started) && <span>bot up {uptime(now + offset - started)}</span>}
+        {live && !Number.isNaN(started) && <span>bot up {uptime(now + offset - started)}</span>}
       </span>
     </footer>
   );

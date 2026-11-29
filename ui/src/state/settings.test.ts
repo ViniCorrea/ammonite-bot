@@ -85,3 +85,17 @@ it("broken_storage_still_gives_a_usable_store", () => {
   store.getState().setReducedMotion("off");
   expect(store.getState().reducedMotion).toBe("off");
 });
+
+it("switching_or_deleting_the_active_profile_drops_the_focused_character", () => {
+  const store = createSettings(memory());
+  store.getState().saveProfile(vm);
+  store.getState().focusCharacter("Ayla");
+  store.getState().setActive("vm");
+  expect(store.getState().focusedCharacter).toBeNull();
+  store.getState().focusCharacter("Brom");
+  store.getState().removeProfile("wsl");
+  expect(store.getState().focusedCharacter).toBe("Brom");
+  store.getState().saveProfile({ ...vm, id: "vm2" });
+  store.getState().removeProfile("vm");
+  expect(store.getState().focusedCharacter).toBeNull();
+});

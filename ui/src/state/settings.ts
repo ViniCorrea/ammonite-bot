@@ -92,12 +92,18 @@ export function createSettings(storage: KeyValue) {
         const s = get();
         if (s.profiles.length <= 1 || !s.profiles.some((p) => p.id === id)) return;
         const next = s.profiles.filter((p) => p.id !== id);
-        set({ profiles: next, activeId: s.activeId === id ? next[0].id : s.activeId });
+        // Apagar o perfil ativo troca de bot: o personagem em foco era do outro.
+        set(
+          s.activeId === id
+            ? { profiles: next, activeId: next[0].id, focusedCharacter: null }
+            : { profiles: next },
+        );
         persistProfiles();
       },
       setActive(id) {
         if (id === get().activeId || !get().profiles.some((p) => p.id === id)) return;
-        set({ activeId: id });
+        // Outro bot, outros personagens: o foco antigo não vale mais.
+        set({ activeId: id, focusedCharacter: null });
         persistProfiles();
       },
       setReducedMotion(reducedMotion) {

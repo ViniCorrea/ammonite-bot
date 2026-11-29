@@ -1,6 +1,6 @@
 import { AlertCircle, KeyRound, Pencil, Plus, Trash2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -175,23 +175,7 @@ function ProfileRow({
         <Button size="icon-xs" variant="ghost" onClick={editing ? onDone : onEdit} aria-label={`Edit ${profile.name}`}>
           <Pencil />
         </Button>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span>
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                disabled={onlyOne}
-                onClick={() => remove(profile.id)}
-                aria-label={`Delete ${profile.name}`}
-                className="hover:text-status-critical"
-              >
-                <Trash2 />
-              </Button>
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>{onlyOne ? "Keep at least one connection" : "Delete"}</TooltipContent>
-        </Tooltip>
+        <DeleteButton name={profile.name} disabled={onlyOne} onConfirm={() => remove(profile.id)} />
       </div>
       <AnimatePresence initial={false}>
         {editing && (
@@ -201,6 +185,56 @@ function ProfileRow({
         )}
       </AnimatePresence>
     </>
+  );
+}
+
+// Apagar pede um segundo clique: o primeiro só arma o botão por alguns segundos.
+const CONFIRM_MS = 3_000;
+
+function DeleteButton({ name, disabled, onConfirm }: { name: string; disabled: boolean; onConfirm(): void }) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), CONFIRM_MS);
+    return () => clearTimeout(t);
+  }, [armed]);
+
+  if (armed) {
+    return (
+      <motion.span initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} transition={{ duration: 0.14 }}>
+        <Button
+          size="xs"
+          variant="destructive"
+          autoFocus
+          onBlur={() => setArmed(false)}
+          onClick={onConfirm}
+          aria-label={`Confirm delete ${name}`}
+        >
+          <Trash2 />
+          Delete?
+        </Button>
+      </motion.span>
+    );
+  }
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        {/* Botão desabilitado não recebe ponteiro; o span segura a dica. */}
+        <span>
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            disabled={disabled}
+            onClick={() => setArmed(true)}
+            aria-label={`Delete ${name}`}
+            className="hover:text-status-critical"
+          >
+            <Trash2 />
+          </Button>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{disabled ? "Keep at least one connection" : "Delete"}</TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -321,7 +355,7 @@ function Motion() {
             aria-checked={value === c.value}
             onClick={() => set(c.value)}
             className={cn(
-              "relative h-7 rounded-md px-3.5 transition-colors outline-none focus-visible:outline-2 focus-visible:outline-ring",
+              "relative h-7 rounded-md px-3.5 transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring",
               value === c.value ? "text-foreground" : "text-muted-foreground hover:text-foreground",
             )}
           >

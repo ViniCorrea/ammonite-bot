@@ -58,7 +58,7 @@ export function TitleBar() {
         whileTap={{ scale: 0.97 }}
         onClick={() => setPaletteOpen(true)}
         aria-label="Search or run a command"
-        className="flex h-6 w-56 items-center gap-2 rounded-md border border-white/[0.07] bg-white/[0.03] pr-1 pl-2 text-[12px] text-muted-foreground transition-colors hover:border-white/[0.12] hover:bg-white/[0.05] hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        className="flex h-6 w-56 items-center gap-2 rounded-md border border-white/[0.07] bg-white/[0.03] pr-1 pl-2 text-[12px] text-muted-foreground transition-colors hover:border-white/[0.12] hover:bg-white/[0.05] hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         <Search className="size-3.5 opacity-70" />
         <span className="flex-1 text-left">Search or run…</span>
@@ -80,7 +80,7 @@ function ProfileMenu() {
     <DropdownMenu>
       <DropdownMenuTrigger
         aria-label={`Connection: ${profile.name}, ${label}`}
-        className="flex h-6 max-w-52 items-center gap-2 rounded-md px-2 text-[12px] text-muted-foreground transition-colors outline-none hover:bg-white/[0.05] hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring data-[state=open]:bg-white/[0.06] data-[state=open]:text-foreground"
+        className="flex h-6 max-w-52 items-center gap-2 rounded-md px-2 text-[12px] text-muted-foreground transition-colors hover:bg-white/[0.05] hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring data-[state=open]:bg-white/[0.06] data-[state=open]:text-foreground"
       >
         <ConnDot phase={phase} />
         <span className="truncate">{profile.name}</span>

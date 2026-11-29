@@ -60,6 +60,9 @@ it("a_profile_can_be_made_active_and_deleted", async () => {
   await user.click(screen.getByRole("button", { name: "Use VM" }));
   expect(useSettings.getState().activeId).not.toBe("wsl");
   await user.click(screen.getByRole("button", { name: "Delete VM" }));
+  // O primeiro clique só arma; nada sai da lista ainda.
+  expect(useSettings.getState().profiles).toHaveLength(2);
+  await user.click(screen.getByRole("button", { name: "Confirm delete VM" }));
   expect(useSettings.getState().profiles.map((p) => p.id)).toEqual(["wsl"]);
   expect(useSettings.getState().activeId).toBe("wsl");
 });
@@ -70,4 +73,12 @@ it("reduced_motion_has_three_choices", async () => {
   await user.click(screen.getByRole("radio", { name: "On" }));
   expect(useSettings.getState().reducedMotion).toBe("on");
   expect(screen.getByRole("radio", { name: "On" })).toHaveAttribute("aria-checked", "true");
+});
+
+it("an_armed_delete_disarms_when_focus_leaves", async () => {
+  const user = await addConnection("vm:7878");
+  await user.click(screen.getByRole("button", { name: "Delete VM" }));
+  await user.click(screen.getByRole("button", { name: "Add connection" }));
+  expect(screen.queryByRole("button", { name: "Confirm delete VM" })).not.toBeInTheDocument();
+  expect(useSettings.getState().profiles).toHaveLength(2);
 });

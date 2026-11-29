@@ -71,3 +71,14 @@ it("live_event_updates_the_data_and_reset_clears_it", () => {
     clockOffsetMs: 0,
   });
 });
+
+it("incompatible_holds_through_its_own_retry_until_live_or_another_failure", () => {
+  bot().onConn({ phase: "incompatible", botVersion: 1, retryAt: NOW + 30_000 }, NOW);
+  bot().onConn({ phase: "connecting" }, NOW + 30_000);
+  expect(bot().conn).toEqual({ phase: "incompatible", botVersion: 1, retryAt: NOW + 30_000 });
+  bot().onConn({ phase: "down", reason: "unreachable", retryAt: NOW + 31_000 }, NOW + 30_500);
+  expect(bot().conn.phase).toBe("down");
+  bot().onConn({ phase: "incompatible", botVersion: 1 }, NOW + 32_000);
+  bot().onConn({ phase: "live" }, NOW + 33_000);
+  expect(bot().conn.phase).toBe("live");
+});
