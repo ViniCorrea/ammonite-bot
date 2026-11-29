@@ -292,6 +292,18 @@ pub fn estimate_objective(
     estimate_objective_cached(k, market, npc_items, chars, obj, remaining, rates, &TrainCache::default())
 }
 
+/// Estima `remaining` unidades de `obj` avaliando SOMENTE o personagem `char_view`.
+/// Usado na validação e atribuição de metas fixadas pelo operador (pin): permite que um
+/// personagem fixe um objetivo que consegue executar ou destravar mesmo quando outro
+/// personagem da frota seria mais barato.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_for_character(
+    k: &Knowledge, market: Option<&Market>, npc_items: &[NpcItem], char_view: &CharView, obj: &Objective,
+    remaining: i32, rates: &RateTable, cache: &TrainCache,
+) -> Estimate {
+    estimate_objective_cached(k, market, npc_items, std::slice::from_ref(char_view), obj, remaining, rates, cache)
+}
+
 /// estimate_objective com o memo de treino compartilhado entre os objetivos de um refresh (os
 /// personagens não mudam dentro dele).
 #[allow(clippy::too_many_arguments)]

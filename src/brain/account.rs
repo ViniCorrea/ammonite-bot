@@ -18,17 +18,24 @@
 // personagens o relógio anda no ritmo do mais rápido, ou seja, ~1 refresh a cada
 // MARKET_REFRESH_TICKS ações de UM personagem (mesmo ritmo de parede da slice 4), não N vezes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
+use protocol::{
+    CharacterRequest, CommandError, CommandResult, PinRequest, SkipRequest, UnpinRequest,
+    UnskipRequest,
+};
 
+use crate::brain::control::Control;
 use crate::models::Skills;
-use crate::world::market::{may_spend, Market};
-use crate::planner::rank::{Choice, Goal, Ranked};
-use crate::world::models::{AccountAchievement, Achievement, GeHistoryEntry, GeOrder, NpcItem};
+use crate::planner::rank::{Choice, Decision, Goal, Ranked};
 use crate::telemetry::Telemetry;
+use crate::world::knowledge::Knowledge;
+use crate::world::market::{may_spend, Market};
+use crate::world::models::{AccountAchievement, Achievement, GeHistoryEntry, GeOrder, NpcItem};
 
 /// Gasto do dia (UTC). Zera quando o dia vira PARA FRENTE; relógio voltando não zera (um ajuste
 /// de relógio não pode liberar um teto novo). Custos negativos não descontam.
@@ -503,8 +510,11 @@ struct PlanJob {
     progress: Arc<Vec<AccountAchievement>>,
     current: HashMap<String, Goal>,
     skips: Vec<(String, Goal)>,
+    pins: HashMap<String, (String, usize)>,
+    paused: HashSet<String>,
     now: u64,
     rates: crate::planner::cost::RateTable,
+    pruned_skips: bool,
 }
 
 #[derive(Debug, Default)]
@@ -574,6 +584,8 @@ pub struct AccountState {
     /// Por que cada meta foi escolhida no último plano (para a UI).
     pub choices: HashMap<String, Choice>,
     pub ranked: Arc<Vec<Ranked>>,
+    // Segundos individuais estimados para metas fixadas no último plano.
+    pin_seconds: HashMap<String, f64>,
     // Geração de progresso do último plano feito (None = nunca), pedido de replanejar (pulo de meta)
     // e o claim de quem está calculando agora.
     planned_gen: Option<u64>,
@@ -608,13 +620,25 @@ pub struct AccountState {
     pub requests: RequestBoard,
     // Última linha "banco cheio" da conta (ver note_bank_full).
     bank_full_logged_at: Option<tokio::time::Instant>,
+    // --- controle manual do operador (Stage 3) ---
+    control: Control,
+    // Caminho de `control.json`; `None` em testes unitários para não criar arquivos no repositório.
+    control_path: Option<PathBuf>,
+    // Personagens conhecidos/configurados da conta (além dos já vistos em `chars_seen`).
+    known_chars: BTreeSet<String>,
 }
 
 /// Handle do estado de conta: um por PROCESSO (criado em `main`, fora da closure reiniciável do
 /// supervisor), clonado para cada personagem. Clone = incremento de contador.
-/// A telemetria mora no handle (e não no estado travado) para quem a usa não precisar do lock.
+/// Telemetria, notificador de pausa e lock de persistência moram no handle (fora do lock do estado)
+/// para evitar segurar o lock principal através de `.await` ou I/O de disco.
 #[derive(Debug, Clone, Default)]
-pub struct AccountHandle(Arc<tokio::sync::Mutex<AccountState>>, Telemetry);
+pub struct AccountHandle {
+    state: Arc<tokio::sync::Mutex<AccountState>>,
+    telemetry: Telemetry,
+    pause_notify: Arc<tokio::sync::Notify>,
+    control_io: Arc<tokio::sync::Mutex<()>>,
+}
 
 /// Ticks da CONTA entre leituras do banco inteiro (mesmo ritmo do antigo cache por personagem,
 /// agora 1 leitura por período para todos).
@@ -627,9 +651,384 @@ impl AccountHandle {
     /// Telemetria desligada.
     pub fn new() -> AccountHandle { AccountHandle::default() }
 
-    pub fn with_telemetry(t: Telemetry) -> AccountHandle { AccountHandle(Arc::default(), t) }
+    pub fn with_telemetry(t: Telemetry) -> AccountHandle {
+        let mut state = AccountState::default();
+        if let Some(snap) = t.snapshot() {
+            for c in snap.characters {
+                state.known_chars.insert(c.name);
+            }
+        }
+        AccountHandle {
+            state: Arc::new(tokio::sync::Mutex::new(state)),
+            telemetry: t,
+            pause_notify: Arc::default(),
+            control_io: Arc::default(),
+        }
+    }
 
-    pub fn telemetry(&self) -> &Telemetry { &self.1 }
+    pub fn telemetry(&self) -> &Telemetry { &self.telemetry }
+
+    /// Notificador disparado em toda mudança de pausa (`cmd_pause`/`cmd_resume`) para acordar
+    /// imediatamente o supervisor e o loop do personagem.
+    pub fn pause_notify(&self) -> Arc<tokio::sync::Notify> { self.pause_notify.clone() }
+
+    /// Registra nomes de personagens configurados para validação de comandos mesmo antes do
+    /// primeiro tick de cada um.
+    pub async fn register_characters(&self, names: &[String]) {
+        self.with(|a| {
+            for n in names {
+                a.known_chars.insert(n.clone());
+            }
+        })
+        .await;
+    }
+
+    /// Carrega `control.json` de `path` (ausente/corrompido → vazio + log), ativa persistência
+    /// nesse caminho e publica o `ControlState` inicial na telemetria.
+    pub async fn load_control(&self, path: PathBuf) {
+        let loaded = Control::load_or_default(&path);
+        let now = Utc::now();
+        let view = self.with(|a| {
+            a.control = loaded;
+            a.control_path = Some(path);
+            a.control.view(now)
+        }).await;
+        self.telemetry.control_changed(view);
+    }
+
+    /// `who` está pausado pelo operador?
+    pub async fn is_paused(&self, who: &str) -> bool {
+        self.with(|a| a.control.is_paused(who)).await
+    }
+
+    /// Libera pedidos, claims e reservas do quadro de `who` ao entrar em pausa, preservando
+    /// `chars_seen` e o pin em `Control`.
+    pub async fn release_for_pause(&self, who: &str) {
+        self.with(|a| {
+            a.requests.forget_character(who);
+            a.goals.remove(who);
+            a.choices.remove(who);
+            if let Some(w) = &mut a.window_goals {
+                w.remove(who);
+            }
+        })
+        .await;
+        if self.telemetry.is_enabled() {
+            self.telemetry.goal(who, None);
+            self.telemetry.character_stuck(who, None);
+        }
+    }
+
+    // Grava o snapshot mais recente de `Control` em disco sem segurar o lock de `AccountState`
+    // durante o I/O, serializando escritas concorrentes com `control_io`.
+    async fn persist_control(&self) {
+        let _io = self.control_io.lock().await;
+        let snapshot = self.with(|a| {
+            a.control_path.clone().map(|path| (a.control.clone(), path))
+        }).await;
+        if let Some((control, path)) = snapshot
+            && let Err(e) = control.save_atomic(&path)
+        {
+            crate::live_log::log_line(&format!("controle: falha ao salvar {}: {e}", path.display()));
+        }
+    }
+
+    /// Replaneja imediatamente sobre o estado atual da conta (`chars_seen` + `achievements` +
+    /// `progress`), funcionando inclusive no tick 0 ou com TODOS os personagens pausados.
+    /// Atualiza `goals`/`choices`/`ranked`, auto-limpa pins concluídos e empurra `PlannerView` +
+    /// `GoalView` de cada personagem para a telemetria.
+    pub async fn replan_now(&self, k: &Knowledge) {
+        let job = self.with(|a| a.begin_plan_now()).await;
+        let Some(job) = job else { return };
+        self.execute_plan_job(k, job, true).await;
+    }
+
+    async fn execute_plan_job(&self, k: &Knowledge, job: PlanJob, push_all_goals: bool) {
+        let started = std::time::Instant::now();
+        let rates = job.rates;
+        let pruned_skips = job.pruned_skips;
+        let out = crate::planner::plan(&crate::planner::PlanInputs {
+            knowledge: k,
+            market: job.market.as_deref(),
+            npc_items: job.npc_items.as_deref().unwrap_or(&[]),
+            chars: &job.chars,
+            bank: job.bank,
+            achievements: &job.achievements,
+            progress: &job.progress,
+            current: &job.current,
+            skips: &job.skips,
+            pins: &job.pins,
+            paused: &job.paused,
+            now_tick: job.now,
+            rates: &rates,
+        });
+        let ms = started.elapsed().as_millis();
+        let now_utc = Utc::now();
+        let (lines, control_changed) = self.with(|a| {
+            let (lines, pins_cleared) = a.apply_plan(out, ms, rates);
+            let expired_pruned = a.control.prune_expired_skips(now_utc);
+            let changed = pruned_skips || pins_cleared || expired_pruned;
+            // PERF: a vista (ranking inteiro, ~91 conquistas) só é montada com a telemetria ligada.
+            if self.telemetry.is_enabled() {
+                self.telemetry.planner(a.planner_view(ms));
+                if push_all_goals {
+                    a.push_goal_views(&self.telemetry);
+                }
+                if changed {
+                    self.telemetry.control_changed(a.control.view(now_utc));
+                }
+            }
+            (lines, changed)
+        }).await;
+        if control_changed {
+            self.persist_control().await;
+        }
+        for l in lines {
+            crate::live_log::log_line(&l);
+        }
+    }
+
+    async fn set_paused_cmd(&self, k: &Knowledge, character: String, paused: bool) -> CommandResult {
+        let now = Utc::now();
+        let res = self.with(|a| {
+            a.ensure_known_character(&character, now)?;
+            let changed = a.control.set_paused(character.clone(), paused);
+            if changed {
+                a.plan_dirty = true;
+                self.telemetry.control_changed(a.control.view(now));
+            }
+            Ok(changed)
+        }).await;
+        let changed = match res {
+            Ok(c) => c,
+            Err(err) => return err,
+        };
+        self.pause_notify.notify_waiters();
+        if changed {
+            self.persist_control().await;
+            let verb = if paused { "pausado" } else { "retomado" };
+            crate::live_log::log_line(&format!("controle: {character} {verb}"));
+            self.replan_now(k).await;
+        }
+        let control = self.with(|a| a.control.view(Utc::now())).await;
+        CommandResult { ok: true, error: None, control }
+    }
+
+    /// Fixa um objetivo de conquista para `req.character` após validação individual.
+    pub async fn cmd_pin(&self, k: &Knowledge, req: PinRequest) -> CommandResult {
+        let now_utc = Utc::now();
+        let prep = self.with(|a| {
+            a.ensure_known_character(&req.character, now_utc)?;
+            if !a.chars_seen.contains_key(&req.character) {
+                return Err(a.cmd_err(
+                    "cannot_execute",
+                    format!("personagem '{}' ainda não carregou estado do jogo", req.character),
+                    now_utc,
+                ));
+            }
+            Ok(a.snapshot_job_for_validation(now_utc))
+        }).await;
+        let job = match prep {
+            Ok(job) => job,
+            Err(res) => return res,
+        };
+
+        let rates = job.rates;
+        let validation = crate::planner::validate_pin(
+            &crate::planner::PlanInputs {
+                knowledge: k,
+                market: job.market.as_deref(),
+                npc_items: job.npc_items.as_deref().unwrap_or(&[]),
+                chars: &job.chars,
+                bank: job.bank,
+                achievements: &job.achievements,
+                progress: &job.progress,
+                current: &job.current,
+                skips: &job.skips,
+                pins: &job.pins,
+                paused: &job.paused,
+                now_tick: job.now,
+                rates: &rates,
+            },
+            &req.character,
+            &req.achievement,
+            req.objective.map(|o| o as usize),
+        );
+
+        let resolved_obj = match validation {
+            Ok((idx, _goal)) => idx,
+            Err((code, message)) => {
+                return self.with(|a| a.cmd_err(&code, message, Utc::now())).await;
+            }
+        };
+
+        let now = Utc::now();
+        self.with(|a| {
+            a.control.set_pin(req.character.clone(), req.achievement.clone(), resolved_obj);
+            a.control.remove_skip(&req.character, &req.achievement, resolved_obj);
+            a.goal_skips.retain(|(w, g, _)| {
+                !(w == &req.character && g.achievement == req.achievement && g.objective == resolved_obj)
+            });
+            a.plan_dirty = true;
+            self.telemetry.control_changed(a.control.view(now));
+        }).await;
+        self.persist_control().await;
+        crate::live_log::log_line(&format!(
+            "controle: {} fixado em {} #{}",
+            req.character, req.achievement, resolved_obj
+        ));
+        self.replan_now(k).await;
+        let control = self.with(|a| a.control.view(Utc::now())).await;
+        CommandResult { ok: true, error: None, control }
+    }
+
+    /// Remove a fixação de `req.character` e replaneja.
+    pub async fn cmd_unpin(&self, k: &Knowledge, req: UnpinRequest) -> CommandResult {
+        let now = Utc::now();
+        let res = self.with(|a| {
+            a.ensure_known_character(&req.character, now)?;
+            let removed = a.control.clear_pin(&req.character);
+            if removed {
+                a.plan_dirty = true;
+                self.telemetry.control_changed(a.control.view(now));
+            }
+            Ok(removed)
+        }).await;
+        let removed = match res {
+            Ok(r) => r,
+            Err(err) => return err,
+        };
+        if removed {
+            self.persist_control().await;
+            crate::live_log::log_line(&format!("controle: pin removido de {}", req.character));
+            self.replan_now(k).await;
+        }
+        let control = self.with(|a| a.control.view(Utc::now())).await;
+        CommandResult { ok: true, error: None, control }
+    }
+
+    /// Pula um objetivo de conquista para `req.character` (1h persistido ou sessão).
+    pub async fn cmd_skip(&self, k: &Knowledge, req: SkipRequest) -> CommandResult {
+        let now = Utc::now();
+        let obj = req.objective as usize;
+        let res = self.with(|a| {
+            a.ensure_known_character(&req.character, now)?;
+            if req.achievement.is_empty()
+                || (!a.achievements.is_empty() && !a.achievements.iter().any(|x| x.code == req.achievement))
+            {
+                return Err(a.cmd_err(
+                    "unknown_achievement",
+                    format!("conquista '{}' não encontrada", req.achievement),
+                    now,
+                ));
+            }
+            a.control.add_skip(req.character.clone(), req.achievement.clone(), obj, req.duration, now);
+            if a.control.pin_of(&req.character) == Some((req.achievement.as_str(), obj)) {
+                a.control.clear_pin(&req.character);
+            }
+            a.plan_dirty = true;
+            self.telemetry.control_changed(a.control.view(now));
+            Ok(())
+        }).await;
+        if let Err(err) = res {
+            return err;
+        }
+        self.persist_control().await;
+        crate::live_log::log_line(&format!(
+            "controle: {} pulou {} #{} ({:?})",
+            req.character, req.achievement, req.objective, req.duration
+        ));
+        self.replan_now(k).await;
+        let control = self.with(|a| a.control.view(Utc::now())).await;
+        CommandResult { ok: true, error: None, control }
+    }
+
+    /// Remove um pulo de `req.character` em `(req.achievement, req.objective)` e replaneja.
+    pub async fn cmd_unskip(&self, k: &Knowledge, req: UnskipRequest) -> CommandResult {
+        let now = Utc::now();
+        let obj = req.objective as usize;
+        let res = self.with(|a| {
+            a.ensure_known_character(&req.character, now)?;
+            let removed = a.control.remove_skip(&req.character, &req.achievement, obj);
+            let before_internal = a.goal_skips.len();
+            a.goal_skips.retain(|(w, g, _)| {
+                !(w == &req.character && g.achievement == req.achievement && g.objective == obj)
+            });
+            let internal_removed = a.goal_skips.len() != before_internal;
+            if removed {
+                self.telemetry.control_changed(a.control.view(now));
+            }
+            if removed || internal_removed {
+                a.plan_dirty = true;
+            }
+            Ok((removed, internal_removed))
+        }).await;
+        let (removed, internal_removed) = match res {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        if removed {
+            self.persist_control().await;
+            crate::live_log::log_line(&format!(
+                "controle: pulo removido de {} em {} #{}",
+                req.character, req.achievement, req.objective
+            ));
+        }
+        if removed || internal_removed {
+            self.replan_now(k).await;
+        }
+        let control = self.with(|a| a.control.view(Utc::now())).await;
+        CommandResult { ok: true, error: None, control }
+    }
+
+    /// Pausa `req.character`, acorda o supervisor/loop e replaneja liberando suas vagas.
+    pub async fn cmd_pause(&self, k: &Knowledge, req: CharacterRequest) -> CommandResult {
+        self.set_paused_cmd(k, req.character, true).await
+    }
+
+    /// Retoma `req.character`, acorda o supervisor/loop e replaneja imediatamente.
+    pub async fn cmd_resume(&self, k: &Knowledge, req: CharacterRequest) -> CommandResult {
+        self.set_paused_cmd(k, req.character, false).await
+    }
+
+    /// Remove pin e todos os pulos de `req.character` (preservando o estado de pausa) e replaneja.
+    pub async fn cmd_auto(&self, k: &Knowledge, req: CharacterRequest) -> CommandResult {
+        let now = Utc::now();
+        let res = self.with(|a| {
+            a.ensure_known_character(&req.character, now)?;
+            let changed = a.control.clear_auto(&req.character);
+            let before_internal = a.goal_skips.len();
+            a.goal_skips.retain(|(w, _, _)| w != &req.character);
+            let internal_changed = a.goal_skips.len() != before_internal;
+            if changed {
+                self.telemetry.control_changed(a.control.view(now));
+            }
+            if changed || internal_changed {
+                a.plan_dirty = true;
+            }
+            Ok((changed, internal_changed))
+        }).await;
+        let (changed, internal_changed) = match res {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        if changed {
+            self.persist_control().await;
+            crate::live_log::log_line(&format!("controle: {} voltou ao modo automático", req.character));
+        }
+        if changed || internal_changed {
+            self.replan_now(k).await;
+        }
+        let control = self.with(|a| a.control.view(Utc::now())).await;
+        CommandResult { ok: true, error: None, control }
+    }
+
+    /// Força replanejamento imediato sobre o estado atual da conta.
+    pub async fn cmd_replan(&self, k: &Knowledge) -> CommandResult {
+        self.replan_now(k).await;
+        let control = self.with(|a| a.control.view(Utc::now())).await;
+        CommandResult { ok: true, error: None, control }
+    }
 
     /// Itens do banco para o tick `char_tick` de `who`: se o snapshot da conta venceu e ninguém
     /// está lendo, ESTE personagem lê (fora do lock) e troca; senão usa o que houver (mesmo
@@ -674,7 +1073,7 @@ impl AccountHandle {
         // Mesmo teto do refresh do mercado (não conta a fila do limitador): leitura pendurada não
         // segura o claim para sempre. O que já chegou é aplicado.
         let timed_out = crate::client::timeout_excluding_limiter(crate::brain::economy::REFRESH_TIMEOUT, reading).await.is_err();
-        let log = self.with(|a| a.apply_progress_read(catalog, progress, timed_out, &self.1)).await;
+        let log = self.with(|a| a.apply_progress_read(catalog, progress, timed_out, &self.telemetry)).await;
         drop(claim);
         if let Some(l) = log { crate::live_log::log_line(&l); }
     }
@@ -687,30 +1086,14 @@ impl AccountHandle {
     // thread do runtime de quem pegou o claim — a cada 50 ticks de conta, enquanto os outros estão
     // no cooldown do servidor. block_in_place/spawn_blocking evitariam segurar a thread, mas pedem
     // runtime multi-thread / dados 'static; não compensa para algo tão raro.
-    pub async fn refresh_plan(&self, k: &crate::world::knowledge::Knowledge, who: &str, char_tick: usize) {
+    pub async fn refresh_plan(&self, k: &Knowledge, who: &str, char_tick: usize) {
         let job = self.with(|a| {
             let at = a.observe_tick(who, char_tick);
             a.begin_plan(at)
         }).await;
         let Some((claim, job)) = job else { return };
-        let started = std::time::Instant::now();
-        let rates = job.rates;
-        let out = crate::planner::plan(&crate::planner::PlanInputs {
-            knowledge: k, market: job.market.as_deref(), npc_items: job.npc_items.as_deref().unwrap_or(&[]),
-            chars: &job.chars, bank: job.bank, achievements: &job.achievements, progress: &job.progress,
-            current: &job.current, skips: &job.skips, now_tick: job.now, rates: &rates,
-        });
-        let ms = started.elapsed().as_millis();
-        let lines = self.with(|a| {
-            let lines = a.apply_plan(out, ms, rates);
-            // PERF: a vista (ranking inteiro, ~91 conquistas) só é montada com a telemetria ligada.
-            if self.1.is_enabled() {
-                self.1.planner(a.planner_view(ms));
-            }
-            lines
-        }).await;
+        self.execute_plan_job(k, job, false).await;
         drop(claim);
-        for l in lines { crate::live_log::log_line(&l); }
     }
 
     /// UI: vistas da meta de `who` e da conta (ver `telemetry_views`), montadas E publicadas sob o
@@ -722,11 +1105,11 @@ impl AccountHandle {
     pub async fn publish_views(
         &self, who: &str, assigned: Option<&crate::planner::AssignedGoal>, units: i32, account: &str, now: DateTime<Utc>,
     ) {
-        if !self.1.is_enabled() { return; }
+        if !self.telemetry.is_enabled() { return; }
         self.with(|a| {
             let (goal, view) = a.telemetry_views(who, assigned, units, account, now);
-            self.1.goal(who, goal);
-            self.1.account(view);
+            self.telemetry.goal(who, goal);
+            self.telemetry.account(view);
         }).await;
     }
 
@@ -734,7 +1117,7 @@ impl AccountHandle {
     /// atravessa um `.await`. Um pânico dentro de `f` solta o lock no unwind (o Mutex do tokio
     /// não envenena).
     pub async fn with<R>(&self, f: impl FnOnce(&mut AccountState) -> R) -> R {
-        let mut g = self.0.lock().await;
+        let mut g = self.state.lock().await;
         f(&mut g)
     }
 }
@@ -873,14 +1256,56 @@ impl AccountState {
     fn planner_view(&self, ms: u128) -> protocol::PlannerView {
         // O plano seguinte vence quando a próxima leitura de progresso vencer.
         let next = self.progress_read_at.map_or(0, |t| t + PLAN_REFRESH_TICKS) as u64;
+        let pins: HashMap<String, (String, usize)> = self
+            .control
+            .pins()
+            .iter()
+            .map(|(ch, pin)| (ch.clone(), pin.clone()))
+            .collect();
         crate::telemetry::convert::planner_view(
             &self.ranked,
             &self.goals,
-            &HashMap::new(),
+            &pins,
             u32::try_from(ms).unwrap_or(u32::MAX),
             self.goals_gen,
             next,
         )
+    }
+
+    fn goal_view_for(
+        &self,
+        who: &str,
+        assigned: Option<&crate::planner::AssignedGoal>,
+        units: i32,
+    ) -> Option<protocol::GoalView> {
+        assigned.map(|g| {
+            let a = self.achievements.iter().find(|a| a.code == g.goal.achievement);
+            let total = a.and_then(|a| a.objectives.get(g.goal.objective)).map_or(0, |o| o.total);
+            let points = a.map_or(0, |a| a.points.max(0) as u32);
+            crate::telemetry::convert::goal_view(
+                &g.goal,
+                self.choices.get(who),
+                g.remaining - units,
+                total,
+                points,
+                g.seconds,
+            )
+        })
+    }
+
+    fn push_goal_views(&self, telemetry: &Telemetry) {
+        let now_tick = self.account_tick();
+        let mut names: BTreeSet<&str> = self.known_chars.iter().map(String::as_str).collect();
+        names.extend(self.chars_seen.keys().map(String::as_str));
+        for name in names {
+            let assigned = self.goal_for(name, now_tick);
+            let units = assigned.as_ref().map_or(0, |g| {
+                let key = crate::planner::goal_key(&g.goal);
+                self.goal_units(&key, g.generation)
+            });
+            let gv = self.goal_view_for(name, assigned.as_ref(), units);
+            telemetry.goal(name, gv);
+        }
     }
 
     /// Vistas da meta de `who` e da conta para a UI. `units` = unidades contadas localmente
@@ -890,12 +1315,7 @@ impl AccountState {
     pub(crate) fn telemetry_views(
         &mut self, who: &str, assigned: Option<&crate::planner::AssignedGoal>, units: i32, account: &str, now: DateTime<Utc>,
     ) -> (Option<protocol::GoalView>, protocol::AccountView) {
-        let goal = assigned.map(|g| {
-            let a = self.achievements.iter().find(|a| a.code == g.goal.achievement);
-            let total = a.and_then(|a| a.objectives.get(g.goal.objective)).map_or(0, |o| o.total);
-            let points = a.map_or(0, |a| a.points.max(0) as u32);
-            crate::telemetry::convert::goal_view(&g.goal, self.choices.get(who), g.remaining - units, total, points, g.seconds)
-        });
+        let goal = self.goal_view_for(who, assigned, units);
         // Pontos do catálogo; sem a conquista lá, os do progresso.
         let (today, mut earned, mut earned_today) = (now.date_naive(), 0u32, 0u32);
         // PERF: reinterpreta o RFC 3339 de cada concluída a cada tick; guardar a data já
@@ -949,6 +1369,77 @@ impl AccountState {
     /// Quantos planos foram calculados neste processo (testes e log).
     pub fn plans_run(&self) -> u64 { self.plans_run }
 
+    fn knows_character(&self, name: &str) -> bool {
+        self.known_chars.contains(name) || self.chars_seen.contains_key(name)
+    }
+
+    fn cmd_err(&self, code: &str, message: String, now: DateTime<Utc>) -> CommandResult {
+        CommandResult {
+            ok: false,
+            error: Some(CommandError { code: code.into(), message }),
+            control: self.control.view(now),
+        }
+    }
+
+    fn ensure_known_character(&self, who: &str, now: DateTime<Utc>) -> Result<(), CommandResult> {
+        if self.knows_character(who) {
+            Ok(())
+        } else {
+            Err(self.cmd_err("unknown_character", format!("personagem '{who}' desconhecido"), now))
+        }
+    }
+
+    fn build_plan_job(&mut self, now: u64, now_utc: DateTime<Utc>) -> PlanJob {
+        self.goal_skips.retain(|(_, _, until)| *until > now);
+        let pruned_skips = self.control.prune_expired_skips(now_utc);
+        let mut skips: Vec<(String, Goal)> = self
+            .goal_skips
+            .iter()
+            .map(|(w, g, _)| (w.clone(), g.clone()))
+            .collect();
+        for (who, ach, obj) in self.control.active_skips(now_utc) {
+            skips.push((
+                who,
+                Goal {
+                    achievement: ach,
+                    objective: obj,
+                    kind: crate::planner::cost::WorkKind::Done,
+                    prerequisite: None,
+                    value: 0.0,
+                    since: 0,
+                },
+            ));
+        }
+        let pins: HashMap<String, (String, usize)> = self
+            .control
+            .pins()
+            .iter()
+            .map(|(ch, pin)| (ch.clone(), pin.clone()))
+            .collect();
+        let paused: HashSet<String> = self.control.paused().iter().cloned().collect();
+        // PERF: clones de ~5 Character, do mapa de metas e do banco (dezenas de pilhas) 1x por plano.
+        PlanJob {
+            market: self.market.clone(),
+            npc_items: self.npc_items.clone(),
+            chars: self.chars_seen.values().cloned().collect(),
+            bank: Arc::from(self.bank_items.clone()),
+            achievements: self.achievements.clone(),
+            progress: self.progress.clone(),
+            current: self.goals.clone(),
+            skips,
+            pins,
+            paused,
+            now,
+            rates: self.rates.clone(),
+            pruned_skips,
+        }
+    }
+
+    fn snapshot_job_for_validation(&mut self, now_utc: DateTime<Utc>) -> PlanJob {
+        let now = self.tick as u64;
+        self.build_plan_job(now, now_utc)
+    }
+
     /// Vencido → o claim + uma cópia das entradas. Sem dados (catálogo/progresso vazios, ninguém
     /// publicou) nunca vence. Tick 0 da conta espera: os personagens que começam juntos publicam
     /// no tick 0 e o 1º plano (tick ≥ 1) já vê todos.
@@ -958,27 +1449,61 @@ impl AccountState {
         self.planning.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
         self.planned_gen = Some(self.progress_gen);
         self.plan_dirty = false;
-        let now = at as u64;
-        self.goal_skips.retain(|(_, _, until)| *until > now);
-        // PERF: clones de ~5 Character, do mapa de metas e do banco (dezenas de pilhas) 1x por plano.
-        let job = PlanJob {
-            market: self.market.clone(),
-            npc_items: self.npc_items.clone(),
-            chars: self.chars_seen.values().cloned().collect(),
-            bank: Arc::from(self.bank_items.clone()),
-            achievements: self.achievements.clone(),
-            progress: self.progress.clone(),
-            current: self.goals.clone(),
-            skips: self.goal_skips.iter().map(|(w, g, _)| (w.clone(), g.clone())).collect(),
-            now,
-            rates: self.rates.clone(),
-        };
+        let job = self.build_plan_job(at as u64, Utc::now());
         Some((RefreshClaim(self.planning.clone()), job))
     }
 
-    /// Troca as metas; devolve as linhas de log (uma por personagem cuja meta mudou + o resumo).
-    fn apply_plan(&mut self, out: crate::planner::Plan, ms: u128, rates: crate::planner::cost::RateTable) -> Vec<String> {
+    /// Snapshot imediato para `replan_now` (sem gate `at >= 1` nem `planned_gen`).
+    fn begin_plan_now(&mut self) -> Option<PlanJob> {
+        if self.achievements.is_empty() || self.progress.is_empty() || self.chars_seen.is_empty() {
+            return None;
+        }
+        self.planned_gen = Some(self.progress_gen);
+        self.plan_dirty = false;
+        Some(self.build_plan_job(self.tick as u64, Utc::now()))
+    }
+
+    // Remove pins cuja conquista já foi concluída ou cujo objetivo chegou a `remaining <= 0`.
+    fn auto_clear_completed_pins(&mut self) -> (Vec<String>, bool) {
+        if self.achievements.is_empty() || self.progress.is_empty() {
+            return (Vec::new(), false);
+        }
+        let completed: Vec<(String, String, usize)> = self
+            .control
+            .pins()
+            .iter()
+            .filter_map(|(ch, (ach_code, obj_idx))| {
+                let prog = self.progress.iter().find(|p| p.code == *ach_code);
+                if prog.is_some_and(|p| p.completed_at.is_some()) {
+                    return Some((ch.clone(), ach_code.clone(), *obj_idx));
+                }
+                let ach = self.achievements.iter().find(|a| a.code == *ach_code)?;
+                let obj = ach.objectives.get(*obj_idx)?;
+                let done = prog.map_or(0, |p| {
+                    crate::planner::rank::progress_of(p, *obj_idx, &obj.type_, obj.target.as_deref())
+                });
+                let remaining = obj.total.saturating_sub(done.max(0));
+                (remaining <= 0).then(|| (ch.clone(), ach_code.clone(), *obj_idx))
+            })
+            .collect();
         let mut lines = Vec::new();
+        let mut cleared = false;
+        for (ch, ach_code, obj_idx) in completed {
+            if self.control.clear_pin(&ch) {
+                cleared = true;
+                lines.push(format!(
+                    "controle: pin de {} em {} #{} concluído; removido",
+                    ch, ach_code, obj_idx
+                ));
+            }
+        }
+        (lines, cleared)
+    }
+
+    /// Troca as metas; devolve as linhas de log (uma por personagem cuja meta mudou + o resumo) e
+    /// se algum pin concluído foi removido automaticamente.
+    fn apply_plan(&mut self, out: crate::planner::Plan, ms: u128, rates: crate::planner::cost::RateTable) -> (Vec<String>, bool) {
+        let (mut lines, pins_cleared) = self.auto_clear_completed_pins();
         let mut names: Vec<&String> = out.goals.keys().chain(self.goals.keys()).collect();
         names.sort();
         names.dedup();
@@ -1008,28 +1533,49 @@ impl AccountState {
         self.goals = out.goals;
         self.choices = out.choices;
         self.ranked = Arc::new(out.ranked);
+        self.pin_seconds = out.pin_seconds;
         self.plans_run += 1;
         // O claim do plano fica preso até aqui: planned_gen ainda é a geração lida no begin_plan.
         self.goals_gen = self.planned_gen.unwrap_or(0);
-        lines
+        (lines, pins_cleared)
     }
 
-    /// A meta de `who` agora (None: sem meta ou pulada até depois de `now`), com os restantes e os
-    /// segundos estimados do último ranking.
+    /// A meta de `who` agora (None: sem meta, pausado ou pulada até depois de `now`), com os
+    /// restantes e os segundos estimados do último ranking.
     pub fn goal_for(&self, who: &str, now: u64) -> Option<crate::planner::AssignedGoal> {
+        if self.control.is_paused(who) {
+            return None;
+        }
         let g = self.goals.get(who)?;
         if self.goal_skipped(who, g, now) { return None; }
+        let pinned = self.choices.get(who).is_some_and(|c| c.decision == Decision::Pinned);
+        let seconds = if pinned {
+            self.pin_seconds
+                .get(who)
+                .copied()
+                .or_else(|| crate::planner::goal_seconds(&self.ranked, g))
+                .unwrap_or(0.0)
+        } else {
+            crate::planner::goal_seconds(&self.ranked, g).unwrap_or(0.0)
+        };
         Some(crate::planner::AssignedGoal {
             goal: g.clone(),
             remaining: crate::planner::objective_of(&self.ranked, g).map_or(0, |o| o.remaining),
-            seconds: crate::planner::goal_seconds(&self.ranked, g).unwrap_or(0.0),
+            seconds,
             generation: self.goals_gen,
+            pinned,
         })
     }
 
-    /// `who` pulou a meta `g` até o tick da conta `until`? (mesma identidade da histerese).
+    /// `who` pulou a meta `g` até o tick da conta `until` ou por comando do operador?
     pub fn goal_skipped(&self, who: &str, g: &Goal, now: u64) -> bool {
-        self.goal_skips.iter().any(|(w, sg, until)| w == who && *until > now && crate::planner::same_goal(sg, g))
+        if self.goal_skips.iter().any(|(w, sg, until)| w == who && *until > now && crate::planner::same_goal(sg, g)) {
+            return true;
+        }
+        self.control
+            .active_skips(Utc::now())
+            .iter()
+            .any(|(w, ach, obj)| w == who && ach == &g.achievement && *obj == g.objective)
     }
 
     /// Pede um replanejamento sobre o progresso atual (degrau de pré-requisito alcançado, review
@@ -2237,6 +2783,250 @@ mod tests {
         for t in PLAN_REFRESH_TICKS..PLAN_REFRESH_TICKS + 2 { for who in ["a", "b"] { plan_tick(&h, &mock, &k, who, t).await; } }
         let now = h.with(|a| a.account_tick()).await;
         assert_ne!(h.with(|a| a.goal_for("a", now)).await.unwrap().generation, before.generation);
+    }
+
+    // --- controle manual, pin forte, auto-clear e replan_now (Stage 3, Task 3) ---
+
+    #[tokio::test]
+    async fn cmd_pin_assigns_persists_broadcasts_and_auto_clears_on_completion() {
+        use protocol::{EventPayload, GoalDecision, GoalSource, PinRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl_path = dir.path().join("control.json");
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into())]);
+        let (h, mock, k) = (AccountHandle::with_telemetry(t.clone()), plan_mock(0), plan_world());
+        h.load_control(ctrl_path.clone()).await;
+
+        for tick in 0..2 { plan_tick(&h, &mock, &k, "a", tick).await; }
+        let (_, mut rx) = t.subscribe().unwrap();
+
+        // Normalmente "a" escolhe chickens (2 pt); fixamos "ores" (1 pt).
+        let res = h.cmd_pin(&k, PinRequest { character: "a".into(), achievement: "ores".into(), objective: Some(0) }).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.control.pins.len(), 1);
+        assert_eq!(res.control.pins[0].achievement, "ores");
+        assert!(ctrl_path.exists(), "control.json persistido");
+
+        // Telemetria recebeu ControlChanged, PlannerView (pinned_by) e GoalView (Pinned).
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.control.pins.len(), 1);
+        let ores_ranked = snap.planner.ranked.iter().find(|r| r.code == "ores").unwrap();
+        assert_eq!(ores_ranked.pinned_by, vec!["a".to_string()]);
+        let gv = snap.characters[0].goal.as_ref().unwrap();
+        assert_eq!(gv.achievement, "ores");
+        assert_eq!(gv.source, GoalSource::Pinned);
+        assert_eq!(gv.why.as_ref().unwrap().decision, GoalDecision::Pinned);
+
+        let mut saw_control_changed = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev.payload, EventPayload::ControlChanged { .. }) {
+                saw_control_changed = true;
+            }
+        }
+        assert!(saw_control_changed, "deveria emitir ControlChanged");
+
+        // Conclui "ores" (50/50) e atualiza progresso + plano → pin é auto-limpo, persistido e emitido.
+        let mut done_prog = plan_progress(0);
+        done_prog[1].objectives[0].progress = 50;
+        mock.set_account_achievements(done_prog);
+        h.with(|a| a.request_progress_read()).await;
+        plan_tick(&h, &mock, &k, "a", 2).await;
+
+        let snap2 = t.snapshot().unwrap();
+        assert!(snap2.control.pins.is_empty(), "pin concluído deve auto-limpar");
+        let reloaded = crate::brain::control::Control::load_or_default(&ctrl_path);
+        assert_eq!(reloaded.pin_of("a"), None, "auto-clear persistido em control.json");
+        let now_tick = h.with(|a| a.account_tick()).await;
+        let next_goal = h.with(|a| a.goal_for("a", now_tick)).await.unwrap();
+        assert_eq!(next_goal.goal.achievement, "chickens");
+        assert!(!next_goal.pinned);
+    }
+
+    #[tokio::test]
+    async fn cmd_replan_and_cmd_pin_work_when_all_characters_are_paused() {
+        use protocol::{CharacterRequest, PinRequest};
+
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into()), ("b".into(), "miner".into())]);
+        let (h, mock, k) = (AccountHandle::with_telemetry(t.clone()), plan_mock(0), plan_world());
+        // Publica os dois personagens e carrega progresso sem precisar rodar tick >= 1.
+        let ca = plan_char("a");
+        let cb = plan_char("b");
+        h.with(|a| { a.publish_character(&ca); a.publish_character(&cb); }).await;
+        h.refresh_achievements(&mock, "a", 0, "acc").await;
+
+        // Pausa todos os personagens.
+        assert!(h.cmd_pause(&k, CharacterRequest { character: "a".into() }).await.ok);
+        assert!(h.cmd_pause(&k, CharacterRequest { character: "b".into() }).await.ok);
+        assert!(h.is_paused("a").await && h.is_paused("b").await);
+
+        let before_runs = h.with(|a| a.plans_run()).await;
+        let replan = h.cmd_replan(&k).await;
+        assert!(replan.ok);
+        assert_eq!(h.with(|a| a.plans_run()).await, before_runs + 1, "replan_now roda mesmo com todos pausados");
+        assert!(!t.snapshot().unwrap().planner.ranked.is_empty());
+
+        // Pin com todos pausados ainda valida e atualiza ControlState + PlannerView.pinned_by.
+        let pin = h.cmd_pin(&k, PinRequest { character: "a".into(), achievement: "ores".into(), objective: Some(0) }).await;
+        assert!(pin.ok, "{pin:?}");
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.control.pins.len(), 1);
+        let ores = snap.planner.ranked.iter().find(|r| r.code == "ores").unwrap();
+        assert_eq!(ores.pinned_by, vec!["a".to_string()]);
+        assert!(snap.characters[0].goal.is_none(), "pausado fica sem meta ativa");
+
+        // Ao retomar "a", ele imediatamente recebe a meta fixada.
+        assert!(h.cmd_resume(&k, CharacterRequest { character: "a".into() }).await.ok);
+        let snap2 = t.snapshot().unwrap();
+        assert_eq!(snap2.characters[0].goal.as_ref().unwrap().achievement, "ores");
+    }
+
+    #[tokio::test]
+    async fn cmd_skip_unskip_auto_and_release_for_pause_mutate_persist_and_broadcast() {
+        use protocol::{CharacterRequest, EventPayload, SkipDuration, SkipRequest, UnskipRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl_path = dir.path().join("control.json");
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into()), ("b".into(), "miner".into())]);
+        let (h, mock, k) = (AccountHandle::with_telemetry(t.clone()), plan_mock(0), plan_world());
+        h.load_control(ctrl_path.clone()).await;
+        for tick in 0..2 {
+            plan_tick(&h, &mock, &k, "a", tick).await;
+            plan_tick(&h, &mock, &k, "b", tick).await;
+        }
+        let (_, mut rx) = t.subscribe().unwrap();
+
+        // Personagem desconhecido é recusado.
+        let bad = h.cmd_pause(&k, CharacterRequest { character: "ghost".into() }).await;
+        assert!(!bad.ok);
+        assert_eq!(bad.error.as_ref().unwrap().code, "unknown_character");
+
+        // Skip de 1h muda meta de "a" de chickens → ores, persiste e emite ControlChanged.
+        let skipped = h.cmd_skip(&k, SkipRequest {
+            character: "a".into(), achievement: "chickens".into(), objective: 0, duration: SkipDuration::OneHour,
+        }).await;
+        assert!(skipped.ok);
+        assert_eq!(skipped.control.skips.len(), 1);
+        assert_eq!(t.snapshot().unwrap().characters[0].goal.as_ref().unwrap().achievement, "ores");
+        let reloaded = crate::brain::control::Control::load_or_default(&ctrl_path);
+        assert_eq!(reloaded.active_skips(Utc::now()).len(), 1);
+
+        // Unskip devolve chickens.
+        let unskipped = h.cmd_unskip(&k, UnskipRequest {
+            character: "a".into(), achievement: "chickens".into(), objective: 0,
+        }).await;
+        assert!(unskipped.ok);
+        assert!(unskipped.control.skips.is_empty());
+
+        // Auto limpa pin + skips de "a", preservando pausa se existir.
+        assert!(h.cmd_skip(&k, SkipRequest {
+            character: "a".into(), achievement: "ores".into(), objective: 0, duration: SkipDuration::Session,
+        }).await.ok);
+        assert!(h.cmd_pause(&k, CharacterRequest { character: "a".into() }).await.ok);
+        let auto = h.cmd_auto(&k, CharacterRequest { character: "a".into() }).await;
+        assert!(auto.ok);
+        assert!(auto.control.skips.is_empty());
+        assert!(auto.control.paused.contains(&"a".to_string()), "auto preserva estado de pausa");
+
+        // release_for_pause libera pedidos/claims do quadro mas mantém chars_seen e pin.
+        let req_id = h.with(|a| a.requests.post("copper_bar", 1, "b", 0).unwrap()).await;
+        assert!(h.with(|a| a.requests.claim(req_id, "a", 0)).await);
+        h.release_for_pause("a").await;
+        assert!(h.with(|a| a.requests.get(req_id).unwrap().is_open()).await, "claim liberado");
+        assert!(h.with(|a| a.chars_seen.contains_key("a")).await, "chars_seen preservado");
+
+        let mut control_events = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev.payload, EventPayload::ControlChanged { .. }) {
+                control_events += 1;
+            }
+        }
+        assert!(control_events >= 3, "esperava eventos ControlChanged: {control_events}");
+    }
+
+    #[tokio::test]
+    async fn cmd_pin_soft_blocked_stores_objective_refuses_hard_blocked_and_pause_notifies() {
+        use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile, Monster, Objective, Resource};
+        use protocol::{CharacterRequest, PinRequest, UnpinRequest};
+
+        let tile = |x, y, t: &str, c: &str| MapTile {
+            x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) },
+        };
+        let mon = |code: &str, level: i32, hp: i32, atk: i32| Monster {
+            critical_strike: 0, initiative: 0, effects: vec![], code: code.into(), name: code.into(), level, hp,
+            attack_fire: 0, attack_earth: atk, attack_water: 0, attack_air: 0, res_fire: 0, res_earth: 0, res_water: 0, res_air: 0,
+            min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let k = Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(4, 0, "monster", "wolf"), tile(5, 5, "bank", "bank")],
+            vec![mon("chicken", 1, 30, 5), mon("wolf", 8, 600, 80)],
+            vec![],
+        );
+        let achs = vec![
+            Achievement { code: "chickens".into(), name: "chickens".into(), points: 2,
+                objectives: vec![Objective { type_: "combat_kill".into(), target: Some("chicken".into()), total: 20 }] },
+            Achievement { code: "wolves".into(), name: "wolves".into(), points: 5,
+                objectives: vec![Objective { type_: "combat_kill".into(), target: Some("wolf".into()), total: 50 }] },
+            Achievement { code: "altar".into(), name: "altar".into(), points: 5,
+                objectives: vec![Objective { type_: "favor".into(), target: Some("altar".into()), total: 1 }] },
+        ];
+        let mk_prog = |wolf_done: i32| vec![
+            AccountAchievement { code: "chickens".into(), name: "chickens".into(), points: 2, completed_at: None,
+                objectives: vec![AccountObjective { type_: "combat_kill".into(), target: Some("chicken".into()), progress: 0, total: 20 }] },
+            AccountAchievement { code: "wolves".into(), name: "wolves".into(), points: 5, completed_at: None,
+                objectives: vec![AccountObjective { type_: "combat_kill".into(), target: Some("wolf".into()), progress: wolf_done, total: 50 }] },
+            AccountAchievement { code: "altar".into(), name: "altar".into(), points: 5, completed_at: None,
+                objectives: vec![AccountObjective { type_: "favor".into(), target: Some("altar".into()), progress: 0, total: 1 }] },
+        ];
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.set_achievements(achs);
+        mock.set_account_achievements(mk_prog(0));
+
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into())]);
+        let h = AccountHandle::with_telemetry(t.clone());
+        let mut c = plan_char("a");
+        c.level = 1;
+        h.with(|a| a.publish_character(&c)).await;
+        h.refresh_achievements(&mock, "a", 0, "acc").await;
+
+        // Hard-blocked (Unsupported) é recusado sem alterar ControlState.
+        let bad = h.cmd_pin(&k, PinRequest { character: "a".into(), achievement: "altar".into(), objective: Some(0) }).await;
+        assert!(!bad.ok);
+        assert_eq!(bad.error.as_ref().unwrap().code, "hard_blocked");
+        assert!(bad.control.pins.is_empty());
+
+        // Soft-blocked (wolf nível 8 para herói nível 1): aceito, guardado como ("wolves", 0) e
+        // atribuído como Unblock (pré-requisito de nível) com Decision::Pinned.
+        let ok = h.cmd_pin(&k, PinRequest { character: "a".into(), achievement: "wolves".into(), objective: None }).await;
+        assert!(ok.ok, "{ok:?}");
+        assert_eq!(ok.control.pins[0].achievement, "wolves");
+        assert_eq!(ok.control.pins[0].objective, 0);
+        let g = h.with(|a| a.goal_for("a", 0)).await.unwrap();
+        assert_eq!(g.goal.achievement, "wolves");
+        assert_eq!(g.goal.kind, crate::planner::cost::WorkKind::Unblock);
+        assert!(g.goal.prerequisite.is_some());
+        assert!(g.pinned);
+        assert!(g.seconds > 0.0 && g.seconds.is_finite());
+
+        // Subir 1 nível (pré-requisito intermediário) NÃO remove o pin enquanto wolves não conclui.
+        c.level = 2;
+        h.with(|a| a.publish_character(&c)).await;
+        h.replan_now(&k).await;
+        assert_eq!(t.snapshot().unwrap().control.pins.len(), 1);
+
+        // Unpin remove o pin e volta para chickens.
+        let unpin = h.cmd_unpin(&k, UnpinRequest { character: "a".into() }).await;
+        assert!(unpin.ok);
+        assert!(unpin.control.pins.is_empty());
+        assert_eq!(h.with(|a| a.goal_for("a", 0)).await.unwrap().goal.achievement, "chickens");
+
+        // pause_notify acorda tarefas em espera ao pausar/retomar.
+        let notify = h.pause_notify();
+        let waiter = tokio::spawn(async move { notify.notified().await });
+        tokio::task::yield_now().await;
+        assert!(h.cmd_pause(&k, CharacterRequest { character: "a".into() }).await.ok);
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter).await.expect("deveria acordar").unwrap();
     }
 }
 

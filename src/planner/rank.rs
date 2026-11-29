@@ -24,7 +24,7 @@
 //   graça ao terminar `o`. Só entre conquistas não bloqueadas de vez.
 // - pontos/hora(a) = valor(a) × 3600 / max(S(a), MIN_SECONDS).
 // - Ordem: pontos/hora decrescente (empate → código); bloqueadas de vez no fim, por código.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::planner::cost::{BlockReason, Estimate, Prereq, WorkKind};
 use crate::world::models::{AccountAchievement, AccountObjective, Achievement};
@@ -272,7 +272,7 @@ impl PrereqKey {
             Prereq::GetGear { name, monster } => PrereqKey::Gear(name.clone(), monster.clone()),
         }
     }
-    fn owner(&self) -> &str {
+    pub(crate) fn owner(&self) -> &str {
         match self { PrereqKey::Level(n) | PrereqKey::Train(n, _) | PrereqKey::Gear(n, _) => n }
     }
 }
@@ -440,6 +440,8 @@ pub enum Decision {
     Switched,
     /// Todas as opções que valem estritamente mais estavam com a vaga cheia.
     SlotsTaken,
+    /// Fixado manualmente pelo operador.
+    Pinned,
 }
 
 /// A explicação da meta de um personagem (só informa; não influencia a distribuição).
@@ -453,8 +455,70 @@ pub struct Choice {
     pub sharers: usize,                   // personagens na mesma vaga, contando este
 }
 
-/// Distribui metas (guloso com histerese). Personagens em ordem de NOME (não da entrada), então o
-/// resultado não depende da ordem nem da posição deles. Passos:
+// Resolve a opção fixada de `who` diretamente a partir de `ranked` (fallback quando o chamador
+// não passou avaliação individual em `pin_overrides`).
+fn resolve_pin_opt(
+    ranked: &[Ranked],
+    who: &str,
+    achievement: &str,
+    objective: usize,
+    pin_overrides: &HashMap<String, Goal>,
+) -> Option<Opt> {
+    if let Some(g) = pin_overrides.get(who)
+        && g.achievement == achievement
+        && g.objective == objective
+    {
+        let slot = match &g.prerequisite {
+            Some(p) => Slot::Prereq(PrereqKey::of(p)),
+            None => Slot::of(&g.kind, &g.achievement, g.objective),
+        };
+        return Some(Opt {
+            code: g.achievement.clone(),
+            objective: g.objective,
+            kind: g.kind.clone(),
+            prerequisite: g.prerequisite.clone(),
+            value: g.value,
+            slot,
+        });
+    }
+    let r = ranked.iter().find(|r| r.code == achievement)?;
+    let o = r.objectives.iter().find(|o| o.index == objective)?;
+    let value = if r.hard_blocked() {
+        r.priced_points_per_hour * HARD_PARTIAL_FACTOR
+    } else {
+        r.points_per_hour
+    };
+    match &o.estimate {
+        Estimate::Work { executors, kind, .. }
+            if *kind != WorkKind::Done && executors.iter().any(|e| e == who) =>
+        {
+            Some(Opt {
+                code: r.code.clone(),
+                objective: o.index,
+                kind: kind.clone(),
+                prerequisite: None,
+                value,
+                slot: Slot::of(kind, &r.code, o.index),
+            })
+        }
+        Estimate::Blocked { prerequisite: Some(p), prerequisite_seconds: Some(_), .. }
+            if PrereqKey::of(p).owner() == who =>
+        {
+            Some(Opt {
+                code: r.code.clone(),
+                objective: o.index,
+                kind: WorkKind::Unblock,
+                prerequisite: Some(p.clone()),
+                value,
+                slot: Slot::Prereq(PrereqKey::of(p)),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Distribui metas (guloso com histerese, sem pins nem pausas). Personagens em ordem de NOME
+/// (não da entrada), então o resultado não depende da ordem nem da posição deles. Passos:
 /// 1. Cada meta atual ainda VÁLIDA (mesma conquista/objetivo entre as opções do personagem, ou mesmo
 ///    PrereqKey) reserva a sua vaga, se couber.
 /// 2. Cada personagem pega a melhor opção com vaga livre (a própria vaga conta como livre). Com meta
@@ -462,22 +526,61 @@ pub struct Choice {
 ///    `since` fica e kind/prerequisite/value vêm do ranking novo. Sem opção → sem meta (L1 normal).
 pub fn assign<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<String, Goal>, now_tick: u64) -> HashMap<String, Goal> {
     // PERF: monta as explicações só para jogar fora; ≤ 5 personagens, e o refresh usa assign_explained.
-    assign_explained(ranked, chars, current, now_tick).0
+    let empty_pins = HashMap::new();
+    let empty_paused = HashSet::new();
+    let empty_overrides = HashMap::new();
+    assign_explained(ranked, chars, current, &empty_pins, &empty_paused, &empty_overrides, now_tick).0
 }
 
-/// `assign` mais o porquê de cada meta (mesmas chaves nos dois mapas).
+/// `assign` mais o porquê de cada meta (mesmas chaves nos dois mapas), respeitando metas fixadas
+/// (`pins` / `pin_overrides`) e personagens pausados (`paused`).
+///
+/// Ordem:
+/// 0. Personagens em `paused` ficam de fora (liberando vagas, mantendo o pin em `Control`).
+///    Personagens com pin válido reservam suas vagas primeiro (`Decision::Pinned`), ignorando
+///    histerese; os demais planejam em volta das vagas reservadas.
+/// 1. Reservas das metas atuais válidas (histerese) dos personagens não fixados.
+/// 2. Escolha gulosa das melhores opções com vaga livre.
 // PERF: O(personagens × opções) com clones de WorkKind/Prereq/String; 5 × ~centenas por refresh.
-pub fn assign_explained<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<String, Goal>, now_tick: u64)
-    -> (HashMap<String, Goal>, HashMap<String, Choice>) {
-    let mut names: Vec<&str> = chars.iter().map(|s| s.as_ref()).collect();
+pub fn assign_explained<S: AsRef<str>>(
+    ranked: &[Ranked],
+    chars: &[S],
+    current: &HashMap<String, Goal>,
+    pins: &HashMap<String, (String, usize)>,
+    paused: &HashSet<String>,
+    pin_overrides: &HashMap<String, Goal>,
+    now_tick: u64,
+) -> (HashMap<String, Goal>, HashMap<String, Choice>) {
+    let mut names: Vec<&str> = chars
+        .iter()
+        .map(|s| s.as_ref())
+        .filter(|n| !paused.contains(*n))
+        .collect();
     names.sort_unstable();
     names.dedup();
     let prereqs = prereq_options(ranked);
     let opts: Vec<Vec<Opt>> = names.iter().map(|n| options_for(ranked, &prereqs, n)).collect();
     let mut used: HashMap<Slot, usize> = HashMap::new();
-    // 1. Reservas das metas atuais válidas.
+    let mut out = HashMap::new();
+
+    // 0. Personagens fixados reservam suas vagas antes da histerese.
+    let mut pinned: Vec<Option<Opt>> = vec![None; names.len()];
+    for (ci, n) in names.iter().enumerate() {
+        let Some((ach, obj)) = pins.get(*n) else { continue };
+        let Some(opt) = resolve_pin_opt(ranked, n, ach, *obj, pin_overrides) else { continue };
+        *used.entry(opt.slot.clone()).or_insert(0) += 1;
+        let since = current
+            .get(*n)
+            .filter(|g| opt.same_goal(g))
+            .map_or(now_tick, |g| g.since);
+        out.insert((*n).to_string(), opt.goal(since));
+        pinned[ci] = Some(opt);
+    }
+
+    // 1. Reservas das metas atuais válidas (somente personagens sem pin ativo).
     let mut held: Vec<Option<usize>> = vec![None; names.len()];
     for (ci, n) in names.iter().enumerate() {
+        if pinned[ci].is_some() { continue; }
         let Some(g) = current.get(*n) else { continue };
         if let Some(oi) = opts[ci].iter().position(|o| o.same_goal(g)) {
             let slot = &opts[ci][oi].slot;
@@ -488,12 +591,13 @@ pub fn assign_explained<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: 
             }
         }
     }
-    // 2. Escolha.
-    let mut out = HashMap::new();
+
+    // 2. Escolha dos personagens sem pin ativo.
     // (personagem, índice da opção escolhida, motivo, alternativa recusada em Kept), para explicar
     // depois do laço.
     let mut picked: Vec<(usize, usize, Decision, Option<usize>)> = Vec::with_capacity(names.len());
     for (ci, n) in names.iter().enumerate() {
+        if pinned[ci].is_some() { continue; }
         let mine = held[ci].map(|oi| (oi, &opts[ci][oi]));
         let free = |used: &HashMap<Slot, usize>, o: &Opt| {
             mine.is_some_and(|(_, m)| m.slot == o.slot) || used.get(&o.slot).copied().unwrap_or(0) < o.slot.cap()
@@ -533,9 +637,10 @@ pub fn assign_explained<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: 
             out.insert(n.to_string(), g);
         }
     }
+
     // 3. Explicações: só agora `used` tem a ocupação final de cada vaga.
     // PERF: 2 Strings por personagem por refresh; irrelevante.
-    let choices = picked.into_iter().map(|(ci, oi, decision, rejected)| {
+    let mut choices: HashMap<String, Choice> = picked.into_iter().map(|(ci, oi, decision, rejected)| {
         let o = &opts[ci][oi];
         // Em Kept só vale a alternativa recusada; nos demais, a melhor de outra conquista.
         let other = match decision {
@@ -545,6 +650,17 @@ pub fn assign_explained<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: 
         let runner_up = other.map(|r| (r.code.clone(), r.value));
         (names[ci].to_string(), Choice { value: o.value, runner_up, decision, sharers: used[&o.slot] })
     }).collect();
+    for (ci, pin_opt) in pinned.into_iter().enumerate() {
+        let Some(o) = pin_opt else { continue };
+        let runner_up = opts[ci]
+            .iter()
+            .find(|r| r.code != o.code)
+            .map(|r| (r.code.clone(), r.value));
+        choices.insert(
+            names[ci].to_string(),
+            Choice { value: o.value, runner_up, decision: Decision::Pinned, sharers: used[&o.slot] },
+        );
+    }
     (out, choices)
 }
 
@@ -1016,7 +1132,10 @@ mod tests {
 
     // Roda assign_explained e confere que as metas são exatamente as de assign.
     fn explained(r: &[Ranked], chars: &[&str], current: &HashMap<String, Goal>) -> (HashMap<String, Goal>, HashMap<String, Choice>) {
-        let out = assign_explained(r, &names(chars), current, 50);
+        let empty_pins = HashMap::new();
+        let empty_paused = HashSet::new();
+        let empty_overrides = HashMap::new();
+        let out = assign_explained(r, &names(chars), current, &empty_pins, &empty_paused, &empty_overrides, 50);
         assert_eq!(out.0, assign(r, &names(chars), current, 50));
         assert_eq!(out.0.len(), out.1.len(), "uma explicação por meta");
         out
@@ -1151,5 +1270,79 @@ mod tests {
         let (goals, choices) = explained(&r, &["Ana", "Bia"], &HashMap::new());
         assert_eq!(goals["Bia"].achievement, "b");
         assert_eq!(choices["Bia"].decision, Decision::Best);
+    }
+
+    // ---- pins e pausas (Stage 3, Task 3) ----
+
+    #[test]
+    fn pinned_objective_wins_over_higher_pph_and_ignores_hysteresis() {
+        let r = ranked(vec![
+            single("best", 10, work(3600.0, &["Ana"], kill("chicken"))),
+            single("cur", 9, work(3600.0, &["Ana"], kill("cow"))),
+            single("low", 1, work(3600.0, &["Ana"], kill("sheep"))),
+        ]);
+        let current = [("Ana".to_string(),
+            Goal { achievement: "cur".into(), objective: 0, kind: kill("cow"), prerequisite: None, value: 9.0, since: 3 })].into();
+        let pins = [("Ana".to_string(), ("low".to_string(), 0usize))].into();
+        let paused = std::collections::HashSet::new();
+        let (goals, choices) = assign_explained(&r, &["Ana"], &current, &pins, &paused, &HashMap::new(), 50);
+        assert_eq!(goals["Ana"].achievement, "low");
+        assert_eq!(goals["Ana"].since, 50);
+        assert_eq!(choices["Ana"].decision, Decision::Pinned);
+        assert_eq!(choices["Ana"].runner_up, Some(("best".into(), 10.0)));
+    }
+
+    #[test]
+    fn other_characters_plan_around_pinned_slot() {
+        // "buy" tem vaga única (cap 1): Bia fixa "buy", Ana (mesmo vindo antes em ordem alfabética
+        // e já segurando "buy" em current) precisa liberar a vaga e ir para "cow".
+        let r = ranked(vec![
+            single("buy", 10, work(3600.0, &["Ana", "Bia"], WorkKind::NpcBuy { item: "x".into(), npc: "n".into() })),
+            single("cow", 1, work(3600.0, &["Ana", "Bia"], kill("cow"))),
+        ]);
+        let current = [("Ana".to_string(),
+            Goal { achievement: "buy".into(), objective: 0, kind: WorkKind::NpcBuy { item: "x".into(), npc: "n".into() }, prerequisite: None, value: 10.0, since: 1 })].into();
+        let pins = [("Bia".to_string(), ("buy".to_string(), 0usize))].into();
+        let paused = std::collections::HashSet::new();
+        let (goals, choices) = assign_explained(&r, &["Ana", "Bia"], &current, &pins, &paused, &HashMap::new(), 10);
+        assert_eq!(goals["Bia"].achievement, "buy");
+        assert_eq!(choices["Bia"].decision, Decision::Pinned);
+        assert_eq!(choices["Bia"].sharers, 1);
+        assert_eq!(goals["Ana"].achievement, "cow");
+        assert_eq!(choices["Ana"].decision, Decision::SlotsTaken);
+    }
+
+    #[test]
+    fn soft_blocked_pin_assigns_prerequisite_first_with_pinned_decision() {
+        let prereq = lvl("Ana", 15);
+        let r = ranked(vec![
+            single("best", 100, work(3600.0, &["Ana"], kill("chicken"))),
+            single("goblin", 1, blk(BlockReason::MonsterTooStrong, Some(prereq.clone()), Some(3600.0))),
+        ]);
+        let pins = [("Ana".to_string(), ("goblin".to_string(), 0usize))].into();
+        let paused = std::collections::HashSet::new();
+        let (goals, choices) = assign_explained(&r, &["Ana"], &HashMap::new(), &pins, &paused, &HashMap::new(), 12);
+        assert_eq!(goals["Ana"].achievement, "goblin");
+        assert_eq!(goals["Ana"].objective, 0);
+        assert_eq!(goals["Ana"].kind, WorkKind::Unblock);
+        assert_eq!(goals["Ana"].prerequisite, Some(prereq));
+        assert_eq!(choices["Ana"].decision, Decision::Pinned);
+    }
+
+    #[test]
+    fn paused_character_is_excluded_and_frees_slot_while_keeping_pin() {
+        let r = ranked(vec![
+            single("buy", 10, work(3600.0, &["Ana", "Bia"], WorkKind::NpcBuy { item: "x".into(), npc: "n".into() })),
+            single("cow", 1, work(3600.0, &["Ana", "Bia"], kill("cow"))),
+        ]);
+        let pins = [("Ana".to_string(), ("buy".to_string(), 0usize))].into();
+        let paused: std::collections::HashSet<String> = ["Ana".to_string()].into();
+        let (goals, choices) = assign_explained(&r, &["Ana", "Bia"], &HashMap::new(), &pins, &paused, &HashMap::new(), 10);
+        assert!(!goals.contains_key("Ana"), "pausado não recebe meta");
+        assert!(!choices.contains_key("Ana"));
+        assert_eq!(goals["Bia"].achievement, "buy", "vaga liberada para Bia");
+        assert_eq!(choices["Bia"].decision, Decision::Best);
+        // Pin de Ana permanece intacto no mapa de entrada.
+        assert_eq!(pins.get("Ana"), Some(&("buy".to_string(), 0)));
     }
 }

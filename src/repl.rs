@@ -771,7 +771,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 crate::brain::budget::ach_budget_for(g.seconds));
         }
         let ach_view = assigned.as_ref().map(|g| crate::brain::achieve::GoalView {
-            goal: &g.goal, remaining: g.remaining - ach_units,
+            goal: &g.goal, remaining: g.remaining - ach_units, pinned: g.pinned,
         });
         let spent_today = economy.spent_today(clock()).await;
         // UI: meta deste personagem (None sem meta) e a conta, publicadas sob o lock da conta.

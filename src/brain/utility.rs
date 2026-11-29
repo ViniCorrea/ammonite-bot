@@ -338,13 +338,16 @@ pub const ROLE_MAX_EFFORT_ACTIONS: f64 = 500.0;
 // fabricava o gear que o lutador pediu (e gear de lutador destrava luta/XP para a conta).
 pub const FULFILL_SCORE: f64 = 0.509;
 pub const FULFILL_FIGHTER_SCORE: f64 = 0.586;
-// Conquistas (slice 6, Task 4): todo passo da meta de conquista vale ACHIEVEMENT_SCORE = 0.585
-// (definido em brain::achieve): ACIMA de TaskFight/TaskGather 0.58, RestToFight 0.55, Train/gear
-// escalado, venda ativa e da faixa de papéis/pedidos (0.505–0.51) — a meta é o objetivo do bot —
-// e ABAIXO da preempção de gear (Train 0.5895 … GearWithdraw 0.5902: gear que destrava monstro
-// vem antes), do AcceptTask (≥ 0.598), Craft/Withdraw legados (0.6), EquipLoadout (0.65; que mira
-// o monstro da meta: equipa antes de lutar), das tasks de item e das rampas urgentes de Rest/Deposit.
-pub use crate::brain::achieve::ACHIEVEMENT_SCORE;
+// Conquistas (slice 6, Task 4; Stage 3 pin forte): todo passo da meta de conquista vale
+// ACHIEVEMENT_SCORE = 0.585 (ou PINNED_ACHIEVEMENT_SCORE = 0.62 quando fixado pelo operador).
+// Auto (0.585): ACIMA de TaskFight/TaskGather 0.58, RestToFight 0.55, Train/gear escalado, venda
+// ativa e da faixa de papéis/pedidos (0.505–0.51) e ABAIXO de FulfillRequest de Fighter (0.586),
+// preempção de gear (Train 0.5895 … GearWithdraw 0.5902), AcceptTask (≥ 0.598), Craft/Withdraw
+// legados (0.6), EquipLoadout (0.65), tasks de item e rampas urgentes de Rest/Deposit.
+// Pin forte (0.62): ACIMA de AcceptTask (≤ 0.60), preempção de gear (≤ 0.5902) e FulfillRequest
+// (≤ 0.586), ainda ABAIXO de EquipLoadout (0.65), entrega/conclusão de tasks (0.70–0.90) e
+// Rest/Deposit urgentes (> 0.62).
+pub use crate::brain::achieve::{ACHIEVEMENT_SCORE, PINNED_ACHIEVEMENT_SCORE};
 
 pub fn ramp_below(x: f64, t: f64) -> f64 {
     0.5 + 0.5 * ((t - x) / t).clamp(-1.0, 1.0)
@@ -1563,7 +1566,13 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
             let for_fighter = s.board.is_some_and(|b| b.claim.iter().chain(&b.open).any(|r| r.id == *request_id && r.for_fighter));
             if for_fighter { FULFILL_FIGHTER_SCORE } else { FULFILL_SCORE }
         }
-        Candidate::Achieve { .. } => ACHIEVEMENT_SCORE,
+        Candidate::Achieve { .. } => {
+            if s.achievement.is_some_and(|g| g.pinned) {
+                PINNED_ACHIEVEMENT_SCORE
+            } else {
+                ACHIEVEMENT_SCORE
+            }
+        }
     }
 }
 
@@ -4539,5 +4548,72 @@ mod tests {
         assert!(!candidates(&s).any(|c| is_stage(&c)), "{:?}", candidates(&s).collect::<Vec<_>>());
         // O staging do treino de papel usa o mesmo stage_keep: nada a depositar → None.
         assert_eq!(stage_keep(&s, &chain_per_craft(&k, "copper_sword")), None);
+    }
+
+    // ---------------- pin forte (Stage 3, Task 3) ----------------
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn pinned_achieve_beats_preemptive_gear_fighter_fulfill_and_role_train_but_yields_to_urgent_rest_and_deposit() {
+        use crate::brain::account::RequestState;
+        use crate::brain::achieve::{GoalView, PINNED_ACHIEVEMENT_SCORE};
+        use crate::brain::profile::Role;
+        use crate::planner::cost::WorkKind;
+        use crate::planner::rank::Goal;
+
+        let k = deep_world(3, 2, 3);
+        let pin_goal = Box::leak(Box::new(Goal {
+            achievement: "ores".into(),
+            objective: 0,
+            kind: WorkKind::Gather { item: "copper_ore".into(), resource: "copper_rocks".into() },
+            prerequisite: None,
+            value: 1.0,
+            since: 0,
+        }));
+        let gv = Some(GoalView { goal: pin_goal, remaining: 10, pinned: true });
+
+        // 1. Vence preempção de gear (≤ 0.5902): smith com copper_sword como meta de gear em preempção.
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, crafter(3));
+        s.achievement = gv;
+        let d = decide(&s).unwrap();
+        assert!(matches!(d, Candidate::Achieve { .. }), "pin (0.62) vence gear preempt (≤0.5902): {d:?}");
+        assert!((score(&d, &s) - PINNED_ACHIEVEMENT_SCORE).abs() < 1e-12);
+
+        // 2. Vence FulfillRequest de um Fighter (0.586) e RoleTrain (0.508).
+        let mut claim = req(7, "copper_sword", 1, "fighter", RequestState::Claimed { by: "smith".into() });
+        claim.for_fighter = true;
+        let board = view(BoardView { claim: Some(claim), ..Default::default() });
+        let mut s = deep_state(&k, &[], &[], (0, 0), 100, smith_sk());
+        s.skip_gear = Box::leak(Box::new(vec!["copper_sword".to_string()]));
+        s.profile = role_prof(Role::Crafter);
+        s.board = Some(board);
+        s.achievement = gv;
+        let d = decide(&s).unwrap();
+        assert!(matches!(d, Candidate::Achieve { .. }), "pin vence FulfillRequest de fighter e RoleTrain: {d:?}");
+
+        // 3. Cede para Rest urgente (HP 15% → rampa ~0.786 > 0.62).
+        let mut s_rest = deep_state(&k, &[], &[], (0, 0), 100, smith_sk());
+        s_rest.hp = 15;
+        s_rest.max_hp = 100;
+        s_rest.stats.hp = 15;
+        s_rest.achievement = gv;
+        assert_eq!(decide(&s_rest), Some(Candidate::Rest), "HP 15% vence pin");
+
+        // 4. Cede para Deposit com mochila a 95% (rampa 0.875 > 0.62).
+        let full_inv = inv(&[("feather", 95)]);
+        let mut s_dep = deep_state(&k, &full_inv, &[], (0, 0), 100, smith_sk());
+        s_dep.achievement = gv;
+        assert_eq!(decide(&s_dep), Some(Candidate::Deposit), "mochila 95% vence pin");
+
+        // 5. Ordenação das constantes do pin forte.
+        assert!(PINNED_ACHIEVEMENT_SCORE > ACCEPT_TASK_SCORE);
+        assert!(PINNED_ACHIEVEMENT_SCORE > PREEMPT_WITHDRAW);
+        assert!(PINNED_ACHIEVEMENT_SCORE > FULFILL_FIGHTER_SCORE);
+        assert!(PINNED_ACHIEVEMENT_SCORE > ACHIEVEMENT_SCORE);
+        assert!(PINNED_ACHIEVEMENT_SCORE > ROLE_TRAIN_SCORE);
+        assert!(PINNED_ACHIEVEMENT_SCORE > ROLE_GATHER_SCORE);
+        assert!(PINNED_ACHIEVEMENT_SCORE < EQUIP_LOADOUT_SCORE);
+        assert!(PINNED_ACHIEVEMENT_SCORE < COMPLETE_TASK_SCORE);
+        assert!(PINNED_ACHIEVEMENT_SCORE < TRADE_TASK_SCORE);
     }
 }

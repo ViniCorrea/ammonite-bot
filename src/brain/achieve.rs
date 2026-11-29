@@ -38,6 +38,10 @@ use crate::world::resolver::{resolve_batched, Need, Owned};
 /// final I4), da preempção de gear (≥ 0.5895), do
 /// AcceptTask (0.6), do EquipLoadout (0.65) e das rampas urgentes de Rest/Deposit.
 pub const ACHIEVEMENT_SCORE: f64 = 0.585;
+/// Score de meta de conquista FIXADA pelo operador: acima de AcceptTask (≤ 0.60), preempção de
+/// gear (≤ 0.5902), FulfillRequest de Fighter (0.586), Achieve normal (0.585) e faixa de papéis;
+/// cede para EquipLoadout (0.65), entrega/conclusão de task (0.70–0.90) e Rest/Deposit urgentes (> 0.62).
+pub const PINNED_ACHIEVEMENT_SCORE: f64 = 0.62;
 /// Teto de unidades por ação (o jogo limita compra/venda/uso a 100 por chamada).
 pub const ACH_BATCH: i32 = 100;
 /// Unidades obtidas de uma vez para usar/vender (cadeia em lote pequeno: não entope a mochila).
@@ -49,6 +53,7 @@ pub const ACH_ACQUIRE_BATCH: i32 = 10;
 pub struct GoalView<'a> {
     pub goal: &'a Goal,
     pub remaining: i32,
+    pub pinned: bool,
 }
 
 /// Passo concreto a serviço da meta (o tile já resolvido do pos real).
@@ -476,7 +481,7 @@ mod tests {
             skill_xp: Default::default(), skills,
             market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0,
             bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[],
-            achievement: goal.map(|g| GoalView { goal: g, remaining }), task_cancel_ok: false,
+            achievement: goal.map(|g| GoalView { goal: g, remaining, pinned: false }), task_cancel_ok: false,
         }
     }
     fn sword_state(goal: Option<&'static Goal>) -> WorldState<'static> {
@@ -645,7 +650,7 @@ mod tests {
         // Trabalho contado localmente zerado também é "Satisfied", mas não é pré-requisito: o progresso
         // da conta decide (sem replanejar sobre o mesmo snapshot).
         let mut s = sword_state(Some(goal(WorkKind::Use { item: "x".into() }, None)));
-        s.achievement = Some(GoalView { goal: s.achievement.unwrap().goal, remaining: 0 });
+        s.achievement = Some(GoalView { goal: s.achievement.unwrap().goal, remaining: 0, pinned: false });
         assert!(!prerequisite_reached(&s));
         assert!(!prerequisite_reached(&sword_state(None)));
     }
@@ -795,7 +800,7 @@ mod tests {
         assert!(!cancels(&done));
         // Meta de tasks com a task impossível e com moeda: não é travada (o cancelamento resolve).
         let mut g = base(1, true, stick);
-        g.achievement = Some(GoalView { goal: goal(WorkKind::Tasks, None), remaining: 5 });
+        g.achievement = Some(GoalView { goal: goal(WorkKind::Tasks, None), remaining: 5, pinned: false });
         assert!(!goal_stuck(&g));
     }
 

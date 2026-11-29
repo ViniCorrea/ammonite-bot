@@ -7,11 +7,14 @@ pub mod rank;
 // - `feedback`: calibra o custo pelo progresso medido entre duas leituras.
 pub mod feedback;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::models::{Character, ItemStack};
-use crate::planner::cost::{estimate_objective_cached, CharView, Estimate, Prereq, RateTable, TrainCache};
+use crate::planner::cost::{
+    estimate_for_character, estimate_objective_cached, CharView, Estimate, Prereq, RateTable,
+    TrainCache, WorkKind,
+};
 use crate::planner::rank::{assign_explained, rank, Choice, Goal, PrereqKey, Ranked, RankedObjective};
 use crate::world::knowledge::Knowledge;
 use crate::world::market::Market;
@@ -32,6 +35,10 @@ pub struct PlanInputs<'a> {
     pub current: &'a HashMap<String, Goal>,
     /// Metas que o personagem desistiu por uma janela (falha, travada, orçamento): fora das opções DELE.
     pub skips: &'a [(String, Goal)],
+    /// Metas fixadas manualmente pelo operador: personagem → (conquista, objetivo).
+    pub pins: &'a HashMap<String, (String, usize)>,
+    /// Personagens pausados pelo operador: saem da distribuição (mantendo o pin em `Control`).
+    pub paused: &'a HashSet<String>,
     pub now_tick: u64,
     pub rates: &'a RateTable,
 }
@@ -43,6 +50,9 @@ pub struct Plan {
     pub ranked: Vec<Ranked>,
     pub goals: HashMap<String, Goal>,
     pub choices: HashMap<String, Choice>,
+    /// Segundos estimados individualmente para cada personagem com pin ativo (usado em `goal_for`
+    /// quando o ranking da frota tem estimativa de outro personagem ou sem preço).
+    pub pin_seconds: HashMap<String, f64>,
 }
 
 /// Chave da meta no GoalBudget e nos logs: `ach:<conquista>:<objetivo>` (o prefixo nunca colide
@@ -60,14 +70,16 @@ pub fn goal_key(g: &Goal) -> String {
 }
 
 /// Meta de um personagem como o live_loop a lê: a meta, os restantes do objetivo e os segundos
-/// estimados no último ranking, e a geração do PROGRESSO sobre a qual o plano foi feito (contadores
-/// locais zeram quando ela muda; um replanejamento sobre o mesmo progresso os mantém).
+/// estimados no último ranking, a geração do PROGRESSO sobre a qual o plano foi feito (contadores
+/// locais zeram quando ela muda; um replanejamento sobre o mesmo progresso os mantém), e se a meta
+/// foi fixada manualmente pelo operador (`pinned`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssignedGoal {
     pub goal: Goal,
     pub remaining: i32,
     pub seconds: f64,
     pub generation: u64,
+    pub pinned: bool,
 }
 
 /// Mesma meta (identidade da histerese de rank::assign): trabalho → (conquista, objetivo);
@@ -130,8 +142,14 @@ pub fn exclude(ranked: &mut [Ranked], who: &str, g: &Goal) {
         None => {
             for r in ranked.iter_mut().filter(|r| r.code == g.achievement) {
                 for o in r.objectives.iter_mut().filter(|o| o.index == g.objective) {
-                    if let Estimate::Work { executors, .. } = &mut o.estimate {
-                        executors.retain(|e| e != who);
+                    match &mut o.estimate {
+                        Estimate::Work { executors, .. } => executors.retain(|e| e != who),
+                        Estimate::Blocked { prerequisite: Some(p), prerequisite_seconds, .. }
+                            if PrereqKey::of(p).owner() == who =>
+                        {
+                            *prerequisite_seconds = None;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -148,8 +166,206 @@ pub fn exclude(ranked: &mut [Ranked], who: &str, g: &Goal) {
     }
 }
 
+// Constrói uma `Goal` a partir da estimativa individual de UM personagem. Aceita trabalho direto
+// (`Estimate::Work`) e bloqueio suave com pré-requisito precificado (`Estimate::Blocked` com
+// `prerequisite` + `prerequisite_seconds` finito); retorna `None` para concluído ou bloqueio duro.
+fn goal_from_single_estimate(
+    who: &str,
+    ach: &Achievement,
+    objective: usize,
+    est: &Estimate,
+    ranked_value: Option<f64>,
+    now_tick: u64,
+) -> Option<Goal> {
+    match est {
+        Estimate::Work { seconds, executors, kind }
+            if *kind != WorkKind::Done
+                && seconds.is_finite()
+                && executors.iter().any(|e| e == who) =>
+        {
+            let value = ranked_value.unwrap_or_else(|| {
+                ach.points.max(0) as f64 * 3600.0 / seconds.max(rank::MIN_SECONDS)
+            });
+            Some(Goal {
+                achievement: ach.code.clone(),
+                objective,
+                kind: kind.clone(),
+                prerequisite: None,
+                value,
+                since: now_tick,
+            })
+        }
+        Estimate::Blocked {
+            prerequisite: Some(p),
+            prerequisite_seconds: Some(ps),
+            locked_seconds,
+            ..
+        } if ps.is_finite() && PrereqKey::of(p).owner() == who => {
+            let locked = locked_seconds.filter(|s| s.is_finite()).unwrap_or(0.0);
+            let value = ranked_value.unwrap_or_else(|| {
+                ach.points.max(0) as f64 * 3600.0 / (ps + locked).max(rank::MIN_SECONDS)
+            });
+            Some(Goal {
+                achievement: ach.code.clone(),
+                objective,
+                kind: WorkKind::Unblock,
+                prerequisite: Some(p.clone()),
+                value,
+                since: now_tick,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Valida uma solicitação de pin de `character` em `(achievement, objective)` avaliando
+/// individualmente o personagem.
+///
+/// Recusa:
+/// - `unknown_character`: personagem ausente em `i.chars`;
+/// - `unknown_achievement`: conquista ausente em `i.achievements`;
+/// - `unknown_objective`: índice fora dos limites de `ach.objectives`;
+/// - `already_completed`: conquista concluída ou objetivo(s) com `remaining <= 0`;
+/// - `hard_blocked` / `cannot_execute`: bloqueio sem pré-requisito precificado (com `BlockReason`).
+///
+/// Aceita objetivos executáveis agora OU bloqueados suavemente (pré-requisito precificado para
+/// `character`), devolvendo o índice resolvido do objetivo e a `Goal` resultante.
+pub fn validate_pin(
+    i: &PlanInputs,
+    character: &str,
+    achievement: &str,
+    objective: Option<usize>,
+) -> Result<(usize, Goal), (String, String)> {
+    let Some(ch) = i.chars.iter().find(|c| c.name == character) else {
+        return Err((
+            "unknown_character".to_string(),
+            format!("personagem '{character}' desconhecido ou ainda não carregado"),
+        ));
+    };
+    let Some(ach) = i.achievements.iter().find(|a| a.code == achievement) else {
+        return Err((
+            "unknown_achievement".to_string(),
+            format!("conquista '{achievement}' não encontrada no catálogo"),
+        ));
+    };
+    let prog = i.progress.iter().find(|p| p.code == achievement);
+    if prog.is_some_and(|p| p.completed_at.is_some()) {
+        return Err((
+            "already_completed".to_string(),
+            format!("conquista '{achievement}' já foi concluída"),
+        ));
+    }
+
+    let remaining_of = |idx: usize| -> i32 {
+        let o = &ach.objectives[idx];
+        let done = prog.map_or(0, |p| rank::progress_of(p, idx, &o.type_, o.target.as_deref()));
+        o.total.saturating_sub(done.max(0))
+    };
+
+    let char_view = CharView::from_character(i.knowledge, ch, i.bank.clone());
+    let cache = TrainCache::default();
+
+    let eval_idx = |idx: usize, rem: i32| -> Result<(f64, bool, Goal), (String, String)> {
+        let est = estimate_for_character(
+            i.knowledge,
+            i.market,
+            i.npc_items,
+            &char_view,
+            &ach.objectives[idx],
+            rem,
+            i.rates,
+            &cache,
+        );
+        if let Some(goal) = goal_from_single_estimate(character, ach, idx, &est, None, i.now_tick) {
+            let (secs, is_work) = match &est {
+                Estimate::Work { seconds, .. } => (*seconds, true),
+                Estimate::Blocked { prerequisite_seconds: Some(ps), .. } => (*ps, false),
+                _ => (f64::INFINITY, false),
+            };
+            return Ok((secs, is_work, goal));
+        }
+        match est {
+            Estimate::Work { kind: WorkKind::Done, .. } => Err((
+                "already_completed".to_string(),
+                format!("objetivo #{idx} de '{achievement}' já foi concluído"),
+            )),
+            Estimate::Work { .. } => Err((
+                "cannot_execute".to_string(),
+                format!("'{character}' não consegue executar '{achievement}' #{idx}"),
+            )),
+            Estimate::Blocked { reason, .. } => Err((
+                "hard_blocked".to_string(),
+                format!("'{achievement}' #{idx} bloqueado para '{character}': {reason:?}"),
+            )),
+        }
+    };
+
+    if let Some(idx) = objective {
+        if idx >= ach.objectives.len() {
+            return Err((
+                "unknown_objective".to_string(),
+                format!("objetivo #{idx} não existe em '{achievement}'"),
+            ));
+        }
+        let rem = remaining_of(idx);
+        if rem <= 0 {
+            return Err((
+                "already_completed".to_string(),
+                format!("objetivo #{idx} de '{achievement}' já foi concluído"),
+            ));
+        }
+        return eval_idx(idx, rem).map(|(_, _, goal)| (idx, goal));
+    }
+
+    // Sem índice explícito: escolhe o melhor objetivo incompleto executável (ou, se não houver,
+    // o melhor desbloqueável com pré-requisito precificado) para este personagem.
+    let mut best_work: Option<(f64, usize, Goal)> = None;
+    let mut best_unblock: Option<(f64, usize, Goal)> = None;
+    let mut first_err: Option<(String, String)> = None;
+    let mut any_incomplete = false;
+
+    for idx in 0..ach.objectives.len() {
+        let rem = remaining_of(idx);
+        if rem <= 0 {
+            continue;
+        }
+        any_incomplete = true;
+        match eval_idx(idx, rem) {
+            Ok((secs, true, goal)) => {
+                if best_work.as_ref().is_none_or(|(bs, _, _)| secs < *bs) {
+                    best_work = Some((secs, idx, goal));
+                }
+            }
+            Ok((secs, false, goal)) => {
+                if best_unblock.as_ref().is_none_or(|(bs, _, _)| secs < *bs) {
+                    best_unblock = Some((secs, idx, goal));
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+
+    if !any_incomplete {
+        return Err((
+            "already_completed".to_string(),
+            format!("todos os objetivos de '{achievement}' já foram concluídos"),
+        ));
+    }
+    if let Some((_, idx, goal)) = best_work.or(best_unblock) {
+        Ok((idx, goal))
+    } else {
+        Err(first_err.unwrap_or_else(|| (
+            "cannot_execute".to_string(),
+            format!("'{character}' não consegue executar '{achievement}'"),
+        )))
+    }
+}
+
 /// Um refresh inteiro: CharView de cada personagem publicado → rank (estimate_objective por
-/// objetivo restante) → distribuição com histerese, sem as metas puladas de cada um.
+/// objetivo restante) → avaliação individual de pins ativos → distribuição com pin-first, pausa e
+/// histerese, sem as metas puladas de cada um.
 /// Catálogo ou progresso vazios = sem dados: nenhum plano (nenhuma meta).
 // PERF: domina o refresh: ~90 conquistas × objetivos × personagens estimativas (best_loadout +
 // Monte Carlo nas de luta). Medido na Task 3 com dados reais: ~400–480 ms em debug (release ~10×
@@ -165,17 +381,60 @@ pub fn plan(i: &PlanInputs) -> Plan {
     let ranked = rank(i.achievements, i.progress, |a, idx, rem| {
         estimate_objective_cached(i.knowledge, i.market, i.npc_items, &views, &a.objectives[idx], rem, i.rates, &cache)
     });
+
+    // Avalia cada pin ativo (de personagem não pausado) individualmente para que ele possa fixar
+    // um objetivo mesmo quando outro personagem da frota foi mais barato em `ranked`.
+    let mut pin_overrides: HashMap<String, Goal> = HashMap::new();
+    let mut pin_seconds: HashMap<String, f64> = HashMap::new();
+    for (who, (ach_code, obj_idx)) in i.pins {
+        if i.paused.contains(who) {
+            continue;
+        }
+        let Some(view) = views.iter().find(|v| v.name == *who) else { continue };
+        let Some(ach) = i.achievements.iter().find(|a| a.code == *ach_code) else { continue };
+        let Some(obj) = ach.objectives.get(*obj_idx) else { continue };
+        let prog = i.progress.iter().find(|p| p.code == *ach_code);
+        if prog.is_some_and(|p| p.completed_at.is_some()) {
+            continue;
+        }
+        let done = prog.map_or(0, |p| rank::progress_of(p, *obj_idx, &obj.type_, obj.target.as_deref()));
+        let rem = obj.total.saturating_sub(done.max(0));
+        if rem <= 0 {
+            continue;
+        }
+        let est = estimate_for_character(i.knowledge, i.market, i.npc_items, view, obj, rem, i.rates, &cache);
+        let ranked_val = ranked.iter().find(|r| r.code == *ach_code).map(|r| {
+            if r.hard_blocked() {
+                r.priced_points_per_hour * rank::HARD_PARTIAL_FACTOR
+            } else {
+                r.points_per_hour
+            }
+        });
+        if let Some(goal) = goal_from_single_estimate(who, ach, *obj_idx, &est, ranked_val, i.now_tick) {
+            let secs = match &est {
+                Estimate::Work { seconds, .. } if seconds.is_finite() => Some(*seconds),
+                Estimate::Blocked { prerequisite_seconds: Some(ps), .. } if ps.is_finite() => Some(*ps),
+                _ => None,
+            };
+            if let Some(s) = secs {
+                pin_seconds.insert(who.clone(), s);
+            }
+            pin_overrides.insert(who.clone(), goal);
+        }
+    }
+
+    let char_names: Vec<&str> = views.iter().map(|v| v.name.as_str()).collect();
     // PERF: clona o ranking (≤ ~90 entradas) só quando há metas puladas.
     let (goals, choices) = if i.skips.is_empty() {
-        assign_explained(&ranked, &views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), i.current, i.now_tick)
+        assign_explained(&ranked, &char_names, i.current, i.pins, i.paused, &pin_overrides, i.now_tick)
     } else {
         // Cada personagem com pulos vê o ranking sem as metas dele; os demais, o ranking puro. A
         // distribuição é feita uma vez com TODOS os pulos (cada pulo só mexe nas opções do dono).
         let mut filtered = ranked.clone();
         for (who, g) in i.skips { exclude(&mut filtered, who, g); }
-        assign_explained(&filtered, &views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), i.current, i.now_tick)
+        assign_explained(&filtered, &char_names, i.current, i.pins, i.paused, &pin_overrides, i.now_tick)
     };
-    Plan { ranked, goals, choices }
+    Plan { ranked, goals, choices, pin_seconds }
 }
 
 #[cfg(test)]
@@ -221,8 +480,11 @@ mod tests {
 
     fn inputs<'a>(k: &'a Knowledge, chars: &'a [Character], achs: &'a [Achievement], progress: &'a [AccountAchievement],
         current: &'a HashMap<String, Goal>, skips: &'a [(String, Goal)], rates: &'a RateTable) -> PlanInputs<'a> {
+        static EMPTY_PINS: std::sync::OnceLock<HashMap<String, (String, usize)>> = std::sync::OnceLock::new();
+        static EMPTY_PAUSED: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
         PlanInputs { knowledge: k, market: None, npc_items: &[], chars, bank: Arc::from(Vec::new()), achievements: achs,
-            progress, current, skips, now_tick: 7, rates }
+            progress, current, skips, pins: EMPTY_PINS.get_or_init(HashMap::new),
+            paused: EMPTY_PAUSED.get_or_init(HashSet::new), now_tick: 7, rates }
     }
 
     #[test]
@@ -368,5 +630,93 @@ mod tests {
         assert!(first.goals.contains_key("Ana"));
         let after = plan(&inputs(&k, &chars, std::slice::from_ref(&a), &[prog(&a, &[20])], &first.goals, &[], &rates));
         assert!(after.goals.is_empty(), "objetivo cumprido: a meta some no refresh seguinte");
+    }
+
+    #[test]
+    fn validate_pin_accepts_workable_and_soft_blocked_and_refuses_hard_blocked_or_invalid() {
+        let wolf = Monster { attack_earth: 80, ..mon("wolf", 8, 600) };
+        let k = Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(4, 0, "monster", "wolf"), tile(2, 0, "resource", "copper_rocks"), tile(5, 5, "bank", "bank")],
+            vec![mon("chicken", 1, 30), wolf],
+            vec![],
+        );
+        let chars = [hero("Ana")];
+        let chickens = ach("chickens", 2, vec![obj("combat_kill", "chicken", 20)]);
+        let wolves = ach("wolves", 5, vec![obj("combat_kill", "wolf", 50)]);
+        let altar = ach("altar", 5, vec![obj("favor", "altar", 1)]);
+        let done_ach = ach("done_ach", 2, vec![obj("combat_kill", "chicken", 10)]);
+        let achs = [chickens.clone(), wolves.clone(), altar.clone(), done_ach.clone()];
+        let progress = [
+            prog(&chickens, &[0]),
+            prog(&wolves, &[0]),
+            prog(&altar, &[0]),
+            AccountAchievement { completed_at: Some("2026-11-28T00:00:00Z".into()), ..prog(&done_ach, &[10]) },
+        ];
+        let (cur, rates) = (HashMap::new(), RateTable::default());
+        let pins = HashMap::new();
+        let paused = std::collections::HashSet::new();
+        let inp = PlanInputs {
+            knowledge: &k, market: None, npc_items: &[], chars: &chars, bank: Arc::from(Vec::new()),
+            achievements: &achs, progress: &progress, current: &cur, skips: &[],
+            pins: &pins, paused: &paused, now_tick: 7, rates: &rates,
+        };
+
+        // Workable: aceito.
+        let (idx, g) = validate_pin(&inp, "Ana", "chickens", Some(0)).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(g.achievement, "chickens");
+        assert_eq!(g.prerequisite, None);
+
+        // Soft-blocked (monstro nível 8 para herói nível 1): aceito como Unblock, índice 0.
+        let (idx, g) = validate_pin(&inp, "Ana", "wolves", None).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(g.achievement, "wolves");
+        assert_eq!(g.kind, WorkKind::Unblock);
+        assert!(matches!(g.prerequisite, Some(cost::Prereq::LevelCharacter { ref name, .. }) if name == "Ana"));
+
+        // Hard-blocked (Unsupported): recusado com BlockReason na mensagem.
+        let (code, msg) = validate_pin(&inp, "Ana", "altar", Some(0)).unwrap_err();
+        assert_eq!(code, "hard_blocked");
+        assert!(msg.contains("Unsupported"), "{msg}");
+
+        // Já concluída: recusado.
+        let (code, _) = validate_pin(&inp, "Ana", "done_ach", Some(0)).unwrap_err();
+        assert_eq!(code, "already_completed");
+
+        // Desconhecidos: recusados.
+        assert_eq!(validate_pin(&inp, "Ghost", "chickens", Some(0)).unwrap_err().0, "unknown_character");
+        assert_eq!(validate_pin(&inp, "Ana", "missing", Some(0)).unwrap_err().0, "unknown_achievement");
+    }
+
+    #[test]
+    fn single_character_pin_succeeds_even_when_another_character_was_cheaper_fleet_wide() {
+        // combat_level é objetivo single-executor: Ana (nível 4) é mais barata na frota e aparece
+        // sozinha no ranking, mas Bia (nível 1) ainda pode fixá-lo via avaliação individual.
+        let k = world();
+        let mut ana = hero("Ana");
+        ana.level = 4;
+        let mut bia = hero("Bia");
+        bia.level = 1;
+        let chars = [ana, bia];
+        let lvl5 = ach("lvl5", 5, vec![Objective { type_: "combat_level".into(), target: None, total: 5 }]);
+        let ores = ach("ores", 1, vec![obj("gathering", "copper_ore", 50)]);
+        let achs = [lvl5.clone(), ores.clone()];
+        let progress = [prog(&lvl5, &[4]), prog(&ores, &[0])];
+        let (cur, rates) = (HashMap::new(), RateTable::default());
+        let pins: HashMap<String, (String, usize)> = [("Bia".to_string(), ("lvl5".to_string(), 0))].into();
+        let paused = std::collections::HashSet::new();
+        let inp = PlanInputs {
+            knowledge: &k, market: None, npc_items: &[], chars: &chars, bank: Arc::from(Vec::new()),
+            achievements: &achs, progress: &progress, current: &cur, skips: &[],
+            pins: &pins, paused: &paused, now_tick: 7, rates: &rates,
+        };
+        assert!(validate_pin(&inp, "Bia", "lvl5", Some(0)).is_ok());
+        let out = plan(&inp);
+        assert_eq!(out.goals["Bia"].achievement, "lvl5");
+        assert_eq!(out.choices["Bia"].decision, rank::Decision::Pinned);
+        // Ana planeja em volta da vaga Single de lvl5 que Bia reservou.
+        assert_eq!(out.goals["Ana"].achievement, "ores");
     }
 }

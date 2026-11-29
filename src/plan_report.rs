@@ -40,9 +40,11 @@ pub async fn run(client: &HttpGameClient, k: &Knowledge) -> Result<String, GameE
     };
     let market = Market::build(&orders, &npc_items, &HashMap::new(), account, k.ge_tile(), k.npc_tiles());
     let (current, rates) = (HashMap::new(), RateTable::default());
+    let (pins, paused) = (HashMap::new(), std::collections::HashSet::new());
     let out = plan(&PlanInputs {
         knowledge: k, market: Some(&market), npc_items: &npc_items, chars: &chars, bank: Arc::from(bank),
-        achievements: &achievements, progress: &progress, current: &current, skips: &[], now_tick: 0, rates: &rates,
+        achievements: &achievements, progress: &progress, current: &current, skips: &[],
+        pins: &pins, paused: &paused, now_tick: 0, rates: &rates,
     });
     let mut report = render(&out, &chars);
     for w in warnings {

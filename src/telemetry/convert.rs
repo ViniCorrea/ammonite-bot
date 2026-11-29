@@ -216,6 +216,7 @@ fn goal_why(choice: &Choice) -> GoalWhy {
             Decision::Kept => GoalDecision::Kept,
             Decision::Switched => GoalDecision::Switched,
             Decision::SlotsTaken => GoalDecision::SlotsTaken,
+            Decision::Pinned => GoalDecision::Pinned,
         },
         sharers: saturate(choice.sharers),
     }
@@ -230,6 +231,11 @@ pub(crate) fn goal_view(
     points: u32,
     eta_seconds: f64,
 ) -> GoalView {
+    let source = if matches!(choice.map(|c| c.decision), Some(Decision::Pinned)) {
+        GoalSource::Pinned
+    } else {
+        GoalSource::Auto
+    };
     GoalView {
         achievement: g.achievement.clone(),
         objective: saturate(g.objective),
@@ -241,7 +247,7 @@ pub(crate) fn goal_view(
         total,
         eta_seconds: Some(eta_seconds).filter(|s| s.is_finite()),
         why: choice.map(goal_why),
-        source: GoalSource::Auto,
+        source,
     }
 }
 
@@ -430,6 +436,12 @@ mod tests {
             decision: GoalDecision::Kept,
             sharers: 2,
         }));
+        assert_eq!(v.source, GoalSource::Auto);
+
+        let pinned_choice = Choice { value: 2.0, runner_up: None, decision: Decision::Pinned, sharers: 1 };
+        let vp = goal_view(&g, Some(&pinned_choice), 1, 2, 5, 10.0);
+        assert_eq!(vp.source, GoalSource::Pinned);
+        assert_eq!(vp.why.unwrap().decision, GoalDecision::Pinned);
     }
 
     #[test]
