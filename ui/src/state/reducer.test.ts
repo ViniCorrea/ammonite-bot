@@ -150,3 +150,22 @@ it("activity_is_pruned_by_age_and_capped", () => {
   expect(one.activity[0].seq).toBe(4);
   expect(one.activity.at(-1)?.seq).toBe(99_999);
 });
+
+it("control_changed_replaces_control_state", () => {
+  const control = { pins: [{ character: "Ayla", achievement: "a", objective: 0 }], skips: [], paused: ["Ayla"] };
+  const d = applyEvent(base(), event(11, { kind: "ControlChanged", control }, iso(0)), clock);
+  expect(d.control).toEqual(control);
+  expect(d.seq).toBe(11);
+  expect(fromSnapshot(snapshot({ control }), clock).control).toEqual(control);
+});
+
+it("applying_a_command_answer_keeps_seq_and_loses_to_a_newer_control", () => {
+  useBot.getState().reset();
+  useBot.getState().onSnapshot(snapshot({ seq: 10 }), NOW);
+  const before = useBot.getState().data!.control;
+  const next = { pins: [], skips: [], paused: ["Ayla"] };
+  useBot.getState().applyControl(next, before);
+  expect(useBot.getState().data).toMatchObject({ seq: 10, control: next });
+  useBot.getState().applyControl({ pins: [], skips: [], paused: [] }, before);
+  expect(useBot.getState().data?.control).toBe(next);
+});

@@ -7,6 +7,7 @@ import { OfflineScreen } from "@/components/shell/OfflineScreen";
 import { Rail } from "@/components/shell/Rail";
 import { StatusBar } from "@/components/shell/StatusBar";
 import { TitleBar } from "@/components/shell/TitleBar";
+import { ToastStack } from "@/components/shell/ToastStack";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useBotConnection } from "@/hooks/useBotConnection";
 import { motionConfigValue, useReducedMotionPref } from "@/hooks/useReducedMotionPref";
@@ -14,6 +15,7 @@ import { useShortcuts } from "@/hooks/useShortcuts";
 import { useI18n } from "@/i18n";
 import { activeProfile, useSettings, type Workspace } from "@/state/settings";
 import { useBot } from "@/state/store";
+import { useToasts } from "@/state/toasts";
 import { ComingSoon } from "@/workspaces/ComingSoon";
 import { Fleet } from "@/workspaces/Fleet";
 import { Settings } from "@/workspaces/Settings";
@@ -29,6 +31,9 @@ export function App({ demo = false }: { demo?: boolean }) {
 function LiveApp() {
   const profile = useSettings(activeProfile);
   const { reconnectNow } = useBotConnection(profile);
+  // Avisos (e o "Desfazer") de um bot não ficam na tela sob outro.
+  const { id, url, token } = profile;
+  useEffect(() => useToasts.getState().clear(), [id, url, token]);
   return <Shell reconnectNow={reconnectNow} />;
 }
 
@@ -62,6 +67,7 @@ function Shell({ demo = false, reconnectNow }: { demo?: boolean; reconnectNow():
           <StatusBar demo={demo} />
         </div>
         <CommandPalette reconnect={reconnectNow} />
+        <ToastStack />
       </TooltipProvider>
     </MotionConfig>
   );

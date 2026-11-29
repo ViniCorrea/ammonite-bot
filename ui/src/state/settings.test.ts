@@ -127,3 +127,17 @@ it("legacy_prefs_without_language_keeps_motion_and_defaults_to_pt_br", () => {
   expect(state.reducedMotion).toBe("on");
   expect(state.language).toBe("pt-BR");
 });
+
+it("split_sizes_persist_clamped_and_detail_character_is_per_session", () => {
+  const storage = memory();
+  const a = createSettings(storage).getState();
+  a.openCharacter("Ayla");
+  a.setSplitSize("detail", 62);
+  a.setSplitSize("planner", 140);
+  a.setSplitSize("bad", Number.NaN);
+  const b = createSettings(storage).getState();
+  expect(b.splitSizes).toEqual({ detail: 62, planner: 100 });
+  expect(b.detailCharacter).toBeNull();
+  storage.setItem("artifacts-control.prefs", JSON.stringify({ splitSizes: { detail: "x", planner: 30, huge: 900 } }));
+  expect(createSettings(storage).getState().splitSizes).toEqual({ planner: 30 });
+});

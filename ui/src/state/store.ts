@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { clockOffset } from "@/lib/time";
+import type { ControlState } from "@/protocol/ControlState";
 import type { Event } from "@/protocol/Event";
 import type { Hello } from "@/protocol/Hello";
 import type { Snapshot } from "@/protocol/Snapshot";
@@ -18,6 +19,8 @@ export type BotStore = {
   onSnapshot(s: Snapshot, now: number): void;
   onEvent(e: Event, now: number): void;
   onConn(c: ConnState, now: number): void;
+  /** Resposta HTTP de um comando: só vale se o controle ainda for o `expected` (o de antes do envio). */
+  applyControl(control: ControlState, expected: ControlState): void;
   reset(): void;
 };
 
@@ -53,5 +56,9 @@ export const useBot = create<BotStore>()((set) => ({
         staleSince: conn.phase === "live" ? null : st.conn.phase === "live" ? now : st.staleSince,
       };
     }),
+  // Se o WebSocket já trocou o controle, ele é mais novo que a resposta HTTP (e também traz a
+  // nossa mudança, publicada antes da resposta). O `seq` não muda: isto não é um evento.
+  applyControl: (control, expected) =>
+    set((st) => (st.data && st.data.control === expected ? { data: { ...st.data, control } } : {})),
   reset: () => set(initial),
 }));

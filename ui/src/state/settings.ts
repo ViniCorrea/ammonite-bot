@@ -1,5 +1,5 @@
 // Preferências da interface: perfis de conexão, movimento reduzido, idioma e a navegação atual.
-// Perfis, movimento e idioma vão para o armazenamento do navegador; o resto vale por sessão.
+// Perfis, movimento, idioma e larguras de painel vão para o armazenamento do navegador; o resto vale por sessão.
 import { create } from "zustand";
 import { loadProfiles, normalizeUrl, saveProfiles, type Profile } from "@/connection/profiles";
 import { DEFAULT_LANGUAGE, LANGUAGES, type Language } from "@/i18n/types";
@@ -26,6 +26,12 @@ export type SettingsStore = {
    *  ainda precisa levar o foco do teclado ao cartão. */
   focusRequest: number;
   paletteOpen: boolean;
+  /** Personagem com a tela de detalhe aberta; `null` = nenhuma. Vale por sessão. */
+  detailCharacter: string | null;
+  /** Largura (%) de cada painel redimensionável, por id. Persistida. */
+  splitSizes: Record<string, number>;
+  openCharacter(name: string | null): void;
+  setSplitSize(id: string, pct: number): void;
   saveProfile(p: Profile): void;
   removeProfile(id: string): void;
   setActive(id: string): void;
@@ -37,23 +43,32 @@ export type SettingsStore = {
 };
 
 type KeyValue = Pick<Storage, "getItem" | "setItem">;
-type SavedPrefs = { reducedMotion: ReducedMotion; language: Language };
+type SavedPrefs = { reducedMotion: ReducedMotion; language: Language; splitSizes: Record<string, number> };
 
 const PREFS_KEY = "artifacts-control.prefs";
 const MOTION: readonly ReducedMotion[] = ["system", "on", "off"];
 
+const defaultPrefs = (): SavedPrefs => ({ reducedMotion: "system", language: DEFAULT_LANGUAGE, splitSizes: {} });
+const isPct = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
+
+/** Só entradas que são porcentagens de verdade: um valor editado à mão não quebra o layout. */
+function validSizes(raw: unknown): Record<string, number> {
+  if (typeof raw !== "object" || raw === null) return {};
+  return Object.fromEntries(Object.entries(raw).filter((e): e is [string, number] => isPct(e[1])));
+}
+
 function loadPrefs(storage: KeyValue): SavedPrefs {
   try {
     const raw = storage.getItem(PREFS_KEY);
-    if (raw === null) return { reducedMotion: "system", language: DEFAULT_LANGUAGE };
-    const parsed = JSON.parse(raw) as { reducedMotion?: unknown; language?: unknown };
+    if (raw === null) return defaultPrefs();
+    const parsed = JSON.parse(raw) as { reducedMotion?: unknown; language?: unknown; splitSizes?: unknown };
     const reducedMotion = MOTION.includes(parsed.reducedMotion as ReducedMotion)
       ? (parsed.reducedMotion as ReducedMotion)
       : "system";
     const language = LANGUAGES.includes(parsed.language as Language) ? (parsed.language as Language) : DEFAULT_LANGUAGE;
-    return { reducedMotion, language };
+    return { reducedMotion, language, splitSizes: validSizes(parsed.splitSizes) };
   } catch {
-    return { reducedMotion: "system", language: DEFAULT_LANGUAGE };
+    return defaultPrefs();
   }
 }
 
@@ -83,7 +98,7 @@ export function createSettings(storage: KeyValue) {
     };
     const persistPrefs = () => {
       const s = get();
-      savePrefs(storage, { reducedMotion: s.reducedMotion, language: s.language });
+      savePrefs(storage, { reducedMotion: s.reducedMotion, language: s.language, splitSizes: s.splitSizes });
     };
     return {
       profiles,
@@ -94,6 +109,16 @@ export function createSettings(storage: KeyValue) {
       focusedCharacter: null,
       focusRequest: 0,
       paletteOpen: false,
+      detailCharacter: null,
+      splitSizes: prefs.splitSizes,
+      openCharacter: (detailCharacter) => set({ detailCharacter }),
+      setSplitSize(id, pct) {
+        if (!Number.isFinite(pct)) return;
+        set((s) => ({ splitSizes: { ...s.splitSizes, [id]: Math.min(100, Math.max(0, pct)) } }));
+        // PERF: grava no armazenamento (síncrono) a cada chamada; arrastando um divisor isso é
+        // uma escrita por movimento. São poucos bytes; se engasgar, gravar só ao soltar.
+        persistPrefs();
+      },
       saveProfile(p) {
         // A tela já valida; isto é a última barreira para nunca guardar um endereço inutilizável.
         const url = normalizeUrl(p.url);
@@ -114,7 +139,7 @@ export function createSettings(storage: KeyValue) {
         // Apagar o perfil ativo troca de bot: o personagem em foco era do outro.
         set(
           s.activeId === id
-            ? { profiles: next, activeId: next[0].id, focusedCharacter: null }
+            ? { profiles: next, activeId: next[0].id, focusedCharacter: null, detailCharacter: null }
             : { profiles: next },
         );
         persistProfiles();
@@ -122,7 +147,7 @@ export function createSettings(storage: KeyValue) {
       setActive(id) {
         if (id === get().activeId || !get().profiles.some((p) => p.id === id)) return;
         // Outro bot, outros personagens: o foco antigo não vale mais.
-        set({ activeId: id, focusedCharacter: null });
+        set({ activeId: id, focusedCharacter: null, detailCharacter: null });
         persistProfiles();
       },
       setReducedMotion(reducedMotion) {

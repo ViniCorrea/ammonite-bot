@@ -3,7 +3,9 @@
 import { MotionGlobalConfig } from "motion/react";
 import { PROTOCOL_VERSION } from "@/connection/version";
 import { useSettings, WORKSPACE_LABEL, type Workspace } from "@/state/settings";
+import { setCommandApiFactory } from "@/state/steering";
 import { useBot } from "@/state/store";
+import { createDemoCommandApi } from "./commands";
 import { demoSnapshot } from "./fixtures";
 
 /**
@@ -14,6 +16,8 @@ import { demoSnapshot } from "./fixtures";
 export function startDemo(still: boolean, state: string | null = null, workspace: string | null = null, palette = false) {
   const now = Date.now();
   const bot = useBot.getState();
+  // Os controles mexem só na loja em memória: nenhum comando sai do navegador.
+  setCommandApiFactory(createDemoCommandApi);
   bot.reset();
   bot.onHello(
     {
