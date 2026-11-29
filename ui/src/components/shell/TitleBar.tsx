@@ -1,0 +1,109 @@
+import { ChevronsUpDown, Search, Settings2 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { connLabel } from "@/lib/status";
+import { activeProfile, useSettings, WORKSPACE_LABEL } from "@/state/settings";
+import { useBot } from "@/state/store";
+import { ConnDot, Kbd } from "./bits";
+
+/** Barra de título. `data-tauri-drag-region` deixa arrastar a janela quando houver Tauri. */
+export function TitleBar() {
+  const workspace = useSettings((s) => s.workspace);
+  const setPaletteOpen = useSettings((s) => s.setPaletteOpen);
+
+  return (
+    <header
+      data-tauri-drag-region
+      className="flex h-9 shrink-0 items-center gap-3 border-b border-border bg-chrome pr-2 pl-3.5"
+    >
+      <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
+        <span aria-hidden className="text-[11px] text-primary">
+          ◆
+        </span>
+        <span className="font-semibold tracking-[-0.01em] text-foreground">Artifacts Control</span>
+        <span aria-hidden className="text-white/15">
+          /
+        </span>
+        <span className="relative min-w-16 overflow-hidden text-muted-foreground">
+          <AnimatePresence initial={false} mode="popLayout">
+            <motion.span
+              key={workspace}
+              className="block truncate"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
+            >
+              {WORKSPACE_LABEL[workspace]}
+            </motion.span>
+          </AnimatePresence>
+        </span>
+      </div>
+
+      <div data-tauri-drag-region className="h-full flex-1" />
+
+      <ProfileMenu />
+
+      <motion.button
+        type="button"
+        whileTap={{ scale: 0.97 }}
+        onClick={() => setPaletteOpen(true)}
+        aria-label="Search or run a command"
+        className="flex h-6 w-56 items-center gap-2 rounded-md border border-white/[0.07] bg-white/[0.03] pr-1 pl-2 text-[12px] text-muted-foreground transition-colors hover:border-white/[0.12] hover:bg-white/[0.05] hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
+        <Search className="size-3.5 opacity-70" />
+        <span className="flex-1 text-left">Search or run…</span>
+        <Kbd>Ctrl K</Kbd>
+      </motion.button>
+    </header>
+  );
+}
+
+function ProfileMenu() {
+  const profiles = useSettings((s) => s.profiles);
+  const profile = useSettings(activeProfile);
+  const setActive = useSettings((s) => s.setActive);
+  const go = useSettings((s) => s.go);
+  const phase = useBot((s) => s.conn.phase);
+  const label = useBot((s) => connLabel(s.conn, s.data !== null));
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        aria-label={`Connection: ${profile.name}, ${label}`}
+        className="flex h-6 max-w-52 items-center gap-2 rounded-md px-2 text-[12px] text-muted-foreground transition-colors outline-none hover:bg-white/[0.05] hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring data-[state=open]:bg-white/[0.06] data-[state=open]:text-foreground"
+      >
+        <ConnDot phase={phase} />
+        <span className="truncate">{profile.name}</span>
+        <ChevronsUpDown className="size-3 shrink-0 opacity-60" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" sideOffset={6} className="w-64">
+        <DropdownMenuLabel>Connections</DropdownMenuLabel>
+        <DropdownMenuRadioGroup value={profile.id} onValueChange={setActive}>
+          {profiles.map((p) => (
+            <DropdownMenuRadioItem key={p.id} value={p.id} className="py-1.5">
+              <span className="flex min-w-0 flex-col">
+                <span className="truncate text-foreground">{p.name}</span>
+                <span className="truncate font-mono text-[11px] text-muted-foreground">{p.url}</span>
+              </span>
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={() => go("settings")}>
+          <Settings2 />
+          Manage connections…
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}

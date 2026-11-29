@@ -1,7 +1,161 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { StrictMode } from "react";
+import { SILENCE_MS } from "@/connection/client";
+import { useSettings } from "@/state/settings";
+import { useBot } from "@/state/store";
+import { FakeSocket, hello, stubNetwork } from "@/test/fakeSocket";
+import { resetStores } from "@/test/stores";
 import { App } from "./App";
 
-it("mostra o nome do app", () => {
-  render(<App />);
+const RESYNC = JSON.stringify({ type: "Resync" });
+const vm = { id: "vm", name: "VM", url: "http://vm:7878", token: "" };
+
+beforeEach(() => {
+  resetStores();
+  stubNetwork();
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+const renderApp = () =>
+  render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+const socket = () => {
+  const open = FakeSocket.open();
+  expect(open).toHaveLength(1);
+  return open[0];
+};
+
+it("shows_the_app_name", () => {
+  renderApp();
   expect(screen.getByText("Artifacts Control")).toBeInTheDocument();
+});
+
+it("strict_mode_leaves_exactly_one_socket_open", () => {
+  renderApp();
+  expect(FakeSocket.open()).toHaveLength(1);
+});
+
+it("switching_profile_closes_the_socket_and_opens_one_new", () => {
+  renderApp();
+  const first = socket();
+  const before = FakeSocket.instances.length;
+  act(() => {
+    useSettings.getState().saveProfile(vm);
+    useSettings.getState().setActive("vm");
+  });
+  expect(first.closed).toBe(true);
+  expect(FakeSocket.instances.length).toBe(before + 1);
+  expect(socket().url).toBe("ws://vm:7878/api/ws");
+});
+
+it("waking_the_tab_after_silence_resyncs_at_once", () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  renderApp();
+  const s = socket();
+  act(() => s.goLive());
+  vi.setSystemTime(Date.now() + SILENCE_MS + 1_000);
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(s.sent).toContain(RESYNC);
+});
+
+it("down_with_data_greys_the_workspace_and_offers_reconnect", async () => {
+  const user = userEvent.setup();
+  renderApp();
+  const s = socket();
+  act(() => s.goLive());
+  expect(document.querySelector("[data-stale]")).toBeNull();
+  act(() => s.drop());
+  expect(document.querySelector("[data-stale]")).not.toBeNull();
+  const banner = screen.getByRole("status", { name: "Connection" });
+  expect(within(banner).getByText(/Stale since \d\d:\d\d:\d\d/)).toBeInTheDocument();
+  expect(within(banner).getByText("Connection lost.")).toBeInTheDocument();
+  const before = FakeSocket.instances.length;
+  await user.click(within(banner).getByRole("button", { name: "Reconnect now" }));
+  expect(FakeSocket.instances.length).toBe(before + 1);
+  expect(FakeSocket.open()).toHaveLength(1);
+});
+
+it("connecting_with_data_is_stale_too", () => {
+  renderApp();
+  const s = socket();
+  act(() => s.goLive());
+  // O que o cliente emite quando o resync de silêncio fica sem resposta: "connecting", dados mantidos.
+  act(() => useBot.getState().onConn({ phase: "connecting" }, Date.now()));
+  expect(document.querySelector("[data-stale]")).not.toBeNull();
+  expect(screen.getByText("Waiting for the bot to answer…")).toBeInTheDocument();
+  expect(screen.getByText("Reconnecting")).toBeInTheDocument();
+});
+
+it("down_without_data_shows_the_offline_screen", async () => {
+  renderApp();
+  act(() => socket().drop());
+  expect(await screen.findByText("Bot not reachable at http://localhost:7878. Is it running with --ui?")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Retry now" })).toBeInTheDocument();
+  expect(document.querySelector("[data-stale]")).toBeNull();
+});
+
+it("connecting_without_data_is_quiet", () => {
+  renderApp();
+  expect(screen.getByText(/Connecting to WSL/)).toBeInTheDocument();
+  expect(screen.queryByText(/not reachable/)).not.toBeInTheDocument();
+});
+
+it("an_incompatible_bot_blocks_the_app", () => {
+  renderApp();
+  act(() => socket().receive(hello(1)));
+  expect(
+    screen.getByText(
+      "The bot speaks protocol v1, this app speaks v2. Restart the bot with the current build, or reload this page.",
+    ),
+  ).toBeInTheDocument();
+});
+
+it("settings_stay_reachable_while_offline", async () => {
+  const user = userEvent.setup();
+  renderApp();
+  act(() => socket().drop());
+  await user.click(await screen.findByRole("button", { name: "Connection settings" }));
+  expect(useSettings.getState().workspace).toBe("settings");
+  expect(screen.getByRole("button", { name: "Add connection" })).toBeInTheDocument();
+});
+
+it("rail_planner_shows_coming_later_and_economy_is_disabled", async () => {
+  const user = userEvent.setup();
+  renderApp();
+  act(() => socket().goLive());
+  await user.click(screen.getByRole("button", { name: "Planner" }));
+  expect(screen.getByText("Coming later")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Economy" })).toBeDisabled();
+});
+
+it("the_profile_menu_switches_connection", async () => {
+  const user = userEvent.setup();
+  act(() => useSettings.getState().saveProfile(vm));
+  renderApp();
+  await user.click(screen.getByRole("button", { name: /Connection: WSL/ }));
+  await user.click(await screen.findByRole("menuitemradio", { name: /VM/ }));
+  expect(useSettings.getState().activeId).toBe("vm");
+});
+
+it("the_reconnect_button_is_debounced", async () => {
+  const user = userEvent.setup();
+  renderApp();
+  const s = socket();
+  act(() => s.goLive());
+  act(() => s.drop());
+  const before = FakeSocket.instances.length;
+  const button = screen.getByRole("button", { name: "Reconnect now" });
+  await user.click(button);
+  await user.click(button);
+  await user.click(button);
+  await waitFor(() => expect(FakeSocket.instances.length).toBe(before + 1));
 });

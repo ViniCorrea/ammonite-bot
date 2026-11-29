@@ -1,0 +1,87 @@
+import { DEFAULT_PROFILE } from "@/connection/profiles";
+import { createSettings } from "./settings";
+
+// Armazenamento em memória com a mesma interface do localStorage.
+function memory() {
+  const m = new Map<string, string>();
+  return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
+}
+
+const vm = { id: "vm", name: "VM", url: "vm:7878", token: "t" };
+
+it("starts_with_the_default_profile_on_fleet", () => {
+  const s = createSettings(memory()).getState();
+  expect(s.profiles).toEqual([DEFAULT_PROFILE]);
+  expect(s.activeId).toBe(DEFAULT_PROFILE.id);
+  expect(s.workspace).toBe("fleet");
+  expect(s.reducedMotion).toBe("system");
+});
+
+it("save_normalizes_the_url_and_refuses_bad_ones", () => {
+  const store = createSettings(memory());
+  store.getState().saveProfile(vm);
+  expect(store.getState().profiles.find((p) => p.id === "vm")?.url).toBe("http://vm:7878");
+  store.getState().saveProfile({ ...vm, id: "bad", url: "ftp://x" });
+  expect(store.getState().profiles.some((p) => p.id === "bad")).toBe(false);
+});
+
+it("save_replaces_a_profile_with_the_same_id", () => {
+  const store = createSettings(memory());
+  store.getState().saveProfile({ ...DEFAULT_PROFILE, name: "Home" });
+  expect(store.getState().profiles).toEqual([{ ...DEFAULT_PROFILE, name: "Home" }]);
+});
+
+it("an_empty_name_falls_back_to_the_host", () => {
+  const store = createSettings(memory());
+  store.getState().saveProfile({ ...vm, name: "  " });
+  expect(store.getState().profiles.find((p) => p.id === "vm")?.name).toBe("vm:7878");
+});
+
+it("profiles_and_motion_survive_a_reload", () => {
+  const storage = memory();
+  const first = createSettings(storage);
+  first.getState().saveProfile(vm);
+  first.getState().setActive("vm");
+  first.getState().setReducedMotion("on");
+  first.getState().go("health");
+  const again = createSettings(storage).getState();
+  expect(again.profiles.map((p) => p.id)).toEqual(["wsl", "vm"]);
+  expect(again.activeId).toBe("vm");
+  expect(again.reducedMotion).toBe("on");
+  // Só perfis e movimento persistem; a tela aberta não.
+  expect(again.workspace).toBe("fleet");
+});
+
+it("the_last_profile_cannot_be_removed", () => {
+  const store = createSettings(memory());
+  store.getState().removeProfile("wsl");
+  expect(store.getState().profiles).toHaveLength(1);
+});
+
+it("removing_the_active_profile_activates_another", () => {
+  const store = createSettings(memory());
+  store.getState().saveProfile(vm);
+  store.getState().setActive("vm");
+  store.getState().removeProfile("vm");
+  expect(store.getState().activeId).toBe("wsl");
+});
+
+it("set_active_ignores_unknown_ids", () => {
+  const store = createSettings(memory());
+  store.getState().setActive("nope");
+  expect(store.getState().activeId).toBe("wsl");
+});
+
+it("broken_storage_still_gives_a_usable_store", () => {
+  const broken = {
+    getItem: () => {
+      throw new Error("blocked");
+    },
+    setItem: () => {
+      throw new Error("blocked");
+    },
+  };
+  const store = createSettings(broken);
+  store.getState().setReducedMotion("off");
+  expect(store.getState().reducedMotion).toBe("off");
+});

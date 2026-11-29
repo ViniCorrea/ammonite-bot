@@ -1,0 +1,128 @@
+// Preferências da interface: perfis de conexão, movimento reduzido e a navegação atual.
+// Só perfis e movimento vão para o armazenamento do navegador; o resto vale por sessão.
+import { create } from "zustand";
+import { loadProfiles, normalizeUrl, saveProfiles, type Profile } from "@/connection/profiles";
+
+export type Workspace = "fleet" | "planner" | "activity" | "health" | "settings";
+export type ReducedMotion = "system" | "on" | "off";
+
+export const WORKSPACE_LABEL: Record<Workspace, string> = {
+  fleet: "Fleet",
+  planner: "Planner",
+  activity: "Activity",
+  health: "Health",
+  settings: "Settings",
+};
+
+export type SettingsStore = {
+  profiles: Profile[];
+  activeId: string;
+  reducedMotion: ReducedMotion;
+  workspace: Workspace;
+  focusedCharacter: string | null;
+  paletteOpen: boolean;
+  saveProfile(p: Profile): void;
+  removeProfile(id: string): void;
+  setActive(id: string): void;
+  setReducedMotion(v: ReducedMotion): void;
+  go(w: Workspace): void;
+  focusCharacter(name: string | null): void;
+  setPaletteOpen(v: boolean): void;
+};
+
+type KeyValue = Pick<Storage, "getItem" | "setItem">;
+
+const PREFS_KEY = "artifacts-control.prefs";
+const MOTION: readonly ReducedMotion[] = ["system", "on", "off"];
+
+function loadMotion(storage: KeyValue): ReducedMotion {
+  try {
+    const raw = storage.getItem(PREFS_KEY);
+    const v: unknown = raw === null ? null : (JSON.parse(raw) as { reducedMotion?: unknown }).reducedMotion;
+    return MOTION.includes(v as ReducedMotion) ? (v as ReducedMotion) : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function saveMotion(storage: KeyValue, reducedMotion: ReducedMotion) {
+  try {
+    storage.setItem(PREFS_KEY, JSON.stringify({ reducedMotion }));
+  } catch {
+    // Sem onde guardar; vale só nesta sessão.
+  }
+}
+
+/** Nome em branco vira o host do endereço, para a lista nunca ter uma linha sem nome. */
+const nameOr = (name: string, url: string) => name.trim() || new URL(url).host;
+
+/**
+ * Loja nova lendo de `storage`. Separada do `useSettings` para os testes poderem "recarregar".
+ * A gravação acontece nas ações, não num `subscribe`: assim um `setState` direto (o modo demo
+ * forçando movimento reduzido) não vira preferência salva.
+ */
+export function createSettings(storage: KeyValue) {
+  const { profiles, activeId } = loadProfiles(storage);
+  return create<SettingsStore>()((set, get) => {
+    const persistProfiles = () => {
+      const s = get();
+      saveProfiles(storage, { profiles: s.profiles, activeId: s.activeId });
+    };
+    return {
+      profiles,
+      activeId,
+      reducedMotion: loadMotion(storage),
+      workspace: "fleet",
+      focusedCharacter: null,
+      paletteOpen: false,
+      saveProfile(p) {
+        // A tela já valida; isto é a última barreira para nunca guardar um endereço inutilizável.
+        const url = normalizeUrl(p.url);
+        if (url === null || p.id === "") return;
+        const clean: Profile = { id: p.id, name: nameOr(p.name, url), url, token: p.token };
+        set((s) => {
+          const at = s.profiles.findIndex((q) => q.id === p.id);
+          // PERF: copia a lista a cada gravação; são poucos perfis e a ação é rara.
+          const next = at === -1 ? [...s.profiles, clean] : s.profiles.map((q, i) => (i === at ? clean : q));
+          return { profiles: next };
+        });
+        persistProfiles();
+      },
+      removeProfile(id) {
+        const s = get();
+        if (s.profiles.length <= 1 || !s.profiles.some((p) => p.id === id)) return;
+        const next = s.profiles.filter((p) => p.id !== id);
+        set({ profiles: next, activeId: s.activeId === id ? next[0].id : s.activeId });
+        persistProfiles();
+      },
+      setActive(id) {
+        if (id === get().activeId || !get().profiles.some((p) => p.id === id)) return;
+        set({ activeId: id });
+        persistProfiles();
+      },
+      setReducedMotion(reducedMotion) {
+        set({ reducedMotion });
+        saveMotion(storage, reducedMotion);
+      },
+      go: (workspace) => set({ workspace }),
+      focusCharacter: (focusedCharacter) => set({ focusedCharacter }),
+      setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
+    };
+  });
+}
+
+/** Memória no lugar do localStorage quando o navegador o bloqueia (o acesso em si pode lançar). */
+function browserStorage(): KeyValue {
+  try {
+    if (typeof localStorage !== "undefined") return localStorage;
+  } catch {
+    // Cai na memória abaixo.
+  }
+  const m = new Map<string, string>();
+  return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => void m.set(k, v) };
+}
+
+export const useSettings = createSettings(browserStorage());
+
+/** Perfil ativo; o primeiro se o id sumiu (nunca acontece pelas ações, mas o estado é público). */
+export const activeProfile = (s: SettingsStore): Profile => s.profiles.find((p) => p.id === s.activeId) ?? s.profiles[0];
