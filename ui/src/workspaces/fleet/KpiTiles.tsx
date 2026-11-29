@@ -16,6 +16,11 @@ export function KpiTiles({ data }: { data: BotData }) {
   const { account, characters, planner } = data;
   const gold = totalGold(characters, account.bank_gold);
   const health = fleetHealth(characters);
+  // Antes de qualquer carga, supervisores no padrão ("running") são só o estado inicial: contar
+  // "N running" seria palpite. Um estado fora do padrão é fato, mesmo sem carga (ex.: not found).
+  const healthKnown = characters.some(
+    (c) => c.loaded || c.supervisor.state !== "running" || c.supervisor.reason !== null || c.supervisor.restarts_last_hour > 0,
+  );
 
   return (
     // `gap-px` sobre fundo de borda desenha as divisórias em qualquer número de colunas.
@@ -50,7 +55,7 @@ export function KpiTiles({ data }: { data: BotData }) {
         label="Fleet health"
         caption={health.restartsLastHour === 0 ? "no restarts in the last hour" : `${integer(health.restartsLastHour)} ${health.restartsLastHour === 1 ? "restart" : "restarts"} in the last hour`}
       >
-        {characters.length > 0 && (
+        {healthKnown && (
           <span className="flex flex-wrap items-baseline gap-x-3.5 gap-y-1">
             <Count n={health.running} word="running" tone="good" />
             <Count n={health.waiting} word="waiting" tone="neutral" />
@@ -83,13 +88,13 @@ function Tile({
         <span id={id} className="truncate text-[12px] font-medium text-muted-foreground">
           {label}
         </span>
-        {hint && <span className="shrink-0 truncate text-[11px] text-muted-foreground/60">{hint}</span>}
+        {hint && <span className="shrink-0 truncate text-[11px] text-muted-foreground">{hint}</span>}
       </div>
       <div className="mt-2 flex min-h-[30px] items-end justify-between gap-3">
-        {missing ? <span className={cn(VALUE, "text-muted-foreground/50")}>—</span> : children}
+        {missing ? <span className={cn(VALUE, "text-muted-foreground")}>—</span> : children}
       </div>
       <div className="mt-1.5 flex min-h-[18px] items-center text-[12px] text-muted-foreground">
-        {missing || caption === undefined ? <span className="text-muted-foreground/60">waiting…</span> : caption}
+        {missing || caption === undefined ? <span>waiting…</span> : caption}
       </div>
     </div>
   );

@@ -240,6 +240,12 @@
   }
 }
 
+/* Dados velhos não fingem atividade: sem pulso de "Running" nem listras andando. */
+.stale-able[data-stale] .animate-ping,
+.stale-able[data-stale] .progress-hatch {
+  animation: none;
+}
+
 /* Movimento reduzido (sistema ou ajuste): animações e transições em CSS viram instantâneas. */
 [data-motion="reduce"] *,
 [data-motion="reduce"] *::before,

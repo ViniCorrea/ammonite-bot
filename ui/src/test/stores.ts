@@ -12,6 +12,7 @@ export function resetStores() {
     reducedMotion: "system",
     workspace: "fleet",
     focusedCharacter: null,
+    focusRequest: 0,
     paletteOpen: false,
   });
 }

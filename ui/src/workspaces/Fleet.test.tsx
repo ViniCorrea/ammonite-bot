@@ -82,7 +82,12 @@ it("fresh_boot_waits_instead_of_inventing_numbers", () => {
   );
   const { container } = render(<Fleet />);
   expect(screen.getAllByText("Starting…")).toHaveLength(3);
-  for (const name of ["Achievement points", "Planned points / hour", "Gold"]) {
+  // Personagem não carregado: o anel não sabe nada, então nada de "ready".
+  expect(screen.queryByText("ready")).not.toBeInTheDocument();
+  expect(cards().map((c) => within(c).getAllByText("—").length > 0)).toEqual([true, true, true]);
+  // Nada carregado e supervisores no padrão: "3 running" seria um palpite.
+  expect(tile("Fleet health")).not.toHaveTextContent("running");
+  for (const name of ["Achievement points", "Planned points / hour", "Gold", "Fleet health"]) {
     expect(tile(name)).toHaveTextContent("—");
     expect(tile(name)).toHaveTextContent("waiting…");
   }
@@ -140,4 +145,69 @@ it("choosing_a_character_in_the_palette_leaves_its_card_focused", async () => {
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   await waitFor(() => expect(card("Dara")).toHaveFocus());
   expect(useSettings.getState().workspace).toBe("fleet");
+});
+
+it("fleet_health_shows_a_given_up_character_even_if_none_loaded", () => {
+  load(
+    snapshot({
+      characters: [
+        character({ name: "Ayla", loaded: false }),
+        character({
+          name: "Ghost",
+          loaded: false,
+          supervisor: { state: "given_up", restarts_last_hour: 0, next_restart_at: null, reason: "not_found" },
+        }),
+      ],
+    }),
+  );
+  render(<Fleet />);
+  expect(tile("Fleet health")).toHaveTextContent("1 stopped");
+  expect(tile("Fleet health")).toHaveTextContent("1 running");
+  expect(within(card("Ghost")).getByText("Character not found")).toBeInTheDocument();
+});
+
+it("rings_freeze_when_the_connection_is_not_live", () => {
+  load(demoSnapshot(Date.now()));
+  act(() => useBot.getState().onConn({ phase: "down", reason: "lost" }, Date.now()));
+  render(<Fleet />);
+  for (const c of cards()) expect(within(c).queryByText(/^(\d+s|\d+:\d\d|ready)$/)).not.toBeInTheDocument();
+  expect(within(card("Ayla")).getByText("—")).toBeInTheDocument();
+});
+
+it("restart_countdown_uses_the_bot_clock", () => {
+  const now = Date.now();
+  const offset = 3 * 60_000;
+  load(
+    snapshot({
+      characters: [
+        character({
+          name: "Edric",
+          supervisor: {
+            state: "sleeping",
+            restarts_last_hour: 1,
+            // 5 min no relógio do bot; no local seriam 8.
+            next_restart_at: new Date(now + offset + 5 * 60_000).toISOString(),
+            reason: "failure",
+          },
+        }),
+      ],
+    }),
+  );
+  act(() => useBot.setState({ clockOffsetMs: offset }));
+  render(<Fleet />);
+  expect(within(card("Edric")).getByText("Restarting in 5m")).toBeInTheDocument();
+});
+
+it("show_for_the_already_focused_character_still_focuses_its_card", async () => {
+  const user = userEvent.setup();
+  load(demoSnapshot(Date.now()));
+  render(<App demo />);
+  act(() => card("Dara").focus());
+  expect(useSettings.getState().focusedCharacter).toBe("Dara");
+  screen.getByRole("button", { name: "Planner" }).focus();
+  await user.keyboard("{Control>}k{/Control}");
+  await user.type(await screen.findByPlaceholderText("Type a command or search…"), "Show Dara");
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  await waitFor(() => expect(card("Dara")).toHaveFocus());
 });

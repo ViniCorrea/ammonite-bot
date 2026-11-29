@@ -16,6 +16,7 @@ export function Fleet() {
   const clockOffsetMs = useBot((s) => s.clockOffsetMs);
   const focused = useSettings((s) => s.focusedCharacter);
   const focusCharacter = useSettings((s) => s.focusCharacter);
+  const focusRequest = useSettings((s) => s.focusRequest);
   const cards = useRef(new Map<string, HTMLElement>());
   const grid = useRef<HTMLDivElement>(null);
 
@@ -31,7 +32,8 @@ export function Fleet() {
     if (focused === null) return;
     const el = cards.current.get(focused);
     if (el && document.activeElement !== el) el.focus();
-  }, [focused, nameKey]);
+    // `focusRequest` refaz o efeito num pedido repetido para o mesmo personagem.
+  }, [focused, focusRequest, nameKey]);
 
   // PERF: callbacks estáveis, senão o `memo` dos cartões não segura nada.
   const onFocus = useCallback((name: string) => focusCharacter(name), [focusCharacter]);
@@ -80,7 +82,7 @@ export function Fleet() {
               Characters
               <span className="text-[12px] font-normal text-muted-foreground tabular-nums">{characters.length}</span>
             </h2>
-            <span aria-hidden className="hidden items-center gap-1.5 text-[11px] text-muted-foreground/70 min-[900px]:flex">
+            <span aria-hidden className="hidden items-center gap-1.5 text-[11px] text-muted-foreground min-[900px]:flex">
               <Kbd>←</Kbd>
               <Kbd>→</Kbd>
               <span className="mr-2">move</span>
@@ -96,7 +98,7 @@ export function Fleet() {
             initial="hidden"
             animate="shown"
             variants={GRID}
-            className="grid grid-cols-[repeat(auto-fit,minmax(210px,1fr))] gap-3"
+            className="grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] gap-3"
           >
             {characters.map((c) => (
               <CharacterCard

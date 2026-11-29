@@ -17,6 +17,7 @@ import { memo } from "react";
 import { CooldownRing } from "@/components/viz/CooldownRing";
 import { ProgressBar } from "@/components/viz/ProgressBar";
 import { useNow } from "@/hooks/useNow";
+import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { characterStatus, goalSummary, type Tone } from "@/lib/fleet";
 import { humanize, readable } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -83,14 +84,22 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
         <div className="min-w-0 pt-0.5">
           <h3 className="truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-foreground">{c.name}</h3>
           <p className="mt-0.5 truncate text-[12px] text-muted-foreground">
-            {humanize(c.role)} <span className="text-white/20">·</span> Lv {c.loaded && c.level > 0 ? c.level : "—"}
+            {humanize(c.role)} <span className="text-muted-foreground/60">·</span> Lv {c.loaded && c.level > 0 ? c.level : "—"}
           </p>
         </div>
-        <CooldownRing anchor={anchor} frozen={!live || !running} size={38} />
+        {/* Sem conexão, parado ou ainda não carregado, o anel não sabe nada: "—", nunca "ready". */}
+        <CooldownRing anchor={anchor} frozen={!live || !running || !c.loaded} size={38} />
       </header>
 
-      <div className="mt-3 flex h-[22px]">
+      <div className="mt-3 flex min-h-[22px] items-start gap-2">
         <StatusBadge label={status.label} tone={status.tone} />
+        {/* O modo de direção (automático; "pinned" virá com os comandos) fica junto do estado, onde
+            sobra espaço: no rodapé ou ao lado da conquista ele cortaria texto no cartão estreito. */}
+        {c.goal && (
+          <span className="mt-[3px] ml-auto shrink-0 rounded-[5px] border border-white/[0.08] px-1.5 text-[10.5px] leading-[15px] text-muted-foreground">
+            auto
+          </span>
+        )}
       </div>
 
       <Step c={c} running={running} />
@@ -107,16 +116,10 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
             label={`${c.name} goal progress`}
             className="mt-2.5"
           />
-          <div className="mt-2 flex h-[18px] items-center gap-2 text-[11.5px] text-muted-foreground">
+          {/* Se um dia não couber, quebra em vez de cortar. */}
+          <div className="mt-2 flex min-h-[18px] flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
             {c.goal && (
-              <>
-                <span className="min-w-0 truncate tabular-nums">
-                  {[goal.progressLabel, goal.eta].filter((p) => p !== null).join(" · ")}
-                </span>
-                <span className="ml-auto shrink-0 rounded-[5px] border border-white/[0.08] px-1.5 text-[10.5px] leading-4 text-muted-foreground">
-                  auto
-                </span>
-              </>
+              <span className="tabular-nums">{[goal.progressLabel, goal.eta].filter((p) => p !== null).join(" · ")}</span>
             )}
           </div>
         </div>
@@ -145,15 +148,19 @@ const DOT: Record<Tone, string> = {
 const badgeKey = (label: string, tone: Tone) => `${tone}:${label.replace(/\d+[smhd]( \d+[smh])?/g, "")}`;
 
 function StatusBadge({ label, tone }: { label: string; tone: Tone }) {
+  // Movimento reduzido: só a opacidade troca; sem deslizar nem desfocar.
+  const reduced = useReducedMotionPref();
+  const blur = reduced ? "blur(0px)" : "blur(2px)";
+  const shift = reduced ? 0 : 4;
   return (
     <AnimatePresence mode="popLayout" initial={false}>
       <motion.span
         key={badgeKey(label, tone)}
-        initial={{ opacity: 0, y: 4, filter: "blur(2px)" }}
+        initial={{ opacity: 0, y: shift, filter: blur }}
         animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-        exit={{ opacity: 0, y: -4, filter: "blur(2px)" }}
+        exit={{ opacity: 0, y: -shift, filter: blur }}
         transition={{ duration: 0.22, ease: [0.2, 0, 0, 1] }}
-        className={cn("inline-flex h-[22px] max-w-full items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium", BADGE[tone])}
+        className={cn("inline-flex min-h-[22px] max-w-full items-center gap-1.5 rounded-md px-2 py-[3px] text-[11.5px] leading-4 font-medium", BADGE[tone])}
       >
         <span aria-hidden className="relative flex size-1.5 shrink-0">
           {tone === "good" && (
@@ -161,7 +168,8 @@ function StatusBadge({ label, tone }: { label: string; tone: Tone }) {
           )}
           <span className={cn("relative size-1.5 rounded-full", DOT[tone])} />
         </span>
-        <span className="truncate tabular-nums">{label}</span>
+        {/* Quebra em vez de cortar: "Too many restarts · back in 28m" não cabe no cartão estreito. */}
+        <span className="tabular-nums">{label}</span>
       </motion.span>
     </AnimatePresence>
   );
@@ -210,8 +218,8 @@ function Step({ c, running }: { c: CharacterView; running: boolean }) {
           transition={{ duration: 0.2, ease: [0.2, 0, 0, 1] }}
           className="absolute inset-0 flex items-center gap-2"
         >
-          <Icon aria-hidden className={cn("size-3.5 shrink-0", step ? STEP_COLOR[step.kind] : "text-muted-foreground/50")} strokeWidth={2} />
-          <span className={cn("truncate text-[12.5px]", step ? "text-foreground/85" : "text-muted-foreground/70")}>
+          <Icon aria-hidden className={cn("size-3.5 shrink-0", step ? STEP_COLOR[step.kind] : "text-muted-foreground")} strokeWidth={2} />
+          <span className={cn("truncate text-[12.5px]", step ? "text-foreground/85" : "text-muted-foreground")}>
             {step ? readable(step.label) : placeholder}
           </span>
         </motion.div>

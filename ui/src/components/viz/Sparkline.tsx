@@ -2,9 +2,12 @@
 // Menos de duas amostras não formam tendência: não desenha nada.
 import { motion } from "motion/react";
 import { useId } from "react";
+import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 
 export function Sparkline({ values, width = 96, height = 30 }: { values: number[]; width?: number; height?: number }) {
   const gradient = useId();
+  // Movimento reduzido: nasce desenhado (o `pathLength` não é transformação, o MotionConfig não o corta).
+  const reduced = useReducedMotionPref();
   const clean = values.filter(Number.isFinite);
   if (clean.length < 2) return null;
 
@@ -33,7 +36,7 @@ export function Sparkline({ values, width = 96, height = 30 }: { values: number[
       <motion.path
         d={area}
         fill={`url(#${gradient})`}
-        initial={{ opacity: 0 }}
+        initial={reduced ? false : { opacity: 0 }}
         animate={{ opacity: 1 }}
         transition={{ duration: 0.6, delay: 0.35 }}
       />
@@ -44,12 +47,12 @@ export function Sparkline({ values, width = 96, height = 30 }: { values: number[
         strokeLinejoin="round"
         strokeLinecap="round"
         className="stroke-muted-foreground/55"
-        initial={{ pathLength: 0 }}
+        initial={reduced ? false : { pathLength: 0 }}
         animate={{ pathLength: 1 }}
         transition={{ duration: 0.7, ease: [0.2, 0, 0, 1] }}
       />
       {/* O Motion centra a escala no próprio grupo (transform-box do SVG), ou seja, no ponto. */}
-      <motion.g initial={{ scale: 0, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} transition={{ delay: 0.6, type: "spring", stiffness: 400, damping: 22 }}>
+      <motion.g initial={reduced ? false : { scale: 0, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} transition={{ delay: 0.6, type: "spring", stiffness: 400, damping: 22 }}>
         <circle cx={endX} cy={endY} r={3.5} className="fill-primary/25" />
         <circle cx={endX} cy={endY} r={2} className="fill-primary" />
       </motion.g>

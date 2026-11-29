@@ -20,6 +20,9 @@ export type SettingsStore = {
   reducedMotion: ReducedMotion;
   workspace: Workspace;
   focusedCharacter: string | null;
+  /** Sobe a cada pedido de foco num personagem, mesmo repetido: "Show Ayla" com a Ayla já em foco
+   *  ainda precisa levar o foco do teclado ao cartão. */
+  focusRequest: number;
   paletteOpen: boolean;
   saveProfile(p: Profile): void;
   removeProfile(id: string): void;
@@ -74,6 +77,7 @@ export function createSettings(storage: KeyValue) {
       reducedMotion: loadMotion(storage),
       workspace: "fleet",
       focusedCharacter: null,
+      focusRequest: 0,
       paletteOpen: false,
       saveProfile(p) {
         // A tela já valida; isto é a última barreira para nunca guardar um endereço inutilizável.
@@ -111,7 +115,7 @@ export function createSettings(storage: KeyValue) {
         saveMotion(storage, reducedMotion);
       },
       go: (workspace) => set({ workspace }),
-      focusCharacter: (focusedCharacter) => set({ focusedCharacter }),
+      focusCharacter: (focusedCharacter) => set((s) => ({ focusedCharacter, focusRequest: s.focusRequest + 1 })),
       setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
     };
   });
