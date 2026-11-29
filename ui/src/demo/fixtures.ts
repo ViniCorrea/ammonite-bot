@@ -3,6 +3,7 @@ import type { CharacterView } from "@/protocol/CharacterView";
 import type { Event } from "@/protocol/Event";
 import type { EventPayload } from "@/protocol/EventPayload";
 import type { GoalView } from "@/protocol/GoalView";
+import type { HealthSample } from "@/protocol/HealthSample";
 import type { ObjectiveView } from "@/protocol/ObjectiveView";
 import type { RankedView } from "@/protocol/RankedView";
 import type { Snapshot } from "@/protocol/Snapshot";
@@ -124,10 +125,11 @@ const stepInfo = (tick: number, kind: StepKind, label: string, decision: string)
 });
 
 type Cycle = [StepKind, string, string, number][];
+type StepFailure = { code: number; message: string };
 
 // Um ciclo de passos [tipo, frase, decisão, segundos] repetido de `from` a `to` (ms epoch).
-// O passo de índice `failAt` falha. Devolve o último passo iniciado, que fica em aberto.
-function history(name: string, cycle: Cycle, from: number, to: number, failAt = -1) {
+// Passos cujo índice está em `failures` falham. Devolve o último passo iniciado, que fica em aberto.
+function history(name: string, cycle: Cycle, from: number, to: number, failures: Record<number, StepFailure> = {}) {
   const events: Omit<Event, "seq">[] = [];
   let step: StepInfo | null = null;
   let at = from;
@@ -137,7 +139,8 @@ function history(name: string, cycle: Cycle, from: number, to: number, failAt = 
     events.push({ at: iso(at), payload: { kind: "StepStarted", character: name, step } });
     const end = at + seconds * 1000;
     if (end >= to) break;
-    const ok = i !== failAt;
+    const failure = failures[i];
+    const ok = failure === undefined;
     events.push({
       at: iso(end),
       payload: {
@@ -145,8 +148,8 @@ function history(name: string, cycle: Cycle, from: number, to: number, failAt = 
         character: name,
         step,
         ok,
-        error_code: ok ? null : 497,
-        message: ok ? null : "inventory is full",
+        error_code: ok ? null : failure.code,
+        message: ok ? null : failure.message,
       },
     });
     at = end + 2_000;
@@ -177,24 +180,109 @@ export function demoSnapshot(now: number): Snapshot {
     ["bank", "Deposit all", "Deposit", 5],
   ];
 
-  const ayla = history("Ayla", fight, start, now, 20);
-  const brom = history("Brom", train, start, now);
+  const ayla = history("Ayla", fight, start, now, { 20: { code: 497, message: "inventory is full" } });
+  const brom = history("Brom", train, start, now, { 78: { code: 499, message: "character in cooldown" } });
   const cleo = history("Cleo", gather, start, now);
   // Os dois que dormem param antes de agora.
   const dara = history("Dara", gather, start, now - 20 * minute);
-  const edric = history("Edric", fight, start, now - 5 * minute, 12);
+  const edric = history("Edric", fight, start, now - 5 * minute, {
+    40: { code: 497, message: "inventory is full" },
+    100: { code: 499, message: "character in cooldown" },
+    125: { code: 500, message: "upstream gateway timeout" },
+    127: { code: 499, message: "character in cooldown" },
+    134: { code: 500, message: "upstream gateway timeout" },
+  });
 
   const earned: Omit<Event, "seq"> = {
     at: iso(now - 25 * minute),
     payload: { kind: "AchievementEarned", code: "first_blood", points: 1 },
   };
+  const logs: Omit<Event, "seq">[] = [
+    {
+      at: iso(now - 34 * minute),
+      payload: {
+        kind: "Log",
+        character: null,
+        line: "planejador: geração #6 recalculada em 38 ms (0,19 pts/h previstos)",
+      },
+    },
+    {
+      at: iso(now - 24 * minute),
+      payload: {
+        kind: "Log",
+        character: "Edric",
+        line: "supervisor: Edric reiniciado após erro 499 (2/5 na última hora)",
+      },
+    },
+    {
+      at: iso(now - 20 * minute),
+      payload: {
+        kind: "Log",
+        character: "Dara",
+        line: "supervisor: Dara entrou em repouso por ociosidade; próximo despertar em 29 min",
+      },
+    },
+    {
+      at: iso(now - 18 * minute),
+      payload: {
+        kind: "Log",
+        character: "Brom",
+        line: "forja: 12x copper_bar produzidas; weaponcrafting nível 14",
+      },
+    },
+    {
+      at: iso(now - 12 * minute),
+      payload: {
+        kind: "Log",
+        character: null,
+        line: "rate-limiter: balde action 390/3950, data 240/1580 na janela atual",
+      },
+    },
+    {
+      at: iso(now - 8 * minute),
+      payload: {
+        kind: "Log",
+        character: "Cleo",
+        line: "coleta: depósito no banco concluído (812/1000 copper_ore)",
+      },
+    },
+    {
+      at: iso(now - 5 * minute),
+      payload: {
+        kind: "Log",
+        character: "Edric",
+        line: "circuit-breaker aberto para Edric: 3 falhas consecutivas; reinício em 2 min",
+      },
+    },
+  ];
   // PERF: um `Date.parse` por comparação; são poucas centenas de eventos e só no modo demo.
   const recent = [ayla, brom, cleo, dara, edric]
     .flatMap((h) => h.events)
-    .concat(earned)
+    .concat(earned, logs)
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
     // `seq` com buracos, como no histórico do bot.
     .map((e, i) => ({ seq: (i + 1) * 3, ...e }));
+
+  // 40 amostras a cada 90 s cobrindo os últimos 58,5 min até `now`.
+  const sampleCount = 40;
+  const sampleStepMs = 90_000;
+  const samples: HealthSample[] = Array.from({ length: sampleCount }, (_, i) => {
+    const t = now - (sampleCount - 1 - i) * sampleStepMs;
+    const isLast = i === sampleCount - 1;
+    // Pico de latência próximo ao disparo do circuit-breaker em Edric (cerca de 5–8 min atrás).
+    const spike = i >= 33 && i <= 36 ? 95 - Math.abs(i - 34.5) * 20 : 0;
+    const latency = isLast ? 142 : Math.round(124 + Math.sin(i * 0.45) * 22 + Math.cos(i * 0.9) * 11 + spike);
+    const actionUsed = isLast ? 390 : Math.round(350 + Math.sin(i * 0.3) * 115 + i * 2.5);
+    const dataUsed = isLast ? 240 : Math.round(210 + Math.cos(i * 0.25) * 65 + i * 1.4);
+    return {
+      at: iso(t),
+      rate: [
+        { bucket: "action", used: actionUsed, limit: 3_950 },
+        { bucket: "data", used: dataUsed, limit: 1_580 },
+      ],
+      latency_ms: latency,
+    };
+  });
 
   const cooldown = (left: number, total: number, reason: string) => ({
     expires_at: iso(now + left * 1000),
@@ -291,15 +379,25 @@ export function demoSnapshot(now: number): Snapshot {
       trend: [0.08, 0.11, 0.1, 0.14, 0.17, 0.19],
     },
     health: {
-      errors_by_code: [{ code: 497, count: 2 }],
+      errors_by_code: [
+        { code: 497, count: 2 },
+        { code: 499, count: 3 },
+        { code: 500, count: 2 },
+      ],
       rate: [
         { bucket: "action", used: 390, limit: 3_950 },
         { bucket: "data", used: 240, limit: 1_580 },
       ],
       latency_ms: 142,
-      samples: [],
-      circuit_breaker_trips: [],
-      circuit_breaker_total: 0,
+      samples,
+      circuit_breaker_trips: [
+        {
+          at: iso(now - 5 * minute),
+          character: "Edric",
+          reason: "3 falhas consecutivas na etapa (500 upstream gateway timeout)",
+        },
+      ],
+      circuit_breaker_total: 1,
     },
     recent_events: recent,
   });
