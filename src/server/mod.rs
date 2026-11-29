@@ -160,8 +160,9 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String, control: Opt
         .route_layer(DefaultBodyLimit::max(MAX_CONTROL_BODY))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer));
     // A última camada adicionada é a mais externa: o guarda roda antes do CORS, então nem o
-    // preflight de uma origem estranha é respondido. O token fica nos handlers porque o
-    // preflight (OPTIONS) não carrega `Authorization`.
+    // preflight de uma origem estranha é respondido. O token não vai no guarda porque o
+    // preflight (OPTIONS) não carrega `Authorization`: snapshot e WS o conferem no handler, e as
+    // rotas de controle no `route_layer` acima.
     Router::new()
         .route("/api/health", get(health))
         .route("/api/snapshot", get(snapshot))
@@ -184,6 +185,12 @@ pub async fn start(
     let listener =
         tokio::net::TcpListener::bind(cfg.addr).await.map_err(|e| format!("bind em {} falhou: {e}", cfg.addr))?;
     let addr = listener.local_addr().map_err(|e| format!("endereço local indisponível: {e}"))?;
+    // Só aviso: em loopback o token segue opcional.
+    if cfg.token.is_none() {
+        crate::live_log::log_line(
+            "ui: controle sem token — qualquer processo local comanda o bot; defina ARTIFACTSMMO_UI_TOKEN no .env",
+        );
+    }
     let app = router(t, &cfg, chrono::Utc::now().to_rfc3339(), control);
     let handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -753,6 +760,18 @@ mod tests {
     }
 
     // --- rotas de controle (/api/control/*) ---
+
+    #[tokio::test]
+    async fn starting_without_a_token_warns_once() {
+        const WARNING: &str = "ui: controle sem token — qualquer processo local comanda o bot; \
+                               defina ARTIFACTSMMO_UI_TOKEN no .env";
+        let warnings = || crate::live_log::take_captured().iter().filter(|l| l.ends_with(WARNING)).count();
+        crate::live_log::take_captured();
+        serve(fleet(), None).await;
+        assert_eq!(warnings(), 1);
+        serve(fleet(), Some("s3cret")).await;
+        assert_eq!(warnings(), 0);
+    }
 
     const ROUTES: [&str; 8] = ["pin", "unpin", "skip", "unskip", "pause", "resume", "auto", "replan"];
 

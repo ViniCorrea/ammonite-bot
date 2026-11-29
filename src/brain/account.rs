@@ -973,12 +973,23 @@ impl AccountHandle {
         let obj = req.objective as usize;
         let res = self.with(|a| {
             a.ensure_known_character(&req.character, now)?;
-            if req.achievement.is_empty()
-                || (!a.achievements.is_empty() && !a.achievements.iter().any(|x| x.code == req.achievement))
-            {
+            // Sem catálogo não há como validar: recusa em vez de persistir um pulo às cegas.
+            if a.achievements.is_empty() {
+                return Err(a.cmd_err("cannot_execute", "catálogo de conquistas ainda não carregado".into(), now));
+            }
+            // PERF: busca linear em ~91 conquistas, só em comando manual.
+            let Some(objectives) = a.achievements.iter().find(|x| x.code == req.achievement).map(|x| x.objectives.len())
+            else {
                 return Err(a.cmd_err(
                     "unknown_achievement",
                     format!("conquista '{}' não encontrada", req.achievement),
+                    now,
+                ));
+            };
+            if obj >= objectives {
+                return Err(a.cmd_err(
+                    "unknown_objective",
+                    format!("conquista '{}' não tem o objetivo #{obj}", req.achievement),
                     now,
                 ));
             }
@@ -2966,6 +2977,42 @@ mod tests {
         assert!(h.cmd_resume(&k, CharacterRequest { character: "a".into() }).await.ok);
         let snap2 = t.snapshot().unwrap();
         assert_eq!(snap2.characters[0].goal.as_ref().unwrap().achievement, "ores");
+    }
+
+    #[tokio::test]
+    async fn cmd_skip_refuses_unloaded_catalog_unknown_achievement_and_objective() {
+        use protocol::{SkipDuration, SkipRequest, UnskipRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        let t = Telemetry::enabled(&[("a".into(), "fighter".into())]);
+        let (h, mock, k) = (AccountHandle::with_telemetry(t.clone()), plan_mock(0), plan_world());
+        h.load_control(path.clone()).await;
+        let (_, mut rx) = t.subscribe().unwrap();
+        let skip = |achievement: &str, objective| SkipRequest {
+            character: "a".into(), achievement: achievement.into(), objective, duration: SkipDuration::OneHour,
+        };
+        let refused = |res: CommandResult, code: &str| {
+            assert!(!res.ok, "{res:?}");
+            assert_eq!(res.error.unwrap().code, code);
+            assert!(res.control.skips.is_empty());
+        };
+
+        // Catálogo ainda não carregado.
+        refused(h.cmd_skip(&k, skip("chickens", 0)).await, "cannot_execute");
+        h.refresh_achievements(&mock, "a", 0, "acc").await;
+        refused(h.cmd_skip(&k, skip("missing", 0)).await, "unknown_achievement");
+        refused(h.cmd_skip(&k, skip("chickens", 1)).await, "unknown_objective");
+        refused(h.cmd_skip(&k, skip("chickens", u32::MAX)).await, "unknown_objective");
+
+        assert!(!path.exists(), "recusa não persiste");
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev.payload, protocol::EventPayload::ControlChanged { .. }), "recusa não publica");
+        }
+        // Unskip segue tolerante.
+        let un = UnskipRequest { character: "a".into(), achievement: "missing".into(), objective: 9 };
+        assert!(h.cmd_unskip(&k, un).await.ok);
+        assert!(h.cmd_skip(&k, skip("chickens", 0)).await.ok);
     }
 
     #[tokio::test]
