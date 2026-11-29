@@ -111,7 +111,8 @@ export function createSettings(storage: KeyValue) {
       paletteOpen: false,
       detailCharacter: null,
       splitSizes: prefs.splitSizes,
-      openCharacter: (detailCharacter) => set({ detailCharacter }),
+      // Abrir um detalhe leva junto para a Frota, onde ele aparece.
+      openCharacter: (detailCharacter) => set(detailCharacter === null ? { detailCharacter } : { detailCharacter, workspace: "fleet" }),
       setSplitSize(id, pct) {
         if (!Number.isFinite(pct)) return;
         set((s) => ({ splitSizes: { ...s.splitSizes, [id]: Math.min(100, Math.max(0, pct)) } }));
@@ -158,7 +159,7 @@ export function createSettings(storage: KeyValue) {
         set({ language });
         persistPrefs();
       },
-      go: (workspace) => set({ workspace }),
+      go: (workspace) => set({ workspace, detailCharacter: null }),
       focusCharacter: (focusedCharacter) => set((s) => ({ focusedCharacter, focusRequest: s.focusRequest + 1 })),
       setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
     };

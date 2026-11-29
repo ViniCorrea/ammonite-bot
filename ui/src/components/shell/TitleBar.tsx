@@ -20,6 +20,7 @@ import { ConnDot, Kbd } from "./bits";
 export function TitleBar() {
   const workspace = useSettings((s) => s.workspace);
   const setPaletteOpen = useSettings((s) => s.setPaletteOpen);
+  const detail = useSettings((s) => (s.workspace === "fleet" ? s.detailCharacter : null));
   const { t } = useI18n();
 
   return (
@@ -35,20 +36,24 @@ export function TitleBar() {
         <span aria-hidden className="text-white/15">
           /
         </span>
-        <span className="relative min-w-16 overflow-hidden text-muted-foreground">
-          <AnimatePresence initial={false} mode="popLayout">
-            <motion.span
-              key={workspace}
-              className="block truncate"
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
-            >
-              {t.workspaces[workspace]}
-            </motion.span>
-          </AnimatePresence>
-        </span>
+        {detail === null ? (
+          <span className="relative min-w-16 overflow-hidden text-muted-foreground">
+            <AnimatePresence initial={false} mode="popLayout">
+              <motion.span
+                key={workspace}
+                className="block truncate"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
+              >
+                {t.workspaces[workspace]}
+              </motion.span>
+            </AnimatePresence>
+          </span>
+        ) : (
+          <Breadcrumb name={detail} />
+        )}
       </div>
 
       <div data-tauri-drag-region className="h-full flex-1" />
@@ -67,6 +72,32 @@ export function TitleBar() {
         <Kbd>Ctrl K</Kbd>
       </motion.button>
     </header>
+  );
+}
+
+/** `Frota › Nome`: o primeiro trecho volta para a visão geral, com o foco no cartão de onde se veio. */
+function Breadcrumb({ name }: { name: string }) {
+  const openCharacter = useSettings((s) => s.openCharacter);
+  const focusCharacter = useSettings((s) => s.focusCharacter);
+  const { t } = useI18n();
+  return (
+    <nav aria-label={t.detail.breadcrumbAria} className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+      <button
+        type="button"
+        aria-label={t.detail.back}
+        onClick={() => {
+          focusCharacter(name);
+          openCharacter(null);
+        }}
+        className="rounded px-1 hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring"
+      >
+        {t.workspaces.fleet}
+      </button>
+      <span aria-hidden>›</span>
+      <span aria-current="page" className="truncate text-foreground">
+        {name}
+      </span>
+    </nav>
   );
 }
 

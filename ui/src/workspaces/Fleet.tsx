@@ -19,6 +19,7 @@ export function Fleet() {
   const focused = useSettings((s) => s.focusedCharacter);
   const focusCharacter = useSettings((s) => s.focusCharacter);
   const focusRequest = useSettings((s) => s.focusRequest);
+  const openCharacter = useSettings((s) => s.openCharacter);
   const { t } = useI18n();
   const cards = useRef(new Map<string, HTMLElement>());
   const grid = useRef<HTMLDivElement>(null);
@@ -48,6 +49,11 @@ export function Fleet() {
   const onKeyDown = (e: React.KeyboardEvent) => {
     const at = names.indexOf((e.target as HTMLElement).dataset?.characterCard ?? "");
     if (at === -1 || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      openCharacter(names[at]);
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       focusCharacter(null);
@@ -114,6 +120,7 @@ export function Fleet() {
                 tabbable={tabbable === c.name}
                 register={register}
                 onFocus={onFocus}
+                onOpen={openCharacter}
               />
             ))}
           </motion.div>

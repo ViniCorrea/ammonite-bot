@@ -64,9 +64,10 @@ export function inverseCommands(cmd: SteeringCommand, prev: ControlState, next: 
       const objective = cmd.objective ?? next.pins.find((p) => p.character === character)?.objective ?? null;
       const target = { achievement: cmd.achievement, objective };
       if (pin && same(pin, target)) return [];
-      const undoPin: SteeringCommand[] = pin ? restorePin : [{ type: "unpin", character }];
       // Fixar apaga o pulo do mesmo alvo no bot: volta junto.
-      return [...undoPin, ...reskip(skipsOf.filter((s) => same(s, target)))];
+      const skips = reskip(skipsOf.filter((s) => same(s, target)));
+      // Com pin anterior, o pulo vai antes: restaurar o pin pode ser recusado e interromper o resto.
+      return pin ? [...skips, ...restorePin] : [{ type: "unpin", character }, ...skips];
     }
     case "unpin":
       return restorePin;

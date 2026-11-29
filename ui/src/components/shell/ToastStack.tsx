@@ -3,6 +3,7 @@ import { CircleAlert, CircleCheck, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
+import { useBot } from "@/state/store";
 import { useToasts, type Toast } from "@/state/toasts";
 
 export function ToastStack() {
@@ -28,6 +29,8 @@ export function ToastStack() {
 function Item({ toast }: { toast: Toast }) {
   const { t } = useI18n();
   const { dismiss, hold, release, runUndo } = useToasts.getState();
+  // Fora do ar o desfazer não seria enviado: fica desligado em vez de gastar o aviso.
+  const live = useBot((s) => s.conn.phase === "live");
   const Icon = toast.kind === "error" ? CircleAlert : CircleCheck;
   return (
     <motion.div
@@ -49,7 +52,13 @@ function Item({ toast }: { toast: Toast }) {
       />
       <p className="min-w-0 flex-1 py-0.5 break-words">{toast.message}</p>
       {toast.undo && (
-        <Button size="xs" variant="outline" onClick={() => void runUndo(toast.id)}>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={!live}
+          title={live ? undefined : t.steering.disconnectedHint}
+          onClick={() => void runUndo(toast.id)}
+        >
           {t.steering.undo}
         </Button>
       )}

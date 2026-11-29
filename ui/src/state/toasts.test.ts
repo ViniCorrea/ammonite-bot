@@ -145,6 +145,13 @@ describe("inverseCommands", () => {
       { type: "skip", ...pin, duration: "session" },
     ]);
   });
+  it("pin_over_a_prior_pin_restores_the_skip_before_the_pin", () => {
+    // Se o bot recusar restaurar o pin antigo, o pulo do alvo já voltou.
+    expect(inv({ type: "pin", ...pin }, { pins: [old], skips: [skip] }, { pins: [pin] })).toEqual([
+      { type: "skip", ...pin, duration: "session" },
+      { type: "pin", ...old },
+    ]);
+  });
   it("unpin", () => {
     expect(inv({ type: "unpin", character: "Ayla" }, { pins: [old] })).toEqual([{ type: "pin", ...old }]);
     expect(inv({ type: "unpin", character: "Ayla" }, {})).toEqual([]);

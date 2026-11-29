@@ -16,6 +16,7 @@ import { useI18n } from "@/i18n";
 import { activeProfile, useSettings, type Workspace } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { useToasts } from "@/state/toasts";
+import { CharacterDetail } from "@/workspaces/CharacterDetail";
 import { ComingSoon } from "@/workspaces/ComingSoon";
 import { Fleet } from "@/workspaces/Fleet";
 import { Settings } from "@/workspaces/Settings";
@@ -127,11 +128,12 @@ function Content({ reconnectNow }: { reconnectNow(): void }) {
 }
 
 function WorkspaceView({ workspace }: { workspace: Workspace }) {
+  const detail = useSettings((s) => s.detailCharacter);
   switch (workspace) {
     case "settings":
       return <Settings />;
     case "fleet":
-      return <Fleet />;
+      return detail === null ? <Fleet /> : <CharacterDetail name={detail} />;
     default:
       return <ComingSoon workspace={workspace} />;
   }

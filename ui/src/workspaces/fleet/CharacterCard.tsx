@@ -48,11 +48,12 @@ type Props = {
   tabbable: boolean;
   register(name: string, el: HTMLElement | null): void;
   onFocus(name: string): void;
+  onOpen?(name: string): void;
 };
 
 // PERF: `memo` porque cada evento do bot troca só o personagem que mudou (o redutor preserva os
 // outros objetos); sem ele, todo evento redesenharia os cinco cartões.
-export const CharacterCard = memo(function CharacterCard({ c, anchor, live, clockOffsetMs, focused, tabbable, register, onFocus }: Props) {
+export const CharacterCard = memo(function CharacterCard({ c, anchor, live, clockOffsetMs, focused, tabbable, register, onFocus, onOpen }: Props) {
   const { lang, t } = useI18n();
   const running = c.supervisor.state === "running";
   // O relógio só bate em quem tem contagem regressiva, e só ao vivo (fora do ar ela congela).
@@ -72,6 +73,7 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
       aria-label={c.name}
       tabIndex={tabbable ? 0 : -1}
       onFocus={() => onFocus(c.name)}
+      onClick={() => onOpen?.(c.name)}
       className={cn(
         // O brilho de 1px no topo dá volume sem sombra pesada (o fundo já é quase preto).
         "group relative flex min-w-0 flex-col rounded-xl border border-border bg-card px-4 pt-3.5 pb-3 shadow-[inset_0_1px_0_rgb(255_255_255/0.035)] transition-[border-color,background-color,box-shadow] duration-200",
