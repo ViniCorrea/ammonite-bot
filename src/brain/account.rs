@@ -636,6 +636,10 @@ pub struct AccountState {
     control_path: Option<PathBuf>,
     // Personagens conhecidos/configurados da conta (além dos já vistos em `chars_seen`).
     known_chars: BTreeSet<String>,
+    // Geração do controle de cada personagem: sobe a cada pin/unpin/skip/unskip/auto DELE (não em
+    // replanejamento). O live_loop compara para acordar a espera de recusa de meta fixada e zerar
+    // o contador do backoff.
+    control_gen: HashMap<String, u64>,
 }
 
 /// Handle do estado de conta: um por PROCESSO (criado em `main`, fora da closure reiniciável do
@@ -647,6 +651,9 @@ pub struct AccountHandle {
     state: Arc<tokio::sync::Mutex<AccountState>>,
     telemetry: Telemetry,
     pause_notify: Arc<tokio::sync::Notify>,
+    // Disparado depois de cada comando que muda o controle de um personagem (já replanejado).
+    // Quem espera relê `control_gen` do SEU personagem: acordar sem mudança dele não corta nada.
+    control_notify: Arc<tokio::sync::Notify>,
     control_io: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -672,6 +679,7 @@ impl AccountHandle {
             state: Arc::new(tokio::sync::Mutex::new(state)),
             telemetry: t,
             pause_notify: Arc::default(),
+            control_notify: Arc::default(),
             control_io: Arc::default(),
         }
     }
@@ -681,6 +689,13 @@ impl AccountHandle {
     /// Notificador disparado em toda mudança de pausa (`cmd_pause`/`cmd_resume`) para acordar
     /// imediatamente o supervisor e o loop do personagem.
     pub fn pause_notify(&self) -> Arc<tokio::sync::Notify> { self.pause_notify.clone() }
+
+    /// Notificador de mudança de controle (ver `control_notify` no handle).
+    pub fn control_notify_handle(&self) -> Arc<tokio::sync::Notify> { self.control_notify.clone() }
+
+    /// Acorda quem espera por mudança de controle. Chamado DEPOIS do replanejamento do comando,
+    /// para o loop acordado já ler a meta nova.
+    pub fn notify_control(&self) { self.control_notify.notify_waiters(); }
 
     /// Registra nomes de personagens configurados para validação de comandos mesmo antes do
     /// primeiro tick de cada um.
@@ -948,6 +963,7 @@ impl AccountHandle {
         self.with(|a| {
             a.control.set_pin(req.character.clone(), req.achievement.clone(), resolved_obj);
             a.control.remove_skip(&req.character, &req.achievement, resolved_obj);
+            a.bump_control(&req.character);
             a.goal_skips.retain(|(w, g, _)| {
                 !(w == &req.character && g.achievement == req.achievement && g.objective == resolved_obj)
             });
@@ -960,6 +976,7 @@ impl AccountHandle {
             req.character, req.achievement, resolved_obj
         ));
         self.replan_now(k).await;
+        self.notify_control();
         let control = self.with(|a| a.control.view(Utc::now())).await;
         CommandResult { ok: true, error: None, control }
     }
@@ -971,6 +988,7 @@ impl AccountHandle {
             a.ensure_known_character(&req.character, now)?;
             let removed = a.control.clear_pin(&req.character);
             if removed {
+                a.bump_control(&req.character);
                 a.mark_plan_dirty();
                 self.telemetry.control_changed(a.control.view(now));
             }
@@ -984,6 +1002,7 @@ impl AccountHandle {
             self.persist_control().await;
             crate::live_log::log_line(&format!("controle: pin removido de {}", req.character));
             self.replan_now(k).await;
+            self.notify_control();
         }
         let control = self.with(|a| a.control.view(Utc::now())).await;
         CommandResult { ok: true, error: None, control }
@@ -1019,6 +1038,7 @@ impl AccountHandle {
             if a.control.pin_of(&req.character) == Some((req.achievement.as_str(), obj)) {
                 a.control.clear_pin(&req.character);
             }
+            a.bump_control(&req.character);
             a.mark_plan_dirty();
             self.telemetry.control_changed(a.control.view(now));
             Ok(())
@@ -1032,6 +1052,7 @@ impl AccountHandle {
             req.character, req.achievement, req.objective, req.duration
         ));
         self.replan_now(k).await;
+        self.notify_control();
         let control = self.with(|a| a.control.view(Utc::now())).await;
         CommandResult { ok: true, error: None, control }
     }
@@ -1052,6 +1073,7 @@ impl AccountHandle {
                 self.telemetry.control_changed(a.control.view(now));
             }
             if removed || internal_removed {
+                a.bump_control(&req.character);
                 a.mark_plan_dirty();
             }
             Ok((removed, internal_removed))
@@ -1069,6 +1091,7 @@ impl AccountHandle {
         }
         if removed || internal_removed {
             self.replan_now(k).await;
+            self.notify_control();
         }
         let control = self.with(|a| a.control.view(Utc::now())).await;
         CommandResult { ok: true, error: None, control }
@@ -1097,6 +1120,7 @@ impl AccountHandle {
                 self.telemetry.control_changed(a.control.view(now));
             }
             if changed || internal_changed {
+                a.bump_control(&req.character);
                 a.mark_plan_dirty();
             }
             Ok((changed, internal_changed))
@@ -1111,6 +1135,7 @@ impl AccountHandle {
         }
         if changed || internal_changed {
             self.replan_now(k).await;
+            self.notify_control();
         }
         let control = self.with(|a| a.control.view(Utc::now())).await;
         CommandResult { ok: true, error: None, control }
@@ -1490,6 +1515,16 @@ impl AccountState {
         } else {
             Err(self.cmd_err("unknown_character", format!("personagem '{who}' desconhecido"), now))
         }
+    }
+
+    /// Registra uma mudança de controle de `who` (pin/unpin/skip/unskip/auto).
+    pub fn bump_control(&mut self, who: &str) {
+        *self.control_gen.entry(who.to_string()).or_insert(0) += 1;
+    }
+
+    /// Geração do controle de `who` (0 = nunca mudou neste processo).
+    pub fn control_gen(&self, who: &str) -> u64 {
+        self.control_gen.get(who).copied().unwrap_or(0)
     }
 
     fn mark_plan_dirty(&mut self) {
@@ -3401,6 +3436,36 @@ mod tests {
         assert!(h.cmd_resume(&k, CharacterRequest { character: "a".into() }).await.ok);
         let snap2 = t.snapshot().unwrap();
         assert_eq!(snap2.characters[0].goal.as_ref().unwrap().achievement, "chickens");
+    }
+
+    #[tokio::test]
+    async fn pin_unpin_skip_unskip_and_auto_bump_the_characters_control_generation_replan_does_not() {
+        use protocol::{CharacterRequest, PinRequest, SkipDuration, SkipRequest, UnpinRequest, UnskipRequest};
+
+        let (h, mock, k) = (AccountHandle::new(), plan_mock(0), plan_world());
+        for tick in 0..2 { for who in ["a", "b"] { plan_tick(&h, &mock, &k, who, tick).await; } }
+        let generation = |who: &'static str| { let h = h.clone(); async move { h.with(|a| a.control_gen(who)).await } };
+        let mut last = generation("a").await;
+        let b0 = generation("b").await;
+        let mut bumped = |now: u64| { let changed = now != last; last = now; changed };
+
+        assert!(h.cmd_pin(&k, PinRequest { character: "a".into(), achievement: "ores".into(), objective: Some(0) }).await.ok);
+        assert!(bumped(generation("a").await), "pin");
+        assert!(h.cmd_replan(&k).await.ok);
+        h.replan_now(&k).await;
+        assert!(!bumped(generation("a").await), "replanejar com o mesmo pin não conta");
+        assert!(h.cmd_unpin(&k, UnpinRequest { character: "a".into() }).await.ok);
+        assert!(bumped(generation("a").await), "unpin");
+        let skip = SkipRequest { character: "a".into(), achievement: "chickens".into(), objective: 0, duration: SkipDuration::OneHour };
+        assert!(h.cmd_skip(&k, skip).await.ok);
+        assert!(bumped(generation("a").await), "skip");
+        assert!(h.cmd_unskip(&k, UnskipRequest { character: "a".into(), achievement: "chickens".into(), objective: 0 }).await.ok);
+        assert!(bumped(generation("a").await), "unskip");
+        assert!(h.cmd_skip(&k, SkipRequest { character: "a".into(), achievement: "ores".into(), objective: 0, duration: SkipDuration::Session }).await.ok);
+        bumped(generation("a").await);
+        assert!(h.cmd_auto(&k, CharacterRequest { character: "a".into() }).await.ok);
+        assert!(bumped(generation("a").await), "auto");
+        assert_eq!(generation("b").await, b0, "só o personagem do comando");
     }
 
     #[tokio::test]

@@ -541,6 +541,36 @@ async fn sleep_loop_wait(
     )
 }
 
+// Espera de recusa de meta fixada: como `sleep_loop_wait` (parada/pausa acordam), mas também
+// acaba assim que o controle DESTE personagem muda (pin/unpin/skip/auto) em relação a `seen_gen`.
+// Devolve true se acordou por mudança de controle. Sem wakeup perdido: o `notified` é habilitado
+// ANTES de reler a geração, e o comando sobe a geração antes de notificar. Notificação sem
+// mudança (outro personagem) só relê e volta a dormir o que falta.
+// PERF: um lock da conta por notificação (rara, só comandos do operador).
+async fn wait_pinned_refusal(
+    total: std::time::Duration, name: &str, account: &crate::brain::account::AccountHandle,
+    stop: &std::sync::atomic::AtomicBool, seen_gen: u64,
+) -> bool {
+    let notify = account.control_notify_handle();
+    let deadline = tokio::time::Instant::now() + total;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if account.with(|a| a.control_gen(name)).await != seen_gen {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        tokio::select! {
+            _ = sleep_loop_wait(left, name, account, stop) => return false,
+            _ = &mut notified => {}
+        }
+    }
+}
+
 // Publica motivo de travamento de uma meta fixada na telemetria e loga UMA vez por mudança de motivo.
 // PERF: o chamador aloca a String do motivo a cada tick travado, mesmo sem mudança; comparar antes
 // de formatar evitaria, mas são poucos bytes num caminho frio.
@@ -694,6 +724,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // Recusas seguidas de passo da meta FIXADA (backoff exponencial): zera em passo bem-sucedido,
     // progresso medido ou troca de meta/desfixação.
     let mut pinned_refusals: u32 = 0;
+    // Geração do controle deste personagem vista no último tick: mudou → contador zerado.
+    let mut seen_control_gen: u64 = account.with(|a| a.control_gen(name)).await;
     // A telemetria sobrevive a reinícios do supervisor e `stuck_reason` não: sem isto, a marca da
     // execução anterior nunca seria limpa.
     account.telemetry().character_stuck(name, None);
@@ -840,7 +872,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         account.refresh_achievements(client, name, tick, &character.account).await;
         account.refresh_plan(knowledge, name, tick).await;
         // Meta de conquista deste personagem (None: sem meta, sem dados ou pulada agora).
-        let assigned = account.with(|a| a.goal_for(name, acct_now)).await;
+        let (assigned, control_gen) = account.with(|a| (a.goal_for(name, acct_now), a.control_gen(name))).await;
+        if control_gen != seen_control_gen {
+            // Operador mexeu no controle deste personagem: tentativa nova começa do backoff mínimo.
+            seen_control_gen = control_gen;
+            pinned_refusals = 0;
+        }
         let ach_key = assigned.as_ref().map(|g| crate::planner::goal_key(&g.goal));
         // Troca de meta, desfixação ou saída da meta → limpa travamento anterior.
         let pinned_now = assigned.as_ref().is_some_and(|g| g.pinned);
@@ -1521,7 +1558,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                                     "[{}] meta fixada {} recusada {}× seguidas — nova tentativa em {}s", tick + 1, key, pinned_refusals, wait.as_secs()
                                 ));
                             }
-                            sleep_loop_wait(wait, name, account, stop).await;
+                            if wait_pinned_refusal(wait, name, account, stop, seen_control_gen).await {
+                                pinned_refusals = 0;
+                            }
                             continue;
                         } else {
                             crate::live_log::log_line(&format!(
@@ -4767,6 +4806,59 @@ mod tests {
         let now_tick = account.with(|a| a.account_tick()).await;
         assert!(!account.with(|a| a.goal_skipped("Hero", &goal, now_tick)).await, "pin mantido, sem skip");
         assert_eq!(t.snapshot().unwrap().characters[0].stuck, None, "sucesso limpa");
+    }
+
+    // Cenário do backoff com uma "mexida" aos 17 s (durante a 3ª espera, de 20 s, que começa em
+    // ~15 s): 4 recusas e depois sucesso. Devolve o tempo virtual até o loop terminar.
+    async fn backoff_with_poke_at_17s(change_control: bool) -> std::time::Duration {
+        use crate::planner::cost::WorkKind;
+        use crate::planner::rank::Goal;
+        use crate::telemetry::Telemetry;
+
+        let k = world();
+        let mut ch = character_full_hp(2, 0);
+        ch.name = "Hero".into();
+        ch.account = String::new();
+        ch.mining_level = 1;
+        let ch_after = ch.clone();
+        let mock = MockGameClient::new(ch);
+        for _ in 0..4 {
+            mock.push_gather(Err(GameError::SkillLevelTooLow { message: "skill too low".into() }));
+        }
+        mock.push_gather(Ok(crate::models::GatherData { character: ch_after, ..gather_ok() }));
+        let t = Telemetry::enabled(&[("Hero".into(), "generalist".into())]);
+        let account = crate::brain::account::AccountHandle::with_telemetry(t);
+        let goal = Goal {
+            achievement: "mine_copper".into(), objective: 0,
+            kind: WorkKind::Gather { resource: "copper_rocks".into(), item: "copper_ore".into() },
+            prerequisite: None, value: 5.0, since: 0,
+        };
+        account.with(|a| set_pinned_goal(a, "Hero", goal.clone(), 100, 600.0)).await;
+        let acc = account.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(17)).await;
+            // Mudança de controle do personagem (re-pin) ou só um replanejamento / outro personagem.
+            acc.with(|a| if change_control { a.bump_control("Hero") }).await;
+            acc.notify_control();
+        });
+        let started = tokio::time::Instant::now();
+        let out = live_loop_with_clock_shared(&mock, "Hero", &k, &prof(), Some(1), &fixed_clock, &account).await;
+        assert_eq!(out.end, crate::supervisor::RunEnd::Finished);
+        started.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_change_wakes_the_pinned_refusal_backoff_and_resets_the_counter() {
+        // Acorda aos 17 s e a 4ª recusa espera de novo só 5 s (contador zerado): ~22 s, não 17 + 3 + 40.
+        let elapsed = backoff_with_poke_at_17s(true).await;
+        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notify_without_control_change_does_not_cut_the_backoff() {
+        // Replanejamento que mantém o mesmo pin (ou mudança de OUTRO personagem): 5 + 10 + 20 + 40.
+        let elapsed = backoff_with_poke_at_17s(false).await;
+        assert!(elapsed >= std::time::Duration::from_secs(75), "{elapsed:?}");
     }
 
     #[tokio::test(start_paused = true)]
