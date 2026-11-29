@@ -30,16 +30,54 @@ ssh -L 7878:localhost:7878 vm
 
 Depois use o perfil `http://localhost:7878` (ou cadastre outro perfil em **Ajustes → Conexões**). Se o bot exigir `ARTIFACTSMMO_UI_TOKEN`, preencha o campo **Token** no perfil.
 
-Bot e interface precisam falar a mesma versão do protocolo (atualmente **3**); versões diferentes mostram a tela de incompatibilidade.
+Bot e interface precisam falar a mesma versão do protocolo (atualmente **4**); versões diferentes mostram a tela de incompatibilidade.
 
 ## Telas e controles
 
 - **Planejador** (tecla `2`): ranking de conquistas com busca e filtros (todas, ativas, bloqueadas, fixadas) à esquerda; à direita, o inspetor com objetivos, fixações e pulos ativos. Permite fixar e pular (1 h ou até reiniciar o bot) por personagem, desafixar, remover pulos e **replanejar**.
+- **Atividade** (tecla `3`): feed virtualizado ao vivo com passos, logs e conquistas, com busca, filtro por personagem (ou sistema), tipo de evento (todos, passos, logs, conquistas), opção **Somente erros** e rolagem automática que pausa ao explorar o histórico.
+- **Saúde** (tecla `4`): painel de telemetria com tempo no ar, versões, estabilidade do supervisor por personagem, gráficos de cota de requisições (ações e dados) e latência da API, distribuição de erros da API (última hora e acumulado por código) e disparos recentes do circuit-breaker.
 - **Detalhe do personagem**: abre ao clicar no cartão da Frota (ou `Enter`). Mostra objetivo, explicação, próximos passos, atividade, equipamento e habilidades, com os botões de pausar/retomar, pular o objetivo atual (1 h), fixar/desafixar e voltar ao automático. `↑`/`↓` troca de personagem; `Esc` volta à Frota.
+- **Notificações** (em **Ajustes**, tecla `5`): chave geral, pedido de permissão do sistema/navegador, envio de teste e chaves por gatilho — **Personagem parado**, **Rajada de reinícios** (≥ 3/h), **Conquista obtida**, **Objetivo fixado travado** e **Conexão perdida** (> 30 s offline).
 - **Menus de contexto** (botão direito): nos cartões da Frota e nas linhas do Planejador.
 - **Paleta `Ctrl+K`**: com a conexão ao vivo, tem comandos para replanejar e, por personagem, pausar/retomar, voltar ao automático e desafixar (quando há fixação).
 
 Os controles ficam desligados sem conexão ao vivo. Avisos de sucesso oferecem **Desfazer** quando há o que desfazer. Eles usam as rotas `POST /api/control/{pin,unpin,skip,unskip,pause,resume,auto,replan}` (JSON, com `Authorization: Bearer` quando o perfil tem token). Defina `ARTIFACTSMMO_UI_TOKEN` no bot: sem ele, qualquer processo local ou página numa origem permitida consegue comandá-lo. Corpos das rotas e persistência (`control.json`) estão no [README principal](../README.md#controles-do-planejador).
+
+## Desktop no Windows (Tauri v2)
+
+O empacotamento desktop (`ui/src-tauri/`) usa Tauri v2 e habilita barra de título sem moldura nativa com controles de janela, ícone na bandeja do sistema (clique esquerdo ou *Abrir Artifacts Control* restaura a janela; *Sair* encerra o app), notificações nativas e a chave **Iniciar com o sistema** em **Ajustes**. O pacote Tauri fica fora do workspace Rust da raiz (`exclude = ["ui/src-tauri"]`), então `cargo test` no WSL não compila crates desktop.
+
+### 1. Pré-requisitos únicos no Windows
+
+- **Rust MSVC (`x86_64-pc-windows-msvc`)**: instale via `rustup-init.exe` em [rustup.rs](https://rustup.rs/) junto com o **Visual Studio C++ Build Tools** (selecione a carga de trabalho *Desenvolvimento para desktop com C++*).
+- **Node.js LTS**: instale a versão LTS atual (inclui `npm`).
+- **WebView2 Runtime**: já vem instalado no Windows 11 e na maioria dos sistemas Windows 10 atualizados. Confirme em *Configurações → Aplicativos → Aplicativos instalados* (*Microsoft Edge WebView2 Runtime*); se não estiver presente, instale o *Evergreen Bootstrapper* da Microsoft.
+
+### 2. Onde clonar o repositório
+
+Mantenha um clone nativo no disco do Windows (por exemplo, `C:\Users\<usuario>\src\artifactsmmo`) em vez de rodar `cargo` e `npm` através de `\\wsl$` — compilar atravessando a ponte de arquivos do WSL é significativamente mais lento.
+
+Mesmo rodando nativamente no Windows, o aplicativo conecta direto ao bot em execução no WSL em `http://localhost:7878` (perfil padrão `WSL`). Para um bot em VM remota, mantenha o encaminhamento SSH aberto (`ssh -L 7878:localhost:7878 vm`) e use `http://localhost:7878`.
+
+### 3. Desenvolvimento e build dos instaladores
+
+No PowerShell (ou Terminal do Windows), a partir da raiz do clone nativo:
+
+```powershell
+cd ui
+npm install
+npm run tauri dev
+```
+
+Para gerar os instaladores de produção (**NSIS** `.exe` e **MSI** `.msi`):
+
+```powershell
+cd ui
+npm run tauri build
+```
+
+Os artefatos finais ficam em `ui/src-tauri/target/release/bundle/`.
 
 ## Modo demo (apenas desenvolvimento)
 

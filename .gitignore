@@ -19,3 +19,4 @@ control.json
 # Interface (ui/)
 ui/node_modules/
 ui/dist/
+ui/src-tauri/gen/

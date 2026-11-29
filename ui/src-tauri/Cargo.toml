@@ -1,0 +1,20 @@
+# Pacote Tauri v2 do aplicativo desktop; isolado do workspace raiz (ver `exclude` no Cargo.toml da raiz).
+[package]
+name = "artifacts-control"
+version = "0.1.0"
+edition = "2021"
+description = "Interface desktop Tauri v2 para controlar a frota do bot ArtifactsMMO"
+
+[lib]
+name = "artifacts_control_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

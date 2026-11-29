@@ -1,0 +1,69 @@
+//! Casca desktop Tauri v2 para o Artifacts Control.
+//!
+//! Registra os plugins de notificação do sistema e inicialização automática com o SO
+//! e configura o ícone na bandeja do sistema com restauração rápida da janela principal.
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_autostart::MacosLauncher;
+
+/// Restaura, exibe e traz para o foco a janela principal do aplicativo.
+fn restaurar_janela_principal(app: &AppHandle) {
+    if let Some(janela) = app.get_webview_window("main") {
+        let _ = janela.unminimize();
+        let _ = janela.show();
+        let _ = janela.set_focus();
+    }
+}
+
+/// Ponto de entrada da aplicação Tauri (compartilhado pelo binário desktop).
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .setup(|app| {
+            let abrir = MenuItem::with_id(
+                app,
+                "abrir",
+                "Abrir Artifacts Control",
+                true,
+                None::<&str>,
+            )?;
+            let sair = MenuItem::with_id(app, "sair", "Sair", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&abrir, &sair])?;
+
+            let mut bandeja = TrayIconBuilder::new()
+                .tooltip("Artifacts Control")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, evento| match evento.id.as_ref() {
+                    "abrir" => restaurar_janela_principal(app),
+                    "sair" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|bandeja, evento| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = evento
+                    {
+                        restaurar_janela_principal(bandeja.app_handle());
+                    }
+                });
+
+            if let Some(icone) = app.default_window_icon().cloned() {
+                bandeja = bandeja.icon(icone);
+            }
+
+            bandeja.build(app)?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("erro ao iniciar o aplicativo desktop Artifacts Control");
+}
