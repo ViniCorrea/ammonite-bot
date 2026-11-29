@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::models::{Character, ItemStack};
 use crate::planner::cost::{estimate_objective_cached, CharView, Estimate, Prereq, RateTable, TrainCache};
-use crate::planner::rank::{assign, rank, Goal, PrereqKey, Ranked, RankedObjective};
+use crate::planner::rank::{assign_explained, rank, Choice, Goal, PrereqKey, Ranked, RankedObjective};
 use crate::world::knowledge::Knowledge;
 use crate::world::market::Market;
 use crate::world::models::{AccountAchievement, Achievement, NpcItem};
@@ -36,11 +36,13 @@ pub struct PlanInputs<'a> {
     pub rates: &'a RateTable,
 }
 
-/// Saída do refresh: o ranking inteiro (para `plan`/log e para restantes/segundos da meta) e as metas.
+/// Saída do refresh: o ranking inteiro (para `plan`/log e para restantes/segundos da meta), as metas
+/// e o porquê de cada uma.
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub ranked: Vec<Ranked>,
     pub goals: HashMap<String, Goal>,
+    pub choices: HashMap<String, Choice>,
 }
 
 /// Chave da meta no GoalBudget e nos logs: `ach:<conquista>:<objetivo>` (o prefixo nunca colide
@@ -164,16 +166,16 @@ pub fn plan(i: &PlanInputs) -> Plan {
         estimate_objective_cached(i.knowledge, i.market, i.npc_items, &views, &a.objectives[idx], rem, i.rates, &cache)
     });
     // PERF: clona o ranking (≤ ~90 entradas) só quando há metas puladas.
-    let goals = if i.skips.is_empty() {
-        assign(&ranked, &views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), i.current, i.now_tick)
+    let (goals, choices) = if i.skips.is_empty() {
+        assign_explained(&ranked, &views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), i.current, i.now_tick)
     } else {
         // Cada personagem com pulos vê o ranking sem as metas dele; os demais, o ranking puro. A
         // distribuição é feita uma vez com TODOS os pulos (cada pulo só mexe nas opções do dono).
         let mut filtered = ranked.clone();
         for (who, g) in i.skips { exclude(&mut filtered, who, g); }
-        assign(&filtered, &views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), i.current, i.now_tick)
+        assign_explained(&filtered, &views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), i.current, i.now_tick)
     };
-    Plan { ranked, goals }
+    Plan { ranked, goals, choices }
 }
 
 #[cfg(test)]
@@ -236,6 +238,8 @@ mod tests {
             assert_eq!((g.achievement.as_str(), g.objective), ("chickens", 0));
             assert_eq!(g.kind, WorkKind::Kill { monster: "chicken".into() });
             assert_eq!(g.since, 7);
+            assert_eq!(out.choices[n].value, g.value);
+            assert_eq!(out.choices[n].sharers, 2);
         }
         assert_eq!(goal_key(&out.goals["Ana"]), "ach:chickens:0");
         assert_eq!(objective_of(&out.ranked, &out.goals["Ana"]).unwrap().remaining, 15);

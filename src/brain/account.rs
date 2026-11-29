@@ -26,7 +26,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::models::Skills;
 use crate::world::market::{may_spend, Market};
-use crate::planner::rank::{Goal, Ranked};
+use crate::planner::rank::{Choice, Goal, Ranked};
 use crate::world::models::{AccountAchievement, Achievement, GeHistoryEntry, GeOrder, NpcItem};
 
 /// Gasto do dia (UTC). Zera quando o dia vira PARA FRENTE; relógio voltando não zera (um ajuste
@@ -570,6 +570,8 @@ pub struct AccountState {
     // PERF: BTreeMap → ordem por nome determinística; 1 clone de Character por tick por personagem.
     chars_seen: std::collections::BTreeMap<String, crate::models::Character>,
     pub goals: HashMap<String, Goal>,
+    /// Por que cada meta foi escolhida no último plano (para a UI).
+    pub choices: HashMap<String, Choice>,
     pub ranked: Arc<Vec<Ranked>>,
     // Geração de progresso do último plano feito (None = nunca), pedido de replanejar (pulo de meta)
     // e o claim de quem está calculando agora.
@@ -739,6 +741,7 @@ impl AccountState {
         // Planejador: sem snapshot nem meta (a vaga do grind volta para os outros no próximo plano).
         self.chars_seen.remove(who);
         self.goals.remove(who);
+        self.choices.remove(who);
         if let Some(w) = &mut self.window_goals { w.remove(who); }
         // Quadro: claims dele voltam a Open, pedidos dele (e reservas) saem, sai dos produtores.
         self.requests.forget_character(who);
@@ -896,6 +899,7 @@ impl AccountState {
             None => self.window_goals = Some(out.goals.clone()),
         }
         self.goals = out.goals;
+        self.choices = out.choices;
         self.ranked = Arc::new(out.ranked);
         self.plans_run += 1;
         // O claim do plano fica preso até aqui: planned_gen ainda é a geração lida no begin_plan.
@@ -1939,6 +1943,8 @@ mod tests {
             let g = h.with(|a| a.goal_for(who, now)).await.unwrap_or_else(|| panic!("{who} sem meta"));
             assert!(g.remaining > 0);
             assert!(g.seconds > 0.0);
+            let value = h.with(|a| a.choices.get(who).map(|c| c.value)).await;
+            assert_eq!(value, Some(g.goal.value), "apply_plan guarda o porquê junto da meta");
         }
         // Período seguinte: novo progresso → exatamente mais um plano.
         for t in PLAN_REFRESH_TICKS..PLAN_REFRESH_TICKS + 5 {

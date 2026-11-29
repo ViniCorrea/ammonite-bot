@@ -427,6 +427,28 @@ fn options_for(ranked: &[Ranked], prereqs: &[(PrereqKey, Opt)], who: &str) -> Ve
     v
 }
 
+/// Por que a meta de um personagem foi escolhida.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// A melhor opção do personagem.
+    Best,
+    /// Manteve a meta atual: a alternativa livre melhor não chegou a SWITCH_FACTOR × ela.
+    Kept,
+    /// Trocou a meta atual (ainda válida) por uma que vale ≥ SWITCH_FACTOR × ela.
+    Switched,
+    /// Todas as opções melhores estavam com a vaga cheia.
+    SlotsTaken,
+}
+
+/// A explicação da meta de um personagem (só informa; não influencia a distribuição).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub value: f64,
+    pub runner_up: Option<(String, f64)>, // melhor OUTRA opção deste personagem (livre ou não)
+    pub decision: Decision,
+    pub sharers: usize,                   // personagens na mesma vaga, contando este
+}
+
 /// Distribui metas (guloso com histerese). Personagens em ordem de NOME (não da entrada), então o
 /// resultado não depende da ordem nem da posição deles. Passos:
 /// 1. Cada meta atual ainda VÁLIDA (mesma conquista/objetivo entre as opções do personagem, ou mesmo
@@ -434,8 +456,15 @@ fn options_for(ranked: &[Ranked], prereqs: &[(PrereqKey, Opt)], who: &str) -> Ve
 /// 2. Cada personagem pega a melhor opção com vaga livre (a própria vaga conta como livre). Com meta
 ///    atual, só troca se a nova valer ≥ SWITCH_FACTOR × a atual (valor do ranking NOVO); ao manter,
 ///    `since` fica e kind/prerequisite/value vêm do ranking novo. Sem opção → sem meta (L1 normal).
-// PERF: O(personagens × opções) com clones de WorkKind/Prereq/String; 5 × ~centenas por refresh.
 pub fn assign<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<String, Goal>, now_tick: u64) -> HashMap<String, Goal> {
+    // PERF: monta as explicações só para jogar fora; ≤ 5 personagens, e o refresh usa assign_explained.
+    assign_explained(ranked, chars, current, now_tick).0
+}
+
+/// `assign` mais o porquê de cada meta (mesmas chaves nos dois mapas).
+// PERF: O(personagens × opções) com clones de WorkKind/Prereq/String; 5 × ~centenas por refresh.
+pub fn assign_explained<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<String, Goal>, now_tick: u64)
+    -> (HashMap<String, Goal>, HashMap<String, Choice>) {
     let mut names: Vec<&str> = chars.iter().map(|s| s.as_ref()).collect();
     names.sort_unstable();
     names.dedup();
@@ -457,6 +486,8 @@ pub fn assign<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<S
     }
     // 2. Escolha.
     let mut out = HashMap::new();
+    // (personagem, índice da opção escolhida, motivo), para explicar depois do laço.
+    let mut picked: Vec<(usize, usize, Decision)> = Vec::with_capacity(names.len());
     for (ci, n) in names.iter().enumerate() {
         let mine = held[ci].map(|oi| (oi, &opts[ci][oi]));
         let best = opts[ci].iter().enumerate().find(|(_, o)| {
@@ -466,11 +497,20 @@ pub fn assign<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<S
             (Some((mi, m)), Some((bi, b))) if bi != mi && b.value >= SWITCH_FACTOR * m.value => {
                 *used.get_mut(&m.slot).expect("vaga reservada") -= 1;
                 *used.entry(b.slot.clone()).or_insert(0) += 1;
+                picked.push((ci, bi, Decision::Switched));
                 Some(b.goal(now_tick))
             }
-            (Some((_, m)), _) => Some(m.goal(current[*n].since)),
-            (None, Some((_, b))) => {
+            (Some((mi, m)), b) => {
+                // As opções estão ordenadas: índice 0 = a melhor; uma livre ANTES da atual = histerese.
+                let decision = if mi == 0 { Decision::Best }
+                    else if b.is_some_and(|(bi, _)| bi < mi) { Decision::Kept }
+                    else { Decision::SlotsTaken };
+                picked.push((ci, mi, decision));
+                Some(m.goal(current[*n].since))
+            }
+            (None, Some((bi, b))) => {
                 *used.entry(b.slot.clone()).or_insert(0) += 1;
+                picked.push((ci, bi, if bi == 0 { Decision::Best } else { Decision::SlotsTaken }));
                 Some(b.goal(now_tick))
             }
             (None, None) => None,
@@ -479,7 +519,14 @@ pub fn assign<S: AsRef<str>>(ranked: &[Ranked], chars: &[S], current: &HashMap<S
             out.insert(n.to_string(), g);
         }
     }
-    out
+    // 3. Explicações: só agora `used` tem a ocupação final de cada vaga.
+    // PERF: 2 Strings por personagem por refresh; irrelevante.
+    let choices = picked.into_iter().map(|(ci, oi, decision)| {
+        let o = &opts[ci][oi];
+        let runner_up = opts[ci].iter().enumerate().find(|(i, _)| *i != oi).map(|(_, r)| (r.code.clone(), r.value));
+        (names[ci].to_string(), Choice { value: o.value, runner_up, decision, sharers: used[&o.slot] })
+    }).collect();
+    (out, choices)
 }
 
 #[cfg(test)]
@@ -944,5 +991,100 @@ mod tests {
         assert_eq!(chicken, MAX_SHARERS);
         assert_eq!(goal_of(&m, "Dan"), "g1");
         assert_eq!(goal_of(&m, "Eva"), "g1");
+    }
+
+    // ---- assign_explained: o porquê de cada meta ----
+
+    // Roda assign_explained e confere que as metas são exatamente as de assign.
+    fn explained(r: &[Ranked], chars: &[&str], current: &HashMap<String, Goal>) -> (HashMap<String, Goal>, HashMap<String, Choice>) {
+        let out = assign_explained(r, &names(chars), current, 50);
+        assert_eq!(out.0, assign(r, &names(chars), current, 50));
+        assert_eq!(out.0.len(), out.1.len(), "uma explicação por meta");
+        out
+    }
+    // Meta atual de Ana em "old"; "old" vale 1 pt/h e "new" `new_milli`/1000 pt/h.
+    fn old_and_new(new_milli: i32) -> (Vec<Ranked>, HashMap<String, Goal>) {
+        let r = ranked(vec![
+            single("old", 1, work(3600.0, &["Ana"], kill("cow"))),
+            single("new", new_milli, work(3_600_000.0, &["Ana"], kill("chicken"))),
+        ]);
+        let current = [("Ana".to_string(),
+            Goal { achievement: "old".into(), objective: 0, kind: kill("cow"), prerequisite: None, value: 1.0, since: 3 })].into();
+        (r, current)
+    }
+
+    #[test]
+    fn choice_of_top_option_is_best_with_runner_up() {
+        let r = ranked(vec![
+            single("a", 2, work(3600.0, &["Ana"], kill("chicken"))),
+            single("b", 1, work(3600.0, &["Ana"], kill("cow"))),
+        ]);
+        let (goals, choices) = explained(&r, &["Ana"], &HashMap::new());
+        assert_eq!(goals["Ana"].achievement, "a");
+        assert_eq!(choices["Ana"], Choice { value: 2.0, runner_up: Some(("b".into(), 1.0)), decision: Decision::Best, sharers: 1 });
+        // Uma opção só: sem segunda colocada.
+        let (_, choices) = explained(&r[..1], &["Ana"], &HashMap::new());
+        assert_eq!(choices["Ana"].runner_up, None);
+    }
+
+    #[test]
+    fn choice_held_under_switch_factor_is_kept() {
+        let (r, current) = old_and_new(1100);
+        let (goals, choices) = explained(&r, &["Ana"], &current);
+        assert_eq!(goals["Ana"].achievement, "old");
+        let c = &choices["Ana"];
+        assert_eq!(c.decision, Decision::Kept);
+        assert!((c.value - 1.0).abs() < 1e-9, "{}", c.value);
+        let (code, v) = c.runner_up.as_ref().unwrap();
+        assert_eq!(code, "new");
+        assert!((v - 1.1).abs() < 1e-9, "{v}");
+        // Meta atual que continua sendo a melhor opção é Best, não Kept.
+        let (r, current) = old_and_new(900);
+        assert_eq!(explained(&r, &["Ana"], &current).1["Ana"].decision, Decision::Best);
+    }
+
+    #[test]
+    fn choice_replacing_current_is_switched() {
+        let (r, current) = old_and_new(1300);
+        let (goals, choices) = explained(&r, &["Ana"], &current);
+        assert_eq!(goals["Ana"].achievement, "new");
+        let c = &choices["Ana"];
+        assert_eq!(c.decision, Decision::Switched);
+        assert!((c.value - 1.3).abs() < 1e-9, "{}", c.value);
+        assert_eq!(c.runner_up.as_ref().unwrap().0, "old");
+    }
+
+    #[test]
+    fn choice_pushed_down_by_full_slots_is_slots_taken() {
+        // "buy" é Slot::Own (cap 1): Ana leva, Bia desce para a segunda opção.
+        let r = ranked(vec![
+            single("buy", 10, work(3600.0, &["Ana", "Bia"], WorkKind::NpcBuy { item: "x".into(), npc: "n".into() })),
+            single("cow", 1, work(3600.0, &["Ana", "Bia"], kill("cow"))),
+        ]);
+        let (goals, choices) = explained(&r, &["Ana", "Bia"], &HashMap::new());
+        assert_eq!(goals["Bia"].achievement, "cow");
+        assert_eq!(choices["Ana"].decision, Decision::Best);
+        assert_eq!(choices["Bia"].decision, Decision::SlotsTaken);
+        // A melhor OUTRA opção conta mesmo sem vaga livre.
+        assert_eq!(choices["Bia"].runner_up, Some(("buy".into(), 10.0)));
+        // Com a meta atual mantida e a única opção acima dela sem vaga: ainda SlotsTaken.
+        let (_, again) = explained(&r, &["Ana", "Bia"], &goals);
+        assert_eq!(again["Bia"].decision, Decision::SlotsTaken);
+    }
+
+    #[test]
+    fn sharers_counts_everyone_in_the_slot() {
+        let r = ranked(vec![
+            single("chicken", 10, work(3600.0, &ALL, kill("chicken"))),
+            single("cow", 1, work(3600.0, &ALL, kill("cow"))),
+        ]);
+        let (goals, choices) = explained(&r, &ALL, &HashMap::new());
+        for (who, c) in &choices {
+            let same = goals.values().filter(|g| g.achievement == goals[who].achievement).count();
+            assert_eq!(c.sharers, same, "{who}");
+        }
+        assert_eq!(choices["Ana"].sharers, MAX_SHARERS);
+        assert_eq!(choices["Eva"].sharers, ALL.len() - MAX_SHARERS);
+        assert_eq!(choices["Eva"].decision, Decision::SlotsTaken);
     }
 }
