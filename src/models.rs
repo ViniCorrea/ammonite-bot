@@ -47,6 +47,8 @@ pub struct Character {
     #[serde(default)] pub task_type: String,
     #[serde(default)] pub task_progress: i32,
     #[serde(default)] pub task_total: i32,
+    // Instante (ISO) em que o cooldown atual termina; a telemetria usa. serde(default) → "".
+    #[serde(default)] pub cooldown_expiration: String,
     // Slots de equipamento ("" = vazio). serde(default) preserva os shapes legados.
     #[serde(default)] pub weapon_slot: String,
     #[serde(default)] pub shield_slot: String,

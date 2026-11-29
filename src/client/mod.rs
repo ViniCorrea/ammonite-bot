@@ -4,6 +4,9 @@ mod http;
 mod limiter;
 
 pub use error::GameError;
+// Só os testes da telemetria conferem a ida e volta código ↔ variante.
+#[cfg(test)]
+pub(crate) use error::map_error_code;
 pub use http::HttpGameClient;
 pub use limiter::{metered, timeout_excluding_limiter, Bucket, RateBudget, WaitMeter};
 
