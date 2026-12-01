@@ -13,7 +13,13 @@ import { demoSnapshot } from "./fixtures";
  * conexão. `workspace`: tela inicial, para capturar outras telas além da Fleet. `palette`: começa com a
  * paleta de comandos aberta.
  */
-export function startDemo(still: boolean, state: string | null = null, workspace: string | null = null, palette = false) {
+export function startDemo(
+  still: boolean,
+  state: string | null = null,
+  workspace: string | null = null,
+  palette = false,
+  botState: string | null = null,
+) {
   const now = Date.now();
   const bot = useBot.getState();
   // Os controles mexem só na loja em memória: nenhum comando sai do navegador.
@@ -28,7 +34,11 @@ export function startDemo(still: boolean, state: string | null = null, workspace
     },
     now,
   );
-  bot.onSnapshot(demoSnapshot(now), now);
+  const snap = demoSnapshot(now);
+  if (botState === "stopped" || botState === "starting" || botState === "stopping") {
+    snap.bot = { ...snap.bot, state: botState };
+  }
+  bot.onSnapshot(snap, now);
   bot.onConn({ phase: "live" }, now);
   if (state === "stale") bot.onConn({ phase: "down", reason: "lost", retryAt: now + 8_000 }, now);
   if (state === "incompatible") {

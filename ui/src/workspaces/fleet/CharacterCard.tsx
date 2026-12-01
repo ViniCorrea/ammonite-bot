@@ -25,6 +25,7 @@ import { characterStatus, goalSummary, type Tone } from "@/lib/fleet";
 import { cn } from "@/lib/utils";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { StepKind } from "@/protocol/StepKind";
+import { useBot } from "@/state/store";
 import type { CooldownAnchor } from "@/state/types";
 import { CardMenu } from "./CardMenu";
 
@@ -58,11 +59,12 @@ type Props = {
 // outros objetos); sem ele, todo evento redesenharia os cinco cartões.
 export const CharacterCard = memo(function CharacterCard({ c, anchor, live, clockOffsetMs, focused, tabbable, register, onFocus, onOpen }: Props) {
   const { lang, t } = useI18n();
-  const running = c.supervisor.state === "running";
+  const bot = useBot((s) => s.data?.bot.state ?? "running");
+  const running = bot !== "stopped" && c.supervisor.state === "running";
   // O relógio só bate em quem tem contagem regressiva, e só ao vivo (fora do ar ela congela).
   const counting = c.supervisor.state === "sleeping" && c.supervisor.next_restart_at !== null;
   const now = useNow(1_000, counting && live);
-  const status = characterStatus(c, now + clockOffsetMs, lang);
+  const status = characterStatus(c, now + clockOffsetMs, lang, bot);
   const goal = goalSummary(c, lang);
 
   const pinned = c.goal?.source === "pinned";

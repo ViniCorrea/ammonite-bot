@@ -107,3 +107,17 @@ it("offers_steering_commands_in_the_control_group", () => {
 it("without_steering_there_is_no_control_group", () => {
   expect(buildCommands(args()).some((c) => c.group === "control")).toBe(false);
 });
+
+it("offers_start_or_stop_without_any_steering", () => {
+  const run = vi.fn();
+  const base = {
+    characters: ["Ayla"], profiles: [], activeId: "", reducedMotion: "off" as const,
+    go: () => {}, focusCharacter: () => {}, setActive: () => {}, reconnect: () => {}, setReducedMotion: () => {},
+  };
+  const control = (bot: { action: "start" | "stop"; run(): void }) =>
+    buildCommands({ ...base, bot }).filter((c) => c.group === "control");
+  expect(control({ action: "start", run }).map((c) => [c.id, c.label])).toEqual([["bot", "Start bot"]]);
+  expect(control({ action: "stop", run }).map((c) => c.label)).toEqual(["Stop bot"]);
+  control({ action: "stop", run })[0].run();
+  expect(run).toHaveBeenCalledTimes(1);
+});

@@ -246,3 +246,14 @@ it("no_plan_yet", () => {
   expect(screen.getByText("No plan yet")).toBeInTheDocument();
   expect(screen.queryByText(/computed in/)).not.toBeInTheDocument();
 });
+
+it("controls_are_disabled_while_the_bot_is_stopped", async () => {
+  const user = userEvent.setup();
+  mount();
+  await user.click(row(/Chicken slayer/));
+  act(() => {
+    useBot.getState().onSnapshot({ ...data(), bot: { state: "stopped", since: new Date().toISOString(), ended: null } }, Date.now());
+  });
+  expect(screen.getByRole("button", { name: "Re-plan now" })).toBeDisabled();
+  for (const name of ["Pin to…", "Skip for…"]) expect(within(inspector()).getByRole("button", { name })).toBeDisabled();
+});

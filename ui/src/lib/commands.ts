@@ -38,8 +38,10 @@ export function buildCommands(a: {
   reconnect(): void;
   setReducedMotion(v: SettingsStore["reducedMotion"]): void;
   setLanguage?(v: Language): void;
-  /** Só ao vivo: sem isto o grupo de controle não aparece. */
+  /** Só ao vivo e com o bot rodando: sem isto não há comandos de direção. */
   steer?: { control: ControlState; run(cmd: SteeringCommand): void };
+  /** Iniciar ou parar a frota; ausente quando nenhum dos dois cabe. */
+  bot?: { action: "start" | "stop"; run(): void };
 }): PaletteCommand[] {
   const lang = a.language ?? "en";
   const t = messages(lang);
@@ -68,6 +70,16 @@ export function buildCommands(a: {
         },
       }),
     ),
+    ...(a.bot
+      ? [
+          {
+            id: "bot",
+            group: "control" as const,
+            label: a.bot.action === "start" ? t.bot.startBot : t.bot.stopBot,
+            run: a.bot.run,
+          },
+        ]
+      : []),
     ...steeringCommands(a.characters, a.steer, lang),
     ...a.profiles
       .filter((p) => p.id !== a.activeId)

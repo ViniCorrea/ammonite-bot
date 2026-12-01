@@ -166,3 +166,11 @@ it("character_status_and_goal_summary_translate_to_portuguese", () => {
     eta: "sem estimativa",
   });
 });
+
+it("a_stopped_bot_outranks_whatever_the_supervisor_last_said", () => {
+  for (const state of ["running", "sleeping", "paused", "given_up", "finished"] as const) {
+    const c = character({ supervisor: { state, restarts_last_hour: 0, next_restart_at: null, reason: null } });
+    expect(characterStatus(c, 0, "en", "stopped")).toEqual({ label: "Stopped", tone: "neutral" });
+  }
+  expect(characterStatus(character(), 0, "en", "stopping").label).toBe("Running");
+});

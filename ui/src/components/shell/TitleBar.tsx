@@ -18,6 +18,7 @@ import { getPlatform } from "@/platform";
 import { activeProfile, useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { ConnDot, Kbd } from "./bits";
+import { BotSwitch } from "./BotSwitch";
 
 /** Barra de título. `data-tauri-drag-region` deixa arrastar a janela quando houver Tauri. */
 export function TitleBar() {
@@ -64,6 +65,8 @@ export function TitleBar() {
       </div>
 
       <div data-tauri-drag-region className="h-full flex-1" />
+
+      <BotSwitch />
 
       <ProfileMenu />
 

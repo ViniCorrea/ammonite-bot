@@ -49,6 +49,8 @@ export function OfflineScreen({ reconnectNow }: { reconnectNow(): void }) {
           t.conn.retryingIn(retryIn)
         )}
       </p>
+      {/* Sem o serviço no ar não há a quem mandar um Start. */}
+      <p className="mt-2 max-w-sm text-center text-[12px] text-muted-foreground">{t.conn.checkWsl}</p>
       <div className="mt-5 flex gap-2">
         {/* Habilitado mesmo tentando: uma tentativa pode ficar pendurada; o hook segura repetições. */}
         <Button onClick={reconnectNow}>

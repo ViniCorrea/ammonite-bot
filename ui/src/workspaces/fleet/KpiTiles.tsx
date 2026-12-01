@@ -29,6 +29,8 @@ export function KpiTiles({ data }: { data: BotData }) {
   const { account, characters, planner } = data;
   const gold = totalGold(characters, account.bank_gold);
   const health = fleetHealth(characters);
+  // Frota parada: os estados do supervisor são os de antes (ou o padrão); ninguém está rodando.
+  const botStopped = data.bot.state === "stopped";
   // Antes de qualquer carga, supervisores no padrão ("running") são só o estado inicial: contar
   // "N running" seria palpite. Um estado fora do padrão é fato, mesmo sem carga (ex.: not found).
   const healthKnown = characters.some(
@@ -72,7 +74,9 @@ export function KpiTiles({ data }: { data: BotData }) {
             : t.fleet.restarts(health.restartsLastHour, integer(health.restartsLastHour, lang))
         }
       >
-        {healthKnown && (
+        {botStopped ? (
+          <Count n={characters.length} word={t.fleet.healthStopped(characters.length)} tone="neutral" />
+        ) : healthKnown && (
           <span className="flex flex-wrap items-baseline gap-x-3.5 gap-y-1">
             <Count n={health.running} word={t.fleet.healthRunning} tone="good" />
             <Count n={health.paused} word={t.fleet.healthPaused(health.paused)} tone="neutral" />

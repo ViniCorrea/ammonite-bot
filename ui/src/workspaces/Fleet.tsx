@@ -1,9 +1,13 @@
 // Tela inicial: os indicadores da conta, um cartão por personagem e a última hora. A Fleet só monta com dados
 // (a casca mostra "conectando" antes), mas tolera `data` nulo para não quebrar num reset.
+import { LoaderCircle, Play } from "lucide-react";
 import { motion } from "motion/react";
 import { useCallback, useEffect, useRef } from "react";
 import { Kbd } from "@/components/shell/bits";
+import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
+import type { BotEndReason } from "@/protocol/BotEndReason";
+import { runSteeringCommand, useSteering } from "@/state/steering";
 import { useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { CharacterCard } from "./fleet/CharacterCard";
@@ -83,6 +87,7 @@ export function Fleet() {
   return (
     <div className="h-full overflow-y-auto">
       <div className="flex min-h-full flex-col gap-6 px-6 pt-5 pb-6">
+        {data.bot.state === "stopped" && <StoppedBanner ended={data.bot.ended} />}
         <KpiTiles data={data} />
 
         <section aria-labelledby="fleet-characters" className="flex flex-col gap-3">
@@ -130,5 +135,28 @@ export function Fleet() {
         <TimelinePanel />
       </div>
     </div>
+  );
+}
+
+/** Frota parada: o que houve (se acabou sozinha) e o botão para partir. */
+function StoppedBanner({ ended }: { ended: BotEndReason | null }) {
+  const live = useBot((s) => s.conn.phase === "live");
+  const pending = useSteering((s) => s.pending.bot === true);
+  const { t } = useI18n();
+  return (
+    <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3">
+      <div>
+        <p className="text-[14px] font-medium text-foreground">{t.bot.stoppedHeadline}</p>
+        {ended && <p className="mt-0.5 text-[12px] text-status-warning">{t.bot.ended[ended]}</p>}
+      </div>
+      <Button
+        disabled={!live || pending}
+        aria-busy={pending || undefined}
+        onClick={() => void runSteeringCommand({ type: "start" })}
+      >
+        {pending ? <LoaderCircle aria-hidden className="animate-spin" /> : <Play aria-hidden />}
+        {t.bot.startBot}
+      </Button>
+    </section>
   );
 }

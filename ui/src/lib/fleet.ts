@@ -1,3 +1,4 @@
+import type { BotRunState } from "@/protocol/BotRunState";
 // O que a tela Fleet diz sobre cada personagem e a frota. Funções puras sobre as views do bot.
 import { translateBot } from "@/i18n/bot";
 import { messages } from "@/i18n/messages";
@@ -11,8 +12,15 @@ export type Tone = "good" | "neutral" | "warning" | "serious" | "critical";
  * Texto e tom do estado do supervisor. `botNow` é o relógio do bot (local + diferença medida):
  * `next_restart_at` vem dele, e o relógio local pode estar minutos fora.
  */
-export function characterStatus(c: CharacterView, botNow: number, lang: Language = "en"): { label: string; tone: Tone } {
+export function characterStatus(
+  c: CharacterView,
+  botNow: number,
+  lang: Language = "en",
+  bot: BotRunState = "running",
+): { label: string; tone: Tone } {
   const st = messages(lang).fleet.status;
+  // Frota parada: o que o supervisor disse por último já não vale.
+  if (bot === "stopped") return { label: st.botStopped, tone: "neutral" };
   const s = c.supervisor;
   if (s.reason === "not_found") return { label: st.notFound, tone: "critical" };
   switch (s.state) {

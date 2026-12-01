@@ -1,12 +1,12 @@
-// Botão que manda um comando de direção: desligado fora do ar, giro enquanto envia, chacoalhão
-// na recusa.
+// Botão que manda um comando de direção: desligado fora do ar ou com o bot parado, giro enquanto
+// envia, chacoalhão na recusa.
 import { LoaderCircle } from "lucide-react";
 import { motion } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { useRefusalShake } from "@/hooks/useRefusalShake";
-import { useI18n } from "@/i18n";
+import { useSteeringHint } from "@/hooks/useSteeringHint";
+import { useCanSteer } from "@/lib/botState";
 import { commandKey, useSteering, type SteeringCommand } from "@/state/steering";
-import { useBot } from "@/state/store";
 
 export function SteeringButton({
   label,
@@ -21,8 +21,8 @@ export function SteeringButton({
   command: SteeringCommand | null;
   disabled?: boolean;
 }) {
-  const { t } = useI18n();
-  const live = useBot((s) => s.conn.phase === "live");
+  const canSteer = useCanSteer();
+  const hint = useSteeringHint();
   const pending = useSteering((s) => (command ? s.pending[commandKey(command)] === true : false));
   const { scope, refused, run, tap } = useRefusalShake();
 
@@ -31,10 +31,10 @@ export function SteeringButton({
       <Button
         size="sm"
         variant="outline"
-        disabled={!live || disabled}
+        disabled={!canSteer || disabled}
         aria-busy={pending || undefined}
         data-refused={refused ? "" : undefined}
-        title={live ? title : t.steering.disconnectedHint}
+        title={hint ?? title}
         onClick={() => command && void run(command)}
       >
         {pending ? <LoaderCircle aria-hidden className="animate-spin" /> : icon}

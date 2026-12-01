@@ -13,11 +13,12 @@ const hello = {
   server_time: new Date(NOW).toISOString(),
 };
 
-function live(latency: number | null) {
+function live(latency: number | null, state: "running" | "stopped" = "running") {
   const bot = useBot.getState();
   bot.onHello(hello, NOW);
   bot.onSnapshot(
     snapshot({
+      bot: { state, since: new Date(NOW - (2 * 60 + 5) * 60_000 - 5_000).toISOString(), ended: null },
       account: { ...snapshot().account, tick: 1240 },
       health: {
         errors_by_code: [],
@@ -46,7 +47,7 @@ it("shows_connection_tick_budget_latency_and_uptime", () => {
   expect(screen.getByText("tick 1,240")).toBeInTheDocument();
   expect(screen.getByText("hourly budget 50% left")).toBeInTheDocument();
   expect(screen.getByText("142 ms")).toBeInTheDocument();
-  expect(screen.getByText("bot up 3h 12m")).toBeInTheDocument();
+  expect(screen.getByText("bot up 2h 5m")).toBeInTheDocument();
 });
 
 it("omits_latency_when_unknown", () => {
@@ -75,4 +76,10 @@ it("tags_demo_data", () => {
   live(142);
   render(<StatusBar demo />);
   expect(screen.getByText("Demo data")).toBeInTheDocument();
+});
+
+it("claims_no_bot_uptime_while_the_bot_is_stopped", () => {
+  live(142, "stopped");
+  render(<StatusBar />);
+  expect(screen.queryByText(/^bot up/)).not.toBeInTheDocument();
 });

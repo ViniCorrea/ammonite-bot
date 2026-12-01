@@ -36,7 +36,9 @@ export function detectDataNotifications(
           title: m.characterGivenUpTitle(nextChar.name),
           body: m.characterGivenUpBody,
         });
-      } else if (nextChar.supervisor.state === "finished") {
+      } else if (nextChar.supervisor.state === "finished" && next.bot.state === "running") {
+        // Com o bot parando ou parado, quem pediu foi o operador: não é notícia. O bot publica
+        // `stopping` antes de os personagens terminarem.
         out.push({
           key: `stopped:${nextChar.name}:finished`,
           title: m.characterFinishedTitle(nextChar.name),

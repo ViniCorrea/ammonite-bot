@@ -21,6 +21,8 @@ import type { CharacterView } from "@/protocol/CharacterView";
 import { useSettings } from "@/state/settings";
 import { useSteering } from "@/state/steering";
 import { useBot } from "@/state/store";
+import { useCanSteer } from "@/lib/botState";
+import { useSteeringHint } from "@/hooks/useSteeringHint";
 
 const ACTIVITY_SHOWN = 50;
 /** Onde as setas e o Esc já têm dono. */
@@ -121,7 +123,8 @@ function Header({ c }: { c: CharacterView }) {
   const anchor = useBot((s) => s.data?.cooldowns[c.name]);
   const live = useBot((s) => s.conn.phase === "live");
   const clockOffsetMs = useBot((s) => s.clockOffsetMs);
-  const running = c.supervisor.state === "running";
+  const bot = useBot((s) => s.data?.bot.state ?? "running");
+  const running = bot !== "stopped" && c.supervisor.state === "running";
   const counting = c.supervisor.state === "sleeping" && c.supervisor.next_restart_at !== null;
   const now = useNow(1_000, counting && live);
   const known = c.loaded;
@@ -142,7 +145,7 @@ function Header({ c }: { c: CharacterView }) {
           <h2 className="text-[16px] leading-5 font-semibold">{c.name}</h2>
           <p className="text-[12px] text-muted-foreground">
             {translateRole(c.role, lang)} · {t.fleet.level(known && c.level > 0 ? c.level : null)} ·{" "}
-            {characterStatus(c, now + clockOffsetMs, lang).label}
+            {characterStatus(c, now + clockOffsetMs, lang, bot).label}
           </p>
         </div>
       </div>
@@ -177,7 +180,7 @@ function Controls({ c }: { c: CharacterView }) {
   const paused = useBot((s) => s.data?.control.paused.includes(character) ?? false);
   const pinned = useBot((s) => s.data?.control.pins.some((p) => p.character === character) ?? false);
   const ranked = useBot((s) => s.data?.planner.ranked);
-  const live = useBot((s) => s.conn.phase === "live");
+  const canSteer = useCanSteer();
   const st = t.steering;
   const goal = c.goal;
 
@@ -202,7 +205,7 @@ function Controls({ c }: { c: CharacterView }) {
       {pinned ? (
         <SteeringButton label={st.unpin} icon={<PinOff />} command={{ type: "unpin", character }} />
       ) : (
-        <PinMenu character={character} ranked={ranked ?? []} live={live} />
+        <PinMenu character={character} ranked={ranked ?? []} canSteer={canSteer} />
       )}
       <SteeringButton label={st.auto} icon={<RotateCcw />} title={st.autoMode} command={{ type: "auto", character }} />
     </div>
@@ -212,14 +215,15 @@ function Controls({ c }: { c: CharacterView }) {
 function PinMenu({
   character,
   ranked,
-  live,
+  canSteer,
 }: {
   character: string;
   ranked: { code: string; blocked: string | null }[];
-  live: boolean;
+  canSteer: boolean;
 }) {
   const { t } = useI18n();
   const pending = useSteering((s) => s.pending[`pin:${character}`] === true);
+  const hint = useSteeringHint();
   const { scope, refused, run, tap } = useRefusalShake();
   return (
     <motion.span ref={scope} whileTap={tap} className="inline-flex">
@@ -228,10 +232,10 @@ function PinMenu({
           <Button
             size="sm"
             variant="outline"
-            disabled={!live || ranked.length === 0}
+            disabled={!canSteer || ranked.length === 0}
             aria-busy={pending || undefined}
             data-refused={refused ? "" : undefined}
-            title={live ? t.steering.pinFor : t.steering.disconnectedHint}
+            title={hint ?? t.steering.pinFor}
           >
             {pending ? <LoaderCircle aria-hidden className="animate-spin" /> : <Pin />}
             {t.steering.pinEllipsis}
@@ -243,7 +247,7 @@ function PinMenu({
             <DropdownMenuItem
               key={r.code}
               // O menu pode ter ficado aberto enquanto a conexão caiu.
-              disabled={!live}
+              disabled={!canSteer}
               onSelect={() => void run({ type: "pin", character, achievement: r.code, objective: null })}
             >
               <span className="truncate">{humanize(r.code)}</span>

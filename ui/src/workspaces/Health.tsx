@@ -67,6 +67,7 @@ export function Health(): JSX.Element | null {
   const hello = useBot((s) => s.hello);
   const conn = useBot((s) => s.conn);
   const offset = useBot((s) => s.clockOffsetMs);
+  const botState = useBot((s) => s.data?.bot.state ?? "running");
   const openCharacter = useSettings((s) => s.openCharacter);
   const { lang, t } = useI18n();
   const reduced = useReducedMotionPref();
@@ -244,7 +245,7 @@ export function Health(): JSX.Element | null {
                 </thead>
                 <tbody className="divide-y divide-border/60">
                   {characters.map((c) => {
-                    const status = characterStatus(c, botNow, lang);
+                    const status = characterStatus(c, botNow, lang, botState);
                     const restarts = Number.isFinite(c.supervisor.restarts_last_hour)
                       ? c.supervisor.restarts_last_hour
                       : 0;

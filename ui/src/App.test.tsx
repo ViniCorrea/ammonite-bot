@@ -5,6 +5,7 @@ import { SILENCE_MS } from "@/connection/client";
 import { setPlatformForTest, type PlatformAdapter } from "@/platform";
 import { useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
+import { demoSnapshot } from "@/demo/fixtures";
 import { FakeSocket, hello, stubNetwork } from "@/test/fakeSocket";
 import { resetStores } from "@/test/stores";
 import { App } from "./App";
@@ -294,4 +295,16 @@ it("demo_mode_never_emits_notifications", () => {
     );
   });
   expect(notify).not.toHaveBeenCalled();
+});
+
+it("stop_bot_from_the_palette_asks_the_same_question", async () => {
+  const user = userEvent.setup();
+  act(() => {
+    useBot.getState().onSnapshot(demoSnapshot(Date.now()), Date.now());
+    useBot.getState().onConn({ phase: "live" }, Date.now());
+  });
+  render(<App demo />);
+  act(() => useSettings.getState().setPaletteOpen(true));
+  await user.click(await screen.findByRole("option", { name: /Stop bot/ }));
+  expect(await screen.findByRole("dialog", { name: "Stop the bot?" })).toBeInTheDocument();
 });

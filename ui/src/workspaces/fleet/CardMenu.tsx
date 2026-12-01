@@ -1,6 +1,7 @@
 // Itens do menu de contexto de um cartão. Só monta com o menu aberto, então só aí assina o controle.
 import { ContextMenuContent, ContextMenuItem } from "@/components/ui/context-menu";
 import { useI18n } from "@/i18n";
+import { useCanSteer } from "@/lib/botState";
 import type { CharacterView } from "@/protocol/CharacterView";
 import { runSteeringCommand, type SteeringCommand } from "@/state/steering";
 import { useBot } from "@/state/store";
@@ -16,12 +17,12 @@ export function CardMenu({ c, onOpen }: { c: CharacterView; onOpen?(name: string
 function Items({ c, onOpen }: { c: CharacterView; onOpen?(name: string): void }) {
   const { t } = useI18n();
   const character = c.name;
-  const live = useBot((s) => s.conn.phase === "live");
+  const canSteer = useCanSteer();
   const paused = useBot((s) => s.data?.control.paused.includes(character) ?? false);
   const pinned = useBot((s) => s.data?.control.pins.some((p) => p.character === character) ?? false);
   const goal = c.goal;
   const item = (label: string, command: SteeringCommand | null) => (
-    <ContextMenuItem disabled={!live || !command} onSelect={() => command && void runSteeringCommand(command)}>
+    <ContextMenuItem disabled={!canSteer || !command} onSelect={() => command && void runSteeringCommand(command)}>
       {label}
     </ContextMenuItem>
   );

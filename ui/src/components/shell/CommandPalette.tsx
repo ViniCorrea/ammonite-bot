@@ -20,6 +20,8 @@ import { buildCommands, type PaletteCommand } from "@/lib/commands";
 import { useSettings, type Workspace } from "@/state/settings";
 import { runSteeringCommand } from "@/state/steering";
 import { useBot } from "@/state/store";
+import { botAction, canSteer } from "@/lib/botState";
+import { useStopConfirm } from "@/state/stopConfirm";
 import { Kbd } from "./bits";
 import { RAIL_ITEMS, SETTINGS_ITEM } from "./Rail";
 
@@ -83,7 +85,11 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
   // o que é irrelevante para um punhado de personagens.
   const characters = useBot(useShallow((s) => s.data?.characters.map((c) => c.name) ?? []));
   // Com dados velhos não se oferece comando: o estado de pausa e fixação pode já ser outro.
-  const control = useBot((s) => (s.conn.phase === "live" ? s.data?.control : undefined));
+  const control = useBot((s) => (canSteer(s.data?.bot, s.conn.phase === "live") ? s.data?.control : undefined));
+  const botCommand = useBot((s) => {
+    const { action, disabled } = botAction(s.data?.bot, s.conn.phase === "live");
+    return disabled ? null : action;
+  });
   const profiles = useSettings((s) => s.profiles);
   const activeId = useSettings((s) => s.activeId);
   const go = useSettings((s) => s.go);
@@ -108,6 +114,13 @@ function PaletteBody({ reconnect }: { reconnect(): void }) {
     setReducedMotion,
     setLanguage,
     steer: control && { control, run: (cmd) => void runSteeringCommand(cmd) },
+    // Parar passa pela mesma pergunta do botão do título.
+    bot: botCommand
+      ? {
+          action: botCommand,
+          run: () => (botCommand === "stop" ? useStopConfirm.getState().ask() : void runSteeringCommand({ type: "start" })),
+        }
+      : undefined,
   });
 
   const run = (c: PaletteCommand) => {

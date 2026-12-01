@@ -28,6 +28,8 @@ import type { RankedView } from "@/protocol/RankedView";
 import type { SkipDuration } from "@/protocol/SkipDuration";
 import { runSteeringCommand } from "@/state/steering";
 import { useBot } from "@/state/store";
+import { useCanSteer } from "@/lib/botState";
+import { useSteeringHint } from "@/hooks/useSteeringHint";
 
 const FILTERS = ["all", "active", "blocked", "pinned"] as const;
 const FILTER_KEY = { all: "filterAll", active: "filterActive", blocked: "filterBlocked", pinned: "filterPinned" } as const;
@@ -263,7 +265,7 @@ type Choice = { key: string; label: string; disabled: boolean; run(): void };
 function useChoices(r: RankedView): { pin: Choice[]; skip: Choice[] } {
   const { lang, t } = useI18n();
   const characters = useBot((s) => s.data?.characters) ?? [];
-  const live = useBot((s) => s.conn.phase === "live");
+  const canSteer = useCanSteer();
   const pinnable = canPin(r);
   // O motivo só aparece quando se sabe que ninguém consegue.
   const why = pinnable || r.blocked === null ? "" : ` · ${blockReason(r.blocked, lang)}`;
@@ -273,7 +275,7 @@ function useChoices(r: RankedView): { pin: Choice[]; skip: Choice[] } {
     pin: characters.map(({ name }) => ({
       key: name,
       label: `${name}${why}`,
-      disabled: !live || !pinnable,
+      disabled: !canSteer || !pinnable,
       run: () => void runSteeringCommand({ type: "pin", character: name, achievement: r.code, objective: null }),
     })),
     skip: DURATIONS.flatMap((d) =>
@@ -284,7 +286,7 @@ function useChoices(r: RankedView): { pin: Choice[]; skip: Choice[] } {
               {
                 key: `${d}:${name}`,
                 label: `${name} · ${d === "one_hour" ? t.steering.skipOneHour : t.steering.skipSession}`,
-                disabled: !live,
+                disabled: !canSteer,
                 run: () =>
                   void runSteeringCommand({ type: "skip", character: name, achievement: r.code, objective, duration: d }),
               },
@@ -297,10 +299,10 @@ function useChoices(r: RankedView): { pin: Choice[]; skip: Choice[] } {
 function RowMenu({ r }: { r: RankedView }) {
   const { t } = useI18n();
   const choices = useChoices(r);
-  const live = useBot((s) => s.conn.phase === "live");
+  const canSteer = useCanSteer();
   const sub = (label: string, items: Choice[]) => (
     <ContextMenuSub>
-      <ContextMenuSubTrigger disabled={!live || items.length === 0}>{label}</ContextMenuSubTrigger>
+      <ContextMenuSubTrigger disabled={!canSteer || items.length === 0}>{label}</ContextMenuSubTrigger>
       <ContextMenuSubContent>
         {items.map((i) => (
           <ContextMenuItem key={i.key} disabled={i.disabled} onSelect={i.run}>
@@ -319,16 +321,16 @@ function RowMenu({ r }: { r: RankedView }) {
 }
 
 function ChoiceButton({ label, items }: { label: string; items: Choice[] }) {
-  const { t } = useI18n();
-  const live = useBot((s) => s.conn.phase === "live");
+  const canSteer = useCanSteer();
+  const hint = useSteeringHint();
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button
           size="sm"
           variant="outline"
-          disabled={!live || items.length === 0}
-          title={live ? undefined : t.steering.disconnectedHint}
+          disabled={!canSteer || items.length === 0}
+          title={hint ?? undefined}
         >
           {label}
         </Button>

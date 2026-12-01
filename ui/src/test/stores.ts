@@ -2,6 +2,7 @@ import { DEFAULT_PROFILE } from "@/connection/profiles";
 import { setPlatformForTest } from "@/platform";
 import { DEFAULT_NOTIFICATION_PREFS, useSettings } from "@/state/settings";
 import { useSteering } from "@/state/steering";
+import { useStopConfirm } from "@/state/stopConfirm";
 import { useBot } from "@/state/store";
 import { useToasts } from "@/state/toasts";
 
@@ -13,6 +14,7 @@ export function resetStores() {
   useBot.getState().reset();
   useToasts.getState().clear();
   useSteering.setState({ pending: {} });
+  useStopConfirm.setState({ open: false });
   useSettings.setState({
     profiles: [{ ...DEFAULT_PROFILE }],
     activeId: DEFAULT_PROFILE.id,

@@ -271,3 +271,46 @@ it("right_click_on_a_card_opens_its_menu_and_steers_without_opening_details", as
   await user.click(await screen.findByRole("menuitem", { name: "Open details" }));
   expect(useSettings.getState().detailCharacter).toBe("Brom");
 });
+
+it("a_stopped_bot_says_so_and_offers_to_start", async () => {
+  const start = vi.fn(async () => ({ ok: true, error: null, control: { pins: [], skips: [], paused: [] } }));
+  setCommandApiFactory(() => ({ ...createDemoCommandApi(), start }));
+  onTestFinished(() => setCommandApiFactory(null));
+  load(snapshot({ bot: { state: "stopped", since: new Date().toISOString(), ended: "gave_up" }, characters: [character({ name: "Ayla" })] }));
+  render(<Fleet />);
+  expect(screen.getByText("The bot is stopped.")).toBeInTheDocument();
+  expect(screen.getByText("Every character was given up on. Check the log.")).toBeInTheDocument();
+  expect(within(card("Ayla")).getByText("Stopped")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Start bot" }));
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+});
+
+it("a_running_bot_shows_no_stopped_banner", () => {
+  load(snapshot({ characters: [character({ name: "Ayla" })] }));
+  render(<Fleet />);
+  expect(screen.queryByText("The bot is stopped.")).not.toBeInTheDocument();
+});
+
+it("card_menu_controls_are_off_while_the_bot_is_stopped", async () => {
+  load(snapshot({ bot: { state: "stopped", since: new Date().toISOString(), ended: null }, characters: [character({ name: "Ayla" })] }));
+  render(<Fleet />);
+  fireEvent.contextMenu(card("Ayla"));
+  expect(await screen.findByRole("menuitem", { name: "Pause" })).toHaveAttribute("data-disabled");
+  expect(screen.getByRole("menuitem", { name: "Automatic mode" })).toHaveAttribute("data-disabled");
+  expect(screen.getByRole("menuitem", { name: "Open details" })).not.toHaveAttribute("data-disabled");
+});
+
+it("a_never_started_bot_does_not_claim_to_be_loading_characters", () => {
+  load(snapshot({ bot: { state: "stopped", since: new Date().toISOString(), ended: null }, characters: [character({ name: "Ayla", role: "fighter", loaded: false })] }));
+  render(<Fleet />);
+  expect(within(card("Ayla")).queryByText("Loading character…")).not.toBeInTheDocument();
+  expect(within(card("Ayla")).getByText("Ayla")).toBeInTheDocument();
+});
+
+it("the_health_tile_counts_nobody_as_running_while_the_bot_is_stopped", () => {
+  load(snapshot({ bot: { state: "stopped", since: new Date().toISOString(), ended: null }, characters: [character({ name: "Ayla" }), character({ name: "Brom" })] }));
+  render(<Fleet />);
+  const health = tile("Fleet health");
+  expect(health).toHaveTextContent("2 stopped");
+  expect(health).not.toHaveTextContent("running");
+});

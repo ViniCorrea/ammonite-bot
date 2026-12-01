@@ -225,3 +225,21 @@ it("a_vanished_character_offers_the_way_back", async () => {
   expect(useSettings.getState().detailCharacter).toBeNull();
   expect(useToasts.getState().toasts).toEqual([]);
 });
+
+it("controls_are_off_while_the_bot_is_stopped", () => {
+  const now = Date.now();
+  act(() => {
+    useBot.getState().onSnapshot({ ...data(), bot: { state: "stopped", since: new Date(now).toISOString(), ended: null } }, now);
+    useBot.getState().onConn({ phase: "live" }, now);
+    useSettings.getState().openCharacter("Ayla");
+  });
+  render(<App demo />);
+  const controls = screen.getByRole("group", { name: "Controls" });
+  for (const button of within(controls).getAllByRole("button")) {
+    expect(button).toBeDisabled();
+  }
+  expect(within(controls).getByRole("button", { name: "Pause" })).toHaveAttribute(
+    "title",
+    "Controls are unavailable while the bot is stopped",
+  );
+});

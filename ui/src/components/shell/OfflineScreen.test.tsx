@@ -20,3 +20,9 @@ it("reduced_motion_stops_the_pulse", () => {
   render(<OfflineScreen reconnectNow={() => {}} />);
   expect(screen.getByText("trying again…")).not.toHaveAttribute("data-pulse");
 });
+
+it("points_at_wsl_and_offers_no_start_button", () => {
+  render(<OfflineScreen reconnectNow={() => {}} />);
+  expect(screen.getByText(/Check that WSL is open/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /start/i })).not.toBeInTheDocument();
+});

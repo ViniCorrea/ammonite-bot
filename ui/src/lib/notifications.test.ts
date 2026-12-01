@@ -335,3 +335,26 @@ it("useNotifications_does_not_fire_connection_lost_before_ever_going_live", () =
   });
   expect(notify).not.toHaveBeenCalled();
 });
+
+describe("fim de personagem e o estado da frota", () => {
+  const sup = (state: "running" | "finished" | "given_up") => ({ state, restarts_last_hour: 0, next_restart_at: null, reason: null });
+  const at = (state: "running" | "stopping" | "stopped", s: "running" | "finished" | "given_up") =>
+    makeData({
+      bot: { state, since: "2026-12-01T00:00:00Z", ended: null },
+      characters: [character({ name: "Ayla", supervisor: sup(s) }), character({ name: "Brom", supervisor: sup(s) })],
+    });
+  const keys = (next: BotData) => detectDataNotifications(at("running", "running"), next, ALL_ON, "en").map((n) => n.key);
+
+  it("announces_a_character_that_finishes_on_its_own", () => {
+    expect(keys(at("running", "finished"))).toEqual(["stopped:Ayla:finished", "stopped:Brom:finished"]);
+  });
+
+  it("stays_quiet_when_the_operator_stopped_the_bot", () => {
+    expect(keys(at("stopping", "finished"))).toEqual([]);
+    expect(keys(at("stopped", "finished"))).toEqual([]);
+  });
+
+  it("still_announces_a_character_given_up_on", () => {
+    expect(keys(at("stopping", "given_up"))).toEqual(["stopped:Ayla:given_up", "stopped:Brom:given_up"]);
+  });
+});

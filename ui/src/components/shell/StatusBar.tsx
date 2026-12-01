@@ -12,19 +12,19 @@ import { ConnDot } from "./bits";
 export function StatusBar({ demo = false }: { demo?: boolean }) {
   const conn = useBot((s) => s.conn);
   const data = useBot((s) => s.data);
-  const hello = useBot((s) => s.hello);
   const offset = useBot((s) => s.clockOffsetMs);
   const profile = useSettings(activeProfile);
   const { lang, t } = useI18n();
   const live = conn.phase === "live";
-  // Tempo no ar em minutos: bater a cada 15 s basta, e só ao vivo (fora do ar ele é omitido:
-  // contar sem notícias do bot seria inventar; o bot pode ter reiniciado nesse meio tempo).
-  const now = useNow(15_000, live && hello !== null);
+  // "No ar" conta desde o Start e só com a frota rodando. Em minutos: bater a cada 15 s basta, e
+  // só ao vivo (fora do ar ele é omitido: contar sem notícias do bot seria inventar).
+  const running = data?.bot.state === "running";
+  const now = useNow(15_000, live && running);
 
   const label = connLabel(conn, data !== null, lang);
   const left = data && rateLeftPct(data.health.rate);
   const latency = data?.health.latency_ms;
-  const started = hello ? Date.parse(hello.started_at) : NaN;
+  const started = running ? Date.parse(data.bot.since) : NaN;
 
   return (
     <footer className="flex h-6 shrink-0 items-center gap-4 border-t border-border bg-chrome px-3 text-[11.5px] text-muted-foreground">
