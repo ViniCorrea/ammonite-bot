@@ -7,3 +7,4 @@ pub mod loader;
 pub mod skills;
 pub mod resolver;
 pub mod market;
+pub mod judge;
