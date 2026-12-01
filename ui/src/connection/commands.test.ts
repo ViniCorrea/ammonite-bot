@@ -72,3 +72,12 @@ it("network_failure_and_timeout_become_command_errors", async () => {
   const slow = fake(() => Promise.reject(new DOMException("t", "TimeoutError")));
   await expect(createCommandApi(profile, slow).replan()).rejects.toMatchObject({ kind: "timeout" });
 });
+
+it("start_and_stop_post_an_empty_body_to_their_routes", async () => {
+  const f = fake(() => json({ ok: true, error: null, control: empty }));
+  const api = createCommandApi(profile, f);
+  await api.start();
+  await api.stop();
+  expect(f.mock.calls.map((c) => c[0])).toEqual(["http://bot:7878/api/control/start", "http://bot:7878/api/control/stop"]);
+  expect(f.mock.calls.map((c) => c[1]?.body)).toEqual(["{}", "{}"]);
+});

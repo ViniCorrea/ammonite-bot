@@ -109,7 +109,7 @@ function steeringCommands(
   const { control, run } = steer;
   const t = messages(lang);
   const command = (label: string, cmd: SteeringCommand): PaletteCommand => ({
-    id: cmd.type === "replan" ? "replan" : `${cmd.type}:${cmd.character}`,
+    id: "character" in cmd ? `${cmd.type}:${cmd.character}` : cmd.type,
     group: "control",
     label,
     run: () => run(cmd),

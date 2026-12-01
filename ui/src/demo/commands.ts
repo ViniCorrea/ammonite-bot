@@ -38,6 +38,18 @@ function apply(control: ControlState) {
   publish({ kind: "PlanUpdated", planner: { ...data.planner, ranked, generation: data.planner.generation + 1 } });
 }
 
+// Partida e parada do modo demo: passam pelo estado intermediário, como o bot.
+function demoBot(command: "start" | "stop"): CommandResult {
+  const state = useBot.getState().data?.bot.state;
+  if (command === "start" && state !== "stopped") return refused("already_running", "o bot já está rodando");
+  if (command === "stop" && state !== "running") return refused("not_running", "o bot já está parado");
+  const set = (next: "starting" | "running" | "stopping" | "stopped") =>
+    publish({ kind: "BotChanged", bot: { state: next, since: new Date().toISOString(), ended: null } });
+  set(command === "start" ? "starting" : "stopping");
+  setTimeout(() => set(command === "start" ? "running" : "stopped"), LATENCY_MS * 4);
+  return accepted();
+}
+
 export function createDemoCommandApi(): CommandApi {
   const run = async (character: string | null, change: () => CommandResult) => {
     await new Promise((r) => setTimeout(r, LATENCY_MS));
@@ -99,5 +111,7 @@ export function createDemoCommandApi(): CommandApi {
         commit({ pins: otherPins(character), skips: current().skips.filter((s) => s.character !== character) }),
       ),
     replan: () => run(null, () => commit({})),
+    start: () => run(null, () => demoBot("start")),
+    stop: () => run(null, () => demoBot("stop")),
   };
 }

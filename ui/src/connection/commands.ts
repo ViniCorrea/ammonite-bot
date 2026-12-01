@@ -42,6 +42,8 @@ export type CommandApi = {
   resume(character: string): Promise<CommandResult>;
   auto(character: string): Promise<CommandResult>;
   replan(): Promise<CommandResult>;
+  start(): Promise<CommandResult>;
+  stop(): Promise<CommandResult>;
 };
 
 const BY_STATUS: Record<number, CommandFailure> = {
@@ -99,5 +101,7 @@ export function createCommandApi(profile: Profile, fetchImpl?: typeof fetch): Co
     resume: (character) => post("resume", { character }),
     auto: (character) => post("auto", { character }),
     replan: () => post("replan", {}),
+    start: () => post("start", {}),
+    stop: () => post("stop", {}),
   };
 }

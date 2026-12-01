@@ -17,7 +17,9 @@ export type SteeringCommand =
   | { type: "skip"; character: string; achievement: string; objective: number; duration: SkipDuration }
   | { type: "unskip"; character: string; achievement: string; objective: number }
   | { type: "pause" | "resume" | "auto"; character: string }
-  | { type: "replan" };
+  | { type: "replan" }
+  | { type: "start" }
+  | { type: "stop" };
 
 /**
  * Chave de "em andamento". Pausar/retomar e fixar/desafixar são o mesmo botão em dois estados,
@@ -27,6 +29,10 @@ export function commandKey(cmd: SteeringCommand): string {
   switch (cmd.type) {
     case "replan":
       return "replan";
+    // Mesmo botão em dois estados: um clique em andamento segura o outro.
+    case "start":
+    case "stop":
+      return "bot";
     case "pause":
     case "resume":
       return `pause:${cmd.character}`;
@@ -46,7 +52,8 @@ export function commandKey(cmd: SteeringCommand): string {
  * estado respondido pelo bot (diz qual objetivo um pin sem índice escolheu).
  */
 export function inverseCommands(cmd: SteeringCommand, prev: ControlState, next: ControlState): SteeringCommand[] {
-  if (cmd.type === "replan") return [];
+  // Partir e parar não têm "desfazer": o Stop confirma antes e o botão faz o caminho de volta.
+  if (cmd.type === "replan" || cmd.type === "start" || cmd.type === "stop") return [];
   const { character } = cmd;
   const pin = prev.pins.find((p) => p.character === character);
   const restorePin: SteeringCommand[] = pin
@@ -113,6 +120,10 @@ function send(api: CommandApi, cmd: SteeringCommand): Promise<CommandResult> {
       return api.auto(cmd.character);
     case "replan":
       return api.replan();
+    case "start":
+      return api.start();
+    case "stop":
+      return api.stop();
   }
 }
 
@@ -189,6 +200,10 @@ function successMessage(cmd: SteeringCommand): string {
       return t.unskip(cmd.character, cmd.achievement);
     case "replan":
       return t.replan;
+    case "start":
+      return t.start;
+    case "stop":
+      return t.stop;
     default:
       return t[cmd.type](cmd.character);
   }

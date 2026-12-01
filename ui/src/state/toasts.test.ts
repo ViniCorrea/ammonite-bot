@@ -26,6 +26,8 @@ function fakeApi() {
     resume: vi.fn<CommandApi["resume"]>(done),
     auto: vi.fn<CommandApi["auto"]>(done),
     replan: vi.fn<CommandApi["replan"]>(done),
+    start: vi.fn<CommandApi["start"]>(done),
+    stop: vi.fn<CommandApi["stop"]>(done),
   };
 }
 
@@ -176,4 +178,11 @@ describe("inverseCommands", () => {
     ]);
     expect(inv({ type: "replan" }, {})).toEqual([]);
   });
+});
+
+it("start_and_stop_share_one_pending_key_and_offer_no_undo", () => {
+  const none = { pins: [], skips: [], paused: [] };
+  expect([commandKey({ type: "start" }), commandKey({ type: "stop" })]).toEqual(["bot", "bot"]);
+  expect(inverseCommands({ type: "start" }, none, none)).toEqual([]);
+  expect(inverseCommands({ type: "stop" }, none, none)).toEqual([]);
 });
