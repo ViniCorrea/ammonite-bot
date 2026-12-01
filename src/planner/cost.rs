@@ -24,7 +24,7 @@ use crate::brain::loadout::{best_loadout, build_pool, loadout_stats, GearPool};
 use crate::brain::training::best_training;
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{Character, InventorySlot, ItemStack, Skills};
-use crate::world::knowledge::{effects_modeled, fight_accepted, Knowledge, SAFE_FINAL_HP_FRAC};
+use crate::world::knowledge::{fight_accepted, Knowledge, SAFE_FINAL_HP_FRAC};
 use crate::world::market::Market;
 use crate::world::models::{DropRate, Monster, NpcItem, Objective, Resource};
 use crate::world::resolver::{resolve, Owned};
@@ -464,9 +464,9 @@ struct KillCost {
     setup: f64,
 }
 
-// Monstro "lutável" em princípio: efeitos modelados e algum tile conhecido.
+// Monstro "lutável" em princípio: efeitos confiáveis e algum tile conhecido.
 fn placed_and_modeled(k: &Knowledge, mob: &Monster) -> bool {
-    effects_modeled(mob) && !k.monster_tiles(&mob.code).is_empty()
+    k.allows(mob) && !k.monster_tiles(&mob.code).is_empty()
 }
 
 // Pré-requisito de combate para `c` contra `mob`: nível já basta → falta gear; senão subir 1
@@ -543,7 +543,7 @@ impl Cx<'_> {
         let stats = loadout_stats(self.k, &c.base, c.base.hp, &lo);
         let max_hp = stats.max_hp.max(1) as f64;
         let safe = out.win && out.hp_final as f64 >= SAFE_FINAL_HP_FRAC * max_hp;
-        if !safe || !fight_accepted(&stats, mob) {
+        if !safe || !fight_accepted(self.k, &stats, mob) {
             return None;
         }
         let fight = FIGHT_SECONDS_PER_TURN * 2.0 * out.turns.max(1) as f64;
@@ -779,7 +779,7 @@ impl Cx<'_> {
     // Ninguém vence → MonsterTooStrong com o pré-requisito do personagem mais forte (monster_blk).
     fn kill(&self, chars: &[CharView], monster: &str, n: f64) -> Estimate {
         let Some(mob) = self.k.monster(monster) else { return blocked(BlockReason::NoData, None) };
-        if !effects_modeled(mob) {
+        if !self.k.allows(mob) {
             return blocked(BlockReason::Unsupported, None); // o simulador não preveria a luta
         }
         if self.k.monster_tiles(monster).is_empty() {
@@ -1321,6 +1321,18 @@ mod tests {
     }
 
     // ---- combate ----
+
+    #[test]
+    fn a_trusted_effect_lets_the_planner_price_the_kill() {
+        use crate::world::effects::{CombatEffect, Status};
+        let k = world();
+        let mut strong = [view(&k, &plain("Ana", 5))];
+        strong[0].base.attack = [0, 200, 0, 0];
+        let kill = obj("combat_kill", Some("slimy"), 10);
+        assert_eq!(blocked(&est(&k, &strong, &kill, 10)).0, BlockReason::Unsupported);
+        k.effects().set(CombatEffect::Poison, Status::Trusted);
+        assert!(matches!(est(&k, &strong, &kill, 10), Estimate::Work { .. }));
+    }
 
     #[test]
     fn kill_uses_best_character_and_simulator() {

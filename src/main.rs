@@ -7,6 +7,7 @@ use artifactsmmo_bot::live_log;
 use artifactsmmo_bot::repl;
 use artifactsmmo_bot::server::{self, ServerConfig};
 use artifactsmmo_bot::telemetry::Telemetry;
+use artifactsmmo_bot::world::effects::{EffectBook, EFFECTS_PATH};
 use artifactsmmo_bot::world::knowledge::Knowledge;
 use artifactsmmo_bot::world::loader;
 use artifactsmmo_bot::supervisor::RestartPolicy;
@@ -114,7 +115,8 @@ async fn main() {
 
     // PERF: boot cold path — blocking load once at startup is fine.
     let knowledge = match loader::load(&*client, Path::new("cache/world.json")).await {
-        Ok(k) => Arc::new(k),
+        // O estado dos efeitos de combate vive junto do mundo (REPL e `live` usam o mesmo).
+        Ok(k) => Arc::new(k.with_effect_book(EffectBook::load(Path::new(EFFECTS_PATH)))),
         Err(e) => {
             live_log::log_line(&format!("live: erro de boot — falha ao carregar world knowledge: {}", e));
             std::process::exit(1);
@@ -300,7 +302,8 @@ async fn sample_rates(telemetry: Telemetry, budget: Arc<RateBudget>) {
 
 // Carrega o mundo (cache de disco, mesma regra do boot normal) e imprime o relatório.
 async fn run_plan(client: &HttpGameClient) -> Result<(), artifactsmmo_bot::client::GameError> {
-    let knowledge = loader::load(client, Path::new("cache/world.json")).await?;
+    let knowledge = loader::load(client, Path::new("cache/world.json")).await?
+        .with_effect_book(EffectBook::load(Path::new(EFFECTS_PATH)));
     print!("{}", artifactsmmo_bot::plan_report::run(client, &knowledge).await?);
     Ok(())
 }

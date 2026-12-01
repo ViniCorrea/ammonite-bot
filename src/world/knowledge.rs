@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use crate::world::models::{Resource, MapTile, Monster, Item, CraftInfo};
 use crate::world::combat::estimate_fight;
 use crate::models::{CombatStats, Skills, TaskKind};
+use crate::world::effects::{effects_of, mob_effects, EffectBook, Status};
 
 // Fração mínima do HP atual que a luta prevista deve deixar de pé. Knob (calibrável).
 pub const SAFE_FINAL_HP_FRAC: f64 = 0.3;
@@ -14,18 +15,21 @@ pub const FIGHT_ACCEPT_PROB: f64 = 0.95;
 pub const FIGHT_MC_SAMPLES: u32 = 200;
 pub const FIGHT_MC_SEED: u64 = 0x5EED;
 
-// Monstro cujos efeitos o simulador modela. Hoje NENHUM efeito é simulado (lifesteal, burn,
-// poison, barrier, healing, reconstitution...), então qualquer `effects` não-vazio deixa o
-// monstro FORA da escolha de alvo — conservador: a previsão dele não é confiável. Quando um
-// efeito for modelado em world/combat.rs, ele entra numa lista de permitidos aqui.
-pub fn effects_modeled(mob: &Monster) -> bool { mob.effects.is_empty() }
-
-// Gate caro (Monte Carlo) + efeitos não modelados. Chamar só depois do gate de valor esperado.
+// Régua de combate: Monte Carlo (o caro). Chamar só depois do gate de valor esperado.
 // PERF: FIGHT_MC_SAMPLES lutas × ≤100 turnos, sem alocação (~dezenas de µs); roda poucas vezes
 // por tick (só nos candidatos que já passaram no valor esperado). CPU entre ações é de graça.
-pub fn fight_accepted(me: &CombatStats, mob: &Monster) -> bool {
-    effects_modeled(mob)
-        && crate::world::combat::win_probability(me, mob, FIGHT_MC_SAMPLES, FIGHT_MC_SEED) >= FIGHT_ACCEPT_PROB
+fn likely_win(me: &CombatStats, mob: &Monster) -> bool {
+    crate::world::combat::win_probability(me, mob, FIGHT_MC_SAMPLES, FIGHT_MC_SEED) >= FIGHT_ACCEPT_PROB
+}
+
+// Pode lutar: os efeitos do monstro são todos confiáveis (ver world::effects) E a régua passa.
+pub fn fight_accepted(k: &Knowledge, me: &CombatStats, mob: &Monster) -> bool {
+    k.allows(mob) && likely_win(me, mob)
+}
+
+/// A régua inteira de uma luta normal SEM olhar o estado dos efeitos — é a da luta de prova.
+pub fn meets_bar(me: &CombatStats, mob: &Monster) -> bool {
+    ev_safe(me, mob) && likely_win(me, mob)
 }
 
 // Gate barato (valor esperado): vitória com hp_final ≥ SAFE_FINAL_HP_FRAC do HP atual.
@@ -61,6 +65,8 @@ pub struct Knowledge {
     // depender da ordem do mapa. Vêm do mesmo `maps` do cache — sem mudança de schema.
     ge_tile: Option<(i32, i32)>,
     npc_tiles: HashMap<String, (i32, i32)>,
+    // O que já se sabe sobre os efeitos de combate (mutável por dentro).
+    effects: EffectBook,
 }
 
 impl Knowledge {
@@ -149,7 +155,7 @@ impl Knowledge {
             }
         }
 
-        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles, task_master_tiles, ge_tile, npc_tiles }
+        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles, task_master_tiles, ge_tile, npc_tiles, effects: EffectBook::default() }
     }
 
     // Tile do Grand Exchange, se o mapa conhecido tiver um.
@@ -190,6 +196,21 @@ impl Knowledge {
 
     // Tiles onde `code` aparece; fatia vazia (não Option) para iterar sem ramificar,
     // espelhando resource_tiles.
+    pub fn effects(&self) -> &EffectBook {
+        &self.effects
+    }
+
+    /// Troca o livro de efeitos (o `main` carrega o do disco).
+    pub fn with_effect_book(mut self, effects: EffectBook) -> Self {
+        self.effects = effects;
+        self
+    }
+
+    /// Os efeitos do monstro são todos modelados E confiáveis (sem efeitos: sempre).
+    pub fn allows(&self, mob: &Monster) -> bool {
+        mob_effects(mob).is_some_and(|fx| effects_of(fx).all(|e| self.effects.status(e) == Status::Trusted))
+    }
+
     pub fn monster_tiles(&self, code: &str) -> &[(i32, i32)] {
         self.monster_tiles.get(code).map_or(&[][..], |v| v.as_slice())
     }
@@ -351,7 +372,7 @@ impl Knowledge {
         if let Some(code) = task_monster.filter(|c| !banned(c)) {
             if let Some(mob) = self.monsters.get(code) {
                 // `&&` curto-circuita: o Monte Carlo só roda se o valor esperado já passou.
-                if ev_safe(me, mob) && fight_accepted(me, mob) {
+                if ev_safe(me, mob) && fight_accepted(self, me, mob) {
                     let tile = self.monster_tiles(code).iter().copied()
                         .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64);
                     if let Some(tile) = tile { return Some((code.to_string(), tile)); }
@@ -403,7 +424,7 @@ impl Knowledge {
             // Medido ao vivo: chicken custa ~47% do HP máx por luta; começando a 50%
             // o personagem terminava a ~10%. Exigimos hp_final >= SAFE_FINAL_HP_FRAC do HP atual.
             .filter(|(mob, _)| ev_safe(me, mob))
-            .find(|(mob, _)| fight_accepted(me, mob))
+            .find(|(mob, _)| fight_accepted(self, me, mob))
             .map(|(mob, tile)| (mob.code.clone(), tile))
     }
 }
@@ -707,6 +728,27 @@ mod tests {
         assert_eq!(k.best_fightable(&weak, (0, 0)), None);
     }
 
+    #[test]
+    fn a_monster_with_an_effect_is_a_target_only_once_the_effect_is_trusted() {
+        use crate::world::effects::{CombatEffect, Status};
+        let mut venomous = mon("venomous", 3, 30);
+        venomous.effects = vec![crate::world::models::Effect { code: "poison".into(), value: 1 }];
+        let k = Knowledge::build(vec![], vec![monster_tile(1, 0, "venomous")], vec![venomous.clone()], vec![]);
+        let strong = crate::models::CombatStats { attack: [50, 0, 0, 0], hp: 500, max_hp: 500, ..Default::default() };
+        assert!(!k.allows(&venomous));
+        assert_eq!(k.best_fightable(&strong, (0, 0)), None);
+        for status in [Status::Refused, Status::Unproven] {
+            k.effects().set(CombatEffect::Poison, status);
+            assert_eq!(k.best_fightable(&strong, (0, 0)), None, "{status:?}");
+        }
+        k.effects().set(CombatEffect::Poison, Status::Trusted);
+        assert!(k.allows(&venomous));
+        assert_eq!(k.best_fightable(&strong, (0, 0)), Some(("venomous".to_string(), (1, 0))));
+        // Efeito que o simulador não modela continua fora, mesmo com os outros confiáveis.
+        venomous.effects.push(crate::world::models::Effect { code: "burn".into(), value: 1 });
+        assert!(!k.allows(&venomous));
+    }
+
     // "brute" (nv 5): pelo valor esperado é vitória segura, mas sem crítico eu preciso de 3
     // golpes e ele me mata no 2º dele. Eu: 40 fogo, 50% crítico (esperado 50/golpe), 100 HP.
     // Ele: 100 HP, 50 fogo. EV: mato em 2, apanho 1 → hp_final 50 (≥ 30%). Real: só mato em 2
@@ -737,7 +779,7 @@ mod tests {
     }
 
     fn k_fight_accepts(me: &crate::models::CombatStats, mob: &crate::world::models::Monster) -> bool {
-        fight_accepted(me, mob)
+        fight_accepted(&Knowledge::build(vec![], vec![], vec![], vec![]), me, mob)
     }
 
     #[test]

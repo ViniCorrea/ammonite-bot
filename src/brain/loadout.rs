@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{Character, CombatStats, InventorySlot, ItemStack, Skills};
+use crate::world::effects::{CombatEffect, Status};
 use crate::world::combat::{estimate_fight, Outcome};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::Monster;
@@ -382,9 +383,12 @@ pub fn loadout_stats(k: &Knowledge, base: &GearStats, hp_base: i32, l: &Loadout)
     let g = Slot::ALL.iter().filter_map(|s| k.item(l.get(*s))).fold(GearStats::default(), |acc, it| acc + item_stats(it));
     let t = *base + g;
     let max_hp = (hp_base + g.hp).max(1);
-    // Antídoto equipado: o efeito vem do item, os usos da quantidade no slot.
+    // Antídoto equipado: o efeito vem do item, os usos da quantidade no slot. Só conta depois
+    // de provado: antes disso a previsão ignora a ajuda (conservador).
+    let proven = k.effects().status(CombatEffect::Antipoison) == Status::Trusted;
     let (antipoison, antipoison_uses) = [(Slot::Utility1, l.utility1_qty), (Slot::Utility2, l.utility2_qty)]
         .into_iter()
+        .filter(|_| proven)
         .filter(|(_, qty)| *qty > 0)
         .find_map(|(slot, qty)| {
             let e = k.item(l.get(slot))?.effects.iter().find(|e| e.code == "antipoison")?;
@@ -437,7 +441,7 @@ pub fn potential_target_excluding(
         }
         // Gate barato (valor esperado) antes; Monte Carlo + efeitos (fight_accepted) só se passou.
         (safe_win(k, hp_base, &loadout, &outcome)
-            && crate::world::knowledge::fight_accepted(&loadout_stats(k, base, hp_base, &loadout), mob))
+            && crate::world::knowledge::fight_accepted(k, &loadout_stats(k, base, hp_base, &loadout), mob))
             .then(|| PotentialTarget { code: mob.code.clone(), tile, loadout, outcome })
     };
     if let Some(code) = task_monster
