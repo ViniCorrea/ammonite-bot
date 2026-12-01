@@ -1,0 +1,20 @@
+# Serviço de USUÁRIO do bot: sobe com a primeira sessão do WSL e fica PARADO, esperando o
+# Start pela interface. Instalação e uso: README.md, seção "Rodar como serviço".
+[Unit]
+Description=ArtifactsMMO bot (ocioso até o Start pela interface)
+# Sem rede no boot do WSL o bot sai com erro; tenta de novo sem limite.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# .env, cache/, logs/ e control.json são relativos a este diretório.
+WorkingDirectory=%h/artifactsmmo
+ExecStart=%h/artifactsmmo/target/release/artifactsmmo-bot live --ui --idle
+Restart=on-failure
+RestartSec=15
+# Parada limpa: cada personagem termina o passo em curso antes de sair.
+KillSignal=SIGTERM
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target

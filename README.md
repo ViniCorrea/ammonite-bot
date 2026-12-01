@@ -265,6 +265,31 @@ cargo run -- live 50 --ui               # 50 ticks com a UI (`--ui 50` também; 
 
 Argumento desconhecido depois de `live` é erro de boot (linha em `logs/live.log`), não é ignorado.
 
+### Iniciar e parar pela interface
+
+Com a UI no ar, a frota pode ser parada e iniciada pelo botão do título (ou `Ctrl+K`) sem matar o processo. `live --ui` começa jogando; `live --ui --idle` sobe **parado** e só joga depois do Start (`--idle` sem interface é erro de boot). Parar é limpo: cada personagem termina o passo em curso. Quando a frota acaba sozinha, o processo continua no ar, parado; só SIGINT/SIGTERM o encerram. A cada Start o estado de conta é refeito do zero, exceto o controle do operador (fixações, pulos, pausas), o gasto do dia, os preços e ordens de mercado próprios e a calibração do planejador ([ADR-0021](docs/adr/0021-bot-como-servico-ocioso.md)).
+
+### Rodar como serviço (WSL)
+
+```bash
+cargo build --release
+mkdir -p ~/.config/systemd/user
+cp deploy/artifactsmmo-bot.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now artifactsmmo-bot
+```
+
+O serviço assume o projeto em `~/artifactsmmo` e sobe parado: o bot **nunca começa a jogar sozinho**, nem depois de uma queda ou reinício.
+
+```bash
+systemctl --user status artifactsmmo-bot     # está no ar?
+journalctl --user -u artifactsmmo-bot -f     # saída do processo (o log de sempre segue em logs/live.log)
+systemctl --user restart artifactsmmo-bot    # depois de um `cargo build --release`
+```
+
+- Com o serviço no ar, **não** rode `live` à mão: os dois jogariam com os mesmos personagens.
+- Mantenha uma janela do WSL aberta. Segundo a [documentação da Microsoft](https://learn.microsoft.com/windows/wsl/systemd), serviços do systemd não mantêm a instância do WSL viva.
+
 Com o bot numa VM, mantenha o bind em loopback e abra um túnel SSH da sua máquina:
 
 ```bash
@@ -291,12 +316,14 @@ Rotas `POST`, sempre com corpo JSON (`Content-Type: application/json`) e, com `A
 | `/api/control/resume` | `{"character"}` | retoma |
 | `/api/control/auto` | `{"character"}` | remove a fixação e os pulos do personagem (a pausa fica) |
 | `/api/control/replan` | `{}` | replaneja imediatamente |
+| `/api/control/start` | `{}` | inicia a frota (recusa: `already_running`, `stopping`, `shutting_down`) |
+| `/api/control/stop` | `{}` | parada limpa da frota (recusa: `not_running`, `stopping`) |
 
 A resposta é `{"ok", "error": {"code", "message"} | null, "control": {"pins", "skips", "paused"}}`; uma recusa por regra vem como HTTP 200 com `ok: false`.
 
 Fixações, pausas e pulos de 1 h são gravados em `control.json` (ignorado pelo git), no diretório de onde o bot roda, e carregados no `live` mesmo sem a UI. Pulos de sessão não são gravados. Arquivo ausente ou corrompido resulta em estado vazio, com uma linha no log.
 
-A versão atual do protocolo é a **3**: bot e interface precisam usar a mesma.
+A versão atual do protocolo é a **5**: bot e interface precisam usar a mesma.
 
 O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a frota em tempo real (indicadores, cartões com cooldown e linha do tempo da última hora), em português brasileiro por padrão com troca para inglês. Veja [`ui/README.md`](ui/README.md) para rodar localmente, usar o modo demo, testar e regenerar os tipos do protocolo.
 
@@ -321,6 +348,7 @@ As decisões de design estão registradas em [`docs/adr/`](docs/adr/) (formato N
 - [ADR-0007](docs/adr/0007-planejador-astar-do-zero.md) — planejador A\* escrito do zero.
 - [ADR-0013](docs/adr/0013-entrega-incremental-camadas.md) — a decisão de *processo* que emoldura as demais: entrega em camadas L0→L3.
 - [ADR-0019](docs/adr/0019-estimador-de-combate.md) — estimador de combate (`estimate_fight`) e seleção por gate de vitória (`best_fightable`).
+- [ADR-0021](docs/adr/0021-bot-como-servico-ocioso.md) — o bot como serviço que sobe parado; Start/Stop pela interface.
 
 Índice completo: [`docs/adr/README.md`](docs/adr/README.md).
 

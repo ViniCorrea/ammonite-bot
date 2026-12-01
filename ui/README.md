@@ -4,7 +4,7 @@ Interface web/desktop em React + TypeScript + Tailwind + Motion para acompanhar 
 
 ## Como rodar
 
-1. Garanta que o bot esteja rodando com a flag `--ui` (escuta em `127.0.0.1:7878` por padrão):
+1. Garanta que o processo do bot esteja no ar com a flag `--ui` (escuta em `127.0.0.1:7878` por padrão). O jeito normal é o [serviço](../README.md#rodar-como-serviço-wsl), que sobe parado; à mão:
 
 ```bash
 cargo run --release -- live --ui
@@ -30,10 +30,11 @@ ssh -L 7878:localhost:7878 vm
 
 Depois use o perfil `http://localhost:7878` (ou cadastre outro perfil em **Ajustes → Conexões**). Se o bot exigir `ARTIFACTSMMO_UI_TOKEN`, preencha o campo **Token** no perfil.
 
-Bot e interface precisam falar a mesma versão do protocolo (atualmente **4**); versões diferentes mostram a tela de incompatibilidade.
+Bot e interface precisam falar a mesma versão do protocolo (atualmente **5**); versões diferentes mostram a tela de incompatibilidade.
 
 ## Telas e controles
 
+- **Iniciar / Parar** (título, em qualquer tela, ou `Ctrl+K`): mostra Parado, Iniciando, Rodando ou Parando. Parar pede confirmação e termina o passo em curso de cada personagem. Com o bot parado os controles de direção ficam desligados. Sem conexão não há Start: confira se o WSL está aberto.
 - **Planejador** (tecla `2`): ranking de conquistas com busca e filtros (todas, ativas, bloqueadas, fixadas) à esquerda; à direita, o inspetor com objetivos, fixações e pulos ativos. Permite fixar e pular (1 h ou até reiniciar o bot) por personagem, desafixar, remover pulos e **replanejar**.
 - **Atividade** (tecla `3`): feed virtualizado ao vivo com passos, logs e conquistas, com busca, filtro por personagem (ou sistema), tipo de evento (todos, passos, logs, conquistas), opção **Somente erros** e rolagem automática que pausa ao explorar o histórico.
 - **Saúde** (tecla `4`): painel de telemetria com tempo no ar, versões, estabilidade do supervisor por personagem, gráficos de cota de requisições (ações e dados) e latência da API, distribuição de erros da API (última hora e acumulado por código) e disparos recentes do circuit-breaker.
@@ -85,6 +86,7 @@ Para ver a tela com dados simulados sem conectar a um bot real (não entra no bu
 
 - `http://localhost:5173/?demo` — frota completa com 5 personagens e histórico de 1 hora
 - `&still` — desativa animações (útil para capturas de tela)
+- `&bot=stopped|starting|stopping` — estado da frota (padrão: rodando)
 - `&conn=stale|offline|incompatible` — simula aviso de dados desatualizados, tela offline ou versão incompatível
 - `&ws=fleet|planner|activity|health|settings` — abre direto em uma tela específica
 - `&palette` — abre com a paleta `Ctrl+K` visível
