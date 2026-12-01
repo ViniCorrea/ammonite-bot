@@ -24,6 +24,8 @@ pub(crate) async fn execute_step<C: ActionClient>(
 pub(crate) struct StepOutcome {
     pub character: Character,
     pub fight_won: Option<bool>,
+    // Só Step::Fight: o relato da luta (para conferir os efeitos de combate).
+    pub fight: Option<crate::models::FightResult>,
     // Só passos de mercado: o que a API disse que aconteceu (contabilidade de gasto, ordens
     // próprias, log). None nos demais passos.
     pub trade: Option<Trade>,
@@ -47,7 +49,7 @@ pub(crate) struct Trade {
 }
 
 impl From<Character> for StepOutcome {
-    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, trade: None, bank_gold: None, bank_full: Vec::new(), acted: true } }
+    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, fight: None, trade: None, bank_gold: None, bank_full: Vec::new(), acted: true } }
 }
 
 pub(crate) async fn execute_step_outcome<C: ActionClient>(
@@ -62,7 +64,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         Step::Deposit | Step::DepositExcept { .. } => {
             let keep: &[(String, i32)] = match step { Step::DepositExcept { keep } => keep, _ => &[] };
             let (character, bank_full, deposited) = game::deposit_keeping_report(client, name, keep).await?;
-            return Ok(StepOutcome { character, fight_won: None, trade: None, bank_gold: None, bank_full, acted: deposited > 0 });
+            return Ok(StepOutcome { character, fight_won: None, fight: None, trade: None, bank_gold: None, bank_full, acted: deposited > 0 });
         }
         Step::Fight => {
             // game::fight espera o cooldown e devolve FightData (multi-personagem).
@@ -73,7 +75,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
             let won = data.fight.result == "win";
             let character = data.characters.into_iter().find(|c| c.name == name)
                 .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })?;
-            return Ok(StepOutcome { character, fight_won: Some(won), trade: None, bank_gold: None, bank_full: Vec::new(), acted: true });
+            return Ok(StepOutcome { character, fight_won: Some(won), fight: Some(data.fight), trade: None, bank_gold: None, bank_full: Vec::new(), acted: true });
         }
         // Mercado: devolve o personagem E a transação (PERF: move os campos da resposta, sem clone).
         Step::GeBuy { id, quantity } => {
@@ -98,7 +100,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         }
         Step::WithdrawGold { quantity } => {
             let d = game::withdraw_gold(client, name, *quantity).await?;
-            return Ok(StepOutcome { character: d.character, fight_won: None, trade: None, bank_gold: Some(d.extra.bank.quantity), bank_full: Vec::new(), acted: true });
+            return Ok(StepOutcome { character: d.character, fight_won: None, fight: None, trade: None, bank_gold: Some(d.extra.bank.quantity), bank_full: Vec::new(), acted: true });
         }
         Step::NpcSell { code, quantity } => {
             let d = game::npc_sell(client, name, code, *quantity).await?;
@@ -120,7 +122,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
 }
 
 fn market_outcome(character: Character, code: String, quantity: i32, total_price: i32, order_id: Option<String>) -> StepOutcome {
-    StepOutcome { character, fight_won: None, trade: Some(Trade { code, quantity, total_price, order_id }), bank_gold: None, bank_full: Vec::new(), acted: true }
+    StepOutcome { character, fight_won: None, fight: None, trade: Some(Trade { code, quantity, total_price, order_id }), bank_gold: None, bank_full: Vec::new(), acted: true }
 }
 
 // Quantas vezes retentamos um erro transitório antes de desistir, e quanto

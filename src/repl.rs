@@ -1169,6 +1169,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         }
         match result {
             Ok(outcome) => {
+                // Luta com efeito de combate: confere o relato contra o simulador (`character`
+                // aqui ainda é o de ANTES da luta).
+                if let Some(fight) = &outcome.fight {
+                    crate::world::judge::apply_fight(knowledge, &character, fight, &crate::world::judge::effects_log_dir());
+                }
                 // Produto do pedido recusado por banco cheio: não larga nem conta strike — o produto
                 // fica protegido na mão e o depósito volta depois de uma janela; na 3ª seguida larga o
                 // claim, o item vai ao skip da sessão e o produto vira excedente comum.
