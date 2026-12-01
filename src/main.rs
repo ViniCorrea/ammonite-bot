@@ -2,16 +2,16 @@ use artifactsmmo_bot::brain::profile::{parse_characters, CharacterProfile, Chara
 use artifactsmmo_bot::brain::account::AccountHandle;
 use artifactsmmo_bot::brain::control::CONTROL_PATH;
 use artifactsmmo_bot::client::{Bucket, HttpGameClient, RateBudget};
+use artifactsmmo_bot::fleet::{self, BotSwitch};
 use artifactsmmo_bot::live_log;
 use artifactsmmo_bot::repl;
 use artifactsmmo_bot::server::{self, ServerConfig};
 use artifactsmmo_bot::telemetry::Telemetry;
 use artifactsmmo_bot::world::knowledge::Knowledge;
 use artifactsmmo_bot::world::loader;
-use artifactsmmo_bot::supervisor::{self, RestartPolicy};
+use artifactsmmo_bot::supervisor::RestartPolicy;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use protocol::RateView;
 use tokio::task::JoinHandle;
@@ -122,17 +122,26 @@ async fn main() {
     };
 
     match boot_mode {
-        BootMode::Live { max_ticks } => {
-            // UI (opcional): qualquer falha aqui só desliga a interface; o bot segue igual.
+        BootMode::Live { max_ticks, idle } => {
+            // UI (opcional): sem `--idle`, qualquer falha aqui só desliga a interface e o bot segue.
             // Estado de CONTA (banco, ordens do GE, snapshot do mercado, teto diário, reserva,
             // controle do operador): criado 1x por processo, FORA da closure reiniciável do
             // supervisor — um reinício continua o mesmo teto, e todos os personagens dividem o
             // mesmo estado (ver brain::account). Nasce ANTES do servidor, que o comanda; o
             // control.json é carregado com ou sem UI (uma pausa persistida vale sempre).
             let ui_addr = ui_addr(&args, std::env::var("ARTIFACTSMMO_UI_ADDR").ok().as_deref());
-            let (account, ui) = start_account_and_ui(ui_addr.as_deref(), &specs, &knowledge, Path::new(CONTROL_PATH)).await;
-            let telemetry = account.telemetry().clone();
-            // Tasks da UI, abortadas quando a frota termina.
+            if let Err(e) = check_idle(&BootMode::Live { max_ticks, idle }, ui_addr.as_deref()) {
+                live_log::log_line(&format!("live: erro de boot — {e}"));
+                std::process::exit(1);
+            }
+            let (account, switch, ui) = start_account_and_ui(ui_addr.as_deref(), &specs, &knowledge, Path::new(CONTROL_PATH)).await;
+            // Parado e sem interface ninguém conseguiria dar Start: sai para o systemd tentar de novo.
+            if idle && ui.is_none() {
+                live_log::log_line("live: erro de boot — --idle precisa da interface no ar (ver a linha 'ui: desligada' acima)");
+                std::process::exit(1);
+            }
+            let has_ui = ui.is_some();
+            // Tasks da UI, abortadas quando o processo termina.
             let ui_tasks = ui.map(|ui| {
                 let sink = ui.telemetry.clone();
                 live_log::set_sink(move |character, line| sink.log(character, line));
@@ -145,71 +154,53 @@ async fn main() {
                 Ok(v) => live_log::log_line(&format!("live: taxas da API (GET /my/rates): {}", rates_summary(&v))),
                 Err(e) => live_log::log_line(&format!("live: GET /my/rates falhou (segue sem) — {}", e)),
             }
-            // Só com UI há quem mande comandos para um personagem que nasceu pausado.
-            if telemetry.is_enabled() {
-                let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
-                account.seed_paused(&*client, &knowledge, &names).await;
+            // Parada limpa: SIGINT/SIGTERM pedem o desligamento; cada loop sai no próximo limite
+            // de tick (o passo em voo — inclusive compra/venda — completa e é lançado no livro),
+            // o supervisor para de reiniciar e `main` retorna (código 0).
+            tokio::spawn(watch_signals(switch.clone()));
+            if idle {
+                live_log::log_line("live: modo ocioso — parado, esperando o Start pela interface");
+            } else if let Err(r) = switch.request_start() {
+                live_log::log_line(&format!("live: partida recusada ({})", r.code()));
             }
-            // Uma task por personagem sob o supervisor (reinício com backoff, desiste após o
-            // teto/hora). O future do live_loop é Send com o cliente concreto (HttpGameClient):
-            // as traits usam `async fn` sem bound de Send, mas o auto-trait é checado no tipo
-            // concreto — então `tokio::spawn` no runtime multi-thread compila sem LocalSet.
-            // Parada limpa: SIGINT/SIGTERM ligam a flag; cada loop sai no próximo limite de tick
-            // (o passo em voo — inclusive compra/venda — completa e é lançado no livro), o
-            // supervisor para de reiniciar e `main` retorna (código 0).
-            let stop = Arc::new(AtomicBool::new(false));
-            tokio::spawn(watch_signals(stop.clone()));
-            let account_for_give_up = account.clone();
-            let account_for_report = account.clone();
-            let account_for_pause = account.clone();
-            let pause_notify = account.pause_notify();
-            let account_for_release = account.clone();
-            let stop_for_loops = stop.clone();
-            let run_one = move |spec: CharacterSpec| {
-                let (client, knowledge, account, stop) = (client.clone(), knowledge.clone(), account.clone(), stop_for_loops.clone());
-                let profile = profile_for(spec.role);
-                async move { repl::live_loop_until(&*client, &spec.name, &knowledge, &profile, max_ticks, &account, &stop).await }
-            };
-            // Personagem parado (dormindo pelo teto de reinícios ou de vez — não existe): o que ele
-            // deixou reservado em voo sai da riqueza prometida da conta (o custo fica no teto) e o
-            // quadro solta os claims/pedidos dele — sem ouro fantasma nem pedido travando os outros.
-            let forget = move |name: String| {
-                let account = account_for_give_up.clone();
-                async move {
-                    let lost = account.with(|a| a.forget_character(&name)).await;
-                    if lost > 0 {
-                        live_log::log_line_for(&name, &format!("economia: reserva de {lost} ouro largada (personagem parado; fica no gasto do dia)"));
+            // Uma execução por Start. O future do live_loop é Send com o cliente concreto
+            // (HttpGameClient): as traits usam `async fn` sem bound de Send, mas o auto-trait é
+            // checado no tipo concreto — então `tokio::spawn` compila sem LocalSet.
+            let runner = switch.clone();
+            switch
+                .drive(!has_ui, move |stop| {
+                    let (client, knowledge, account, switch) = (client.clone(), knowledge.clone(), account.clone(), runner.clone());
+                    let (specs, profile_for) = (specs.clone(), profile_for.clone());
+                    async move {
+                        live_log::log_line("live: frota iniciando");
+                        // Só com UI há quem mande comandos para um personagem que nasceu pausado.
+                        let prepare = {
+                            let (client, knowledge, account) = (client.clone(), knowledge.clone(), account.clone());
+                            let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+                            async move {
+                                if account.telemetry().is_enabled() {
+                                    account.seed_paused(&*client, &knowledge, &names).await;
+                                }
+                            }
+                        };
+                        let run_one = {
+                            let (account, stop) = (account.clone(), stop.clone());
+                            move |spec: CharacterSpec| {
+                                let (client, knowledge, account, stop) = (client.clone(), knowledge.clone(), account.clone(), stop.clone());
+                                let profile = profile_for(spec.role);
+                                async move { repl::live_loop_until(&*client, &spec.name, &knowledge, &profile, max_ticks, &account, &stop).await }
+                            }
+                        };
+                        let ended = fleet::run_once(&switch, account, specs, stop, RestartPolicy::default(), prepare, run_one).await;
+                        live_log::log_line("live: frota parada");
+                        ended
                     }
-                }
-            };
-            // Relatório da frota (review final, I1): 1 linha a cada 30 min com o estado de cada
-            // personagem (rodando / dormindo / parado de vez) e o último tick dele.
-            let report = move |states: Vec<(String, supervisor::CharState)>| {
-                let account = account_for_report.clone();
-                async move {
-                    let ticks = account.with(|a| a.last_ticks()).await;
-                    live_log::log_line(&supervisor::fleet_line(&states, &ticks));
-                }
-            };
-            // Pausa cooperativa: o supervisor consulta a MESMA conta que o live_loop; sem isto um
-            // `RunEnd::Paused` reiniciaria o personagem em laço.
-            let is_paused = move |name: String| {
-                let account = account_for_pause.clone();
-                async move { account.is_paused(&name).await }
-            };
-            // Pausa que pega o personagem dormindo (ou já no boot) não passa pelo live_loop: o
-            // supervisor libera o quadro (idempotente; pin e chars_seen ficam).
-            let on_pause = move |name: String| {
-                let account = account_for_release.clone();
-                async move { account.release_for_pause(&name).await }
-            };
-            supervisor::supervise_fleet_controlled(specs, run_one, RestartPolicy::default(), forget, stop.clone(), report, telemetry, is_paused, pause_notify, on_pause).await;
+                })
+                .await;
             for task in ui_tasks.into_iter().flatten() {
                 task.abort();
             }
-            if stop.load(Ordering::SeqCst) {
-                live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
-            }
+            live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
         }
         BootMode::Plan => unreachable!("tratado antes do boot dos personagens"),
         BootMode::Interactive => {
@@ -250,14 +241,15 @@ async fn start_account_and_ui(
     specs: &[CharacterSpec],
     knowledge: &Arc<Knowledge>,
     control_path: &Path,
-) -> (AccountHandle, Option<Ui>) {
+) -> (AccountHandle, BotSwitch, Option<Ui>) {
     if let Some(addr) = addr {
         match start_ui(addr, specs, knowledge, control_path).await {
-            Ok((account, ui)) => return (account, Some(ui)),
+            Ok((account, switch, ui)) => return (account, switch, Some(ui)),
             Err(e) => live_log::log_line(&format!("ui: desligada — {e}")),
         }
     }
-    (boot_account(Telemetry::disabled(), control_path).await, None)
+    let account = boot_account(Telemetry::disabled(), control_path).await;
+    (account, BotSwitch::new(Telemetry::disabled()), None)
 }
 
 // Resolve a configuração (token e origens extras vêm do ambiente), cria a telemetria e a conta e
@@ -267,7 +259,7 @@ async fn start_ui(
     specs: &[CharacterSpec],
     knowledge: &Arc<Knowledge>,
     control_path: &Path,
-) -> Result<(AccountHandle, Ui), String> {
+) -> Result<(AccountHandle, BotSwitch, Ui), String> {
     let origins = std::env::var("ARTIFACTSMMO_UI_ORIGINS")
         .map(|csv| csv.split(',').map(str::to_string).collect())
         .unwrap_or_default();
@@ -275,9 +267,10 @@ async fn start_ui(
     let characters: Vec<(String, String)> = specs.iter().map(|s| (s.name.clone(), s.role.as_str().to_string())).collect();
     let telemetry = Telemetry::enabled(&characters);
     let account = boot_account(telemetry.clone(), control_path).await;
-    let control = Some((account.clone(), knowledge.clone()));
+    let switch = BotSwitch::new(telemetry.clone());
+    let control = Some((account.clone(), knowledge.clone(), switch.clone()));
     let (addr, server) = server::start(telemetry.clone(), config, control).await?;
-    Ok((account, Ui { telemetry, addr, server }))
+    Ok((account, switch, Ui { telemetry, addr, server }))
 }
 
 // Uso das janelas de 1 h do limitador (os baldes que têm janela horária: ação e dados).
@@ -334,11 +327,11 @@ async fn next_signal() -> &'static str {
     }
 }
 
-// 1º sinal: liga a flag (parada limpa). 2º sinal: o operador insiste — sai na hora (130), sabendo
-// que um passo em voo pode ficar sem lançamento no livro (mesmo efeito de um kill -9 de antes).
-async fn watch_signals(stop: Arc<AtomicBool>) {
+// 1º sinal: pede o desligamento (parada limpa). 2º sinal: o operador insiste — sai na hora
+// (130), sabendo que um passo em voo pode ficar sem lançamento no livro (como um kill -9).
+async fn watch_signals(switch: BotSwitch) {
     let first = next_signal().await;
-    stop.store(true, Ordering::SeqCst);
+    switch.request_shutdown();
     live_log::log_line(&format!("live: {first} recebido — parada limpa: cada personagem termina o passo em curso; outro sinal força a saída"));
     let second = next_signal().await;
     live_log::log_line(&format!("live: {second} de novo — saída forçada sem esperar os passos em curso"));
@@ -402,7 +395,8 @@ fn ignored_extra_notice(specs: &[CharacterSpec], mode: &str) -> Option<String> {
 #[derive(Debug, PartialEq)]
 enum BootMode {
     Interactive,
-    Live { max_ticks: Option<usize> },
+    /// `idle`: sobe a UI e espera o Start em vez de jogar (modo serviço).
+    Live { max_ticks: Option<usize>, idle: bool },
     /// Relatório somente-leitura do planejador de conquistas.
     Plan,
 }
@@ -411,7 +405,17 @@ enum BootMode {
 /// lido como porta (ambíguo), não como contagem de ticks.
 const FIRST_UNPRIVILEGED_PORT: usize = 1024;
 
-const LIVE_USAGE: &str = "uso: live [ticks] [--ui | --ui=IP:porta]";
+const LIVE_USAGE: &str = "uso: live [ticks] [--ui | --ui=IP:porta] [--idle]";
+
+// `--idle` sem interface seria um processo que ninguém consegue acordar.
+fn check_idle(mode: &BootMode, ui_addr: Option<&str>) -> Result<(), String> {
+    match (mode, ui_addr) {
+        (BootMode::Live { idle: true, .. }, None) => {
+            Err("--idle precisa da interface: use --ui (ou ARTIFACTSMMO_UI_ADDR)".to_string())
+        }
+        _ => Ok(()),
+    }
+}
 
 // Err = linha pronta para o log de boot. Depois de `live` só valem uma contagem de ticks e
 // `--ui`/`--ui=…`, em qualquer ordem; o resto é erro, nunca ignorado em silêncio (antes
@@ -422,10 +426,13 @@ fn parse_boot_mode(args: &[String]) -> Result<BootMode, String> {
         Some("plan") => Ok(BootMode::Plan),
         Some("live") => {
             let mut max_ticks = None;
+            let mut idle = false;
             let mut after_bare_ui = false;
             for a in args.iter().skip(2) {
                 let follows_ui = std::mem::take(&mut after_bare_ui);
-                if a == "--ui" {
+                if a == "--idle" {
+                    idle = true;
+                } else if a == "--ui" {
                     after_bare_ui = true;
                 } else if a.starts_with("--ui=") {
                     // tratado em ui_addr
@@ -441,7 +448,7 @@ fn parse_boot_mode(args: &[String]) -> Result<BootMode, String> {
                     return Err(format!("argumento desconhecido depois de live: `{a}` ({LIVE_USAGE})"));
                 }
             }
-            Ok(BootMode::Live { max_ticks })
+            Ok(BootMode::Live { max_ticks, idle })
         }
         _ => Ok(BootMode::Interactive),
     }
@@ -492,10 +499,10 @@ mod tests {
     #[test]
     fn max_ticks_survives_the_ui_flag_in_any_order() {
         for v in [["prog", "live", "--ui", "50"], ["prog", "live", "50", "--ui"]] {
-            assert_eq!(parse_boot_mode(&args(&v)), Ok(BootMode::Live { max_ticks: Some(50) }), "{v:?}");
+            assert_eq!(parse_boot_mode(&args(&v)), Ok(live(Some(50), false)), "{v:?}");
         }
-        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui=127.0.0.1:9"])), Ok(BootMode::Live { max_ticks: None }));
-        assert_eq!(parse_boot_mode(&args(&["prog", "live", "9000", "--ui"])), Ok(BootMode::Live { max_ticks: Some(9000) }));
+        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui=127.0.0.1:9"])), Ok(live(None, false)));
+        assert_eq!(parse_boot_mode(&args(&["prog", "live", "9000", "--ui"])), Ok(live(Some(9000), false)));
     }
 
     #[test]
@@ -506,7 +513,30 @@ mod tests {
             let e = parse_boot_mode(&args(&v)).unwrap_err();
             assert!(e.contains("--ui=IP:porta") && e.contains(v[3]), "{v:?}: {e}");
         }
-        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui", "1023"])), Ok(BootMode::Live { max_ticks: Some(1023) }));
+        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui", "1023"])), Ok(live(Some(1023), false)));
+    }
+
+    fn live(max_ticks: Option<usize>, idle: bool) -> BootMode {
+        BootMode::Live { max_ticks, idle }
+    }
+
+    #[test]
+    fn idle_flag_is_parsed_in_any_order() {
+        for v in [&["prog", "live", "--ui", "--idle"][..], &["prog", "live", "--idle", "--ui"], &["prog", "live", "--idle", "--ui=127.0.0.1:9"]] {
+            assert_eq!(parse_boot_mode(&args(v)), Ok(live(None, true)), "{v:?}");
+        }
+        assert_eq!(parse_boot_mode(&args(&["prog", "live", "--ui", "--idle", "50"])), Ok(live(Some(50), true)));
+        assert!(LIVE_USAGE.contains("[--idle]"));
+    }
+
+    #[test]
+    fn idle_without_ui_is_a_boot_error() {
+        let bare = args(&["prog", "live", "--idle"]);
+        let e = check_idle(&live(None, true), ui_addr(&bare, None).as_deref()).unwrap_err();
+        assert!(e.contains("--ui") && e.contains("--idle") && !e.contains('\n'), "{e}");
+        // A env também liga a UI.
+        assert!(check_idle(&live(None, true), ui_addr(&bare, Some("127.0.0.1:9")).as_deref()).is_ok());
+        assert!(check_idle(&live(None, false), None).is_ok());
     }
 
     #[test]
@@ -530,13 +560,13 @@ mod tests {
 
         // Sem UI, e com UI que não sobe: a pausa persistida vale do mesmo jeito.
         for addr in [None, Some("nada")] {
-            let (account, ui) = start_account_and_ui(addr, &who, &knowledge, &path).await;
+            let (account, _, ui) = start_account_and_ui(addr, &who, &knowledge, &path).await;
             assert!(ui.is_none() && !account.telemetry().is_enabled(), "{addr:?}");
             assert!(account.is_paused("Aaa").await, "{addr:?}");
         }
 
         // Com UI: o comando HTTP chega NESTA conta.
-        let (account, ui) = start_account_and_ui(Some("127.0.0.1:0"), &who, &knowledge, &path).await;
+        let (account, switch, ui) = start_account_and_ui(Some("127.0.0.1:0"), &who, &knowledge, &path).await;
         let ui = ui.expect("ui no ar");
         assert!(account.is_paused("Aaa").await);
         let mut req = reqwest::Client::new()
@@ -548,6 +578,13 @@ mod tests {
         }
         assert_eq!(req.send().await.unwrap().status(), 200);
         assert!(!account.is_paused("Aaa").await);
+        // E o Start HTTP chega no MESMO interruptor que `main` vai executar.
+        let mut start = reqwest::Client::new().post(format!("http://{}/api/control/start", ui.addr));
+        if let Ok(token) = std::env::var("ARTIFACTSMMO_UI_TOKEN") {
+            start = start.bearer_auth(token);
+        }
+        assert_eq!(start.send().await.unwrap().status(), 200);
+        assert_eq!(switch.state(), protocol::BotRunState::Starting);
         ui.server.abort();
     }
 
@@ -647,7 +684,7 @@ mod tests {
     fn live_without_count() {
         assert_eq!(
             parse_boot_mode(&["prog".to_string(), "live".to_string()]),
-            Ok(BootMode::Live { max_ticks: None })
+            Ok(BootMode::Live { max_ticks: None, idle: false })
         );
     }
 
@@ -655,7 +692,7 @@ mod tests {
     fn live_with_count() {
         assert_eq!(
             parse_boot_mode(&["prog".to_string(), "live".to_string(), "50".to_string()]),
-            Ok(BootMode::Live { max_ticks: Some(50) })
+            Ok(BootMode::Live { max_ticks: Some(50), idle: false })
         );
     }
 

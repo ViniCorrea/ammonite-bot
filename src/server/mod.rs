@@ -21,7 +21,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use protocol::{
+use protocol::{CommandError, 
     CharacterRequest, ClientMessage, CommandResult, Hello, PROTOCOL_VERSION, PinRequest, ServerMessage, SkipRequest,
     Snapshot, UnpinRequest, UnskipRequest,
 };
@@ -31,6 +31,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::brain::account::AccountHandle;
+use crate::fleet::{BotSwitch, Refusal};
 use crate::telemetry::Telemetry;
 use crate::world::knowledge::Knowledge;
 
@@ -157,6 +158,8 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String, control: Opt
         .route("/api/control/resume", post(resume))
         .route("/api/control/auto", post(auto))
         .route("/api/control/replan", post(replan))
+        .route("/api/control/start", post(start_bot))
+        .route("/api/control/stop", post(stop_bot))
         .route_layer(DefaultBodyLimit::max(MAX_CONTROL_BODY))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer));
     // A última camada adicionada é a mais externa: o guarda roda antes do CORS, então nem o
@@ -173,8 +176,9 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String, control: Opt
         .with_state(state)
 }
 
-/// O que as rotas de controle precisam: a conta (que recebe os comandos) e o mundo.
-pub type ControlDeps = (AccountHandle, Arc<Knowledge>);
+/// O que as rotas de controle precisam: a conta (que recebe os comandos), o mundo e o
+/// interruptor da frota.
+pub type ControlDeps = (AccountHandle, Arc<Knowledge>, BotSwitch);
 
 /// Faz o bind e serve em uma task. Err (texto) se o bind falhar.
 pub async fn start(
@@ -298,7 +302,7 @@ where
     F: FnOnce(AccountHandle, Arc<Knowledge>) -> Fut + Send + 'static,
     Fut: Future<Output = CommandResult> + Send,
 {
-    let Some((account, knowledge)) = state.control.clone() else {
+    let Some((account, knowledge, _)) = state.control.clone() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let gate = state.command_gate.clone();
@@ -342,6 +346,33 @@ async fn auto(State(state): State<Arc<AppState>>, Json(req): Json<CharacterReque
 
 async fn replan(State(state): State<Arc<AppState>>) -> Response {
     command(&state, |a, k| async move { a.cmd_replan(&k).await }).await
+}
+
+/// Start/Stop: só pedem a transição ao interruptor e respondem na hora (o progresso chega por
+/// evento). Sem corpo, como o `replan`.
+async fn switch_command(state: &AppState, request: fn(&BotSwitch) -> Result<(), Refusal>) -> Response {
+    let Some((account, _, switch)) = state.control.clone() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let error = request(&switch).err().map(|r| CommandError {
+        code: r.code().to_string(),
+        message: match r {
+            Refusal::AlreadyRunning => "o bot já está rodando",
+            Refusal::Stopping => "o bot ainda está parando",
+            Refusal::NotRunning => "o bot já está parado",
+            Refusal::ShuttingDown => "o processo do bot está encerrando",
+        }
+        .to_string(),
+    });
+    Json(CommandResult { ok: error.is_none(), error, control: account.control_state().await }).into_response()
+}
+
+async fn start_bot(State(state): State<Arc<AppState>>) -> Response {
+    switch_command(&state, BotSwitch::request_start).await
+}
+
+async fn stop_bot(State(state): State<Arc<AppState>>) -> Response {
+    switch_command(&state, BotSwitch::request_stop).await
 }
 
 #[derive(serde::Deserialize)]
@@ -464,7 +495,7 @@ mod tests {
     use super::*;
     use crate::telemetry::BUS_CAPACITY;
     use futures_util::{SinkExt, StreamExt};
-    use protocol::{ClientMessage, CommandResult, ControlState, EventPayload, ServerMessage, PROTOCOL_VERSION};
+    use protocol::{BotRunState, ClientMessage, CommandResult, ControlState, EventPayload, ServerMessage, PROTOCOL_VERSION};
     use std::time::Duration;
     use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::HeaderValue, Message};
 
@@ -773,7 +804,7 @@ mod tests {
         assert_eq!(warnings(), 0);
     }
 
-    const ROUTES: [&str; 8] = ["pin", "unpin", "skip", "unskip", "pause", "resume", "auto", "replan"];
+    const ROUTES: [&str; 10] = ["pin", "unpin", "skip", "unskip", "pause", "resume", "auto", "replan", "start", "stop"];
 
     // Conta com um personagem publicado e o progresso lido, SEM nenhum tick de loop rodando.
     async fn control_fixture(path: std::path::PathBuf) -> (Telemetry, ControlDeps) {
@@ -844,7 +875,8 @@ mod tests {
         c.account = "acc".into();
         account.with(|a| a.publish_character(&c)).await;
         account.refresh_achievements(&mock, "A", 0, "acc").await;
-        (t, (account, Arc::new(knowledge)))
+        let switch = BotSwitch::new(t.clone());
+        (t, (account, Arc::new(knowledge), switch))
     }
 
     async fn serve_control(t: Telemetry, deps: Option<ControlDeps>, token: Option<&str>) -> SocketAddr {
@@ -880,6 +912,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (t, deps) = control_fixture(dir.path().join("control.json")).await;
         let account = deps.0.clone();
+        let switch = deps.2.clone();
         let addr = serve_control(t, Some(deps), Some("s3cret")).await;
         let http = reqwest::Client::new();
         let body = serde_json::json!({"character": "A", "achievement": "ores", "objective": 0, "duration": "session"});
@@ -897,6 +930,7 @@ mod tests {
             assert_eq!(status(good().header("Host", "evil.com")).await, 403, "{route} host");
         }
         // Nada acima pode ter mudado o estado.
+        assert_eq!(switch.state(), BotRunState::Stopped);
         assert_eq!(account.with(|a| a.plans_run()).await, 0);
         assert!(!account.is_paused("A").await);
         assert!(!dir.path().join("control.json").exists());
@@ -974,6 +1008,30 @@ mod tests {
         assert_eq!(res.control, ControlState::default());
         assert_eq!(t.snapshot().unwrap().control, ControlState::default());
         assert!(!path.exists(), "recusa não persiste nada");
+    }
+
+    #[tokio::test]
+    async fn start_and_stop_drive_the_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, deps) = control_fixture(dir.path().join("control.json")).await;
+        let switch = deps.2.clone();
+        let addr = serve_control(t.clone(), Some(deps), None).await;
+        let empty = || serde_json::json!({});
+        let code = |r: &CommandResult| r.error.as_ref().map(|e| e.code.clone());
+
+        let res = post(addr, "stop", empty()).await;
+        assert_eq!((res.ok, code(&res)), (false, Some("not_running".into())));
+        let res = post(addr, "start", empty()).await;
+        assert!(res.ok && res.error.is_none(), "{res:?}");
+        assert_eq!(res.control, ControlState::default());
+        assert_eq!(switch.state(), BotRunState::Starting);
+        assert_eq!(t.snapshot().unwrap().bot.state, BotRunState::Starting);
+        let res = post(addr, "start", empty()).await;
+        assert_eq!((res.ok, code(&res)), (false, Some("already_running".into())));
+        assert!(!res.error.unwrap().message.is_empty());
+        assert!(post(addr, "stop", empty()).await.ok);
+        assert_eq!(switch.state(), BotRunState::Stopping);
+        assert_eq!(code(&post(addr, "stop", empty()).await), Some("stopping".into()));
     }
 
     #[tokio::test]
