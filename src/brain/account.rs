@@ -798,6 +798,31 @@ impl AccountHandle {
         self.with(|a| a.control.view(Utc::now())).await
     }
 
+    /// Para a luta de prova: publica o estado de `me` e devolve (o operador segura `who` — pausa
+    /// ou fixação —, os personagens que poderiam ir no lugar: nem pausados nem fixados).
+    // PERF: 1 lock e um clone de ≤ 5 Characters por tick; cold path.
+    pub async fn proof_context(&self, who: &str, me: &crate::models::Character) -> (bool, Vec<crate::models::Character>) {
+        self.with(|a| {
+            a.publish_character(me);
+            let held = |c: &str| a.control.is_paused(c) || a.control.pin_of(c).is_some();
+            let fleet = a.chars_seen.values().filter(|c| !held(&c.name)).cloned().collect();
+            (held(who), fleet)
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_operator_hold(&self, who: &str, pinned: bool) {
+        self.with(|a| {
+            if pinned {
+                a.control.set_pin(who.to_string(), "qualquer".to_string(), 0);
+            } else {
+                a.control.set_paused(who.to_string(), true);
+            }
+        })
+        .await;
+    }
+
     /// `who` está pausado pelo operador?
     pub async fn is_paused(&self, who: &str) -> bool {
         self.with(|a| a.control.is_paused(who)).await

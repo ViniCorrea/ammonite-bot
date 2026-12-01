@@ -14,3 +14,4 @@ pub mod training;
 pub mod utility;
 pub mod profile;
 pub mod requests;
+pub mod proof;

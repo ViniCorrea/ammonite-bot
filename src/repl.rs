@@ -523,6 +523,10 @@ pub(crate) async fn live_loop_with_clock_shared<C: ActionClient + DataClient>(
 
 const STUCK_NO_STEP: &str = "sem passo possível";
 
+/// Passos de prova que falharam nesta execução antes de o personagem desistir dela (sem isto um
+/// erro permanente viraria tentativa sem fim).
+const PROOF_MAX_FAILURES: u32 = 3;
+
 // Dorme `total`, acordando cedo em parada externa ou pausa deste personagem.
 // Devolve true se interrompido (parada ou pausa); false se o tempo venceu inteiro.
 // PERF: acorda a cada ≤ 500 ms e toma o lock da conta para ler a pausa; um `watch` por personagem
@@ -657,6 +661,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // são limitados pelo orçamento de ações por meta (`budget`, abaixo): estourou → sessão.
     let mut skip_gear_session: Vec<String> = Vec::new();
     let mut skip_gear_window: Vec<(String, usize)> = Vec::new();
+    // Luta de prova de um efeito de combate em andamento (ver brain::proof). Uma reserva que
+    // tenha ficado deste personagem numa execução anterior é solta.
+    let mut proving: Option<crate::brain::proof::ProofPlan> = None;
+    let mut proof_failures: u32 = 0;
+    for effect in [crate::world::effects::CombatEffect::Barrier, crate::world::effects::CombatEffect::Poison] {
+        knowledge.effects().release(effect, name);
+    }
     // Lutas PERDIDAS (monstro, gear_signature): o simulador previu vitória e errou. A L1 exclui
     // o par enquanto o equipamento vestido tiver a mesma assinatura (ver WorldState.lost_fights).
     // Só cresce por derrota real (1 por luta), então fica minúscula; sem limpeza explícita.
@@ -754,6 +765,71 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 end = crate::supervisor::RunEnd::Finished;
                 break;
             }
+        }
+        // Luta de prova: passa na frente da L1 enquanto couber a este personagem. Fixado ou
+        // pausado pelo operador não é desviado.
+        let next_proof = if proof_failures < PROOF_MAX_FAILURES {
+            let (held, fleet) = account.proof_context(name, &character).await;
+            if held { None } else { crate::brain::proof::proof_for(knowledge, &character, &fleet) }
+        } else {
+            None
+        };
+        if let Some(old) = &proving
+            && next_proof.as_ref().map(|p| p.effect) != Some(old.effect)
+        {
+            knowledge.effects().release(old.effect, name);
+        }
+        proving = next_proof.filter(|p| knowledge.effects().claim(p.effect, name));
+        if let Some(plan) = &proving {
+            let telemetry = account.telemetry();
+            let step = crate::brain::proof::proof_step(plan, &character);
+            let fighting = matches!(step, crate::brain::step::Step::Fight);
+            let what = format!("prova de {} contra {}", plan.effect.code(), plan.monster);
+            crate::live_log::log_line(&format!("[{}] {what} → {:?}", tick + 1, step));
+            if telemetry.is_enabled() {
+                telemetry.step_started(name, crate::telemetry::convert::proof_step_info(tick + 1, &what, &step));
+            }
+            // A tentativa é contada ANTES do envio: se o processo cair no meio, não se repete. E a
+            // luta não passa pelo executor que retenta — um erro de rede viraria 2ª luta.
+            let result = if fighting {
+                knowledge.effects().mark_attempted(plan.effect);
+                crate::brain::executor::execute_step_outcome(client, name, &step).await
+            } else {
+                crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await
+            };
+            if telemetry.is_enabled() {
+                match &result {
+                    Ok(_) => telemetry.step_finished(name, true, None, None),
+                    Err(e) => telemetry.step_finished(name, false, crate::telemetry::convert::error_code(e), Some(e.to_string())),
+                }
+            }
+            match result {
+                Ok(outcome) => {
+                    if let Some(fight) = &outcome.fight {
+                        crate::world::judge::apply_fight(knowledge, &character, fight, &crate::world::judge::effects_log_dir());
+                    }
+                    character = outcome.character;
+                    counts.record(&step);
+                    tick += 1;
+                    if !outcome.acted {
+                        sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
+                    }
+                }
+                Err(e) => {
+                    if fighting && crate::brain::proof::fight_was_rejected(&e) {
+                        knowledge.effects().clear_attempted(plan.effect);
+                    }
+                    proof_failures += 1;
+                    knowledge.effects().release(plan.effect, name);
+                    crate::live_log::log_line(&format!("[{}] {what} ✗ ({proof_failures}/{PROOF_MAX_FAILURES}) — {e}", tick + 1));
+                    tick += 1;
+                    sleep_loop_wait(std::time::Duration::from_secs(FAIL_BACKOFF_SECS), name, account, stop).await;
+                    if let Ok(c) = crate::game::status(client, name).await {
+                        character = c;
+                    }
+                }
+            }
+            continue;
         }
         // Quadro de pedidos: TTLs, registro deste personagem como produtor (ou não) e a vista dele
         // neste tick — tudo numa closure síncrona (o lock nunca atravessa um .await). Unidade de
@@ -3522,6 +3598,121 @@ mod tests {
         assert_eq!(spent, 4, "gasto do dia = 2 × 2");
         // Book: tick 0 + releitura depois da compra (o book mudou) — nunca por tick.
         assert_eq!(n_calls(&mock.data_calls(), "get_ge_orders"), 2, "{:?}", mock.data_calls());
+    }
+
+    // ---- luta de prova dos efeitos de combate ----
+
+    fn venom_hero() -> Character {
+        Character {
+            name: "hero".into(), level: 10, hp: 40, max_hp: 200, attack_fire: 40, initiative: 1,
+            inventory_max_items: 100, ..stick_character(&[])
+        }
+    }
+
+    fn venom_fight(c: &Character, result: &str) -> crate::models::FightData {
+        crate::models::FightData {
+            cooldown: expired("fight"),
+            fight: crate::models::FightResult {
+                result: result.into(), turns: 1, opponent: "spider".into(),
+                // Linha que o juiz não conhece → sem veredito.
+                logs: vec!["Turn 1: algo novo".into()], characters: vec![],
+            },
+            characters: vec![Character { x: 3, y: 0, hp: 1, ..c.clone() }],
+        }
+    }
+
+    fn venom_mock(hero: &Character) -> MockGameClient {
+        let mock = MockGameClient::new(hero.clone());
+        mock.set_auto_moves(true);
+        let rested = Character { x: 3, y: 0, hp: hero.max_hp, ..hero.clone() };
+        for _ in 0..40 {
+            mock.push_rest(Ok(crate::models::RestData {
+                cooldown: expired("rest"), character: rested.clone(),
+                extra: crate::models::RestPayload { hp_restored: 160 },
+            }));
+        }
+        mock
+    }
+
+    async fn run_venom(mock: &MockGameClient, k: &Knowledge, account: &crate::brain::account::AccountHandle, ticks: usize) {
+        live_loop_with_clock_shared(mock, "hero", k, &prof(), Some(ticks), &fixed_clock, account).await;
+    }
+
+    fn fights(mock: &MockGameClient) -> usize {
+        n_calls(&mock.calls(), "fight(")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_qualifying_character_makes_exactly_one_proof_fight() {
+        use crate::world::effects::{CombatEffect, Status};
+        let k = crate::brain::proof::tests::venom_world();
+        let hero = venom_hero();
+        let mock = venom_mock(&hero);
+        mock.push_fight(Ok(venom_fight(&hero, "loss")));
+        let account = crate::brain::account::AccountHandle::new();
+        run_venom(&mock, &k, &account, 6).await;
+        let calls = mock.calls();
+        let order: Vec<&str> = calls.iter().map(String::as_str)
+            .filter(|c| c.starts_with("move") || c.starts_with("rest") || c.starts_with("fight")).take(3).collect();
+        assert!(order[0].starts_with("move") && order[1].starts_with("rest") && order[2].starts_with("fight"), "{calls:?}");
+        assert_eq!(fights(&mock), 1, "{calls:?}");
+        let at = calls.iter().position(|c| c.starts_with("fight(")).unwrap();
+        assert!(calls[at + 1..].iter().any(|c| c.starts_with("rest")), "perdeu → descansa e segue a vida: {calls:?}");
+        assert!(k.effects().attempted(CombatEffect::Poison));
+        assert_eq!(k.effects().status(CombatEffect::Poison), Status::Unproven, "sem veredito");
+        assert!(k.effects().claim(CombatEffect::Poison, "outro"), "a reserva foi solta");
+        // Uma execução nova (Start depois de Stop) não repete.
+        run_venom(&mock, &k, &account, 6).await;
+        assert_eq!(fights(&mock), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_one_of_two_qualifying_characters_goes() {
+        use crate::world::effects::CombatEffect;
+        let k = crate::brain::proof::tests::venom_world();
+        let mock = venom_mock(&venom_hero());
+        assert!(k.effects().claim(CombatEffect::Poison, "outra"), "outro personagem já está a caminho");
+        run_venom(&mock, &k, &crate::brain::account::AccountHandle::new(), 4).await;
+        assert_eq!(fights(&mock), 0, "{:?}", mock.calls());
+        assert!(!k.effects().attempted(CombatEffect::Poison));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pinned_or_paused_character_is_not_diverted() {
+        use crate::world::effects::CombatEffect;
+        for pinned in [true, false] {
+            let k = crate::brain::proof::tests::venom_world();
+            let mock = venom_mock(&venom_hero());
+            let account = crate::brain::account::AccountHandle::new();
+            account.set_operator_hold("hero", pinned).await;
+            run_venom(&mock, &k, &account, 4).await;
+            assert_eq!(fights(&mock), 0, "pinned={pinned}: {:?}", mock.calls());
+            assert!(!k.effects().attempted(CombatEffect::Poison));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_request_allows_another_attempt_but_not_forever() {
+        use crate::world::effects::CombatEffect;
+        let k = crate::brain::proof::tests::venom_world();
+        let mock = venom_mock(&venom_hero());
+        for _ in 0..10 {
+            mock.push_fight(Err(crate::client::GameError::Api { code: 486, message: "ocupado".into() }));
+        }
+        run_venom(&mock, &k, &crate::brain::account::AccountHandle::new(), 30).await;
+        assert_eq!(fights(&mock), PROOF_MAX_FAILURES as usize, "{:?}", mock.calls());
+        assert!(!k.effects().attempted(CombatEffect::Poison), "não houve luta");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_outcome_keeps_the_attempt_counted() {
+        use crate::world::effects::CombatEffect;
+        let k = crate::brain::proof::tests::venom_world();
+        let mock = venom_mock(&venom_hero());
+        mock.push_fight(Err(crate::client::GameError::Api { code: 502, message: "gateway".into() }));
+        run_venom(&mock, &k, &crate::brain::account::AccountHandle::new(), 8).await;
+        assert_eq!(fights(&mock), 1, "{:?}", mock.calls());
+        assert!(k.effects().attempted(CombatEffect::Poison));
     }
 
     #[tokio::test(start_paused = true)]

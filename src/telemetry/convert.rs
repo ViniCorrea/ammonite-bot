@@ -68,6 +68,12 @@ pub(crate) fn step_info(tick: usize, candidate: &Candidate, step: &Step) -> Step
     StepInfo { tick: saturate(tick), kind, label, decision: decision_name(candidate).to_string() }
 }
 
+// Passo da luta de prova: não vem de um `Candidate` da L1.
+pub(crate) fn proof_step_info(tick: usize, what: &str, step: &Step) -> StepInfo {
+    let (kind, label) = step_kind_label(step);
+    StepInfo { tick: saturate(tick), kind, label, decision: what.to_string() }
+}
+
 // "6× copper_ore, 2× egg".
 // PERF: uma String por item e outra no `join`; `write!` num buffer único alocaria uma vez só.
 fn item_list(items: &[(String, i32)]) -> String {
