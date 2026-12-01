@@ -763,6 +763,41 @@ impl AccountHandle {
         }
     }
 
+    /// Recomeça o estado de conta para uma NOVA execução da frota (Start depois de Stop). Só a
+    /// lista abaixo atravessa; o resto nasce do `Default` — um campo novo em `AccountState` fica
+    /// de fora sozinho, e para carregá-lo é preciso escrevê-lo aqui de propósito.
+    /// As marcas da telemetria saem sob o MESMO lock (ordem fixa conta → telemetria).
+    pub async fn reset_for_new_run(&self) {
+        self.with(|a| {
+            let old = std::mem::take(a);
+            *a = AccountState {
+                // controle do operador
+                control: old.control,
+                control_path: old.control_path,
+                control_gen: old.control_gen,
+                known_chars: old.known_chars,
+                // dinheiro e ordens (o teto diário não pode zerar com um Stop/Start)
+                ledger: old.ledger,
+                bought_cost: old.bought_cost,
+                sales_income: old.sales_income,
+                own_orders: old.own_orders,
+                own_seq: old.own_seq,
+                created_orders: old.created_orders,
+                // calibração do planejador
+                rates: old.rates,
+                ..Default::default()
+            };
+            a.mark_plan_dirty();
+            self.telemetry.new_run();
+        })
+        .await;
+    }
+
+    /// O controle do operador em vigor (fixações, pulos, pausas).
+    pub async fn control_state(&self) -> protocol::ControlState {
+        self.with(|a| a.control.view(Utc::now())).await
+    }
+
     /// `who` está pausado pelo operador?
     pub async fn is_paused(&self, who: &str) -> bool {
         self.with(|a| a.control.is_paused(who)).await
@@ -2004,6 +2039,62 @@ mod tests {
     use crate::world::models::AccountObjective;
 
     fn now() -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap() }
+
+    #[tokio::test]
+    async fn reset_for_new_run_keeps_only_the_keep_list() {
+        let h = AccountHandle::new();
+        h.register_characters(&["Ana".to_string(), "Bia".to_string()]).await;
+        let order = GeOrder { id: "o1".into(), type_: "sell".into(), account: Some("acc".into()), code: "x".into(),
+            quantity: 1, price: 5, created_at: "2026-11-27T00:00:00Z".into() };
+        let goal = Goal { achievement: "a".into(), objective: 0, kind: crate::planner::cost::WorkKind::Done,
+            prerequisite: None, value: 1.0, since: 0 };
+        h.with(|a| {
+            // Tem de sumir.
+            a.observe_tick("Ana", 40);
+            a.goals.insert("Ana".into(), goal.clone());
+            a.skip_goal("Ana", goal.clone(), 999);
+            a.goal_units.insert("k".into(), (1, 3));
+            a.publish_character(&character_at(0, 0));
+            a.requests.post("copper", 2, "Ana", 1);
+            a.try_reserve_spend("Ana", now(), 100_000, 10, 1).unwrap();
+            a.set_bank_from_response(500);
+            a.pin_unresolved.insert("Ana".into(), "x".into());
+            // Tem de ficar.
+            a.control.set_pin("Ana".into(), "a".into(), 0);
+            a.control.set_paused("Bia".into(), true);
+            a.add_own_order(order.clone(), "Ana");
+            a.bought_cost.push(("x".into(), 7));
+            a.sales_income = 42;
+            a.rates.set("kill", 2.0);
+        })
+        .await;
+        let rates = h.with(|a| a.rates.clone()).await;
+
+        h.reset_for_new_run().await;
+
+        h.with(|a| {
+            assert_eq!((a.tick, a.char_ticks.len()), (0, 0));
+            assert!(a.goals.is_empty() && a.goal_skips.is_empty() && a.goal_units.is_empty());
+            assert!(a.chars_seen.is_empty() && a.pin_unresolved.is_empty() && a.in_flight.is_empty());
+            assert!(a.requests.open_for("Bia").is_empty() && a.requests.requests.is_empty());
+            assert!(!a.bank_known && a.bank_gold == 0);
+            assert!(a.plan_dirty, "o primeiro plano da nova execução tem de rodar");
+
+            assert_eq!(a.control.pin_of("Ana"), Some(("a", 0)));
+            assert!(a.control.is_paused("Bia"));
+            assert!(a.known_chars.contains("Ana") && a.known_chars.contains("Bia"));
+            assert_eq!(a.ledger.spent(now()), 10, "o gasto do dia continua valendo");
+            assert_eq!(a.bought_cost, vec![("x".to_string(), 7)]);
+            assert_eq!(a.sales_income, 42);
+            assert_eq!(a.own_orders.len(), 1);
+            assert_eq!(a.created_orders.get("o1").map(String::as_str), Some("Ana"));
+            assert_eq!(a.own_seq(), 1);
+            assert!(a.own_events.is_empty(), "evento antigo não pode ser reaplicado");
+            assert_eq!(a.rates, rates);
+        })
+        .await;
+        assert_eq!(h.control_state().await.paused, vec!["Bia".to_string()]);
+    }
 
     #[test]
     fn account_tick_with_one_character_is_its_own_tick() {
