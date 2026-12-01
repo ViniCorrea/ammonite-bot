@@ -5,9 +5,9 @@
 use crate::brain::step::Step;
 use crate::client::GameError;
 use crate::models::Character;
-use crate::world::combat::{estimate_fight, win_probability};
+use crate::world::combat::{estimate_fight, simulate_marks, win_probability};
 use crate::world::effects::{effects_of, mob_effects, unmodeled_character_effects, CombatEffect, Status};
-use crate::world::judge::{equipped, fight_stats};
+use crate::world::judge::{equipped, exercised, fight_stats};
 use crate::world::knowledge::{meets_bar, Knowledge, FIGHT_MC_SAMPLES, FIGHT_MC_SEED};
 use crate::world::models::Monster;
 
@@ -29,7 +29,7 @@ fn effect_to_prove(k: &Knowledge, mob: &Monster) -> Option<CombatEffect> {
 // Margem de `c` contra `mob` de vida cheia, se ele pode fazer a prova: (P(vitória), vida final).
 // PERF: um estimate + 2×200 lutas de Monte Carlo, só para os poucos monstros com efeito por
 // provar; o bot é I/O-bound pelo cooldown.
-fn margin(k: &Knowledge, c: &Character, mob: &Monster) -> Option<(f64, f64)> {
+fn margin(k: &Knowledge, c: &Character, mob: &Monster, effect: CombatEffect) -> Option<(f64, f64)> {
     if c.inventory_max_items > 0 && c.room_count() >= c.inventory_max_items as u32 {
         return None;
     }
@@ -44,6 +44,11 @@ fn margin(k: &Knowledge, c: &Character, mob: &Monster) -> Option<(f64, f64)> {
         return None;
     }
     if !meets_bar(&stats, mob) {
+        return None;
+    }
+    // A luta tem de fazer o efeito agir mesmo na versão mais curta plausível (todos os meus
+    // golpes críticos, se tenho crítico): senão gastaria a única tentativa sem provar nada.
+    if !exercised(effect, &simulate_marks(&stats, mob, |mine| mine && stats.crit > 0)) {
         return None;
     }
     let p = win_probability(&stats, mob, FIGHT_MC_SAMPLES, FIGHT_MC_SEED);
@@ -63,9 +68,9 @@ pub fn proof_for(k: &Knowledge, me: &Character, fleet: &[Character]) -> Option<P
         let Some(&tile) = k.monster_tiles(&mob.code).iter().min_by_key(|(x, y)| (x - me.x).abs() + (y - me.y).abs()) else {
             continue;
         };
-        let Some(mine) = margin(k, me, mob) else { continue };
+        let Some(mine) = margin(k, me, mob, effect) else { continue };
         let someone_better = fleet.iter().filter(|c| c.name != me.name).any(|c| {
-            margin(k, c, mob).is_some_and(|theirs| {
+            margin(k, c, mob, effect).is_some_and(|theirs| {
                 theirs > mine || (theirs == mine && c.name < me.name)
             })
         });
@@ -108,13 +113,13 @@ pub(crate) mod tests {
             initiative: 0, effects: vec![Effect { code: "poison".into(), value: 2 }], min_gold: 0, max_gold: 0, drops: vec![],
         };
         let tile = MapTile { x: 3, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "spider".into() }) } };
-        let item = |code: &str, effect: &str| -> Item {
+        let item = |code: &str, effect: &str, value: i32| -> Item {
             serde_json::from_value(serde_json::json!({
                 "code": code, "name": code, "level": 1, "type": "utility", "subtype": "potion",
-                "effects": [{"code": effect, "value": 3}]
+                "effects": [{"code": effect, "value": value}]
             })).unwrap()
         };
-        Knowledge::build(vec![], vec![tile], vec![mob], vec![item("potion", "restore"), item("antidote", "antipoison")])
+        Knowledge::build(vec![], vec![tile], vec![mob], vec![item("potion", "restore", 3), item("antidote", "antipoison", 1)])
     }
 
     fn hero(name: &str, atk: i32) -> Character {
@@ -153,6 +158,7 @@ pub(crate) mod tests {
         (c.utility1_slot, c.utility1_slot_quantity) = ("antidote".into(), 3);
         assert_eq!(proof_for(&k, &c, &[]), None, "dois efeitos por provar");
         k.effects().set(CombatEffect::Antipoison, Status::Trusted);
+        // O antídoto de teste (1) não zera o veneno (2): a luta ainda o exercita.
         assert_eq!(proof_for(&k, &c, &[]), Some(plan()));
         let mut full = hero("Ana", 40);
         full.inventory = vec![crate::models::InventorySlot { slot: 1, code: "x".into(), quantity: 100 }];
@@ -162,17 +168,27 @@ pub(crate) mod tests {
     #[test]
     fn only_the_best_placed_character_goes() {
         let k = venom_world();
-        let (weak, strong) = (hero("Ana", 30), hero("Bia", 60));
+        let (weak, strong) = (hero("Ana", 25), hero("Bia", 50));
         let fleet = [weak.clone(), strong.clone()];
         assert_eq!(proof_for(&k, &weak, &fleet), None);
         assert_eq!(proof_for(&k, &strong, &fleet), Some(plan()));
         // Empate: o primeiro nome.
-        let twin = hero("Cid", 60);
+        let twin = hero("Cid", 50);
         assert_eq!(proof_for(&k, &twin, &[strong.clone(), twin.clone()]), None);
         // Quem não se qualifica não segura a vez de ninguém.
         let mut stuffed = hero("Dan", 90);
         stuffed.inventory = vec![crate::models::InventorySlot { slot: 1, code: "x".into(), quantity: 100 }];
         assert_eq!(proof_for(&k, &weak, &[weak.clone(), stuffed]), Some(plan()));
+    }
+
+    // Quem mata antes de o efeito agir não serve de prova: a luta não provaria nada.
+    #[test]
+    fn a_character_too_strong_to_exercise_the_effect_is_not_sent() {
+        let k = venom_world();
+        assert_eq!(proof_for(&k, &hero("Ana", 100), &[]), None, "mata no 1º golpe, sem veneno");
+        let (strong, weaker) = (hero("Ana", 100), hero("Bia", 40));
+        let fleet = [strong, weaker.clone()];
+        assert_eq!(proof_for(&k, &weaker, &fleet), Some(plan()));
     }
 
     #[test]

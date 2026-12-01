@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::gear::Slot;
 use crate::models::{Character, CombatStats, FightResult};
-use crate::world::combat::simulate_trace;
+use crate::world::combat::{simulate_marks, simulate_trace, Marks};
 use crate::world::effects::{effects_of, mob_effects, unmodeled_character_effects, CombatEffect, Status};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::{Item, Monster};
@@ -64,28 +64,69 @@ fn start_line(line: &str, me: &str, mob: &str) -> Option<(i32, i32)> {
     Some((mine.split_once('/')?.0.parse().ok()?, theirs.split_once('/')?.0.parse().ok()?))
 }
 
+/// O efeito chegou a agir de um jeito que o relato mostra? Veneno e antídoto: um turno com
+/// veneno ou com uso (a vida seguinte, ou a linha final, mostra o resultado). Barreira: o que o
+/// texto deixa em aberto é QUANDO ela se refaz, então exige uma refeita seguida de golpe meu.
+pub fn exercised(effect: CombatEffect, marks: &[Marks]) -> bool {
+    match effect {
+        CombatEffect::Poison => marks.iter().any(|m| m.ticked),
+        CombatEffect::Antipoison => marks.iter().any(|m| m.antidote),
+        CombatEffect::Barrier => marks
+            .iter()
+            .position(|m| m.refreshed)
+            .is_some_and(|at| marks[at + 1..].iter().any(|m| m.my_hit)),
+    }
+}
+
+// "Fight result: win. <eu> HP: a/b vs <mob> HP: c/d" → (a, c).
+fn result_line(line: &str, me: &str, mob: &str) -> Option<(i32, i32)> {
+    let (_, rest) = line.strip_prefix("Fight result: ")?.split_once(". ")?;
+    let rest = rest.strip_prefix(me)?.strip_prefix(" HP: ")?;
+    let (mine, rest) = rest.split_once(" vs ")?;
+    let theirs = rest.strip_prefix(mob)?.strip_prefix(" HP: ")?;
+    Some((mine.split_once('/')?.0.parse().ok()?, theirs.split_once('/')?.0.parse().ok()?))
+}
+
 /// `me` são os atributos ANTES da luta; `unmodeled`, os efeitos de item que o simulador ignora.
 // PERF: uma passada pelo log (≤ ~100 linhas) e uma simulação; roda 1x por luta com efeito.
 pub fn judge(me: &CombatStats, mob: &Monster, my_name: &str, fight: &FightResult, unmodeled: &[String]) -> Verdict {
+    replay(me, mob, my_name, fight, unmodeled).0
+}
+
+// O veredito e, quando a luta foi repetida, as marcas de cada turno.
+fn replay(
+    me: &CombatStats,
+    mob: &Monster,
+    my_name: &str,
+    fight: &FightResult,
+    unmodeled: &[String],
+) -> (Verdict, Vec<Marks>) {
     use Verdict::{Differ, Inconclusive, Match};
+    let stop = |v: Verdict| (v, Vec::new());
     if !unmodeled.is_empty() {
-        return Inconclusive(format!("efeitos do personagem sem modelo: {}", unmodeled.join(", ")));
+        return stop(Inconclusive(format!("efeitos do personagem sem modelo: {}", unmodeled.join(", "))));
     }
     if mob_effects(mob).is_none() {
-        return Inconclusive("o monstro tem efeito sem modelo".to_string());
+        return stop(Inconclusive("o monstro tem efeito sem modelo".to_string()));
     }
     let mut turns: BTreeMap<i32, Turn> = BTreeMap::new();
     let mut started = false;
+    let mut ending = None;
     for line in &fight.logs {
         if line.starts_with("Fight start: ") {
             match start_line(line, my_name, &mob.name) {
                 Some((mine, theirs)) if mine == me.hp && theirs == mob.hp => started = true,
-                Some(_) => return Inconclusive(format!("vida inicial diferente da conhecida: {line}")),
-                None => return Inconclusive(format!("linha não entendida: {line}")),
+                Some(_) => return stop(Inconclusive(format!("vida inicial diferente da conhecida: {line}"))),
+                None => return stop(Inconclusive(format!("linha não entendida: {line}"))),
             }
-        } else if !line.starts_with("Fight result: ") {
+        } else if line.starts_with("Fight result: ") {
+            ending = result_line(line, my_name, &mob.name);
+            if ending.is_none() {
+                return stop(Inconclusive(format!("linha não entendida: {line}")));
+            }
+        } else {
             let Some((n, mine, crit, hp)) = attack_line(line, my_name, &mob.name) else {
-                return Inconclusive(format!("linha não entendida: {line}"));
+                return stop(Inconclusive(format!("linha não entendida: {line}")));
             };
             let turn = turns.entry(n).or_default();
             turn.crit |= crit;
@@ -93,8 +134,11 @@ pub fn judge(me: &CombatStats, mob: &Monster, my_name: &str, fight: &FightResult
         }
     }
     if !started {
-        return Inconclusive("sem a linha de começo da luta".to_string());
+        return stop(Inconclusive("sem a linha de começo da luta".to_string()));
     }
+    let Some(ending) = ending else {
+        return stop(Inconclusive("sem a linha de fim da luta".to_string()));
+    };
 
     // Um crítico por golpe, na ordem dos turnos: a n-ésima chamada é o turno n (só o último
     // turno pode não ter golpe — morte por veneno antes de atacar).
@@ -106,10 +150,10 @@ pub fn judge(me: &CombatStats, mob: &Monster, my_name: &str, fight: &FightResult
 
     let won = fight.result == "win";
     if sim.win != won {
-        return Differ(format!("vencedor: previ {}, o jogo deu {}", if sim.win { "vitória" } else { "derrota" }, fight.result));
+        return stop(Differ(format!("vencedor: previ {}, o jogo deu {}", if sim.win { "vitória" } else { "derrota" }, fight.result)));
     }
     if sim.turns != fight.turns {
-        return Differ(format!("duração: previ {} turnos, o jogo deu {}", sim.turns, fight.turns));
+        return stop(Differ(format!("duração: previ {} turnos, o jogo deu {}", sim.turns, fight.turns)));
     }
     for (i, &(my_hp, mob_hp)) in trace.iter().enumerate() {
         let n = i as i32 + 1;
@@ -117,16 +161,26 @@ pub fn judge(me: &CombatStats, mob: &Monster, my_name: &str, fight: &FightResult
             if n == sim.turns && hits < sim.turns {
                 continue;
             }
-            return Inconclusive(format!("turno {n} sem linha no log"));
+            return stop(Inconclusive(format!("turno {n} sem linha no log")));
         };
         if turn.mob_hp.is_some_and(|hp| hp != mob_hp) || turn.my_hp.is_some_and(|hp| hp != my_hp) {
-            return Differ(format!(
+            return stop(Differ(format!(
                 "turno {n}: previ eu {my_hp} / monstro {mob_hp}, o jogo deu eu {:?} / monstro {:?}",
                 turn.my_hp, turn.mob_hp
-            ));
+            )));
         }
     }
-    Match
+    if let Some(&(my_hp, mob_hp)) = trace.last()
+        && ending != (my_hp, mob_hp)
+    {
+        return stop(Differ(format!("fim: previ eu {my_hp} / monstro {mob_hp}, o jogo deu eu {} / monstro {}", ending.0, ending.1)));
+    }
+    let mut i = 0;
+    let marks = simulate_marks(me, mob, |_| {
+        i += 1;
+        turns.get(&i).is_some_and(|t| t.crit)
+    });
+    (Match, marks)
 }
 
 /// Onde vão as lutas que não bateram ou não puderam ser julgadas. Nos testes, um diretório
@@ -177,9 +231,18 @@ pub fn apply_fight(k: &Knowledge, before: &Character, fight: &FightResult, log_d
     let unproven: Vec<CombatEffect> =
         involved.iter().copied().filter(|e| book.status(*e) == Status::Unproven).collect();
     let unmodeled = unmodeled_character_effects(&equipped(k, before));
-    let mut verdict = judge(&stats, mob, &before.name, fight, &unmodeled);
-    if unproven.len() > 1 && !matches!(verdict, Verdict::Inconclusive(_)) {
+    let (mut verdict, marks) = replay(&stats, mob, &before.name, fight, &unmodeled);
+    // Um efeito já recusado em jogo estragaria a conta: não se culpa mais ninguém por ela.
+    if involved.iter().any(|e| book.status(*e) == Status::Refused) {
+        verdict = Verdict::Inconclusive("efeito já recusado em jogo".to_string());
+    } else if unproven.len() > 1 && !matches!(verdict, Verdict::Inconclusive(_)) {
         verdict = Verdict::Inconclusive("mais de um efeito por provar na mesma luta".to_string());
+    } else if verdict == Verdict::Match
+        && let [only] = unproven[..]
+        && !exercised(only, &marks)
+    {
+        // Bater sem o efeito ter agido não prova nada sobre ele.
+        verdict = Verdict::Inconclusive("o efeito não chegou a agir nesta luta".to_string());
     }
     let names = |list: &[CombatEffect]| list.iter().map(|e| e.code()).collect::<Vec<_>>().join("+");
     match &verdict {
@@ -197,10 +260,15 @@ pub fn apply_fight(k: &Knowledge, before: &Character, fight: &FightResult, log_d
             let file = save_fight(log_dir, before, &stats, fight, &verdict);
             crate::live_log::log_line(&format!("efeitos: {} RECUSADO — {why} (luta: {file})", names(&blamed)));
         }
-        Verdict::Inconclusive(why) => {
+        // Numa moagem o mesmo motivo se repetiria a cada luta: 1 arquivo e 1 linha por monstro e
+        // motivo (o texto depois de ':' varia e fica fora da chave).
+        Verdict::Inconclusive(why)
+            if book.first_report(format!("{}|{}", mob.code, why.split(':').next().unwrap_or(why))) =>
+        {
             let file = save_fight(log_dir, before, &stats, fight, &verdict);
             crate::live_log::log_line(&format!("efeitos: {} sem veredito — {why} (luta: {file})", names(&involved)));
         }
+        Verdict::Inconclusive(_) => {}
     }
     Some(verdict)
 }
@@ -226,7 +294,7 @@ fn save_fight(dir: &Path, before: &Character, me: &CombatStats, fight: &FightRes
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::world::models::Effect;
     use serde_json::Value;
@@ -273,7 +341,7 @@ mod tests {
     }
 
     // O log que o jogo daria se as leituras estivessem certas (formato das lutas reais).
-    fn log_of(me: &CombatStats, m: &Monster) -> FightResult {
+    pub(crate) fn log_of(me: &CombatStats, m: &Monster) -> FightResult {
         let (sim, trace) = simulate_trace(me, m, |_| false);
         let mut logs = vec![format!("Fight start: Ana HP: {}/{} vs {} HP: {}/{}", me.hp, me.max_hp, m.name, m.hp, m.hp)];
         for (i, (mine_hp, mob_hp)) in trace.iter().enumerate() {
@@ -458,5 +526,76 @@ mod tests {
         std::fs::write(&not_a_dir, "x").unwrap();
         assert!(matches!(apply_fight(&k, &ana(), &bad, &not_a_dir), Some(Verdict::Differ(_))));
         assert_eq!(statuses(&k).0, Status::Refused);
+    }
+
+    // ---- apontamentos da revisão ----
+
+    // Uma luta em que o efeito não chega a agir não prova nada, mesmo batendo.
+    #[test]
+    fn a_fight_where_the_effect_never_acted_trusts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for (effects, effect) in [
+            (vec![("poison", 7)], CombatEffect::Poison),    // morre no meu 1º golpe
+            (vec![("barrier", 1)], CombatEffect::Barrier), // acaba antes de a barreira se refazer
+        ] {
+            let (k, _) = world(&effects);
+            let m = k.monster("m").unwrap().clone();
+            let mighty = Character { attack_fire: 40, ..ana() };
+            let hits = if effect == CombatEffect::Poison { Character { attack_fire: 100, ..ana() } } else { mighty };
+            let f = FightResult { opponent: "m".into(), ..log_of(&me(100, hits.attack_fire), &m) };
+            let verdict = apply_fight(&k, &hits, &f, dir.path());
+            assert!(matches!(verdict, Some(Verdict::Inconclusive(_))), "{effect:?}: {verdict:?}");
+            assert_eq!(k.effects().status(effect), Status::Unproven, "{effect:?}");
+        }
+        // Antídoto que nunca chegou a agir (a luta acaba antes do veneno).
+        let (k, _) = world(&[("poison", 4)]);
+        k.effects().set(CombatEffect::Poison, Status::Trusted);
+        let m = k.monster("m").unwrap().clone();
+        let mut c = Character { attack_fire: 100, ..ana() };
+        (c.utility1_slot, c.utility1_slot_quantity) = ("antidote".into(), 5);
+        let with_antidote = CombatStats { antipoison: 3, antipoison_uses: 5, ..me(100, 100) };
+        let f = FightResult { opponent: "m".into(), ..log_of(&with_antidote, &m) };
+        apply_fight(&k, &c, &f, dir.path());
+        assert_eq!(k.effects().status(CombatEffect::Antipoison), Status::Unproven);
+    }
+
+    #[test]
+    fn the_final_result_line_is_compared_too() {
+        let (m, b) = (me(100, 10), mob(30, 5, &[("poison", 7)]));
+        let mut f = log_of(&m, &b);
+        // O jogo termina dizendo que eu fiquei com a vida cheia: o último veneno não existiu.
+        let last = f.logs.len() - 1;
+        f.logs[last] = "Fight result: win. Ana HP: 90/100 vs Slime Rei HP: 0/30".into();
+        assert!(matches!(judge(&m, &b, "Ana", &f, &[]), Verdict::Differ(_)));
+        f.logs[last] = "Fight result: win. algo mais".into();
+        assert!(matches!(judge(&m, &b, "Ana", &f, &[]), Verdict::Inconclusive(_)));
+    }
+
+    #[test]
+    fn a_refused_effect_in_the_fight_blames_nobody_else() {
+        let (k, _) = world(&[("poison", 4)]);
+        k.effects().set(CombatEffect::Poison, Status::Trusted);
+        k.effects().set(CombatEffect::Antipoison, Status::Refused);
+        let m = k.monster("m").unwrap().clone();
+        let mut c = ana();
+        (c.utility1_slot, c.utility1_slot_quantity) = ("antidote".into(), 5);
+        // O jogo não se comporta como o antídoto modelado: log SEM antídoto.
+        let f = FightResult { opponent: "m".into(), ..log_of(&me(100, 10), &m) };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(apply_fight(&k, &c, &f, dir.path()), Some(Verdict::Inconclusive(_))));
+        assert_eq!(k.effects().status(CombatEffect::Poison), Status::Trusted);
+    }
+
+    #[test]
+    fn the_same_unjudgeable_fight_is_saved_only_once() {
+        let (k, m) = world(&[("barrier", 25)]);
+        let (mut f, _) = logs_for(&m);
+        let dir = tempfile::tempdir().unwrap();
+        for turn in 1..=5 {
+            f.logs.insert(1, format!("Turn {turn}: algo estranho {turn}"));
+            apply_fight(&k, &ana(), &f, dir.path());
+            f.logs.remove(1);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

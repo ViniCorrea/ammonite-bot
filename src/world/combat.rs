@@ -124,7 +124,7 @@ pub fn simulate_log(me: &CombatStats, mob: &Monster, rng: &mut Rng) -> SimLog {
 // PERF: genérico (impl FnMut) → monomorfizado, closure inlinada; zero alocação.
 pub fn simulate_with(me: &CombatStats, mob: &Monster, mut is_crit: impl FnMut(bool) -> bool) -> SimLog {
     let hits = hits(me, mob);
-    run_fight(me, mob, |mine| hits[mine as usize][is_crit(mine) as usize], |_, _| {})
+    run_fight(me, mob, |mine| hits[mine as usize][is_crit(mine) as usize], |_, _, _| {})
 }
 
 /// Como `simulate_with`, devolvendo também (minha vida, vida do monstro) após cada turno.
@@ -132,8 +132,30 @@ pub fn simulate_with(me: &CombatStats, mob: &Monster, mut is_crit: impl FnMut(bo
 pub fn simulate_trace(me: &CombatStats, mob: &Monster, mut is_crit: impl FnMut(bool) -> bool) -> (SimLog, Vec<(i32, i32)>) {
     let hits = hits(me, mob);
     let mut trace = Vec::new();
-    let log = run_fight(me, mob, |mine| hits[mine as usize][is_crit(mine) as usize], |a, b| trace.push((a.max(0), b.max(0))));
+    let log = run_fight(me, mob, |mine| hits[mine as usize][is_crit(mine) as usize], |a, b, _| trace.push((a.max(0), b.max(0))));
     (log, trace)
+}
+
+/// O que aconteceu num turno, para saber se um efeito chegou a agir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// Dei um golpe neste turno.
+    pub my_hit: bool,
+    /// O veneno me tirou vida.
+    pub ticked: bool,
+    /// O antídoto gastou um uso.
+    pub antidote: bool,
+    /// A barreira do monstro foi refeita.
+    pub refreshed: bool,
+}
+
+/// As marcas de cada turno de uma luta simulada.
+// PERF: um Vec de ≤ 100 itens; só ao julgar uma luta ou escolher uma prova.
+pub fn simulate_marks(me: &CombatStats, mob: &Monster, mut is_crit: impl FnMut(bool) -> bool) -> Vec<Marks> {
+    let hits = hits(me, mob);
+    let mut marks = Vec::new();
+    run_fight(me, mob, |mine| hits[mine as usize][is_crit(mine) as usize], |_, _, m| marks.push(m));
+    marks
 }
 
 // [de quem][crítico?] → dano de um golpe, calculado uma vez por luta.
@@ -148,7 +170,7 @@ fn run_fight(
     me: &CombatStats,
     mob: &Monster,
     mut damage: impl FnMut(bool) -> i32,
-    mut after_turn: impl FnMut(i32, i32),
+    mut after_turn: impl FnMut(i32, i32, Marks),
 ) -> SimLog {
     let fx = mob_effects(mob).unwrap_or_default();
     let (mut my_hp, mut his_hp) = (me.hp, mob.hp);
@@ -158,16 +180,20 @@ fn run_fight(
     let mut turns = 0;
     while turns < MAX_TURNS && my_hp > 0 && his_hp > 0 {
         turns += 1;
+        let mut marks = Marks::default();
         if my_turn {
             if poison > 0 {
                 if uses > 0 && me.antipoison > 0 {
                     poison = (poison - me.antipoison).max(0);
                     uses -= 1;
+                    marks.antidote = true;
                 }
+                marks.ticked = poison > 0;
                 my_hp -= poison;
             }
             if my_hp > 0 {
                 let dealt = damage(true);
+                marks.my_hit = true;
                 if barrier > 0 {
                     barrier = (barrier - dealt).max(0);
                 } else {
@@ -181,10 +207,11 @@ fn run_fight(
             }
             if fx.barrier > 0 && his_turns % 5 == 0 {
                 barrier = fx.barrier;
+                marks.refreshed = true;
             }
             my_hp -= damage(false);
         }
-        after_turn(my_hp, his_hp);
+        after_turn(my_hp, his_hp, marks);
         my_turn = !my_turn;
     }
     let win = his_hp <= 0 && my_hp > 0;
@@ -230,7 +257,7 @@ pub fn estimate_fight(me: &CombatStats, mob: &Monster) -> Outcome {
         let mut mine = 0;
         let log = run_fight(me, mob, |m| {
             if m { mine += 1; dano_meu } else { dano_dele }
-        }, |_, _| {});
+        }, |_, _, _| {});
         return Outcome { win: log.win, hp_final: if log.win { log.final_hp } else { 0 }, turns: mine };
     }
 

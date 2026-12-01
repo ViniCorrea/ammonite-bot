@@ -14,7 +14,7 @@ Todo monstro com efeito era recusado. As regras do jogo são frases curtas que d
 1. **Um simulador só** para escolher luta, equipamento e preço no planejador. Sem efeitos, o caminho é o calibrado de antes.
 2. **Cada efeito nasce não provado** e o monstro que o usa continua recusado.
 3. **O bot prova sozinho.** Quando um personagem passa na régua normal (95% de vitórias, 30% de vida) contra um monstro com um único efeito por provar, ele faz UMA luta, de vida cheia e com o equipamento que já usa. Fixado ou pausado não é desviado.
-4. **Toda luta com efeito é conferida** turno a turno. Bateu → confiável. Divergiu → recusado, mesmo se já era confiável. Linha desconhecida → sem veredito.
+4. **Toda luta com efeito é conferida** turno a turno. Bateu **e o efeito chegou a agir** (o veneno tirou vida, a barreira foi refeita e levou um golpe, o antídoto foi usado) → confiável; bateu sem agir → sem veredito. Só vai à prova quem a luta prevista faz o efeito agir. Divergiu → recusado, mesmo se já era confiável. Linha desconhecida → sem veredito.
 5. Estado em `effects.json`, junto da versão das regras (`RULES_VERSION`).
 
 ## Alternativas descartadas

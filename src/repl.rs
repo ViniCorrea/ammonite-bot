@@ -808,6 +808,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     if let Some(fight) = &outcome.fight {
                         crate::world::judge::apply_fight(knowledge, &character, fight, &crate::world::judge::effects_log_dir());
                     }
+                    // Prova perdida: como qualquer derrota, a L1 não volta a este monstro com este
+                    // equipamento (o efeito pode ter acabado de virar confiável).
+                    if outcome.fight_won == Some(false) {
+                        let sig = crate::gear::gear_signature(&outcome.character.loadout());
+                        if !lost.iter().any(|(m, g)| *m == plan.monster && *g == sig) {
+                            lost.push((plan.monster.clone(), sig));
+                        }
+                    }
                     character = outcome.character;
                     counts.record(&step);
                     tick += 1;
@@ -3664,6 +3672,30 @@ mod tests {
         // Uma execução nova (Start depois de Stop) não repete.
         run_venom(&mock, &k, &account, 6).await;
         assert_eq!(fights(&mock), 1);
+    }
+
+    // Perdeu a prova e o efeito ficou confiável: a L1 não pode voltar ao mesmo monstro com o
+    // mesmo equipamento.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_proof_is_remembered_as_a_lost_fight() {
+        use crate::world::effects::{CombatEffect, Status};
+        let k = crate::brain::proof::tests::venom_world();
+        let hero = venom_hero();
+        let mock = venom_mock(&hero);
+        mock.set_action_delay(std::time::Duration::from_secs(1));
+        for _ in 0..10 {
+            mock.push_fight(Ok(venom_fight(&hero, "loss")));
+        }
+        // Vira confiável enquanto a luta está em voo (o que um veredito "bateu" faria).
+        let trust = async {
+            while fights(&mock) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            k.effects().set(CombatEffect::Poison, Status::Trusted);
+        };
+        let account = crate::brain::account::AccountHandle::new();
+        tokio::join!(run_venom(&mock, &k, &account, 12), trust);
+        assert_eq!(fights(&mock), 1, "{:?}", mock.calls());
     }
 
     #[tokio::test(start_paused = true)]

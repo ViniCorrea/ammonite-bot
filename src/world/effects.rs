@@ -8,7 +8,7 @@
 //! - antídoto V (n usos): no começo do meu turno, envenenado e com uso sobrando, veneno -= V,
 //!   gasta 1 uso, e só então o veneno bate.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -112,6 +112,8 @@ struct BookState {
     entries: BTreeMap<String, Entry>,
     // Quem está a caminho da prova de cada efeito. Só em memória.
     claims: HashMap<CombatEffect, String>,
+    // Lutas sem veredito já relatadas nesta execução (para não repetir arquivo e log).
+    reported: HashSet<String>,
 }
 
 /// O que o bot já sabe sobre cada efeito. Um por processo, dentro do `Knowledge`, então todos os
@@ -148,7 +150,7 @@ impl EffectBook {
                 }
             },
         };
-        EffectBook { path: Some(path.to_path_buf()), state: Mutex::new(BookState { entries, claims: HashMap::new() }) }
+        EffectBook { path: Some(path.to_path_buf()), state: Mutex::new(BookState { entries, ..Default::default() }) }
     }
 
     fn lock(&self) -> MutexGuard<'_, BookState> {
@@ -195,6 +197,11 @@ impl EffectBook {
         if let Err(e) = saved {
             crate::live_log::log_line(&format!("efeitos: falha ao salvar {} — {e}", path.display()));
         }
+    }
+
+    /// True só na primeira vez que `key` aparece neste processo.
+    pub fn first_report(&self, key: String) -> bool {
+        self.lock().reported.insert(key)
     }
 
     /// Reserva a prova de `effect` para `who`; true se é dele.
