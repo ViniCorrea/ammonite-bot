@@ -10,6 +10,13 @@ const step: StepInfo = { tick: 7, kind: "fight", label: "Fight", decision: "Figh
 const cooldown = { expires_at: iso(30_000), total_seconds: 30, reason: "fight" };
 const base = () => fromSnapshot(snapshot({ seq: 10, characters: [character({ name: "Ayla" })] }), clock);
 
+it("bot_changed_replaces_the_bot_state", () => {
+  const bot = { state: "stopping", since: iso(0), ended: null } as const;
+  const next = applyEvent(base(), event(11, { kind: "BotChanged", bot }, iso(0)), clock);
+  expect(next.bot).toEqual(bot);
+  expect(next).toMatchObject({ seq: 11, activity: [], feed: [] });
+});
+
 // Passa pelo store: é ele que decide o que sobra do estado anterior quando chega um snapshot.
 it("a_new_snapshot_replaces_everything_from_the_previous_run", () => {
   useBot.getState().reset();

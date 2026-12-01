@@ -15,7 +15,7 @@ use ts_rs::TS;
 // volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
 
 /// Versão do protocolo anunciada no `Hello`.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Mensagem do bot para a UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -53,6 +53,7 @@ pub struct Snapshot {
     pub planner: PlannerView,
     pub health: HealthView,
     pub control: ControlState,
+    pub bot: BotView,
     /// Só histórico de atividade (passos, logs, conquistas), do mais antigo ao mais novo. Os
     /// eventos de estado não entram aqui (o estado atual já está nos campos acima), então os
     /// `seq` têm buracos: não use esta lista para detectar evento perdido nem para reaplicar
@@ -85,6 +86,9 @@ pub enum EventPayload {
     ControlChanged {
         control: ControlState,
     },
+    BotChanged {
+        bot: BotView,
+    },
     StepStarted {
         character: String,
         step: StepInfo,
@@ -105,6 +109,38 @@ pub enum EventPayload {
         code: String,
         points: u32,
     },
+}
+
+/// Estado da frota como um todo (o processo do bot pode estar no ar sem jogar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BotRunState {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+}
+
+/// Por que a frota terminou SEM o operador pedir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BotEndReason {
+    /// Todos os personagens terminaram normalmente.
+    Finished,
+    /// Todos os personagens foram abandonados pelo supervisor.
+    GaveUp,
+    /// A própria execução da frota falhou (pânico).
+    Failed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct BotView {
+    pub state: BotRunState,
+    /// Quando entrou neste estado (RFC 3339).
+    pub since: String,
+    /// Só em `Stopped`, e só quando ninguém pediu a parada.
+    pub ended: Option<BotEndReason>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]

@@ -65,6 +65,7 @@ export function snapshot(over: Partial<Snapshot> = {}): Snapshot {
       circuit_breaker_total: 0,
     },
     control: { pins: [], skips: [], paused: [] },
+    bot: { state: "running", since: "2026-11-29T12:00:00Z", ended: null },
     recent_events: [],
     ...over,
   };
@@ -297,6 +298,7 @@ export function demoSnapshot(now: number): Snapshot {
   });
 
   return snapshot({
+    bot: { state: "running", since: new Date(start).toISOString(), ended: null },
     seq: recent.length * 3 + 1,
     account: {
       account: "demo",

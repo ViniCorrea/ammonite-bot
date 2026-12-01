@@ -10,7 +10,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use protocol::{
-    AccountView, CharacterView, CircuitBreakerTrip, ControlState, CooldownView, ErrorCount, Event,
+    AccountView, BotView, CharacterView, CircuitBreakerTrip, ControlState, CooldownView, ErrorCount, Event,
     EventPayload, GoalView, HealthSample, HealthView, PlannerView, RateView, RunState, Snapshot,
     StepInfo, SupervisorView,
 };
@@ -50,6 +50,7 @@ struct State {
     health: HealthView,
     last_health_sample: Option<chrono::DateTime<chrono::Utc>>,
     control: ControlState,
+    bot: BotView,
     // Duas fontes de `CharacterView.stuck`: o live_loop (passo da meta fixada falhando) e o
     // planejador (pin sem caminho no plano). Separadas para um não apagar o motivo do outro; a
     // vista mostra a do loop na frente (é a mais recente e concreta) e cai na do plano.
@@ -74,7 +75,8 @@ fn is_activity(payload: &EventPayload) -> bool {
         | EventPayload::AccountUpdated { .. }
         | EventPayload::PlanUpdated { .. }
         | EventPayload::HealthUpdated { .. }
-        | EventPayload::ControlChanged { .. } => false,
+        | EventPayload::ControlChanged { .. }
+        | EventPayload::BotChanged { .. } => false,
     }
 }
 
@@ -158,6 +160,7 @@ impl State {
             planner: self.planner.clone(),
             health: self.health.clone(),
             control: self.control.clone(),
+            bot: self.bot.clone(),
             recent_events: self.ring.iter().cloned().collect(),
         }
     }
@@ -184,6 +187,7 @@ impl Telemetry {
             health: HealthView::default(),
             last_health_sample: None,
             control: ControlState::default(),
+            bot: BotView::default(),
             loop_stuck: HashMap::new(),
             planner_stuck: HashMap::new(),
             ring: VecDeque::new(),
@@ -394,6 +398,35 @@ impl Telemetry {
         state.emit(EventPayload::AchievementEarned { code: code.to_string(), points });
     }
 
+    /// Estado da frota (parada, partindo, rodando, parando); emite só se mudou.
+    pub fn bot(&self, view: BotView) {
+        let Some(mut state) = self.lock() else { return };
+        if state.bot == view {
+            return;
+        }
+        state.bot = view.clone();
+        state.emit(EventPayload::BotChanged { bot: view });
+    }
+
+    /// Começo de uma execução: apaga as marcas da anterior (travado, supervisor, reinícios,
+    /// meta, passo, cooldown). Histórico, feed e saúde ficam.
+    pub fn new_run(&self) {
+        let Some(mut state) = self.lock() else { return };
+        state.loop_stuck.clear();
+        state.planner_stuck.clear();
+        // PERF: um Vec de nomes para soltar o empréstimo de `characters`; 1x por partida.
+        let names: Vec<String> = state.characters.iter().map(|c| c.name.clone()).collect();
+        for name in names {
+            state.update_character(&name, |c| {
+                c.supervisor = Default::default();
+                c.goal = None;
+                c.step = None;
+                c.cooldown = None;
+                c.stuck = None;
+            });
+        }
+    }
+
     pub fn control_changed(&self, control: ControlState) {
         let Some(mut state) = self.lock() else { return };
         if state.control == control {
@@ -437,6 +470,42 @@ mod tests {
 
     fn cooldown() -> CooldownView {
         CooldownView { expires_at: "2026-11-28T00:00:00Z".into(), total_seconds: 5, reason: "fight".into() }
+    }
+
+    #[test]
+    fn bot_state_is_in_the_snapshot_and_emits_only_on_change() {
+        let t = fleet();
+        assert_eq!(t.snapshot().unwrap().bot.state, BotRunState::Stopped);
+        let (_, mut rx) = t.subscribe().unwrap();
+        let running = BotView { state: BotRunState::Running, since: "2026-12-01T00:00:00Z".into(), ended: None };
+        t.bot(running.clone());
+        t.bot(running.clone());
+        assert_eq!(rx.try_recv().unwrap().payload, EventPayload::BotChanged { bot: running.clone() });
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        let snap = t.snapshot().unwrap();
+        assert_eq!(snap.bot, running);
+        assert!(snap.recent_events.is_empty(), "estado não é atividade");
+    }
+
+    #[test]
+    fn new_run_clears_marks_and_keeps_history() {
+        let t = fleet();
+        t.supervisor("A", SupervisorView { state: RunState::GivenUp, restarts_last_hour: 3, next_restart_at: None, reason: None });
+        t.character_stuck("A", Some("preso".into()));
+        t.planner_stuck("B", Some("sem caminho".into()));
+        t.cooldown("A", cooldown(), 10);
+        t.step_started("B", step());
+        t.log(None, "antes");
+        t.new_run();
+        let snap = t.snapshot().unwrap();
+        for c in &snap.characters {
+            assert_eq!(c.supervisor, SupervisorView::default(), "{}", c.name);
+            assert_eq!((&c.goal, &c.step, &c.cooldown, &c.stuck), (&None, &None, &None, &None), "{}", c.name);
+        }
+        assert!(snap.recent_events.iter().any(|e| matches!(&e.payload, EventPayload::Log { line, .. } if line == "antes")));
+        // Um motivo antigo não pode voltar quando só a outra fonte muda.
+        t.character_stuck("B", None);
+        assert_eq!(t.snapshot().unwrap().characters[1].stuck, None);
     }
 
     #[test]

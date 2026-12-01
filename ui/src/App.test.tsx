@@ -137,7 +137,7 @@ it("an_incompatible_bot_blocks_the_app", () => {
   act(() => socket().receive(hello(1)));
   expect(
     screen.getByText(
-      "The bot speaks protocol v1, this app speaks v4. Restart the bot with the current build, or reload this page.",
+      "The bot speaks protocol v1, this app speaks v5. Restart the bot with the current build, or reload this page.",
     ),
   ).toBeInTheDocument();
 });
@@ -283,6 +283,7 @@ it("demo_mode_never_emits_notifications", () => {
           circuit_breaker_total: 0,
         },
         control: { pins: [], skips: [], paused: [] },
+        bot: { state: "running", since: "2026-11-29T12:00:00Z", ended: null },
         recent_events: [],
       },
       Date.now(),

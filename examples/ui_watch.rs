@@ -75,6 +75,7 @@ fn line(msg: &ServerMessage) -> String {
                 EventPayload::PlanUpdated { .. } => ("PlanUpdated", None),
                 EventPayload::HealthUpdated { .. } => ("HealthUpdated", None),
                 EventPayload::ControlChanged { .. } => ("ControlChanged", None),
+                EventPayload::BotChanged { .. } => ("BotChanged", None),
                 EventPayload::StepStarted { character, .. } => ("StepStarted", Some(character.as_str())),
                 EventPayload::StepFinished { character, .. } => ("StepFinished", Some(character.as_str())),
                 EventPayload::Log { character, .. } => ("Log", character.as_deref()),
