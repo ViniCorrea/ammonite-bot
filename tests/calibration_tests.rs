@@ -40,6 +40,8 @@ fn load() -> Vec<RealFight> {
                 crit: i(s, "critical_strike"),
                 initiative: i(s, "initiative"),
                 max_hp: i(s, "max_hp"),
+                antipoison: 0,
+                antipoison_uses: 0,
             };
             let mob: Monster = serde_json::from_value(v["monster"].clone()).expect("monstro do catálogo");
             let logs = v["logs"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();

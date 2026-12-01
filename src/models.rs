@@ -208,6 +208,9 @@ pub struct CombatStats {
     pub crit: i32,
     pub initiative: i32,
     pub max_hp: i32,
+    // Antídoto equipado (poção de utilidade): quanto veneno tira por turno e quantos usos.
+    pub antipoison: i32,
+    pub antipoison_uses: i32,
 }
 
 // Um slot do inventário do personagem (parte de GET /characters). A API manda o
@@ -364,6 +367,9 @@ impl Character {
             crit: self.critical_strike,
             initiative: self.initiative,
             max_hp: self.max_hp,
+            // Antídoto precisa do catálogo de itens: ver brain::loadout::loadout_stats.
+            antipoison: 0,
+            antipoison_uses: 0,
         }
     }
 }

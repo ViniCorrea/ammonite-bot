@@ -151,9 +151,10 @@ impl Search<'_> {
         let g = self.gear(pick);
         let t = self.base + g;
         let max_hp = (self.hp_base + g.hp).max(1);
+        // Antídoto fica de fora: a busca não equipa nem repõe poções (não sabe a quantidade).
         CombatStats {
             attack: t.attack, res: t.res, hp: max_hp, dmg: t.dmg, dmg_el: t.dmg_el,
-            crit: t.crit, initiative: t.initiative, max_hp,
+            crit: t.crit, initiative: t.initiative, max_hp, ..Default::default()
         }
     }
 
@@ -381,9 +382,18 @@ pub fn loadout_stats(k: &Knowledge, base: &GearStats, hp_base: i32, l: &Loadout)
     let g = Slot::ALL.iter().filter_map(|s| k.item(l.get(*s))).fold(GearStats::default(), |acc, it| acc + item_stats(it));
     let t = *base + g;
     let max_hp = (hp_base + g.hp).max(1);
+    // Antídoto equipado: o efeito vem do item, os usos da quantidade no slot.
+    let (antipoison, antipoison_uses) = [(Slot::Utility1, l.utility1_qty), (Slot::Utility2, l.utility2_qty)]
+        .into_iter()
+        .filter(|(_, qty)| *qty > 0)
+        .find_map(|(slot, qty)| {
+            let e = k.item(l.get(slot))?.effects.iter().find(|e| e.code == "antipoison")?;
+            Some((e.value, qty))
+        })
+        .unwrap_or((0, 0));
     CombatStats {
         attack: t.attack, res: t.res, hp: max_hp, dmg: t.dmg, dmg_el: t.dmg_el,
-        crit: t.crit, initiative: t.initiative, max_hp,
+        crit: t.crit, initiative: t.initiative, max_hp, antipoison, antipoison_uses,
     }
 }
 

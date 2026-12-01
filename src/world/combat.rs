@@ -1,4 +1,5 @@
 use crate::models::CombatStats;
+use crate::world::effects::{mob_effects, MobEffects};
 use crate::world::models::Monster;
 
 // Previsão de uma luta (função pura, sem RNG, sem rede). Usa o dano ESPERADO por golpe
@@ -116,24 +117,74 @@ pub fn simulate_log(me: &CombatStats, mob: &Monster, rng: &mut Rng) -> SimLog {
 }
 
 // Núcleo do simulador com a decisão de crítico injetada: `is_crit(mine)` é chamado
-// exatamente UMA vez por ação, em ordem (turno 1, 2, ...). simulate_log passa o RNG;
-// a calibração passa um replay dos turnos marcados "(Critical strike)" no log real.
+// exatamente UMA vez por golpe, em ordem. simulate_log passa o RNG; a calibração passa um
+// replay dos turnos marcados "(Critical strike)" no log real.
 // Calibrado contra 32 lutas reais: turn order, contagem de turnos (ações dos dois lados),
 // dano base e crítico batem exatamente. HP do monstro no log satura em 0 (overkill some).
 // PERF: genérico (impl FnMut) → monomorfizado, closure inlinada; zero alocação.
 pub fn simulate_with(me: &CombatStats, mob: &Monster, mut is_crit: impl FnMut(bool) -> bool) -> SimLog {
-    let (mine, mine_crit) = (strike_damage(me, mob, true, false), strike_damage(me, mob, true, true));
-    let (his, his_crit) = (strike_damage(me, mob, false, false), strike_damage(me, mob, false, true));
+    let hits = hits(me, mob);
+    run_fight(me, mob, |mine| hits[mine as usize][is_crit(mine) as usize], |_, _| {})
+}
+
+/// Como `simulate_with`, devolvendo também (minha vida, vida do monstro) após cada turno.
+// PERF: um Vec de ≤ 100 pares; só para julgar uma luta real.
+pub fn simulate_trace(me: &CombatStats, mob: &Monster, mut is_crit: impl FnMut(bool) -> bool) -> (SimLog, Vec<(i32, i32)>) {
+    let hits = hits(me, mob);
+    let mut trace = Vec::new();
+    let log = run_fight(me, mob, |mine| hits[mine as usize][is_crit(mine) as usize], |a, b| trace.push((a.max(0), b.max(0))));
+    (log, trace)
+}
+
+// [de quem][crítico?] → dano de um golpe, calculado uma vez por luta.
+fn hits(me: &CombatStats, mob: &Monster) -> [[i32; 2]; 2] {
+    [false, true].map(|mine| [false, true].map(|crit| strike_damage(me, mob, mine, crit)))
+}
+
+// A luta, turno a turno, com os efeitos modelados (ver world::effects para as leituras).
+// Sem efeitos é exatamente o laço calibrado de antes. Monstro com efeito desconhecido é
+// simulado sem efeitos — quem decide se pode lutar é `Knowledge::allows`.
+fn run_fight(
+    me: &CombatStats,
+    mob: &Monster,
+    mut damage: impl FnMut(bool) -> i32,
+    mut after_turn: impl FnMut(i32, i32),
+) -> SimLog {
+    let fx = mob_effects(mob).unwrap_or_default();
     let (mut my_hp, mut his_hp) = (me.hp, mob.hp);
     let mut my_turn = i_act_first(me, mob);
+    let (mut barrier, mut poison, mut uses) = (fx.barrier, 0, me.antipoison_uses);
+    let mut his_turns = 0;
     let mut turns = 0;
     while turns < MAX_TURNS && my_hp > 0 && his_hp > 0 {
         turns += 1;
         if my_turn {
-            his_hp -= if is_crit(true) { mine_crit } else { mine };
+            if poison > 0 {
+                if uses > 0 && me.antipoison > 0 {
+                    poison = (poison - me.antipoison).max(0);
+                    uses -= 1;
+                }
+                my_hp -= poison;
+            }
+            if my_hp > 0 {
+                let dealt = damage(true);
+                if barrier > 0 {
+                    barrier = (barrier - dealt).max(0);
+                } else {
+                    his_hp -= dealt;
+                }
+            }
         } else {
-            my_hp -= if is_crit(false) { his_crit } else { his };
+            his_turns += 1;
+            if his_turns == 1 {
+                poison = fx.poison;
+            }
+            if fx.barrier > 0 && his_turns % 5 == 0 {
+                barrier = fx.barrier;
+            }
+            my_hp -= damage(false);
         }
+        after_turn(my_hp, his_hp);
         my_turn = !my_turn;
     }
     let win = his_hp <= 0 && my_hp > 0;
@@ -174,6 +225,15 @@ pub fn estimate_fight(me: &CombatStats, mob: &Monster) -> Outcome {
 
     // Golpes que o monstro dá ANTES do meu golpe fatal: eu primeiro → kill-1; ele primeiro → kill.
     // Vitória exige que isso seja < turns_to_die. Cap: ações totais (as duas partes) <= 100.
+    // Com efeitos a conta fechada não vale: roda a luta com o dano esperado de cada lado.
+    if mob_effects(mob).unwrap_or_default() != MobEffects::default() {
+        let mut mine = 0;
+        let log = run_fight(me, mob, |m| {
+            if m { mine += 1; dano_meu } else { dano_dele }
+        }, |_, _| {});
+        return Outcome { win: log.win, hp_final: if log.win { log.final_hp } else { 0 }, turns: mine };
+    }
+
     let me_first = i_act_first(me, mob);
     let hits_taken = if me_first { turns_to_kill - 1 } else { turns_to_kill };
     let actions = turns_to_kill + hits_taken;
@@ -258,6 +318,91 @@ mod tests {
         let o = estimate_fight(&me(100, [5, 5, 5, 5], [0; 4]), &mob(20, [0; 4], [0; 4]));
         assert_eq!(o.turns, 1);
         assert!(o.win);
+    }
+
+    // ---- efeitos: barreira, veneno, antídoto ----
+
+    fn with_effects(m: Monster, list: &[(&str, i32)]) -> Monster {
+        let effects = list.iter().map(|(c, v)| crate::world::models::Effect { code: c.to_string(), value: *v }).collect();
+        Monster { effects, ..m }
+    }
+
+    // (minha vida, vida do monstro) após cada turno, sem críticos.
+    fn trace(m: &CombatStats, b: &Monster) -> (SimLog, Vec<(i32, i32)>) {
+        simulate_trace(m, b, |_| false)
+    }
+
+    #[test]
+    fn barrier_absorbs_first_and_refreshes_on_the_monsters_fifth_turn() {
+        let b = with_effects(mob(60, [5, 0, 0, 0], [0; 4]), &[("barrier", 25)]);
+        let (log, t) = trace(&me(100, [10, 0, 0, 0], [0; 4]), &b);
+        let mob_hp: Vec<i32> = t.iter().map(|x| x.1).collect();
+        let mut want = vec![60; 6]; // 3 golpes na barreira (o excesso do 3º se perde)
+        want.extend([50, 50]);
+        want.extend([40; 8]); // refeita no 5º turno dele (turno 10): mais 3 golpes
+        want.extend([30, 30]);
+        want.extend([20; 8]); // refeita no 10º turno dele (turno 20)
+        want.extend([10, 10, 0]);
+        assert_eq!(mob_hp, want);
+        assert_eq!((log.turns, log.win, log.final_hp), (29, true, 30));
+    }
+
+    #[test]
+    fn barrier_excess_does_not_reach_hp() {
+        let b = with_effects(mob(10, [0; 4], [0; 4]), &[("barrier", 1)]);
+        let (_, t) = trace(&me(100, [50, 0, 0, 0], [0; 4]), &b);
+        assert_eq!(t[0].1, 10);
+    }
+
+    #[test]
+    fn poison_starts_on_the_monsters_first_turn_and_ticks_before_mine() {
+        let b = with_effects(mob(30, [5, 0, 0, 0], [0; 4]), &[("poison", 7)]);
+        let (log, t) = trace(&me(100, [10, 0, 0, 0], [0; 4]), &b);
+        assert_eq!(t.iter().map(|x| x.0).collect::<Vec<_>>(), vec![100, 95, 88, 83, 76]);
+        assert_eq!((log.turns, log.win, log.final_hp), (5, true, 76));
+    }
+
+    #[test]
+    fn poison_can_kill_me() {
+        let b = with_effects(mob(1000, [5, 0, 0, 0], [0; 4]), &[("poison", 15)]);
+        // Iniciativa minha: o monstro de 1000 HP agiria primeiro no desempate por HP máximo.
+        let m = CombatStats { initiative: 1, ..me(20, [10, 0, 0, 0], [0; 4]) };
+        let (log, t) = trace(&m, &b);
+        assert_eq!((log.turns, log.win, log.final_hp), (3, false, 0));
+        assert_eq!(t[2], (0, 990), "morto pelo veneno antes de atacar");
+    }
+
+    #[test]
+    fn antipoison_reduces_until_uses_run_out() {
+        let b = with_effects(mob(40, [0; 4], [0; 4]), &[("poison", 10)]);
+        let m = CombatStats { antipoison: 6, antipoison_uses: 1, ..me(100, [10, 0, 0, 0], [0; 4]) };
+        let (log, t) = trace(&m, &b);
+        assert_eq!(t.iter().map(|x| x.0).collect::<Vec<_>>(), vec![100, 100, 96, 96, 92, 92, 88]);
+        assert!(log.win);
+    }
+
+    #[test]
+    fn estimate_fight_agrees_with_the_simulator_when_nobody_crits() {
+        let m = me(100, [10, 0, 0, 0], [0; 4]);
+        for b in [
+            with_effects(mob(60, [5, 0, 0, 0], [0; 4]), &[("barrier", 25)]),
+            with_effects(mob(30, [5, 0, 0, 0], [0; 4]), &[("poison", 7)]),
+            with_effects(mob(1000, [5, 0, 0, 0], [0; 4]), &[("poison", 15)]),
+        ] {
+            let (log, _) = trace(&m, &b);
+            let out = estimate_fight(&m, &b);
+            assert_eq!((out.win, out.hp_final), (log.win, if log.win { log.final_hp } else { 0 }), "{:?}", b.effects);
+        }
+    }
+
+    #[test]
+    fn an_unknown_effect_is_not_modeled() {
+        use crate::world::effects::{mob_effects, MobEffects};
+        let plain = mob(1, [0; 4], [0; 4]);
+        assert_eq!(mob_effects(&plain), Some(MobEffects::default()));
+        let both = with_effects(plain.clone(), &[("barrier", 100), ("poison", 20)]);
+        assert_eq!(mob_effects(&both), Some(MobEffects { barrier: 100, poison: 20 }));
+        assert_eq!(mob_effects(&with_effects(plain, &[("poison", 20), ("burn", 5)])), None);
     }
 
     fn mob_ci(hp: i32, atk: [i32; 4], crit: i32, init: i32) -> Monster {

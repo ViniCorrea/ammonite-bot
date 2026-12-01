@@ -1,5 +1,6 @@
 pub mod models;
 pub mod combat;
+pub mod effects;
 pub mod knowledge;
 pub mod cache;
 pub mod loader;
