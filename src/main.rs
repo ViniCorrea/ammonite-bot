@@ -200,7 +200,10 @@ async fn main() {
             for task in ui_tasks.into_iter().flatten() {
                 task.abort();
             }
-            live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
+            // Sem UI a frota também sai sozinha (fim normal): aí não houve parada a anunciar.
+            if switch.shutting_down() {
+                live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
+            }
         }
         BootMode::Plan => unreachable!("tratado antes do boot dos personagens"),
         BootMode::Interactive => {

@@ -144,7 +144,9 @@ export function Health(): JSX.Element | null {
   if (!data) return null;
 
   const { characters, health } = data;
-  const startedMs = hello ? Date.parse(hello.started_at) : NaN;
+  // "Bot no ar" conta desde o Start e só com a frota rodando, como a barra de status (o
+  // `hello.started_at` é do processo, que fica no ar mesmo parado).
+  const startedMs = data.bot.state === "running" ? Date.parse(data.bot.since) : NaN;
   const hasStart = Number.isFinite(startedMs);
   const currentLatency =
     health.latency_ms !== null && Number.isFinite(health.latency_ms) ? health.latency_ms : latencyStats.current;
@@ -165,7 +167,7 @@ export function Health(): JSX.Element | null {
             label={t.health.uptime}
             caption={hasStart ? t.health.startedAt(clockTime(startedMs)) : undefined}
           >
-            {hasStart && <span className={VALUE}>{uptime(botNow - startedMs, lang)}</span>}
+            <span className={VALUE}>{hasStart ? uptime(botNow - startedMs, lang) : "—"}</span>
           </KpiCard>
 
           <KpiCard

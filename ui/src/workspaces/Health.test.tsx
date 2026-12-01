@@ -102,6 +102,7 @@ it("renders_uptime_versions_supervisor_table_and_trips", () => {
 
   seed({
     snap: {
+      bot: { state: "running", since: iso(NOW - 2 * 3_600_000 - 5 * 60_000), ended: null },
       characters: [
         character({ name: "Ayla", role: "fighter" }),
         character({
@@ -134,7 +135,7 @@ it("renders_uptime_versions_supervisor_table_and_trips", () => {
   const { container } = render(<Health />);
 
   // KPIs: uptime, versões, total de disparos do circuit-breaker e latência/cota.
-  expect(container).toHaveTextContent("3h 12m");
+  expect(container).toHaveTextContent("2h 5m");
   expect(container).toHaveTextContent("0.1.0");
   expect(container).toHaveTextContent("v4");
   expect(screen.getByTestId("health-trips-total")).toHaveTextContent("4");
@@ -289,4 +290,12 @@ it("includes_fresh_errors_at_exact_minute_boundary_and_sorts_invalid_trip_timest
   ]);
   // O KPI de último disparo mostra o disparo válido mais recente ("Ayla"), não o inválido.
   expect(screen.getByText(/Ayla · /)).toBeInTheDocument();
+});
+
+it("claims_no_bot_uptime_while_the_bot_is_stopped", () => {
+  seed({ snap: { bot: { state: "stopped", since: iso(NOW - 3_600_000), ended: null } } });
+  const { container } = render(<Health />);
+  expect(container).toHaveTextContent("Bot uptime");
+  expect(container).not.toHaveTextContent("3h 12m");
+  expect(container).not.toHaveTextContent("started at");
 });

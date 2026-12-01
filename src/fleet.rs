@@ -76,6 +76,11 @@ impl BotSwitch {
         self.0.telemetry.bot(BotView { state, since: chrono::Utc::now().to_rfc3339(), ended });
     }
 
+    /// Houve pedido de desligamento do processo?
+    pub fn shutting_down(&self) -> bool {
+        self.lock().shutdown
+    }
+
     pub fn state(&self) -> BotRunState {
         self.lock().state
     }
@@ -99,12 +104,15 @@ impl BotSwitch {
     }
 
     pub fn request_stop(&self) -> Result<(), Refusal> {
-        let mut s = self.lock();
+        self.stop_locked(&mut self.lock())
+    }
+
+    fn stop_locked(&self, s: &mut Switch) -> Result<(), Refusal> {
         match s.state {
             BotRunState::Starting | BotRunState::Running => {
                 // Publica `Stopping` ANTES de ligar a flag: a UI usa essa ordem para não tratar o
                 // fim de cada personagem como parada inesperada.
-                self.publish(&mut s, BotRunState::Stopping, None);
+                self.publish(s, BotRunState::Stopping, None);
                 s.run_stop.store(true, Ordering::SeqCst);
                 Ok(())
             }
@@ -115,9 +123,12 @@ impl BotSwitch {
 
     /// Sinal do SO: para a execução atual (se houver) e faz `drive` retornar.
     pub fn request_shutdown(&self) {
-        // Ignora a recusa: parado ou já parando, só falta marcar o desligamento.
-        let _ = self.request_stop();
-        self.lock().shutdown = true;
+        // Num lock só: um Start entre parar e marcar o desligamento seria aceito e rodaria.
+        let mut s = self.lock();
+        s.shutdown = true;
+        // Ignora a recusa: parado ou já parando, não há execução a parar.
+        let _ = self.stop_locked(&mut s);
+        drop(s);
         self.0.wake.notify_one();
     }
 
@@ -482,6 +493,38 @@ mod tests {
             assert_eq!(r.switch.state(), BotRunState::Stopped, "{phase}");
             assert_eq!(r.switch.request_start().unwrap_err().code(), "shutting_down", "{phase}");
         }
+    }
+
+    #[test]
+    fn a_start_racing_the_shutdown_never_leaves_a_fleet_to_run() {
+        use std::sync::Barrier;
+        for round in 0..20_000 {
+            let switch = BotSwitch::new(Telemetry::disabled());
+            let gate = Arc::new(Barrier::new(2));
+            let (s, g) = (switch.clone(), gate.clone());
+            let starter = std::thread::spawn(move || {
+                g.wait();
+                for _ in 0..50 {
+                    let _ = s.request_start();
+                }
+            });
+            gate.wait();
+            switch.request_shutdown();
+            starter.join().unwrap();
+            // Aceito antes do desligamento → já parando; depois dele → recusado.
+            let state = switch.state();
+            assert!(matches!(state, BotRunState::Stopped | BotRunState::Stopping), "rodada {round}: {state:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_requested_shutdown_counts_as_shutting_down() {
+        let r = rig(Behaviour::Finish, true, Duration::ZERO);
+        r.switch.request_start().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), r.driver).await.unwrap().unwrap();
+        assert!(!r.switch.shutting_down(), "a frota acabou sozinha");
+        r.switch.request_shutdown();
+        assert!(r.switch.shutting_down());
     }
 
     #[tokio::test(start_paused = true)]
