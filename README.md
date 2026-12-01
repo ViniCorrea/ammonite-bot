@@ -205,6 +205,16 @@ O supervisor nunca desiste de vez de um personagem: depois de 5 reinícios numa 
 
 ---
 
+### Efeitos de combate
+
+O simulador modela `barrier` e `poison` (do monstro) e `antipoison` (poção equipada). Cada um começa **não provado**: o monstro continua recusado até o bot conferir a regra numa luta real, que ele faz sozinho quando algum personagem passa na régua normal de combate ([ADR-0022](docs/adr/0022-efeitos-de-combate-com-autoconferencia.md)).
+
+- Estado em `effects.json` (ignorado pelo git): `unproven`, `trusted` ou `refused`.
+- Luta que divergiu ou não pôde ser julgada: gravada em `logs/effects/`, com uma linha no log (e na tela Atividade).
+- Para tentar de novo depois de corrigir uma regra, suba `RULES_VERSION` em `src/world/effects.rs`; apagar `effects.json` também zera tudo.
+
+---
+
 ## Como rodar
 
 Pré-requisitos: Rust (edição 2024) e um token da API do ArtifactsMMO.

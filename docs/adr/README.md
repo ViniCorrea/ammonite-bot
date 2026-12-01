@@ -31,6 +31,7 @@ Documento de arquitetura que originou estas decisões: [`../superpowers/specs/20
 | [0019](0019-estimador-de-combate.md) | Estimador de combate (`estimate_fight`) e seleção por gate de vitória (`best_fightable`) | Aceito | ✅ |
 | [0020](0020-bot-como-servidor-ui.md) | Bot como servidor da interface: crate `protocol`, snapshot + eventos por WebSocket, frontend pronto para web | Aceito | 🟡 |
 | [0021](0021-bot-como-servico-ocioso.md) | O bot é um serviço que sobe parado; Start/Stop pela interface | Aceito | ✅ |
+| [0022](0022-efeitos-de-combate-com-autoconferencia.md) | Efeitos de combate (barreira, veneno) que o bot prova sozinho com uma luta real | Aceito | 🟡 |
 
 ## Status possíveis
 
