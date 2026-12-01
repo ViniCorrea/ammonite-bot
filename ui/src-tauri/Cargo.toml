@@ -1,4 +1,8 @@
 # Pacote Tauri v2 do aplicativo desktop; isolado do workspace raiz (ver `exclude` no Cargo.toml da raiz).
+# Tabela vazia: torna este pacote a própria raiz. O `exclude` da raiz não basta,
+# porque o membro "." cobre todos os subdiretórios.
+[workspace]
+
 [package]
 name = "artifacts-control"
 version = "0.1.0"
