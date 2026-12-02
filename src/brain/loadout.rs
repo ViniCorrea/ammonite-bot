@@ -598,6 +598,16 @@ fn gain_vs(k: &Knowledge, ctx: &GearCtx, mob: &Monster, base_l: &Loadout, base_o
 // ms no pior caso — irrelevante frente ao cooldown (ADR-0004); se pesar, cachear por (pool,
 // loadout, skills, estoque), que mudam raramente.
 pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
+    gear_goal_core(k, ctx, None)
+}
+
+/// Como `best_gear_goal`, mas o ganho é medido SÓ contra `mob` (não contra o alvo atual e o
+/// degrau seguinte): serve para precificar o gear que vence um monstro específico.
+pub fn best_gear_goal_against(k: &Knowledge, ctx: &GearCtx, mob: &Monster) -> Option<GearGoal> {
+    gear_goal_core(k, ctx, Some(mob))
+}
+
+fn gear_goal_core(k: &Knowledge, ctx: &GearCtx, only: Option<&Monster>) -> Option<GearGoal> {
     let owned = |code: &str| {
         ctx.pool.items.iter().any(|(c, q, _)| c == code && *q > 0) || Slot::ALL.iter().any(|s| ctx.current.get(*s) == code)
     };
@@ -621,15 +631,20 @@ pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
     // Monstros avaliados, escolhidos por (nível, código) — nunca pela posição. O `pos` aqui
     // só alimenta monsters_by_priority, cujo CONJUNTO (monstros com stats e tile) não depende
     // dele; a ordem por distância é descartada.
-    let known: Vec<&Monster> = k.monsters_by_priority(ctx.pos).into_iter().map(|(m, _)| m).collect();
-    let first_at = |lv: i32| known.iter().filter(|m| m.level == lv).min_by(|a, b| a.code.cmp(&b.code)).copied();
-    let floor = ctx.target.and_then(|t| k.monster(&t.code)).map(|m| m.level);
-    let step_lvl = known.iter().map(|m| m.level).filter(|l| floor.is_none_or(|f| *l > f)).min();
     let hp_base = ctx.base.hp;
     let mut evals: Vec<(&Monster, Loadout, Outcome)> = Vec::with_capacity(2);
-    for m in [floor.and_then(first_at), step_lvl.and_then(first_at)].into_iter().flatten() {
+    if let Some(m) = only {
         let (l, o) = best_loadout(k, ctx.base, hp_base, ctx.current, ctx.pool, m);
         evals.push((m, l, o));
+    } else {
+        let known: Vec<&Monster> = k.monsters_by_priority(ctx.pos).into_iter().map(|(m, _)| m).collect();
+        let first_at = |lv: i32| known.iter().filter(|m| m.level == lv).min_by(|a, b| a.code.cmp(&b.code)).copied();
+        let floor = ctx.target.and_then(|t| k.monster(&t.code)).map(|m| m.level);
+        let step_lvl = known.iter().map(|m| m.level).filter(|l| floor.is_none_or(|f| *l > f)).min();
+        for m in [floor.and_then(first_at), step_lvl.and_then(first_at)].into_iter().flatten() {
+            let (l, o) = best_loadout(k, ctx.base, hp_base, ctx.current, ctx.pool, m);
+            evals.push((m, l, o));
+        }
     }
     if evals.is_empty() { return None; }
 
@@ -648,6 +663,68 @@ pub fn best_gear_goal(k: &Knowledge, ctx: &GearCtx) -> Option<GearGoal> {
         }
     }
     best.map(|(_, g)| g)
+}
+
+// ---- gear_plan: o que conseguir para vencer UM monstro ----
+
+/// Teto de peças de um plano de gear (um por slot é o máximo útil; sobra folga para anéis).
+pub const GEAR_PLAN_MAX_ITEMS: usize = 12;
+
+/// Peças a conseguir (na ordem) e o esforço total em ações (cadeia + treino de cada peça).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GearPlan {
+    pub items: Vec<String>,
+    pub actions: f64,
+}
+
+/// O recorte de um personagem que `gear_plan` precisa (os mesmos campos do `GearCtx`).
+pub struct GearPlanInput<'a> {
+    pub base: &'a GearStats,
+    pub current: &'a Loadout,
+    pub pool: &'a GearPool,
+    pub level: i32,
+    pub skills: &'a Skills,
+    pub skill_xp: &'a SkillXp,
+    pub inventory: &'a [InventorySlot],
+    pub bank: &'a [ItemStack],
+}
+
+/// Some(plano) quando um loadout alcançável por fabricação passa a régua normal contra `mob`
+/// (plano vazio, esforço 0, se o que já se tem basta); None quando nenhum passa, ou o preço
+/// estoura o teto do planejador. Guloso e determinístico: repete a melhor peça contra `mob`
+/// (ganho por esforço) até a régua passar.
+// PERF: cada volta custa um best_gear_goal (milhares de estimate_fight por candidato); no
+// máximo GEAR_PLAN_MAX_ITEMS voltas, e o chamador guarda o resultado por (personagem, monstro).
+pub fn gear_plan(k: &Knowledge, input: &GearPlanInput, mob: &Monster) -> Option<GearPlan> {
+    let hp_base = input.base.hp;
+    let seconds_per_action = crate::planner::cost::SecondsPerAction::V1.gather;
+    let skip: Vec<String> = Vec::new();
+    let mut pool = input.pool.clone();
+    let mut items: Vec<String> = Vec::new();
+    let mut actions = 0.0;
+    loop {
+        let (lo, out) = best_loadout(k, input.base, hp_base, input.current, &pool, mob);
+        if safe_win(k, hp_base, &lo, &out)
+            && crate::world::knowledge::fight_accepted(k, &loadout_stats(k, input.base, hp_base, &lo), mob)
+        {
+            return Some(GearPlan { items, actions });
+        }
+        if items.len() >= GEAR_PLAN_MAX_ITEMS {
+            return None;
+        }
+        let ctx = GearCtx {
+            base: input.base, current: input.current, pool: &pool, target: None, level: input.level,
+            skills: input.skills, skill_xp: input.skill_xp, inventory: input.inventory, bank: input.bank,
+            pos: (0, 0), skip: &skip, market: None,
+        };
+        let goal = best_gear_goal_against(k, &ctx, mob)?;
+        actions += goal.effort;
+        if actions * seconds_per_action > crate::planner::cost::TRAINING_BOUND_SECONDS {
+            return None;
+        }
+        pool.items.push((goal.item.clone(), 1, Source::Inventory));
+        items.push(goal.item);
+    }
 }
 
 // Diferença atual → alvo em ações. Fontes: inventário primeiro, depois banco (vira saque).
@@ -1111,6 +1188,94 @@ mod tests {
     }
 
     fn crafter() -> Skills { Skills { mining: 1, weaponcrafting: 1, ..Default::default() } }
+
+    // ---- gear_plan: o que falta conseguir para vencer UM monstro ----
+
+    fn plan_for(k: &Knowledge, p: &GearPool, level: i32, skills: &Skills, bank: &[ItemStack], mob: &Monster) -> Option<GearPlan> {
+        let base = GearStats { hp: HP_BASE, ..Default::default() };
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "stick".into());
+        let xp = SkillXp::default();
+        gear_plan(k, &GearPlanInput { base: &base, current: &cur, pool: p, level, skills, skill_xp: &xp, inventory: &[], bank }, mob)
+    }
+
+    fn wolf(k: &Knowledge) -> Monster { k.monster("wolf").unwrap().clone() }
+    fn worn_stick() -> GearPool { pool(&[("stick", 1, Source::Worn)]) }
+
+    #[test]
+    fn a_craftable_weapon_turns_a_loss_into_a_priced_win() {
+        let k = goal_world(vec![sword("copper_sword", 20, 10)]);
+        let plan = plan_for(&k, &worn_stick(), 1, &crafter(), &[], &wolf(&k)).expect("a espada destrava o wolf");
+        assert_eq!(plan.items, vec!["copper_sword".to_string()]);
+        assert!(plan.actions >= 10.0 && plan.actions < GEAR_MAX_EFFORT_ACTIONS, "{}", plan.actions);
+    }
+
+    #[test]
+    fn a_chain_with_a_training_gap_includes_the_training_actions() {
+        let k = deep_world(vec![sword_r("skill_sword", "weaponcrafting", 2, &[("copper_ore", 5)])]);
+        let p = stick_pool();
+        let trained = plan_for(&k, &p, 1, &crafter(), &[], &wolf(&k)).expect("treina e fabrica");
+        let ready = Skills { mining: 1, weaponcrafting: 2, ..Default::default() };
+        let direct = plan_for(&k, &p, 1, &ready, &[], &wolf(&k)).unwrap();
+        assert_eq!(trained.items, vec!["skill_sword".to_string()]);
+        assert!(trained.actions > direct.actions, "{} > {}", trained.actions, direct.actions);
+    }
+
+    #[test]
+    fn two_pieces_are_needed_and_both_are_listed_in_order() {
+        // Sozinha, nenhuma peça vence; a espada fraca e a armadura juntas vencem.
+        let mut hard = mob(100, 12, [0; 4]);
+        hard.code = "hard".into();
+        let tile = |x, y, t: &str, c: &str| crate::world::models::MapTile { x, y, interactions: crate::world::models::MapInteractions { content: Some(crate::world::models::MapContent { type_: t.into(), code: c.into() }) } };
+        let rocks = crate::world::models::Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+            drops: vec![crate::world::models::DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] };
+        let k = Knowledge::build(vec![rocks], vec![tile(2, 0, "resource", "copper_rocks"), tile(4, 0, "workshop", "weaponcrafting"), tile(1, 0, "monster", "hard")],
+            vec![hard.clone()], vec![gear("stick", "weapon", &[("attack_earth", 4)]), gear("copper_ore", "resource", &[]),
+            sword("copper_sword", 14, 6), craftable("iron_armor", "body_armor", &[("res_earth", 60)], 1, "weaponcrafting", 1, &[("copper_ore", 4)])]);
+        let plan = plan_for(&k, &worn_stick(), 1, &crafter(), &[], &hard).expect("as duas peças");
+        assert_eq!(plan.items.len(), 2, "{:?}", plan.items);
+        assert!(plan.items.contains(&"copper_sword".to_string()) && plan.items.contains(&"iron_armor".to_string()));
+    }
+
+    #[test]
+    fn already_beating_the_monster_costs_nothing() {
+        let k = goal_world(vec![]);
+        let chicken = k.monster("chicken").unwrap().clone();
+        assert_eq!(plan_for(&k, &worn_stick(), 1, &crafter(), &[], &chicken), Some(GearPlan { items: vec![], actions: 0.0 }));
+    }
+
+    #[test]
+    fn no_craftable_item_helps_returns_none() {
+        let k = goal_world(vec![sword("tiny_sword", 5, 2)]);
+        assert_eq!(plan_for(&k, &worn_stick(), 1, &crafter(), &[], &wolf(&k)), None);
+    }
+
+    #[test]
+    fn items_above_the_character_level_or_conditions_are_ignored() {
+        let high = craftable("high_sword", "weapon", &[("attack_earth", 30)], 10, "weaponcrafting", 1, &[("copper_ore", 5)]);
+        let k = goal_world(vec![high]);
+        assert_eq!(plan_for(&k, &worn_stick(), 1, &crafter(), &[], &wolf(&k)), None);
+        assert!(plan_for(&k, &worn_stick(), 10, &crafter(), &[], &wolf(&k)).is_some());
+    }
+
+    #[test]
+    fn an_owned_piece_in_the_bank_is_free() {
+        let k = goal_world(vec![sword("copper_sword", 20, 10)]);
+        let mut p = worn_stick();
+        p.items.push(("copper_sword".into(), 1, Source::Bank));
+        let plan = plan_for(&k, &p, 1, &crafter(), &[], &wolf(&k)).expect("já tem");
+        assert_eq!(plan, GearPlan { items: vec![], actions: 0.0 });
+    }
+
+    #[test]
+    fn result_is_deterministic_and_capped() {
+        let k = goal_world(vec![sword("copper_sword", 20, 10), sword("big_sword", 20, 30)]);
+        let first = plan_for(&k, &worn_stick(), 1, &crafter(), &[], &wolf(&k));
+        for _ in 0..5 {
+            assert_eq!(plan_for(&k, &worn_stick(), 1, &crafter(), &[], &wolf(&k)), first);
+        }
+        assert!(first.unwrap().items.len() <= GEAR_PLAN_MAX_ITEMS);
+    }
 
     #[test]
     fn gear_goal_picks_craftable_upgrade_with_best_gain_per_ingredient() {
