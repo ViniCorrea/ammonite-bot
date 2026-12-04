@@ -14,8 +14,8 @@
 //   cost::locked_floor — review final, I2). Sem piso (só estimativas montadas à mão), o palpite
 //   antigo: p × (UNBLOCK_WORK_FACTOR − 1) × min(1, restantes / LOCKED_TYPICAL_UNITS).
 // - Se ALGUM objetivo bloqueado não tem preço, a conquista é "bloqueada de vez": segundos = ∞,
-//   pontos/hora = 0, vai para o fim. Mas `priced_points_per_hour` (pontos/hora só sobre a parte com
-//   preço) é guardado e `assign` ainda oferece os grinds/pré-requisitos com preço dela a
+//   pontos/hora = 0, vai para o fim. Mas `priced_points_per_hour` (pontos/hora sobre a parte com
+//   preço MAIS TRAINING_BOUND_SECONDS por objetivo sem preço) é guardado e `assign` ainda oferece os grinds/pré-requisitos com preço dela a
 //   HARD_PARTIAL_FACTOR (0,5×): o trabalho conta para os pontos quando o resto destravar.
 // - Crédito de trabalho compartilhado (o mesmo (tipo, alvo) em várias conquistas conta 1x: a
 //   moagem avança todas): valor(a) = P(a) + Σ_{b ≠ a} P(b) × min(1, coberto(a→b) / S(b)), onde, para
@@ -26,7 +26,7 @@
 // - Ordem: pontos/hora decrescente (empate → código); bloqueadas de vez no fim, por código.
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::planner::cost::{BlockReason, Estimate, Prereq, WorkKind};
+use crate::planner::cost::{BlockReason, Estimate, Prereq, WorkKind, TRAINING_BOUND_SECONDS};
 use crate::world::models::{AccountAchievement, AccountObjective, Achievement};
 
 /// Máximo de personagens no mesmo spawn (monstro ou recurso) / mesma moagem compartilhável
@@ -152,7 +152,10 @@ pub fn rank(
             points_per_hour: 0.0, priced_points_per_hour: 0.0, objectives, blocked: b.reason,
         });
         keys.push(obj_keys);
-        priced.push(if b.any_priced { b.priced } else { f64::INFINITY });
+        // A parte sem preço entra no tempo como cara (o teto de treino por objetivo): sem isso os
+        // pontos INTEIROS eram divididos só pelo pedaço fácil, e uma compra de 33 s de uma
+        // conquista que não se conclui passava na frente de tudo.
+        priced.push(if b.any_priced { b.priced + b.unpriced as f64 * TRAINING_BOUND_SECONDS } else { f64::INFINITY });
     }
     // Crédito compartilhado (fórmula no cabeçalho). Lê `out` imutável, escreve depois.
     let bonus: Vec<f64> = (0..out.len()).map(|ai| {
@@ -208,6 +211,8 @@ struct Base {
     priced: f64,
     any_priced: bool,
     hard: bool,
+    // Objetivos sem preço nenhum (os que tornam a conquista bloqueada de vez).
+    unpriced: usize,
     reason: Option<BlockReason>,
 }
 
@@ -216,6 +221,7 @@ fn base_seconds(objectives: &[RankedObjective]) -> Base {
     // Pré-requisito → o maior preço pedido (o mesmo passo de treino pode ter alvos diferentes).
     let mut distinct: BTreeMap<&Prereq, f64> = BTreeMap::new();
     let (mut reason, mut hard, mut any_priced) = (None, false, false);
+    let mut unpriced = 0;
     for o in objectives {
         match &o.estimate {
             Estimate::Work { seconds, .. } => { sum += seconds; any_priced = true; }
@@ -231,12 +237,15 @@ fn base_seconds(objectives: &[RankedObjective]) -> Base {
                             *paid = *s;
                         }
                     }
-                    _ => hard = true,
+                    _ => {
+                        hard = true;
+                        unpriced += 1;
+                    }
                 }
             }
         }
     }
-    Base { priced: sum.min(MAX_SECONDS * 4.0), any_priced, hard, reason }
+    Base { priced: sum.min(MAX_SECONDS * 4.0), any_priced, hard, unpriced, reason }
 }
 
 // ---- Distribuição ----
@@ -1031,11 +1040,28 @@ mod tests {
         assert!(r[0].hard_blocked());
         assert_eq!(r[0].points_per_hour, 0.0);
         assert_eq!(r[0].blocked, Some(BlockReason::Unsupported));
-        assert_eq!(r[0].priced_points_per_hour, 4.0);
+        // O objetivo sem preço entra no tempo como o teto de treino (12 h).
+        let rate = 4.0 * 3600.0 / (3600.0 + 12.0 * 3600.0);
+        assert!((r[0].priced_points_per_hour - rate).abs() < 1e-9, "{}", r[0].priced_points_per_hour);
         let m = assign(&r, &names(&["Ana"]), &HashMap::new(), 0);
         assert_eq!(m["Ana"].achievement, "mixed");
         assert_eq!(m["Ana"].objective, 0);
-        assert!((m["Ana"].value - 2.0).abs() < 1e-9, "{}", m["Ana"].value);
+        assert!((m["Ana"].value - rate / 2.0).abs() < 1e-9, "{}", m["Ana"].value);
+    }
+
+    // Ao vivo (2026-12-04): comprar couro (33 s) de uma conquista que não pode ser concluída
+    // aparecia a 109 pontos/hora e passava na frente de tudo.
+    #[test]
+    fn a_quick_part_of_a_blocked_achievement_does_not_outrank_a_real_one() {
+        let blocked_one = ach("tanners", 2, vec![obj("npc_buy", Some("leather"), 25), obj("npc_buy", Some("snakeskin"), 25)]);
+        let real = ach("lumber", 1, vec![obj("gathering", Some("ash"), 100)]);
+        let r = run(&[blocked_one, real], &[], &table(&[
+            ("tanners", 0, work(33.0, &["Ana"], kill("chicken"))),
+            ("tanners", 1, blk(BlockReason::NotAfford, None, None)),
+            ("lumber", 0, work(36_000.0, &["Ana"], kill("wolf"))),
+        ]));
+        let m = assign(&r, &names(&["Ana"]), &HashMap::new(), 0);
+        assert_eq!(m["Ana"].achievement, "lumber", "{r:?}");
     }
 
     // ---- assign: valor do pré-requisito, identidade da meta, vagas por spawn ----
