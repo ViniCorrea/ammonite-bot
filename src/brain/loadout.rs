@@ -651,6 +651,8 @@ fn gear_goal_core(k: &Knowledge, ctx: &GearCtx, only: Option<&Monster>) -> Optio
     let mut cands: Vec<(&crate::world::models::Item, ChainEffort)> = k.items()
         .filter(|it| !Slot::for_item_type(&it.type_).is_empty()
             && it.craft.is_some()
+            // Para vencer um monstro específico só vale equipamento durável.
+            && !(only.is_some() && is_consumable(k, &it.code))
             && it.level <= ctx.level
             && it.equippable(ctx.level, ctx.skills)
             && !owned(&it.code)
@@ -724,11 +726,32 @@ pub struct GearPlanInput<'a> {
     pub bank: &'a [ItemStack],
 }
 
-/// O que se possui já tem um loadout que passa a régua normal contra `mob`?
+// Consumível de slot utility: gasto nas lutas, não é equipamento.
+fn is_consumable(k: &Knowledge, code: &str) -> bool {
+    k.item(code).is_some_and(|i| Slot::for_item_type(&i.type_).contains(&Slot::Utility1))
+}
+
+// O pool e o loadout só com equipamento durável (sem poções).
+// PERF: clona o pool (dezenas de linhas) e o loadout; roda onde já há um best_loadout, bem mais caro.
+fn durable(k: &Knowledge, current: &Loadout, pool: &GearPool) -> (Loadout, GearPool) {
+    let mut loadout = current.clone();
+    for slot in [Slot::Utility1, Slot::Utility2] {
+        loadout.set(slot, String::new());
+    }
+    loadout.utility1_qty = 0;
+    loadout.utility2_qty = 0;
+    let mut kept = pool.clone();
+    kept.items.retain(|(code, _, _)| !is_consumable(k, code));
+    (loadout, kept)
+}
+
+/// O que se possui já tem um loadout DURÁVEL (sem contar poções) que passa a régua normal contra
+/// `mob`?
 // PERF: um best_loadout + Monte Carlo; microssegundos a poucos milissegundos.
 pub fn pool_beats(k: &Knowledge, base: &GearStats, current: &Loadout, pool: &GearPool, mob: &Monster) -> bool {
     let hp_base = base.hp;
-    let (lo, out) = best_loadout(k, base, hp_base, current, pool, mob);
+    let (current, pool) = durable(k, current, pool);
+    let (lo, out) = best_loadout(k, base, hp_base, &current, &pool, mob);
     safe_win(k, hp_base, &lo, &out)
         && crate::world::knowledge::fight_accepted(k, &loadout_stats(k, base, hp_base, &lo), mob)
 }
@@ -777,20 +800,21 @@ pub fn hunt_table(
 pub fn gear_plan(k: &Knowledge, input: &GearPlanInput, mob: &Monster) -> Option<GearPlan> {
     let seconds_per_action = crate::planner::cost::SecondsPerAction::V1.gather;
     let skip: Vec<String> = Vec::new();
-    let mut pool = input.pool.clone();
+    // Um plano que dependesse de poção deixaria de vencer depois de poucas lutas.
+    let (current, mut pool) = durable(k, input.current, input.pool);
     let mut items: Vec<String> = Vec::new();
     let mut actions = 0.0;
     loop {
-        if pool_beats(k, input.base, input.current, &pool, mob) {
+        if pool_beats(k, input.base, &current, &pool, mob) {
             return Some(GearPlan { items, actions });
         }
         if items.len() >= GEAR_PLAN_MAX_ITEMS {
             return None;
         }
         // Cada peça nova pode abrir monstros mais fortes (e os materiais deles).
-        let hunts = hunt_table(k, input.base, input.current, &pool, &|_| false);
+        let hunts = hunt_table(k, input.base, &current, &pool, &|_| false);
         let ctx = GearCtx {
-            hunts: &hunts, base: input.base, current: input.current, pool: &pool, target: None, level: input.level,
+            hunts: &hunts, base: input.base, current: &current, pool: &pool, target: None, level: input.level,
             skills: input.skills, skill_xp: input.skill_xp, inventory: input.inventory, bank: input.bank,
             pos: (0, 0), skip: &skip, market: None,
         };
@@ -1399,6 +1423,21 @@ mod tests {
             sword("copper_sword", 14, 6), craftable("iron_armor", "body_armor", &[("res_earth", 60)], 1, "weaponcrafting", 1, &[("copper_ore", 4)])]);
         let plan = plan_for(&k, &worn_stick(), 1, &crafter(), &[], &hard).expect("nenhuma vence sozinha; juntas sim");
         assert_eq!(plan.items.len(), 2, "{:?}", plan.items);
+    }
+
+    // Poção é gasta na luta: um plano que dependa dela deixaria de vencer depois de poucas.
+    #[test]
+    fn a_consumable_potion_is_not_gear_for_a_plan() {
+        let potion = craftable("war_potion", "utility", &[("attack_earth", 30)], 1, "weaponcrafting", 1, &[("copper_ore", 2)]);
+        let k = goal_world(vec![potion]);
+        assert_eq!(plan_for(&k, &worn_stick(), 1, &crafter(), &[], &wolf(&k)), None, "não se fabrica poção como gear");
+        let mut owned = worn_stick();
+        owned.items.push(("war_potion".into(), 5, Source::Inventory));
+        assert_eq!(plan_for(&k, &owned, 1, &crafter(), &[], &wolf(&k)), None, "nem as que já se tem contam");
+        let base = GearStats { hp: HP_BASE, ..Default::default() };
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "stick".into());
+        assert!(!pool_beats(&k, &base, &cur, &owned, &wolf(&k)));
     }
 
     #[test]

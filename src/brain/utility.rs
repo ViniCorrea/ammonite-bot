@@ -603,6 +603,30 @@ fn equip_loadout_step(plan: &LoadoutPlan, s: &WorldState) -> Step {
 
 // Objetivo de gear deste tick (ver loadout::best_gear_goal). `pt` = alvo do EquipLoadout.
 fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>, hunts: &HuntTable) -> Option<GearGoal> {
+    let goal = gear_goal_with(s, pt, hunts)?;
+    if gear_preempts(&goal) {
+        return Some(goal);
+    }
+    // Meta sem preferência não troca o equipamento para caçar (ver TickCache). Se o passo dela é
+    // uma caça que o VESTIDO não faz, ela ficaria parada para sempre: escolhe de novo caçando só
+    // o que o vestido vence (de vida cheia).
+    // PERF: no pior caso um 2º best_gear_goal no tick; só quando a 1ª meta pede essa caça.
+    let full = CombatStats { hp: s.max_hp, ..s.stats };
+    let worn_beats = |monster: &str| {
+        s.knowledge.fight_target_excluding(&full, Some(monster), s.pos, &lost_with_current_gear(s))
+            .is_some_and(|(c, _)| c == monster)
+    };
+    match gear_candidate(s, &goal, hunts, true) {
+        Some(Candidate::GearHunt { monster, .. }) if !worn_beats(&monster) => {
+            let mut near = hunts.clone();
+            near.retain(|_, h| worn_beats(&h.monster));
+            gear_goal_with(s, pt, &near)
+        }
+        _ => Some(goal),
+    }
+}
+
+fn gear_goal_with(s: &WorldState, pt: Option<&PotentialTarget>, hunts: &HuntTable) -> Option<GearGoal> {
     let market = market_ctx(s);
     best_gear_goal(s.knowledge, &GearCtx {
         base: &s.base, current: s.loadout, pool: s.gear_pool, target: pt,
@@ -1318,7 +1342,12 @@ impl TickCache {
         // Caça em andamento: a da conquista; senão a da meta de gear, mas só quando ela tem
         // preferência (senão a task e o farm de sempre mandam no equipamento). A meta é escolhida
         // com o `pt` original, então vestir-se para a caça não a muda (sem vai e volta).
+        // Uma luta FIXADA pelo operador manda no equipamento: nenhuma caça de gear comum o toma.
+        let pinned_fight = s.achievement.is_some_and(|a| a.pinned) && crate::brain::achieve::goal_monster(s).is_some();
         let hunting = crate::brain::achieve::hunting_monster(s, &hunts).or_else(|| {
+            if pinned_fight {
+                return None;
+            }
             let g = goal.as_ref().filter(|g| gear_preempts(g))?;
             match gear_candidate(s, g, &hunts, true)? {
                 Candidate::GearHunt { monster, .. } => Some(monster),
@@ -2440,6 +2469,63 @@ mod tests {
         let s = acquire_state(&k, &spare, pool, (0, 0));
         assert!(!candidates(&s).any(|c| matches!(c, Candidate::EquipLoadout { .. })), "{:?}", candidates(&s).collect::<Vec<_>>());
         assert_eq!(decide(&s), Some(hunt()));
+    }
+
+    // Duas espadas, uma por elemento: o chicken (que dá a pena) resiste a fogo; o wolf e o bear
+    // resistem a terra. `piece` é a peça de 3 penas.
+    fn two_sword_world(piece: crate::world::models::Item) -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, RecipeItem};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mon = |code: &str, level: i32, hp: i32, atk: i32, res_fire: i32, res_earth: i32| crate::world::models::Monster {
+            critical_strike: 0, initiative: 0, effects: vec![], code: code.into(), name: code.into(), level, hp,
+            attack_fire: 0, attack_earth: atk, attack_water: 0, attack_air: 0,
+            res_fire, res_earth, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
+        };
+        let mut chicken = mon("chicken", 1, 30, 5, 100, 0);
+        chicken.drops = vec![DropRate { code: "feather".into(), rate: 10, min_quantity: 1, max_quantity: 1 }];
+        let mut piece = piece;
+        piece.craft = Some(CraftInfo { skill: "weaponcrafting".into(), level: 1, quantity: 1,
+            items: vec![RecipeItem { code: "feather".into(), quantity: 3 }] });
+        Knowledge::build(vec![],
+            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(8, 8, "monster", "bear"),
+                 tile(5, 5, "bank", "bank"), tile(1, 1, "workshop", "weaponcrafting")],
+            vec![chicken, mon("wolf", 5, 60, 20, 0, 100), mon("bear", 8, 100, 30, 0, 100)],
+            vec![gi("fire_sword", "weapon", &[("attack_fire", 20)]), gi("earth_sword", "weapon", &[("attack_earth", 20)]),
+                 gi("feather", "resource", &[]), piece],
+        )
+    }
+
+    fn two_sword_state(k: &Knowledge) -> WorldState<'_> {
+        let pool = gpool(&[("fire_sword", 1, Source::Worn), ("earth_sword", 1, Source::Inventory)]);
+        let mut s = gear_state(k, worn(&[(Slot::Weapon, "fire_sword")]), pool, (0, 0));
+        s.inventory = Box::leak(inv(&[("earth_sword", 1)]).into_boxed_slice());
+        s.skills = Skills { mining: 1, weaponcrafting: 1, ..Default::default() };
+        s
+    }
+
+    // Ganho pequeno (sem preferência) não troca o equipamento para caçar; então a meta não pode
+    // ficar presa numa caça que o que está vestido não faz.
+    #[test]
+    fn a_minor_upgrade_never_waits_on_a_hunt_it_will_not_dress_for() {
+        let k = two_sword_world(gi("pad_hat", "helmet", &[("res_earth", 15)]));
+        let s = two_sword_state(&k);
+        let goal = current_gear_goal(&s);
+        assert!(!goal.as_ref().is_some_and(gear_preempts), "pré-condição: melhoria sem preferência: {goal:?}");
+        assert!(goal.is_none() || candidates(&s).any(|c| is_gear_candidate(&c)), "meta sem passo: {goal:?}");
+    }
+
+    // O operador fixou "matar wolf": uma caça de gear comum não pode tirar o equipamento da meta.
+    #[test]
+    fn an_ordinary_hunt_does_not_take_the_gear_from_a_pinned_fight() {
+        use crate::planner::cost::WorkKind;
+        let k = two_sword_world(gi("big_blade", "weapon", &[("attack_fire", 40)]));
+        let goal = Box::leak(Box::new(crate::planner::rank::Goal { achievement: "a".into(), objective: 0,
+            kind: WorkKind::Kill { monster: "wolf".into() }, prerequisite: None, value: 1.0, since: 0 }));
+        let mut s = two_sword_state(&k);
+        s.achievement = Some(crate::brain::achieve::GoalView { goal, remaining: 10, pinned: true });
+        assert!(current_gear_goal(&s).is_some_and(|g| gear_preempts(&g)), "pré-condição: a lâmina destrava o bear");
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::EquipLoadout { ref target, .. } if target == "chicken")));
+        assert!(matches!(decide(&s), Some(Candidate::Achieve { .. })), "{:?}", decide(&s));
     }
 
     #[test]
