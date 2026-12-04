@@ -1,7 +1,7 @@
 use crate::brain::step::Step;
-use crate::brain::training::{best_training, TrainAction, TrainPlan};
+use crate::brain::training::{best_training, best_training_hunting, TrainAction, TrainPlan};
 use crate::brain::profile::CharacterProfile;
-use crate::brain::loadout::{best_gear_goal, plan_swap, potential_target_excluding, GearCtx, GearGoal, GearPool, LoadoutPlan, PotentialTarget};
+use crate::brain::loadout::{best_gear_goal, best_loadout, hunt_table, plan_swap, potential_target_excluding, GearCtx, GearGoal, GearPool, LoadoutPlan, PotentialTarget};
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
 use crate::world::knowledge::Knowledge;
@@ -9,7 +9,7 @@ use crate::world::models::CraftInfo;
 use crate::world::market::{may_spend, BuyOffer, Market, OfferSource, SellRoute, DAILY_SPEND_CAP, GOLD_RESERVE};
 use crate::world::models::GeOrder;
 use crate::brain::selling::{ingredient_codes, surplus_to_sell, SellPlan};
-use crate::world::resolver::{resolve_batched, MarketCtx, Need, Owned, MAX_DEPTH};
+use crate::world::resolver::{resolve_batched, resolve_batched_hunting, HuntTable, MarketCtx, Need, Owned, MAX_DEPTH};
 use crate::world::skills::SkillXp;
 use crate::brain::account::{BoardView, Request, RequestId};
 use crate::brain::requests::{producer_effort, FULFILL_MAX_EFFORT_ACTIONS};
@@ -111,6 +111,8 @@ pub enum Candidate {
     // dado pelo resolvedor em lote por craft (resolve_batched) a cada tick.
     GearCraft { code: String, tile: (i32, i32) },  // code = ITEM a fabricar (intermediário ou o gear)
     GearGather { code: String, tile: (i32, i32) }, // code = RECURSO do ingrediente que falta
+    // Lutar por um material que a meta de gear precisa e só cai de monstro.
+    GearHunt { monster: String, item: String, tile: (i32, i32) },
     GearWithdraw { items: Vec<(String, i32)> },    // ingredientes/intermediários da cadeia no banco
     // Treino de skill (só a serviço da meta de gear): a cadeia está bloqueada por `skill`. A
     // `action` é a atividade de best_training, com o tile escolhido do pos REAL.
@@ -204,6 +206,7 @@ impl Candidate {
             Candidate::Gather { .. } => 1,
             Candidate::GearCraft { .. } => 3,
             Candidate::GearGather { .. } => 1,
+            Candidate::GearHunt { .. } => 2,
             Candidate::GearWithdraw { .. } => 3,
             Candidate::Train { .. } => 1,
             Candidate::GearStage { .. } => 4,
@@ -392,7 +395,8 @@ pub(crate) fn nearest_tile(tiles: &[(i32, i32)], pos: (i32, i32)) -> Option<(i32
 
 // Fight viável a HP cheio, mas bloqueado pelo estado atual (piso de HP ou margem do estimador).
 // PERF: roda best_fightable 2x por tick; custo desprezível frente ao cooldown (ver ADR-0004).
-fn fight_blocked_by_hp(s: &WorldState) -> bool {
+// `hunting` = monstro que a meta de gear (ou a de conquista) está caçando neste tick.
+fn fight_blocked_by_hp(s: &WorldState, hunting: Option<&str>) -> bool {
     let full = CombatStats { hp: s.max_hp, ..s.stats };
     let task_monster = active_task_monster(s);
     let viable_when_full = s.knowledge.fight_target_excluding(&full, task_monster, s.pos, &lost_with_current_gear(s)).is_some();
@@ -401,7 +405,7 @@ fn fight_blocked_by_hp(s: &WorldState) -> bool {
     if viable_when_full && !viable_now && s.hp < s.max_hp { return true; }
     // Meta de conquista de luta (slice 6): o monstro DELA vence a HP cheio mas não agora (ainda que
     // um mais fraco seja seguro já) → descansar, em vez de gastar o tick num monstro qualquer.
-    let Some(m) = crate::brain::achieve::goal_monster(s) else { return false };
+    let Some(m) = crate::brain::achieve::goal_monster(s).or(hunting) else { return false };
     let banned = lost_with_current_gear(s);
     let goal_full = s.knowledge.fight_target_excluding(&full, Some(m), s.pos, &banned).is_some_and(|(c, _)| c == m);
     let goal_now = hp_frac(s) >= FIGHT_HP_FLOOR
@@ -598,12 +602,12 @@ fn equip_loadout_step(plan: &LoadoutPlan, s: &WorldState) -> Step {
 }
 
 // Objetivo de gear deste tick (ver loadout::best_gear_goal). `pt` = alvo do EquipLoadout.
-fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
+fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>, hunts: &HuntTable) -> Option<GearGoal> {
     let market = market_ctx(s);
     best_gear_goal(s.knowledge, &GearCtx {
         base: &s.base, current: s.loadout, pool: s.gear_pool, target: pt,
         level: s.level, skills: &s.skills, skill_xp: &s.skill_xp, inventory: s.inventory,
-        hunts: &crate::world::resolver::HuntTable::new(), bank: s.bank_all, pos: s.pos, skip: s.skip_gear, market: market.as_ref(),
+        hunts, bank: s.bank_all, pos: s.pos, skip: s.skip_gear, market: market.as_ref(),
     })
 }
 
@@ -624,13 +628,41 @@ pub fn gear_goal_item(s: &WorldState) -> Option<String> {
 // para o log, o orçamento de ações (brain::budget) e o skip-list em caso de falha.
 pub fn current_gear_goal(s: &WorldState) -> Option<GearGoal> {
     let pt = potential(s);
-    gear_goal(s, pt.as_ref())
+    gear_goal(s, pt.as_ref(), &hunts_for(s))
+}
+
+/// O que este personagem sabe caçar neste tick: monstros que vence com o que possui, fora os que
+/// já o derrotaram com o equipamento que seria usado.
+// PERF: um hunt_table (pool_beats por monstro com drop útil) por chamada; o tick calcula no
+// TickCache e reusa.
+pub(crate) fn hunts_for(s: &WorldState) -> HuntTable {
+    let lost = |code: &str| {
+        s.knowledge.monster(code).is_some_and(|mob| {
+            s.lost_fights.iter().any(|(c, _)| c == code) && {
+                let (loadout, _) = best_loadout(s.knowledge, &s.base, s.base.hp, s.loadout, s.gear_pool, mob);
+                let sig = crate::gear::gear_signature(&loadout);
+                s.lost_fights.iter().any(|(c, g)| c == code && *g == sig)
+            }
+        })
+    };
+    hunt_table(s.knowledge, &s.base, s.loadout, s.gear_pool, &lost)
+}
+
+// O passo de lutar por um material. Só com o que está VESTIDO já dando conta e HP acima do piso
+// (senão o EquipLoadout ou o Rest vêm antes); `relaxed` = só para saber se existe caça.
+fn hunt_candidate(s: &WorldState, monster: &str, item: &str, relaxed: bool) -> Option<Candidate> {
+    let tile = nearest_tile(s.knowledge.monster_tiles(monster), s.pos)?;
+    let ready = relaxed
+        || (hp_frac(s) >= FIGHT_HP_FLOOR
+            && s.knowledge.fight_target_excluding(&s.stats, Some(monster), s.pos, &lost_with_current_gear(s))
+                .is_some_and(|(c, _)| c == monster));
+    ready.then(|| Candidate::GearHunt { monster: monster.to_string(), item: item.to_string(), tile })
 }
 
 // Candidato a serviço da meta de gear do tick (só esses gastam o orçamento da meta).
 // BuyItem conta: comprar é um passo da meta (GoalBudget gasta o orçamento dela).
 pub fn is_gear_candidate(c: &Candidate) -> bool {
-    matches!(c, Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearWithdraw { .. }
+    matches!(c, Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearHunt { .. } | Candidate::GearWithdraw { .. }
         | Candidate::Train { .. } | Candidate::GearStage { .. } | Candidate::BuyItem { .. })
 }
 
@@ -662,18 +694,19 @@ pub fn gear_goal_summary(s: &WorldState) -> String {
 // sacar do banco (capado ao espaço livre) ou treinar a skill que bloqueia. A ESCOLHA da meta
 // independe do pos (best_gear_goal); o pos só escolhe tiles aqui.
 // PERF: 1 resolve por tick (O(nós × recursos)) + best_training só quando bloqueado; cold path.
-pub(crate) fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
+pub(crate) fn gear_candidate(s: &WorldState, goal: &GearGoal, hunts: &HuntTable, relaxed: bool) -> Option<Candidate> {
     let owned = Owned { inventory: s.inventory, bank: s.bank_all };
     // Mesmo mercado da escolha da meta (best_gear_goal): o passo segue o caminho que o esforço
     // da meta assumiu (comprar onde comprar venceu).
     let market = market_ctx(s);
-    match resolve_batched(s.knowledge, &s.skills, &owned, &goal.item, 1, market.as_ref()).next {
+    match resolve_batched_hunting(s.knowledge, &s.skills, &owned, &goal.item, 1, market.as_ref(), hunts).next {
+        Need::Hunt { monster, item, .. } => hunt_candidate(s, &monster, &item, relaxed),
         // O resolvedor para de responder Blocked quando a skill chega ao nível: o treino acaba sozinho.
         // Lacuna de CRAFT que um produtor da conta cobre (quadro de pedidos): sem candidato — a meta
         // espera o item aparecer no banco (vira Withdraw sozinha). Sem produtor / em cooldown /
         // lacuna de coleta → o treino de sempre (slice 3).
         Need::Blocked { item, qty, .. } if waits_for_request(s, &item, qty) => None,
-        Need::Blocked { skill, level, .. } => train_candidate(s, goal, &skill, level),
+        Need::Blocked { skill, level, .. } => train_candidate(s, goal, &skill, level, hunts, relaxed),
         Need::Gather { resource, .. } => nearest_tile(s.knowledge.resource_tiles(&resource), s.pos)
             .map(|tile| Candidate::GearGather { code: resource, tile }),
         Need::Craft { item, .. } => workshop_for(s, &item).map(|tile| Candidate::GearCraft { code: item, tile }),
@@ -681,7 +714,7 @@ pub(crate) fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidat
         // Comprar: só com o guarda de gasto re-checado AGORA (ouro e gasto do dia atuais) e a
         // quantidade capada (ver buy_candidate). Sem mercado o resolvedor nunca devolve Buy.
         Need::Buy { item, qty, offer } => buy_candidate(s, goal, item, qty, offer),
-        Need::Done | Need::Unresolvable | Need::Hunt { .. } => None,
+        Need::Done | Need::Unresolvable => None,
     }
 }
 
@@ -891,9 +924,9 @@ fn trimmed_keep(inventory: &[InventorySlot], per: &std::collections::BTreeMap<St
 // mesmo resolvedor em lote (coleta/sub-craft viram a ação do Train; saque vira GearWithdraw).
 // O produto possuído é tirado do estoque (como best_training faz), senão o resolvedor diria Done.
 // PERF: best_training é O(receitas × resolve); só roda quando a meta está bloqueada.
-fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> Option<Candidate> {
+fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32, hunts: &HuntTable, relaxed: bool) -> Option<Candidate> {
     let k = s.knowledge;
-    let plan = best_training(k, &s.skills, &s.skill_xp, skill, level, s.inventory, s.bank_all, s.pos)?;
+    let plan = best_training_hunting(k, &s.skills, &s.skill_xp, skill, level, s.inventory, s.bank_all, s.pos, hunts)?;
     let train = |action| Some(Candidate::Train { skill: skill.to_string(), action });
     let TrainAction::Craft { item, .. } = plan.action else { return train(plan.action) };
     let yield_ = k.recipe(&item)?.quantity;
@@ -902,12 +935,14 @@ fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> 
     let bank: Vec<ItemStack> = s.bank_all.iter().filter(|x| x.code != item).cloned().collect();
     // Treino sem mercado: os insumos do item de treino são produzidos (o XP vem de produzir;
     // comprar o item de treino não treinaria nada).
-    match resolve_batched(k, &s.skills, &Owned { inventory: &inv, bank: &bank }, &item, yield_, None).next {
+    match resolve_batched_hunting(k, &s.skills, &Owned { inventory: &inv, bank: &bank }, &item, yield_, None, hunts).next {
+        // Insumo do item de treino que só cai de monstro: caça.
+        Need::Hunt { monster, item, .. } => hunt_candidate(s, &monster, &item, relaxed),
         Need::Gather { resource, .. } => nearest_tile(k.resource_tiles(&resource), s.pos)
             .and_then(|tile| train(TrainAction::Gather { resource, tile })),
         Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| train(TrainAction::Craft { item, tile })),
         Need::Withdraw { items } => gear_withdraw(s, goal, items),
-        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable | Need::Hunt { .. } => None,
+        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
     }
 }
 
@@ -1189,6 +1224,7 @@ pub fn deposit_can_progress(s: &WorldState) -> bool {
 /// API responde 497 (estado, não falha); esses candidatos nem são emitidos.
 fn needs_room(c: &Candidate) -> bool {
     matches!(c, Candidate::Gather { .. } | Candidate::Fight { .. } | Candidate::TaskGather { .. } | Candidate::GearGather { .. }
+        | Candidate::GearHunt { .. }
         | Candidate::Train { action: TrainAction::Gather { .. }, .. }
         | Candidate::RoleTrain { step: RoleTrainStep::Act(TrainAction::Gather { .. }), .. }
         | Candidate::FulfillRequest { step: FulfillStep::Gather { .. }, .. })
@@ -1269,13 +1305,33 @@ struct TickCache {
     goal: Option<GearGoal>,
     // Meta de treino de papel (slice 5); None para Fighter/Generalist.
     role: Option<RoleTrainGoal>,
+    hunts: HuntTable,
+    // Monstro caçado neste tick (o `pt` mira nele para o EquipLoadout vestir contra ele).
+    hunting: Option<String>,
 }
 
 impl TickCache {
     fn new(s: &WorldState) -> TickCache {
         let pt = potential(s);
-        let goal = gear_goal(s, pt.as_ref());
-        TickCache { pt, goal, role: role_train_goal(s) }
+        let hunts = hunts_for(s);
+        let goal = gear_goal(s, pt.as_ref(), &hunts);
+        // Caça em andamento: a da conquista; senão a da meta de gear, mas só quando ela tem
+        // preferência (senão a task e o farm de sempre mandam no equipamento). A meta é escolhida
+        // com o `pt` original, então vestir-se para a caça não a muda (sem vai e volta).
+        let hunting = crate::brain::achieve::hunting_monster(s, &hunts).or_else(|| {
+            let g = goal.as_ref().filter(|g| gear_preempts(g))?;
+            match gear_candidate(s, g, &hunts, true)? {
+                Candidate::GearHunt { monster, .. } => Some(monster),
+                _ => None,
+            }
+        });
+        let pt = match &hunting {
+            Some(m) => potential_target_excluding(s.knowledge, &s.base, s.loadout, s.gear_pool, Some(m), s.pos, s.lost_fights)
+                .filter(|p| p.code == *m)
+                .or(pt),
+            None => pt,
+        };
+        TickCache { pt, goal, role: role_train_goal(s), hunts, hunting }
     }
 }
 
@@ -1336,13 +1392,13 @@ fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<It
         .and_then(|k| s.knowledge.task_master_tile(k, s.pos).map(|tile| Candidate::CompleteTask { kind: k, tile }));
 
     // Alvo potencial e meta de gear vêm do cache do tick (calculados 1x por decide()).
-    let gear = cache.goal.as_ref().and_then(|g| gear_candidate(s, g));
+    let gear = cache.goal.as_ref().and_then(|g| gear_candidate(s, g, &cache.hunts, false));
     let equip = equip_loadout_candidate(s, cache.pt.as_ref());
     let economy = economy_candidates(s, cache.goal.as_ref(), cache.role.as_ref());
     let role_train = cache.role.as_ref().and_then(|g| role_train_candidate(s, g));
     let fulfill = my_claim(s).and_then(|r| fulfill_candidate(s, r));
     // Meta de conquista (slice 6): vazio sem meta.
-    let achieve = crate::brain::achieve::achieve_candidates(s, cache.pt.as_ref(), false);
+    let achieve = crate::brain::achieve::achieve_candidates(s, cache.pt.as_ref(), &cache.hunts, false);
     let cancel_unbeatable = unbeatable_task_cancel(s, cache.pt.as_ref());
 
     // Mochila sem vaga: nada de coletar/lutar (497). Com banco, o Deposit (rampa ~1.0) já venceria;
@@ -1369,7 +1425,7 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
                 .expect("next_step(Deposit) sem banco: candidates() não deveria ter emitido Deposit");
             if s.pos == bank { deposit_step(s) } else { Step::Move { x: bank.0, y: bank.1 } }
         }
-        Candidate::Fight { tile, .. } => {
+        Candidate::Fight { tile, .. } | Candidate::GearHunt { tile, .. } => {
             if s.pos == *tile { Step::Fight } else { Step::Move { x: tile.0, y: tile.1 } }
         }
         Candidate::Craft { code, tile } => {
@@ -1519,7 +1575,7 @@ pub fn score(c: &Candidate, s: &WorldState) -> f64 {
     // cache do tick via score_with).
     let goal = match c {
         Candidate::GearCraft { .. } | Candidate::GearGather { .. } | Candidate::GearWithdraw { .. }
-        | Candidate::Train { .. } | Candidate::GearStage { .. } | Candidate::BuyItem { .. } => TickCache::new(s).goal,
+        | Candidate::Train { .. } | Candidate::GearStage { .. } | Candidate::BuyItem { .. } | Candidate::GearHunt { .. } => TickCache::new(s).goal,
         _ => None,
     };
     score_with(c, s, goal.as_ref())
@@ -1531,7 +1587,10 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
         Candidate::Gather { code, .. } => if is_role_resource(s, code) { ROLE_GATHER_SCORE } else { GATHER_SCORE },
         Candidate::Rest => {
             let urgency = ramp_below(hp_frac(s), REST_HP);
-            if fight_blocked_by_hp(s) { urgency.max(REST_TO_FIGHT_SCORE) } else { urgency }
+            // A caça também descansa para lutar. PERF: o cache é refeito só quando o HP está
+            // incompleto (único caso em que o descanso-para-lutar pode valer).
+            let hunting = (s.hp < s.max_hp).then(|| TickCache::new(s).hunting).flatten();
+            if fight_blocked_by_hp(s, hunting.as_deref()) { urgency.max(REST_TO_FIGHT_SCORE) } else { urgency }
         }
         Candidate::Deposit => if deposit_can_progress(s) { ramp_above(fullness(s), DEPOSIT_FULL) } else { 0.0 },
         Candidate::Fight { code, .. } => {
@@ -1548,7 +1607,7 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
         Candidate::TradeTask { .. } => TRADE_TASK_SCORE,
         Candidate::CancelTask { .. } => CANCEL_TASK_SCORE,
         Candidate::GearCraft { .. } => gear_score(GEAR_CRAFT_SCORE, PREEMPT_CRAFT, gear),
-        Candidate::GearGather { .. } => gear_score(GEAR_GATHER_SCORE, PREEMPT_GATHER, gear),
+        Candidate::GearGather { .. } | Candidate::GearHunt { .. } => gear_score(GEAR_GATHER_SCORE, PREEMPT_GATHER, gear),
         // GearStage é o pré-requisito do saque: mesmo peso.
         Candidate::GearWithdraw { .. } | Candidate::GearStage { .. } => gear_score(GEAR_WITHDRAW_SCORE, PREEMPT_WITHDRAW, gear),
         // Train sempre serve a meta de gear do tick (só nasce de gear_candidate).
@@ -2311,6 +2370,98 @@ mod tests {
             assert_eq!(next_step(&want, &s), Step::Move { x: 2, y: 0 });
             assert_eq!(next_step(&want, &acquire_state(&k, inventory, stick_pool(), (2, 0))), Step::Gather);
         }
+    }
+
+    // ---- caça de materiais ----
+
+    // chicken dropa pena; a espada de 3 penas destrava o wolf. "rod" é uma "arma" sem dano.
+    fn hunting_world() -> Knowledge {
+        use crate::world::models::{CraftInfo, DropRate, RecipeItem};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mon = |code: &str, level: i32, hp: i32, drop: Option<&str>| crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: code.to_string(), name: code.to_string(), level, hp,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0,
+            drops: drop.map(|c| DropRate { code: c.into(), rate: 1, min_quantity: 1, max_quantity: 1 }).into_iter().collect(),
+        };
+        let mut sword = gi("feather_sword", "weapon", &[("attack_earth", 20)]);
+        sword.craft = Some(CraftInfo { skill: "weaponcrafting".into(), level: 1, quantity: 1,
+            items: vec![RecipeItem { code: "feather".into(), quantity: 3 }] });
+        Knowledge::build(vec![],
+            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(5, 5, "bank", "bank"),
+                 tile(1, 1, "workshop", "weaponcrafting")],
+            vec![mon("chicken", 1, 30, Some("feather")), mon("wolf", 5, 100, None)],
+            vec![gi("wooden_stick", "weapon", &[("attack_earth", 4)]), gi("rod", "weapon", &[]), gi("feather", "resource", &[]), sword],
+        )
+    }
+
+    fn hunt() -> Candidate { Candidate::GearHunt { monster: "chicken".into(), item: "feather".into(), tile: (3, 0) } }
+
+    #[test]
+    fn a_gear_goal_hunts_then_crafts_then_dresses() {
+        let k = hunting_world();
+        let s = acquire_state(&k, &[], stick_pool(), (0, 0));
+        assert_eq!(decide(&s), Some(hunt()));
+        assert_eq!(next_step(&hunt(), &s), Step::Move { x: 3, y: 0 });
+        assert_eq!(next_step(&hunt(), &acquire_state(&k, &[], stick_pool(), (3, 0))), Step::Fight);
+        assert!(is_gear_candidate(&hunt()));
+        // Com as penas na mão: fabrica. Com a espada: veste.
+        let feathers = inv(&[("feather", 3)]);
+        let s = acquire_state(&k, &feathers, stick_pool(), (0, 0));
+        assert!(matches!(decide(&s), Some(Candidate::GearCraft { ref code, .. }) if code == "feather_sword"), "{:?}", decide(&s));
+        let made = inv(&[("feather_sword", 1)]);
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("feather_sword", 1, Source::Inventory)]);
+        assert!(matches!(decide(&acquire_state(&k, &made, pool, (0, 0))), Some(Candidate::EquipLoadout { .. })));
+    }
+
+    #[test]
+    fn hunting_waits_for_hp_and_rests() {
+        let k = hunting_world();
+        let mut s = acquire_state(&k, &[], stick_pool(), (0, 0));
+        s.hp = 40;
+        s.stats.hp = 40;
+        assert!(!candidates(&s).any(|c| c == hunt()));
+        assert_eq!(decide(&s), Some(Candidate::Rest));
+    }
+
+    #[test]
+    fn dresses_for_the_hunt_first_and_does_not_flip_back() {
+        let k = hunting_world();
+        let pool = gpool(&[("rod", 1, Source::Worn), ("wooden_stick", 1, Source::Inventory)]);
+        let held = inv(&[("wooden_stick", 1)]);
+        let mut s = gear_state(&k, worn(&[(Slot::Weapon, "rod")]), pool, (0, 0));
+        s.inventory = &held;
+        s.skills = Skills { mining: 1, weaponcrafting: 1, ..Default::default() };
+        assert!(!candidates(&s).any(|c| c == hunt()), "sem dano não se caça");
+        assert!(matches!(decide(&s), Some(Candidate::EquipLoadout { ref target, .. }) if target == "chicken"), "{:?}", decide(&s));
+        // Vestido o graveto: caça, sem querer trocar de volta.
+        let pool = gpool(&[("wooden_stick", 1, Source::Worn), ("rod", 1, Source::Inventory)]);
+        let spare = inv(&[("rod", 1)]);
+        let s = acquire_state(&k, &spare, pool, (0, 0));
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::EquipLoadout { .. })), "{:?}", candidates(&s).collect::<Vec<_>>());
+        assert_eq!(decide(&s), Some(hunt()));
+    }
+
+    #[test]
+    fn a_full_bag_deposits_and_keeps_the_hunted_material() {
+        let k = hunting_world();
+        let held = inv(&[("feather", 2), ("junk", 98)]);
+        let mut s = acquire_state(&k, &held, stick_pool(), (5, 5));
+        s.inv_count = 100;
+        assert!(!candidates(&s).any(|c| c == hunt()), "sem vaga não se luta");
+        assert_eq!(decide(&s), Some(Candidate::Deposit));
+        let step = next_step(&Candidate::Deposit, &s);
+        assert!(matches!(&step, Step::DepositExcept { keep } if keep.iter().any(|(c, _)| c == "feather")), "{step:?}");
+    }
+
+    #[test]
+    fn a_monster_lost_to_with_that_gear_is_not_hunted() {
+        let k = hunting_world();
+        let sig = crate::gear::gear_signature(worn(&[(Slot::Weapon, "wooden_stick")]));
+        let lost: &[(String, u64)] = Box::leak(vec![("chicken".to_string(), sig)].into_boxed_slice());
+        let mut s = acquire_state(&k, &[], stick_pool(), (0, 0));
+        s.lost_fights = lost;
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::GearHunt { .. })));
     }
 
     #[test]

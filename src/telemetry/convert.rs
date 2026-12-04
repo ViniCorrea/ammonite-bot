@@ -136,6 +136,7 @@ fn decision_name(candidate: &Candidate) -> &'static str {
         Candidate::CancelTask { .. } => "CancelTask",
         Candidate::GearCraft { .. } => "GearCraft",
         Candidate::GearGather { .. } => "GearGather",
+        Candidate::GearHunt { .. } => "GearHunt",
         Candidate::GearWithdraw { .. } => "GearWithdraw",
         Candidate::Train { .. } => "Train",
         Candidate::GearStage { .. } => "GearStage",

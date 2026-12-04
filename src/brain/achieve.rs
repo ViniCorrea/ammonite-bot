@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use crate::brain::loadout::{best_gear_goal_against, pool_beats, GearCtx, GearGoal, PotentialTarget};
 use crate::brain::training::{best_training, TrainAction};
 use crate::brain::utility::{
-    active_task_monster, cap_to_room, chain_per_craft, gear_candidate, market_ctx, hp_frac, hp_urgent, item_task_candidates, lost_with_current_gear,
+    active_task_monster, cap_to_room, chain_per_craft, gear_candidate, hunts_for, market_ctx, hp_frac, hp_urgent, item_task_candidates, lost_with_current_gear,
     nearest_tile, potential, qty_in, stage_keep, unbeatable_task_cancel, withdraw_needed, workshop_for, Candidate, WorldState, FIGHT_HP_FLOOR,
     GEAR_WITHDRAW_MAX_FULL,
 };
@@ -32,7 +32,7 @@ use crate::models::{CombatStats, InventorySlot, ItemStack, TaskKind};
 use crate::planner::cost::{Prereq, WorkKind};
 use crate::planner::rank::Goal;
 use crate::world::market::{may_spend, BuyOffer, SellRoute, DAILY_SPEND_CAP, GOLD_RESERVE};
-use crate::world::resolver::{resolve_batched, Need, Owned};
+use crate::world::resolver::{resolve_batched, HuntTable, Need, Owned};
 
 /// Score de TODO candidato de meta de conquista (ver a ordem em utility.rs): acima da luta/coleta
 /// da task (0.58) e da faixa de papéis (0.505–0.509), abaixo do pedido de um Fighter (0.586, review
@@ -168,9 +168,18 @@ pub(crate) fn goal_monster<'a>(s: &WorldState<'a>) -> Option<&'a str> {
     match want(s) { Some(Want::Fight(m)) => m, _ => None }
 }
 
+/// Monstro que a meta de gear da conquista está caçando (esteja o personagem pronto ou não).
+pub(crate) fn hunting_monster(s: &WorldState, hunts: &HuntTable) -> Option<String> {
+    let Some(Want::Gear(m)) = want(s) else { return None };
+    match gear_step(s, m, hunts, true)? {
+        AchieveStep::Fight { monster, .. } => Some(monster),
+        _ => None,
+    }
+}
+
 /// Candidatos da meta deste tick. `pt` = alvo potencial do tick (TickCache). `relaxed` = só para
 /// goal_stuck: conta como passo possível o equip que destravaria a luta.
-pub(crate) fn achieve_candidates(s: &WorldState, pt: Option<&PotentialTarget>, relaxed: bool) -> Vec<Candidate> {
+pub(crate) fn achieve_candidates(s: &WorldState, pt: Option<&PotentialTarget>, hunts: &HuntTable, relaxed: bool) -> Vec<Candidate> {
     let Some(w) = want(s) else { return Vec::new() };
     let wrap = |step: Option<AchieveStep>| step.map(|step| Candidate::Achieve { step }).into_iter().collect::<Vec<_>>();
     match w {
@@ -183,7 +192,7 @@ pub(crate) fn achieve_candidates(s: &WorldState, pt: Option<&PotentialTarget>, r
         Want::Recycle(item) => wrap(recycle_step(s, item)),
         Want::Buy(item) => wrap(buy_step(s, item)),
         Want::Sell(item) => wrap(sell_step(s, item)),
-        Want::Gear(m) => wrap(gear_step(s, m)),
+        Want::Gear(m) => wrap(gear_step(s, m, hunts, relaxed)),
         Want::Tasks => tasks_candidates(s, pt, relaxed),
     }
 }
@@ -227,7 +236,7 @@ pub fn goal_stuck(s: &WorldState) -> bool {
         Some(_) => {
             let r = WorldState { hp: s.max_hp, inv_count: 0, stats: CombatStats { hp: s.max_hp, ..s.stats }, ..*s };
             let pt = potential(&r);
-            achieve_candidates(&r, pt.as_ref(), true).is_empty()
+            achieve_candidates(&r, pt.as_ref(), &hunts_for(&r), true).is_empty()
         }
     }
 }
@@ -240,7 +249,7 @@ pub fn achieve_keep(s: &WorldState) -> BTreeMap<String, i32> {
     let rem = s.achievement.map_or(1, |g| g.remaining).clamp(1, ACH_BATCH);
     match want(s) {
         // A peça e a cadeia dela ficam: é equipamento, não o produto descartável de uma conquista.
-        Some(Want::Gear(m)) => achievement_gear_goal(s, m).map_or_else(BTreeMap::new, |goal| {
+        Some(Want::Gear(m)) => achievement_gear_goal(s, m, &hunts_for(s)).map_or_else(BTreeMap::new, |goal| {
             let mut per = chain_per_craft(k, &goal.item);
             per.insert(goal.item, 1);
             per
@@ -270,20 +279,21 @@ fn without(mut per: BTreeMap<String, i32>, item: &str) -> BTreeMap<String, i32> 
 // mais o mercado deste tick).
 // PERF: um best_gear_goal_against por chamada (milhares de estimate_fight); roda poucas vezes por
 // tick e só com meta de gear.
-fn achievement_gear_goal(s: &WorldState, monster: &str) -> Option<GearGoal> {
+fn achievement_gear_goal(s: &WorldState, monster: &str, hunts: &HuntTable) -> Option<GearGoal> {
     let mob = s.knowledge.monster(monster)?;
     let market = market_ctx(s);
     best_gear_goal_against(s.knowledge, &GearCtx {
         base: &s.base, current: s.loadout, pool: s.gear_pool, target: None, level: s.level, skills: &s.skills,
         skill_xp: &s.skill_xp, inventory: s.inventory, bank: s.bank_all, pos: s.pos, skip: s.skip_gear,
-        market: market.as_ref(), hunts: &crate::world::resolver::HuntTable::new(),
+        market: market.as_ref(), hunts,
     }, mob)
 }
 
 // O passo da meta de gear, como passo de conquista (para valer o score e as falhas dela).
-fn gear_step(s: &WorldState, monster: &str) -> Option<AchieveStep> {
-    let goal = achievement_gear_goal(s, monster)?;
-    Some(match gear_candidate(s, &goal)? {
+fn gear_step(s: &WorldState, monster: &str, hunts: &HuntTable, relaxed: bool) -> Option<AchieveStep> {
+    let goal = achievement_gear_goal(s, monster, hunts)?;
+    Some(match gear_candidate(s, &goal, hunts, relaxed)? {
+        Candidate::GearHunt { monster, tile, .. } => AchieveStep::Fight { monster, tile },
         Candidate::GearCraft { code, tile } => AchieveStep::Craft { item: code, tile },
         Candidate::GearGather { code, tile } => AchieveStep::Gather { resource: code, tile },
         Candidate::GearWithdraw { items } => AchieveStep::Withdraw(items),
@@ -733,6 +743,31 @@ mod tests {
             assert_eq!(preferred_monster(&s), Some("wolf"));
             assert!(matches!(decide(&s), Some(Candidate::EquipLoadout { .. })), "{:?}", decide(&s));
         }
+    }
+
+    // A peça pede um material que só cai do chicken: a conquista caça, e vestir-se para a caça
+    // não conta como travada.
+    #[test]
+    fn a_gear_prerequisite_hunts_the_material_it_lacks() {
+        let k: &'static Knowledge = Box::leak(Box::new(Knowledge::build(
+            vec![], vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(1, 2, "workshop", "weaponcrafting"), tile(5, 5, "bank", "bank")],
+            vec![{
+                let mut c = mon("chicken", 1, 30, 5);
+                c.drops = vec![DropRate { code: "feather".into(), rate: 1, min_quantity: 1, max_quantity: 1 }];
+                c
+            }, mon("wolf", 5, 100, 5)],
+            vec![item("wooden_stick", "weapon", 4, None), item("feather", "resource", 0, None),
+                 item("iron_blade", "weapon", 20, Some(("weaponcrafting", "feather", 3)))],
+        )));
+        let mut s = stick_hero(pool(&[("wooden_stick", Source::Worn)]), &[]);
+        s.knowledge = k;
+        assert!(matches!(achieve_of(&s), Some(AchieveStep::Fight { ref monster, tile: (3, 0) }) if monster == "chicken"), "{:?}", achieve_of(&s));
+        assert!(!goal_stuck(&s));
+        s.hp = 30;
+        s.stats.hp = 30;
+        assert_eq!(achieve_of(&s), None, "espera a vida");
+        assert!(!goal_stuck(&s));
+        assert_eq!(decide(&s), Some(Candidate::Rest));
     }
 
     #[test]

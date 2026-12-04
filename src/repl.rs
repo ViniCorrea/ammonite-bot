@@ -1443,6 +1443,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 // (monstro, equipamento atual) entra na lista de perdidas (luta comum ou da meta).
                 let fought = match &candidate {
                     crate::brain::utility::Candidate::Fight { code, .. } => Some(code),
+                    crate::brain::utility::Candidate::GearHunt { monster, .. } => Some(monster),
                     crate::brain::utility::Candidate::Achieve { step: crate::brain::achieve::AchieveStep::Fight { monster, .. } } => Some(monster),
                     _ => None,
                 };
@@ -1533,7 +1534,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     // A meta/skill/pedido do passo sai por uma janela (como outro erro de estado).
                     use crate::brain::utility::Candidate as C;
                     match &candidate {
-                        C::GearGather { .. } | C::Train { .. } => if let Some(g) = &goal { skip_gear_window.push((g.item.clone(), tick)); },
+                        C::GearGather { .. } | C::GearHunt { .. } | C::Train { .. } => if let Some(g) = &goal { skip_gear_window.push((g.item.clone(), tick)); },
                         C::RoleTrain { skill, .. } => skip_gear_window.push((crate::brain::utility::role_train_key(skill), tick)),
                         C::Achieve { .. } => if let Some(g) = &assigned {
                             if g.pinned {
@@ -1605,6 +1606,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 }
                 if matches!(candidate,
                         crate::brain::utility::Candidate::GearCraft { .. } | crate::brain::utility::Candidate::GearGather { .. }
+                        | crate::brain::utility::Candidate::GearHunt { .. }
                         | crate::brain::utility::Candidate::GearWithdraw { .. } | crate::brain::utility::Candidate::Train { .. }
                         | crate::brain::utility::Candidate::GearStage { .. })
                     && let Some(item) = goal.as_ref().map(|g| g.item.clone())
