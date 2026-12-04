@@ -956,20 +956,20 @@ mod tests {
 
     #[test]
     fn swap_accepted_when_it_crosses_safe_win_threshold() {
-        // Mob 100 HP / 18 earth; espada 20 earth → 5 golpes meus, 4 dele (eu ajo 1º).
-        // Atual (só espada): 100 - 4×18 = 28 → vitória, mas abaixo de 30% (não "segura").
-        // Com botas res_earth 5%: dano 17 → 100 - 4×17 = 32 → vitória SEGURA. Ganho de 4 HP
+        // Mob 100 HP / 22 earth; espada 20 earth → 5 golpes meus, 4 dele (eu ajo 1º).
+        // Atual (só espada): 100 - 4×22 = 12 → vitória, mas abaixo de 15% (não "segura").
+        // Com botas res_earth 5%: dano 21 → 100 - 4×21 = 16 → vitória SEGURA. Ganho de 4 HP
         // (< 5% de histerese), mas cruza o limiar: sem a troca o alvo nunca seria escolhido.
         let k = kn(vec![
             gear("sword", "weapon", &[("attack_earth", 20)]),
             gear("boots", "boots", &[("res_earth", 5)]),
         ]);
-        let m = mob(100, 18, [0; 4]);
+        let m = mob(100, 22, [0; 4]);
         let mut cur = Loadout::default();
         cur.set(Slot::Weapon, "sword".into());
         let p = pool(&[("sword", 1, Source::Worn), ("boots", 1, Source::Inventory)]);
         let (l, out) = best_loadout(&k, &GearStats::default(), HP_BASE, &cur, &p, &m);
-        assert_eq!(out.hp_final, 32);
+        assert_eq!(out.hp_final, 16);
         assert_eq!(l.get(Slot::Boots), "boots", "troca que torna a vitória segura deve ser aceita");
         // O alvo potencial agora é vencível com margem (antes: None, gear atual "bom o bastante").
         let base = GearStats { hp: HP_BASE, ..Default::default() };
@@ -1229,7 +1229,7 @@ mod tests {
     #[test]
     fn two_pieces_are_needed_and_both_are_listed_in_order() {
         // Sozinha, nenhuma peça vence; a espada fraca e a armadura juntas vencem.
-        let mut hard = mob(100, 12, [0; 4]);
+        let mut hard = mob(100, 14, [0; 4]);
         hard.code = "hard".into();
         let tile = |x, y, t: &str, c: &str| crate::world::models::MapTile { x, y, interactions: crate::world::models::MapInteractions { content: Some(crate::world::models::MapContent { type_: t.into(), code: c.into() }) } };
         let rocks = crate::world::models::Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,

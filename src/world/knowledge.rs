@@ -5,7 +5,7 @@ use crate::models::{CombatStats, Skills, TaskKind};
 use crate::world::effects::{effects_of, mob_effects, EffectBook, Status};
 
 // Fração mínima do HP atual que a luta prevista deve deixar de pé. Knob (calibrável).
-pub const SAFE_FINAL_HP_FRAC: f64 = 0.3;
+pub const SAFE_FINAL_HP_FRAC: f64 = 0.15;
 // Gate final de luta (spec, resoluções do Builder-check): Monte Carlo SEMEADO de
 // FIGHT_MC_SAMPLES lutas; só aceita com P(vitória) ≥ FIGHT_ACCEPT_PROB. O valor esperado
 // (estimate_fight + SAFE_FINAL_HP_FRAC) continua como filtro barato ANTES: o Monte Carlo só
@@ -693,6 +693,20 @@ mod tests {
         assert_eq!(k.task_master_tile(TaskKind::Monsters, (0, 0)), Some((1, 2)));
         assert_eq!(k.task_master_tile(TaskKind::Items, (0, 0)), Some((4, 13)));
         assert_eq!(k.task_master_tile(TaskKind::Monsters, (9, 8)), Some((9, 9)));
+    }
+
+    // Margem de 15% (decisão do operador, 2026-12-04): mato em 2 golpes e apanho 1.
+    #[test]
+    fn a_win_leaving_a_fifth_of_hp_is_accepted_and_a_tenth_is_not() {
+        let me = crate::models::CombatStats { attack: [10, 0, 0, 0], hp: 100, max_hp: 100, ..Default::default() };
+        let fight = |hit: i32| {
+            let mut m = mon("brute", 1, 20);
+            m.attack_fire = hit;
+            let k = Knowledge::build(vec![], vec![monster_tile(1, 0, "brute")], vec![m], vec![]);
+            k.best_fightable(&me, (0, 0)).is_some()
+        };
+        assert!(fight(80), "sobram 20%");
+        assert!(!fight(90), "sobram 10%");
     }
 
     #[test]

@@ -2090,7 +2090,8 @@ mod tests {
         let c = decide(&s).unwrap();
         assert_eq!(c, Candidate::EquipLoadout {
             plan: LoadoutPlan { unequip: vec![], equip: vec![(Slot::Weapon, "copper_dagger".into(), 1)], withdraw: vec![] },
-            target: "chicken".into(),
+            // Com a margem de 15% a adaga já torna o wolf seguro: ele passa a ser o alvo.
+            target: "wolf".into(),
         });
         assert!((score(&c, &s) - EQUIP_LOADOUT_SCORE).abs() < 1e-9);
         assert_eq!(next_step(&c, &s), Step::Equip { code: "copper_dagger".into(), slot: "weapon".into(), quantity: 1 });
