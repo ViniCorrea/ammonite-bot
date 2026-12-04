@@ -689,6 +689,15 @@ pub struct GearPlanInput<'a> {
     pub bank: &'a [ItemStack],
 }
 
+/// O que se possui já tem um loadout que passa a régua normal contra `mob`?
+// PERF: um best_loadout + Monte Carlo; microssegundos a poucos milissegundos.
+pub fn pool_beats(k: &Knowledge, base: &GearStats, current: &Loadout, pool: &GearPool, mob: &Monster) -> bool {
+    let hp_base = base.hp;
+    let (lo, out) = best_loadout(k, base, hp_base, current, pool, mob);
+    safe_win(k, hp_base, &lo, &out)
+        && crate::world::knowledge::fight_accepted(k, &loadout_stats(k, base, hp_base, &lo), mob)
+}
+
 /// Some(plano) quando um loadout alcançável por fabricação passa a régua normal contra `mob`
 /// (plano vazio, esforço 0, se o que já se tem basta); None quando nenhum passa, ou o preço
 /// estoura o teto do planejador. Guloso e determinístico: repete a melhor peça contra `mob`
@@ -696,17 +705,13 @@ pub struct GearPlanInput<'a> {
 // PERF: cada volta custa um best_gear_goal (milhares de estimate_fight por candidato); no
 // máximo GEAR_PLAN_MAX_ITEMS voltas, e o chamador guarda o resultado por (personagem, monstro).
 pub fn gear_plan(k: &Knowledge, input: &GearPlanInput, mob: &Monster) -> Option<GearPlan> {
-    let hp_base = input.base.hp;
     let seconds_per_action = crate::planner::cost::SecondsPerAction::V1.gather;
     let skip: Vec<String> = Vec::new();
     let mut pool = input.pool.clone();
     let mut items: Vec<String> = Vec::new();
     let mut actions = 0.0;
     loop {
-        let (lo, out) = best_loadout(k, input.base, hp_base, input.current, &pool, mob);
-        if safe_win(k, hp_base, &lo, &out)
-            && crate::world::knowledge::fight_accepted(k, &loadout_stats(k, input.base, hp_base, &lo), mob)
-        {
+        if pool_beats(k, input.base, input.current, &pool, mob) {
             return Some(GearPlan { items, actions });
         }
         if items.len() >= GEAR_PLAN_MAX_ITEMS {

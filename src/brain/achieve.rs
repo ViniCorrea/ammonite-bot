@@ -8,8 +8,9 @@
 //   Craft{i}            → próximo passo da cadeia de `i` pelo resolvedor (coletar/fabricar/sacar/treinar),
 //                         com o produto FORA do estoque (a conquista conta crafts, não posse);
 //   LevelUp, LevelCharacter → lutar no monstro seguro de maior nível (XP);
-//   GetGear             → nada (travada): o esforço de gear ainda não está ligado ao planejador, que
-//                         também não o precifica (review final, I3) — nunca vira luta de XP;
+//   GetGear{m}          → a meta de gear contra `m` (best_gear_goal_against): coletar, fabricar,
+//                         sacar, treinar ou comprar a próxima peça; cumprido quando o que se possui
+//                         já vence `m` (o EquipLoadout veste); sem peça que ajude → travada;
 //   TrainSkill          → a atividade de best_training;
 //   Use{i} / Recycle{i} → obter o item (cadeia) e então Step::Use / Step::Recycle;
 //   NpcBuy / NpcSell    → comprar/vender no NPC (só ouro, só com mercado; mesmas guardas de gasto);
@@ -20,10 +21,10 @@
 // resolve). O live_loop conta ticks travados e pula a meta por uma janela (nunca gira em falso).
 use std::collections::BTreeMap;
 
-use crate::brain::loadout::PotentialTarget;
+use crate::brain::loadout::{best_gear_goal_against, pool_beats, GearCtx, GearGoal, PotentialTarget};
 use crate::brain::training::{best_training, TrainAction};
 use crate::brain::utility::{
-    active_task_monster, cap_to_room, chain_per_craft, hp_frac, hp_urgent, item_task_candidates, lost_with_current_gear,
+    active_task_monster, cap_to_room, chain_per_craft, gear_candidate, market_ctx, hp_frac, hp_urgent, item_task_candidates, lost_with_current_gear,
     nearest_tile, potential, qty_in, stage_keep, unbeatable_task_cancel, withdraw_needed, workshop_for, Candidate, WorldState, FIGHT_HP_FLOOR,
     GEAR_WITHDRAW_MAX_FULL,
 };
@@ -107,6 +108,8 @@ enum Want<'a> {
     Buy(&'a str),
     Sell(&'a str),
     Tasks,
+    // Buscar o equipamento que vence este monstro.
+    Gear(&'a str),
     // Pré-requisito já cumprido ou restantes locais zerados: nada a fazer, mas NÃO é travada (o
     // próximo plano tira a meta).
     Satisfied,
@@ -120,8 +123,11 @@ fn want<'a>(s: &WorldState<'a>) -> Option<Want<'a>> {
     if let Some(p) = &g.prerequisite {
         return Some(match p {
             Prereq::LevelCharacter { level, .. } => if s.level >= *level { Want::Satisfied } else { Want::Fight(None) },
-            // Sem esforço de gear ligado: sem passo (o planejador também não oferece, pois não tem preço).
-            Prereq::GetGear { .. } => Want::Nothing,
+            Prereq::GetGear { monster, .. } => match s.knowledge.monster(monster) {
+                None => Want::Nothing,
+                Some(mob) if pool_beats(s.knowledge, &s.base, s.loadout, s.gear_pool, mob) => Want::Satisfied,
+                Some(_) => Want::Gear(monster),
+            },
             Prereq::TrainSkill { skill, level, .. } => {
                 if s.skills.level(skill) >= *level { Want::Satisfied } else { Want::Train(skill, *level) }
             }
@@ -147,6 +153,10 @@ fn want<'a>(s: &WorldState<'a>) -> Option<Want<'a>> {
 /// Monstro que o alvo POTENCIAL do tick (EquipLoadout, piso da meta de gear) deve preferir: o da
 /// meta de luta (None = o de maior nível, para XP); senão o da task ativa — sem meta, o de sempre.
 pub(crate) fn preferred_monster<'a>(s: &WorldState<'a>) -> Option<&'a str> {
+    // Meta de gear (cumprida ou não): o alvo é o monstro dela, para o EquipLoadout vestir contra ele.
+    if let Some(Prereq::GetGear { monster, .. }) = s.achievement.and_then(|g| g.goal.prerequisite.as_ref()) {
+        return Some(monster);
+    }
     match want(s) {
         Some(Want::Fight(m)) => m,
         _ => active_task_monster(s),
@@ -173,6 +183,7 @@ pub(crate) fn achieve_candidates(s: &WorldState, pt: Option<&PotentialTarget>, r
         Want::Recycle(item) => wrap(recycle_step(s, item)),
         Want::Buy(item) => wrap(buy_step(s, item)),
         Want::Sell(item) => wrap(sell_step(s, item)),
+        Want::Gear(m) => wrap(gear_step(s, m)),
         Want::Tasks => tasks_candidates(s, pt, relaxed),
     }
 }
@@ -228,6 +239,12 @@ pub fn achieve_keep(s: &WorldState) -> BTreeMap<String, i32> {
     let k = s.knowledge;
     let rem = s.achievement.map_or(1, |g| g.remaining).clamp(1, ACH_BATCH);
     match want(s) {
+        // A peça e a cadeia dela ficam: é equipamento, não o produto descartável de uma conquista.
+        Some(Want::Gear(m)) => achievement_gear_goal(s, m).map_or_else(BTreeMap::new, |goal| {
+            let mut per = chain_per_craft(k, &goal.item);
+            per.insert(goal.item, 1);
+            per
+        }),
         Some(Want::Craft(item)) => without(chain_per_craft(k, item), item),
         Some(Want::Use(item)) | Some(Want::Sell(item)) | Some(Want::Recycle(item)) => {
             let mut per = chain_per_craft(k, item);
@@ -247,6 +264,34 @@ pub fn achieve_keep(s: &WorldState) -> BTreeMap<String, i32> {
 fn without(mut per: BTreeMap<String, i32>, item: &str) -> BTreeMap<String, i32> {
     per.remove(item);
     per
+}
+
+// A próxima peça a conseguir contra o monstro da meta (a mesma escolha que o planejador precifica,
+// mais o mercado deste tick).
+// PERF: um best_gear_goal_against por chamada (milhares de estimate_fight); roda poucas vezes por
+// tick e só com meta de gear.
+fn achievement_gear_goal(s: &WorldState, monster: &str) -> Option<GearGoal> {
+    let mob = s.knowledge.monster(monster)?;
+    let market = market_ctx(s);
+    best_gear_goal_against(s.knowledge, &GearCtx {
+        base: &s.base, current: s.loadout, pool: s.gear_pool, target: None, level: s.level, skills: &s.skills,
+        skill_xp: &s.skill_xp, inventory: s.inventory, bank: s.bank_all, pos: s.pos, skip: s.skip_gear,
+        market: market.as_ref(),
+    }, mob)
+}
+
+// O passo da meta de gear, como passo de conquista (para valer o score e as falhas dela).
+fn gear_step(s: &WorldState, monster: &str) -> Option<AchieveStep> {
+    let goal = achievement_gear_goal(s, monster)?;
+    Some(match gear_candidate(s, &goal)? {
+        Candidate::GearCraft { code, tile } => AchieveStep::Craft { item: code, tile },
+        Candidate::GearGather { code, tile } => AchieveStep::Gather { resource: code, tile },
+        Candidate::GearWithdraw { items } => AchieveStep::Withdraw(items),
+        Candidate::GearStage { keep } => AchieveStep::Stage(keep),
+        Candidate::Train { skill, action } => AchieveStep::Train { skill, action },
+        Candidate::BuyItem { item, qty, offer } => AchieveStep::Buy { item, qty, offer },
+        _ => return None,
+    })
 }
 
 fn remaining(s: &WorldState) -> i32 { s.achievement.map_or(0, |g| g.remaining) }
@@ -622,8 +667,8 @@ mod tests {
         assert!(matches!(decide(&s), Some(Candidate::Achieve { .. })));
         // LevelUp (combat_level) também luta pelo XP.
         assert!(matches!(achieve_of(&sword_state(Some(goal(WorkKind::LevelUp, None)))), Some(AchieveStep::Fight { monster, .. }) if monster == "wolf"));
-        // GetGear não é executado como subir de nível (review final, I3): sem esforço de gear
-        // ligado, a meta não tem passo — travada (o live_loop a pula), nunca uma luta de XP.
+        // GetGear de um monstro desconhecido não tem passo — travada (o live_loop a pula), e nunca
+        // vira luta de XP (review final, I3).
         let gear = sword_state(Some(goal(WorkKind::Unblock, Some(Prereq::GetGear { name: "hero".into(), monster: "x".into() }))));
         assert_eq!(achieve_of(&gear), None);
         assert!(goal_stuck(&gear));
@@ -632,6 +677,70 @@ mod tests {
         s.level = 5;
         assert_eq!(achieve_of(&s), None);
         assert!(!goal_stuck(&s));
+    }
+
+    // ---- gear: buscar o equipamento que vence o monstro da meta ----
+
+    // Mundo com uma lâmina fabricável que vence o wolf (o graveto não vence).
+    fn blade_world() -> &'static Knowledge {
+        Box::leak(Box::new(Knowledge::build(
+            vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+                drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
+            vec![tile(3, 0, "monster", "chicken"), tile(7, 7, "monster", "wolf"), tile(2, 0, "resource", "copper_rocks"),
+                 tile(1, 2, "workshop", "weaponcrafting"), tile(5, 5, "bank", "bank")],
+            vec![mon("chicken", 1, 30, 5), mon("wolf", 5, 100, 5)],
+            vec![item("wooden_stick", "weapon", 4, None), item("copper_ore", "resource", 0, None),
+                 item("iron_blade", "weapon", 20, Some(("weaponcrafting", "copper_ore", 3)))],
+        )))
+    }
+
+    fn gear_goal_for(monster: &str) -> &'static Goal {
+        goal(WorkKind::Unblock, Some(Prereq::GetGear { name: "hero".into(), monster: monster.into() }))
+    }
+
+    fn stick_hero(extra: &'static GearPool, inventory: &'static [InventorySlot]) -> WorldState<'static> {
+        let mut s = st("wooden_stick", extra, Some(gear_goal_for("wolf")), 10);
+        s.knowledge = blade_world();
+        s.inventory = inventory;
+        s.inv_count = inventory.iter().map(|x| x.quantity as u32).sum();
+        s
+    }
+
+    #[test]
+    fn a_gear_prerequisite_walks_the_chain_with_the_achievement_score() {
+        let s = stick_hero(pool(&[("wooden_stick", Source::Worn)]), &[]);
+        assert!(matches!(achieve_of(&s), Some(AchieveStep::Gather { ref resource, .. }) if resource == "copper_rocks"), "{:?}", achieve_of(&s));
+        let c = Candidate::Achieve { step: achieve_of(&s).unwrap() };
+        assert!((score(&c, &s) - ACHIEVEMENT_SCORE).abs() < 1e-12);
+        assert!(!goal_stuck(&s));
+        assert_eq!(preferred_monster(&s), Some("wolf"));
+        // Com os insumos na mão: fabrica a peça.
+        let s = stick_hero(pool(&[("wooden_stick", Source::Worn)]), inv(&[("copper_ore", 3)]));
+        assert!(matches!(achieve_of(&s), Some(AchieveStep::Craft { ref item, tile: (1, 2) }) if item == "iron_blade"), "{:?}", achieve_of(&s));
+        // A peça e os insumos não vão para o banco nem são vendidos enquanto a meta vive.
+        let keep = achieve_keep(&s);
+        assert!(keep.contains_key("iron_blade") && keep.contains_key("copper_ore"), "{keep:?}");
+    }
+
+    #[test]
+    fn a_gear_prerequisite_is_satisfied_once_the_owned_pool_beats_the_monster() {
+        // A lâmina no inventário (ou no banco, feita por outro): nada a fabricar; o EquipLoadout veste.
+        for source in [Source::Inventory, Source::Bank] {
+            let s = stick_hero(pool(&[("wooden_stick", Source::Worn), ("iron_blade", source)]), &[]);
+            assert_eq!(achieve_of(&s), None, "{source:?}");
+            assert!(!goal_stuck(&s));
+            assert!(prerequisite_reached(&s), "o plano é refeito e vira luta");
+            assert_eq!(preferred_monster(&s), Some("wolf"));
+            assert!(matches!(decide(&s), Some(Candidate::EquipLoadout { .. })), "{:?}", decide(&s));
+        }
+    }
+
+    #[test]
+    fn a_gear_prerequisite_nothing_can_reach_is_stuck() {
+        let mut s = stick_hero(pool(&[("wooden_stick", Source::Worn)]), &[]);
+        s.achievement = Some(GoalView { goal: gear_goal_for("x"), remaining: 10, pinned: false });
+        assert_eq!(achieve_of(&s), None);
+        assert!(goal_stuck(&s));
     }
 
     #[test]

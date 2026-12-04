@@ -608,7 +608,7 @@ fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
 }
 
 // Entrada de mercado do resolvedor a partir do estado do tick (None sem snapshot de mercado).
-fn market_ctx<'a>(s: &WorldState<'a>) -> Option<MarketCtx<'a>> {
+pub(crate) fn market_ctx<'a>(s: &WorldState<'a>) -> Option<MarketCtx<'a>> {
     s.market.map(|market| MarketCtx { market, gold: s.gold, spent_today: s.spent_today })
 }
 
@@ -662,7 +662,7 @@ pub fn gear_goal_summary(s: &WorldState) -> String {
 // sacar do banco (capado ao espaço livre) ou treinar a skill que bloqueia. A ESCOLHA da meta
 // independe do pos (best_gear_goal); o pos só escolhe tiles aqui.
 // PERF: 1 resolve por tick (O(nós × recursos)) + best_training só quando bloqueado; cold path.
-fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
+pub(crate) fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidate> {
     let owned = Owned { inventory: s.inventory, bank: s.bank_all };
     // Mesmo mercado da escolha da meta (best_gear_goal): o passo segue o caminho que o esforço
     // da meta assumiu (comprar onde comprar venceu).
