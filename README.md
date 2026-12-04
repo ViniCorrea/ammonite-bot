@@ -207,7 +207,7 @@ O supervisor nunca desiste de vez de um personagem: depois de 5 reinícios numa 
 
 ### Gear no planejador de conquistas
 
-Uma conquista travada por falta de equipamento ganha preço quando o bot sabe obter peças que vencem o monstro; o personagem designado as busca e veste. Limite: o bot ainda não caça ingredientes que só caem de monstros ([ADR-0023](docs/adr/0023-gear-no-planejador.md)).
+Uma conquista travada por falta de equipamento ganha preço quando o bot sabe obter peças que vencem o monstro; o personagem designado as busca e veste. Materiais que só caem de monstros são caçados (só os que o personagem vence), e as lutas exigem 95% de vitória e 15% de vida ao fim ([ADR-0023](docs/adr/0023-gear-no-planejador.md)).
 
 ### Efeitos de combate
 
