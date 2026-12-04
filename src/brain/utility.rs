@@ -603,7 +603,7 @@ fn gear_goal(s: &WorldState, pt: Option<&PotentialTarget>) -> Option<GearGoal> {
     best_gear_goal(s.knowledge, &GearCtx {
         base: &s.base, current: s.loadout, pool: s.gear_pool, target: pt,
         level: s.level, skills: &s.skills, skill_xp: &s.skill_xp, inventory: s.inventory,
-        bank: s.bank_all, pos: s.pos, skip: s.skip_gear, market: market.as_ref(),
+        hunts: &crate::world::resolver::HuntTable::new(), bank: s.bank_all, pos: s.pos, skip: s.skip_gear, market: market.as_ref(),
     })
 }
 

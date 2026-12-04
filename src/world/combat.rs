@@ -229,6 +229,22 @@ pub fn win_probability(me: &CombatStats, mob: &Monster, samples: u32, seed: u64)
     wins as f64 / samples as f64
 }
 
+/// Quanto de uma luta eu venço: 1.0 se mato o monstro; senão a fração da vida dele que tiro
+/// antes de cair. Serve para comparar equipamentos quando ainda não se vence (efeitos ignorados).
+// PERF: aritmética O(1).
+pub fn fight_progress(me: &CombatStats, mob: &Monster) -> f64 {
+    if estimate_fight(me, mob).win {
+        return 1.0;
+    }
+    let expect = |base: i32, crit: i32| base as f64 * (1.0 + (CRIT_MULT - 1.0) * crit.clamp(0, 100) as f64 / 100.0);
+    let mine = expect(strike_damage(me, mob, true, false), me.crit);
+    let his = expect(strike_damage(me, mob, false, false), mob.critical_strike);
+    // Golpes meus antes de cair (o teto de turnos limita quem quase não apanha).
+    let his_to_kill = if his <= 0.0 { f64::from(MAX_TURNS) } else { (me.hp as f64 / his).ceil() };
+    let mine_before = if i_act_first(me, mob) { his_to_kill } else { his_to_kill - 1.0 };
+    (mine_before.clamp(0.0, f64::from(MAX_TURNS / 2)) * mine / mob.hp.max(1) as f64).min(0.999)
+}
+
 // Miolo conceitual da fatia: dado meus stats e um monstro, decide se a luta é
 // vencível e prevê o HP final — função pura, base para o gate de combate no L1/L2.
 pub fn estimate_fight(me: &CombatStats, mob: &Monster) -> Outcome {
@@ -430,6 +446,15 @@ mod tests {
         let both = with_effects(plain.clone(), &[("barrier", 100), ("poison", 20)]);
         assert_eq!(mob_effects(&both), Some(MobEffects { barrier: 100, poison: 20 }));
         assert_eq!(mob_effects(&with_effects(plain, &[("poison", 20), ("burn", 5)])), None);
+    }
+
+    #[test]
+    fn fight_progress_is_the_share_of_the_monster_removed_before_dying() {
+        // Eu ajo primeiro (100 ≥ 100): morro no 5º golpe dele, tendo dado 5 golpes de 10.
+        let m = me(100, [10, 0, 0, 0], [0; 4]);
+        assert!((fight_progress(&m, &mob(100, [20, 0, 0, 0], [0; 4])) - 0.5).abs() < 1e-9);
+        assert_eq!(fight_progress(&m, &mob(20, [1, 0, 0, 0], [0; 4])), 1.0, "venço");
+        assert_eq!(fight_progress(&CombatStats { hp: 10, ..Default::default() }, &mob(10, [1, 0, 0, 0], [0; 4])), 0.0);
     }
 
     fn mob_ci(hp: i32, atk: [i32; 4], crit: i32, init: i32) -> Monster {

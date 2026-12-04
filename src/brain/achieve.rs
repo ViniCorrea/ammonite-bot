@@ -276,7 +276,7 @@ fn achievement_gear_goal(s: &WorldState, monster: &str) -> Option<GearGoal> {
     best_gear_goal_against(s.knowledge, &GearCtx {
         base: &s.base, current: s.loadout, pool: s.gear_pool, target: None, level: s.level, skills: &s.skills,
         skill_xp: &s.skill_xp, inventory: s.inventory, bank: s.bank_all, pos: s.pos, skip: s.skip_gear,
-        market: market.as_ref(),
+        market: market.as_ref(), hunts: &crate::world::resolver::HuntTable::new(),
     }, mob)
 }
 

@@ -17,12 +17,12 @@ use std::collections::BTreeMap;
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{Character, CombatStats, InventorySlot, ItemStack, Skills};
 use crate::world::effects::{CombatEffect, Status};
-use crate::world::combat::{estimate_fight, Outcome};
+use crate::world::combat::{estimate_fight, fight_progress, Outcome};
 use crate::world::knowledge::Knowledge;
 use crate::world::models::Monster;
-use crate::world::resolver::{resolve, MarketCtx, Need, Owned};
+use crate::world::resolver::{resolve_hunting, Hunt, HuntTable, MarketCtx, Need, Owned, HUNT_ACTIONS_PER_KILL};
 use crate::world::skills::SkillXp;
-use crate::brain::training::{best_training, retarget, TrainPlan};
+use crate::brain::training::{best_training_hunting, retarget, TrainPlan};
 
 // De onde vem uma unidade do pool. Worn = já vestido (conta na posse, então pode ficar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +162,13 @@ impl Search<'_> {
     // PERF: soma 16 GearStats + estimate_fight (O(1), sem alocação) por avaliação. A busca
     // faz O(rodadas × slots² × opções²) avaliações — milhares no pior caso, microssegundos
     // cada. Irrelevante: o bot é limitado pelo cooldown (CPU entre ações é de graça).
-    fn eval(&self, pick: &Pick) -> Outcome { estimate_fight(&self.stats(pick), self.mob) }
+    // Resultado e progresso (1.0 quando vence; numa derrota, quanto da vida do monstro cai).
+    fn eval(&self, pick: &Pick) -> Score {
+        let stats = self.stats(pick);
+        let out = estimate_fight(&stats, self.mob);
+        let progress = if out.win { 1.0 } else { fight_progress(&stats, self.mob) };
+        Score { out, progress }
+    }
 
     // Respeita posse (anéis repetem só com qty ≥ 2) e unicidade (artifact/utility).
     // PERF: Vec de contagem alocado por chamada (cands ~ dezenas); poderia ser um buffer
@@ -178,7 +184,7 @@ impl Search<'_> {
     }
 
     // Tenta `trial`; se viável e estritamente melhor, vira o novo `pick`.
-    fn try_improve(&self, pick: &mut Pick, best: &mut Outcome, trial: Pick) -> bool {
+    fn try_improve(&self, pick: &mut Pick, best: &mut Score, trial: Pick) -> bool {
         if trial == *pick || !self.feasible(&trial) { return false; }
         let out = self.eval(&trial);
         if key(&out) > key(best) {
@@ -195,8 +201,20 @@ impl Search<'_> {
     }
 }
 
-// Ordem de outcomes: vitória primeiro, depois mais HP final, depois menos turnos.
-fn key(o: &Outcome) -> (bool, i32, i32) { (o.win, o.hp_final, -o.turns) }
+#[derive(Clone, Copy)]
+struct Score {
+    out: Outcome,
+    progress: f64,
+}
+
+// Ordem: vitória primeiro, depois mais HP final, depois mais progresso (só varia em derrotas),
+// depois menos turnos.
+fn key(s: &Score) -> (bool, i32, i64, i32) {
+    (s.out.win, s.out.hp_final, (s.progress * 1e6) as i64, -s.out.turns)
+}
+
+// Entre duas derrotas, troca de equipamento só por este ganho de progresso (histerese).
+const PROGRESS_HYSTERESIS: f64 = 0.05;
 
 // Vitória "segura" (SAFE_FINAL_HP_FRAC do HP máximo do loadout) — a régua que safe_win e a
 // escolha de alvo usam. `max_hp` é o do loadout que produziu `o`.
@@ -209,9 +227,12 @@ fn is_safe(o: &Outcome, max_hp: i32) -> bool {
 // por um ganho < 5%), ou ganhar ≥ 5% do HP máximo em HP final, ou (ambos vencendo) cortar
 // ≥ 1 turno sem perder HP. Cruzar o limiar só vale num sentido (inseguro → seguro), então
 // não reintroduz flip-flop: do lado seguro, a volta precisaria de ganho ≥ 5% de novo.
-fn better_by_margin(best: &Outcome, best_max_hp: i32, cur: &Outcome, cur_max_hp: i32) -> bool {
-    if best.win && !cur.win { return true; }
-    if !best.win { return false; } // perder com outro gear não justifica trocar
+fn better_by_margin(best: &Score, best_max_hp: i32, cur: &Score, cur_max_hp: i32) -> bool {
+    // Entre derrotas, só um progresso claramente maior justifica trocar (é assim que um
+    // conjunto que só vence junto se forma peça a peça).
+    if !best.out.win { return !cur.out.win && best.progress - cur.progress >= PROGRESS_HYSTERESIS; }
+    let (best, cur) = (&best.out, &cur.out);
+    if !cur.win { return true; }
     if is_safe(best, best_max_hp) && !is_safe(cur, cur_max_hp) { return true; }
     let margin = ((cur_max_hp as f64 * HYSTERESIS_HP_FRAC).ceil() as i32).max(1);
     best.hp_final - cur.hp_final >= margin
@@ -305,10 +326,10 @@ pub fn best_loadout(k: &Knowledge, base: &GearStats, hp_base: i32, current: &Loa
     let cur_max_hp = search.stats(&cur_pick).max_hp;
     let best_max_hp = search.stats(&pick).max_hp;
     if pick == cur_pick || !better_by_margin(&best, best_max_hp, &cur_out, cur_max_hp) {
-        return (current.clone(), cur_out);
+        return (current.clone(), cur_out.out);
     }
     align_groups(&mut pick, &cur_pick);
-    (materialize(&search, &pick, current), best)
+    (materialize(&search, &pick, current), best.out)
 }
 
 // Dentro de um grupo (anéis, artifacts, utilities) os stats somam igual em qualquer slot;
@@ -485,6 +506,8 @@ pub struct GearCtx<'a> {
     // Mercado (snapshot + ouro + gasto do dia): o resolvedor compara fabricar × comprar em cada
     // nó da cadeia, e o esforço da meta cai quando comprar vence. None = slice 3 exata.
     pub market: Option<&'a MarketCtx<'a>>,
+    // O que o personagem sabe caçar (vazia = nenhuma peça depende de luta).
+    pub hunts: &'a HuntTable,
 }
 
 // Teto de esforço de uma meta de gear, em AÇÕES esperadas (coletas + crafts + TREINO). Com
@@ -519,7 +542,7 @@ pub struct ChainEffort {
 // PERF: 1 resolve (O(nós × recursos)) + 1 best_training por lacuna (O(receitas × resolve)).
 // Por item candidato, por tick — dezenas de itens no máximo depois dos filtros baratos.
 pub fn chain_effort(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str) -> Option<ChainEffort> {
-    chain_effort_cached(k, skills, xp, owned, item, None, &mut TrainCache::new())
+    chain_effort_cached(k, skills, xp, owned, item, None, &mut TrainCache::new(), &HuntTable::new())
 }
 
 // Plano de treino por SKILL (a atividade de best_training independe do nível-alvo; só
@@ -532,8 +555,8 @@ type TrainCache = BTreeMap<String, Option<TrainPlan>>;
 // `market`: com Some, o resolvedor pode trocar nós da cadeia por compra (esforço menor e, se a
 // compra cobre o nó com lacuna de skill, sem o treino dela). A escolha continua independente
 // da posição: o esforço de compra é 1 ação + ouro/GOLD_PER_ACTION, sem deslocamento.
-fn chain_effort_cached(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str, market: Option<&MarketCtx>, cache: &mut TrainCache) -> Option<ChainEffort> {
-    let res = resolve(k, skills, owned, item, 1, market);
+fn chain_effort_cached(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str, market: Option<&MarketCtx>, cache: &mut TrainCache, hunts: &HuntTable) -> Option<ChainEffort> {
+    let res = resolve_hunting(k, skills, owned, item, 1, market, hunts);
     if !res.effort.is_finite() || matches!(res.next, Need::Unresolvable) { return None; }
     let mut gaps = res.needs_skills;
     // Ordem estável (skill, nível): blocked_by não depende da ordem da DFS do resolvedor.
@@ -542,7 +565,7 @@ fn chain_effort_cached(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Own
     let mut first: Option<((String, i32), TrainPlan)> = None;
     for (skill, level) in gaps {
         let cached = cache.entry(skill.clone())
-            .or_insert_with(|| best_training(k, skills, xp, &skill, level, owned.inventory, owned.bank, TRAIN_PROBE_POS));
+            .or_insert_with(|| best_training_hunting(k, skills, xp, &skill, level, owned.inventory, owned.bank, TRAIN_PROBE_POS, hunts));
         let plan = retarget(cached.as_ref()?, skills, xp, level);
         if !plan.actions_to_target.is_finite() { return None; }
         effort += plan.actions_to_target;
@@ -571,10 +594,17 @@ fn gain_vs(k: &Knowledge, ctx: &GearCtx, mob: &Monster, base_l: &Loadout, base_o
     if !Slot::ALL.iter().any(|s| l.get(*s) == code) { return 0.0; }
     if safe_win(k, hp_base, &l, &o) && !safe_win(k, hp_base, base_l, base_o) { return UNLOCK_GAIN; }
     let max_hp = loadout_max_hp(k, hp_base, base_l);
-    if !better_by_margin(&o, loadout_max_hp(k, hp_base, &l), base_o, max_hp) { return 0.0; }
+    let score = |l: &Loadout, out: Outcome| Score {
+        out,
+        progress: if out.win { 1.0 } else { fight_progress(&loadout_stats(k, ctx.base, hp_base, l), mob) },
+    };
+    let (new, old) = (score(&l, o), score(base_l, *base_o));
+    if !better_by_margin(&new, loadout_max_hp(k, hp_base, &l), &old, max_hp) { return 0.0; }
     let dhp = (o.hp_final - base_o.hp_final).max(0) as f64 / max_hp as f64;
     let dturns = (base_o.turns - o.turns).max(0) as f64 * TURN_GAIN;
-    (dhp + dturns).min(MAX_MARGIN_GAIN)
+    // Partindo de uma derrota, o que se ganha é progresso rumo à vitória.
+    let dprogress = if base_o.win { 0.0 } else { (new.progress - old.progress).max(0.0) };
+    (dhp + dturns + dprogress).min(MAX_MARGIN_GAIN)
 }
 
 // Melhor gear a fabricar agora. Candidatos: itens com slot, nível ≤ personagem, equipáveis
@@ -613,6 +643,11 @@ fn gear_goal_core(k: &Knowledge, ctx: &GearCtx, only: Option<&Monster>) -> Optio
     };
     let stock = Owned { inventory: ctx.inventory, bank: ctx.bank };
     let mut train_cache = TrainCache::new();
+    // Gear comum tem teto curto; o de uma conquista vale até o limite de treino do planejador.
+    let cap = match only {
+        None => GEAR_MAX_EFFORT_ACTIONS,
+        Some(_) => crate::planner::cost::TRAINING_BOUND_SECONDS / crate::planner::cost::SecondsPerAction::V1.gather,
+    };
     let mut cands: Vec<(&crate::world::models::Item, ChainEffort)> = k.items()
         .filter(|it| !Slot::for_item_type(&it.type_).is_empty()
             && it.craft.is_some()
@@ -621,8 +656,8 @@ fn gear_goal_core(k: &Knowledge, ctx: &GearCtx, only: Option<&Monster>) -> Optio
             && !owned(&it.code)
             && !ctx.skip.contains(&it.code))
         .filter_map(|it| {
-            let c = chain_effort_cached(k, ctx.skills, ctx.skill_xp, &stock, &it.code, ctx.market, &mut train_cache)?;
-            (c.effort <= GEAR_MAX_EFFORT_ACTIONS).then_some((it, c))
+            let c = chain_effort_cached(k, ctx.skills, ctx.skill_xp, &stock, &it.code, ctx.market, &mut train_cache, ctx.hunts)?;
+            (c.effort <= cap).then_some((it, c))
         })
         .collect();
     if cands.is_empty() { return None; }
@@ -698,6 +733,41 @@ pub fn pool_beats(k: &Knowledge, base: &GearStats, current: &Loadout, pool: &Gea
         && crate::world::knowledge::fight_accepted(k, &loadout_stats(k, base, hp_base, &lo), mob)
 }
 
+/// O que este personagem sabe caçar agora: para cada material de receita que cai de monstro, o
+/// mais barato entre os que ele vence pela régua normal com o que POSSUI (nunca um banido).
+// PERF: um pool_beats por monstro com drop útil (~30), milissegundos cada; o chamador calcula
+// 1x por tick ou por refresh. Se pesar, pular os muito acima do nível.
+pub fn hunt_table(
+    k: &Knowledge, base: &GearStats, current: &Loadout, pool: &GearPool, banned: &dyn Fn(&str) -> bool,
+) -> HuntTable {
+    let used: std::collections::HashSet<&str> = k.items()
+        .filter_map(|i| i.craft.as_ref())
+        .flat_map(|c| c.items.iter().map(|x| x.code.as_str()))
+        .collect();
+    let mut mobs: Vec<&Monster> = k.monsters()
+        .filter(|m| !banned(&m.code) && !k.monster_tiles(&m.code).is_empty() && k.allows(m))
+        .filter(|m| m.drops.iter().any(|d| used.contains(d.code.as_str())))
+        .collect();
+    mobs.sort_by(|a, b| a.code.cmp(&b.code));
+    let mut table = HuntTable::new();
+    for mob in mobs {
+        if !pool_beats(k, base, current, pool, mob) {
+            continue;
+        }
+        for d in &mob.drops {
+            let average = (d.min_quantity.max(0) + d.max_quantity.max(0)) as f64 / 2.0;
+            if d.rate <= 0 || average <= 0.0 || !used.contains(d.code.as_str()) {
+                continue;
+            }
+            let actions_per_unit = d.rate as f64 / average * HUNT_ACTIONS_PER_KILL;
+            if table.get(&d.code).is_none_or(|h| actions_per_unit < h.actions_per_unit) {
+                table.insert(d.code.clone(), Hunt { monster: mob.code.clone(), actions_per_unit });
+            }
+        }
+    }
+    table
+}
+
 /// Some(plano) quando um loadout alcançável por fabricação passa a régua normal contra `mob`
 /// (plano vazio, esforço 0, se o que já se tem basta); None quando nenhum passa, ou o preço
 /// estoura o teto do planejador. Guloso e determinístico: repete a melhor peça contra `mob`
@@ -717,8 +787,10 @@ pub fn gear_plan(k: &Knowledge, input: &GearPlanInput, mob: &Monster) -> Option<
         if items.len() >= GEAR_PLAN_MAX_ITEMS {
             return None;
         }
+        // Cada peça nova pode abrir monstros mais fortes (e os materiais deles).
+        let hunts = hunt_table(k, input.base, input.current, &pool, &|_| false);
         let ctx = GearCtx {
-            base: input.base, current: input.current, pool: &pool, target: None, level: input.level,
+            hunts: &hunts, base: input.base, current: input.current, pool: &pool, target: None, level: input.level,
             skills: input.skills, skill_xp: input.skill_xp, inventory: input.inventory, bank: input.bank,
             pos: (0, 0), skip: &skip, market: None,
         };
@@ -1188,7 +1260,7 @@ mod tests {
         let xp = SkillXp::default();
         best_gear_goal(k, &GearCtx {
             base: &base, current: &cur, pool: p, target: pt.as_ref(), level, skills, skill_xp: &xp,
-            inventory, bank, pos, skip, market: None,
+            inventory, bank, pos, skip, market: None, hunts: &HuntTable::new(),
         })
     }
 
@@ -1240,6 +1312,93 @@ mod tests {
         let plan = plan_for(&k, &worn_stick(), 1, &crafter(), &[], &hard).expect("as duas peças");
         assert_eq!(plan.items.len(), 2, "{:?}", plan.items);
         assert!(plan.items.contains(&"copper_sword".to_string()) && plan.items.contains(&"iron_armor".to_string()));
+    }
+
+    // ---- caça de drops e progresso em luta perdida ----
+
+    // chicken (fraco) dropa pena; wolf só cai com a espada de penas. `rate` = 1 em N.
+    fn hunt_world(rate: i32, chicken_placed: bool) -> Knowledge {
+        use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mut chicken = mob(30, 5, [0; 4]);
+        chicken.code = "chicken".into();
+        chicken.drops = vec![DropRate { code: "feather".into(), rate, min_quantity: 1, max_quantity: 1 }];
+        let mut wolf = mob(100, 5, [0; 4]);
+        wolf.code = "wolf".into();
+        wolf.level = 5;
+        let mut maps = vec![tile(9, 9, "monster", "wolf"), tile(4, 0, "workshop", "weaponcrafting")];
+        if chicken_placed {
+            maps.push(tile(1, 0, "monster", "chicken"));
+        }
+        Knowledge::build(vec![], maps, vec![chicken, wolf], vec![
+            gear("stick", "weapon", &[("attack_earth", 4)]), gear("feather", "resource", &[]),
+            craftable("feather_sword", "weapon", &[("attack_earth", 20)], 1, "weaponcrafting", 1, &[("feather", 3)]),
+        ])
+    }
+
+    #[test]
+    fn hunt_table_lists_only_beatable_allowed_placed_monsters() {
+        let base = GearStats { hp: HP_BASE, ..Default::default() };
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "stick".into());
+        let k = hunt_world(8, true);
+        let table = hunt_table(&k, &base, &cur, &worn_stick(), &|_| false);
+        assert_eq!(table.get("feather").map(|h| (h.monster.as_str(), h.actions_per_unit)), Some(("chicken", 16.0)));
+        assert_eq!(table.len(), 1);
+        assert!(hunt_table(&k, &base, &cur, &worn_stick(), &|m| m == "chicken").is_empty(), "banido");
+        assert!(hunt_table(&hunt_world(8, false), &base, &cur, &worn_stick(), &|_| false).is_empty(), "sem tile");
+    }
+
+    #[test]
+    fn gear_plan_bootstraps_through_a_weaker_monsters_drop() {
+        let k = hunt_world(8, true);
+        let plan = plan_for(&k, &worn_stick(), 1, &crafter(), &[], &wolf(&k)).expect("caça penas e faz a espada");
+        assert_eq!(plan.items, vec!["feather_sword".to_string()]);
+        assert!((plan.actions - 49.0).abs() < 1e-9, "3 penas × 16 + 1 craft: {}", plan.actions);
+        let nowhere = hunt_world(8, false);
+        assert_eq!(plan_for(&nowhere, &worn_stick(), 1, &crafter(), &[], &wolf(&nowhere)), None);
+    }
+
+    #[test]
+    fn achievement_gear_ignores_the_per_piece_cap() {
+        // 3 penas a 1 em 100 = 601 ações: acima dos 150 do gear comum, dentro do teto do planejador.
+        let k = hunt_world(100, true);
+        let plan = plan_for(&k, &worn_stick(), 1, &crafter(), &[], &wolf(&k)).expect("vale para uma conquista");
+        assert!(plan.actions > GEAR_MAX_EFFORT_ACTIONS);
+    }
+
+    fn brute_stats() -> (GearStats, Loadout) {
+        let mut cur = Loadout::default();
+        cur.set(Slot::Weapon, "stick".into());
+        (GearStats { hp: HP_BASE, ..Default::default() }, cur)
+    }
+
+    #[test]
+    fn a_lost_fight_prefers_the_loadout_with_more_progress_but_not_a_negligible_one() {
+        let (base, cur) = brute_stats();
+        let m = mob(1000, 20, [0; 4]);
+        let run = |res: i32| {
+            let k = kn(vec![gear("stick", "weapon", &[("attack_earth", 10)]), gear("armor", "body_armor", &[("res_earth", res)])]);
+            let p = pool(&[("stick", 1, Source::Worn), ("armor", 1, Source::Inventory)]);
+            best_loadout(&k, &base, HP_BASE, &cur, &p, &m).0.get(Slot::BodyArmor).to_string()
+        };
+        assert_eq!(run(60), "armor", "sobrevive mais: tira mais vida do monstro antes de cair");
+        assert_eq!(run(2), "", "ganho desprezível não troca");
+    }
+
+    #[test]
+    fn two_pieces_that_only_win_together_are_planned() {
+        use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile, Resource};
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mut hard = mob(100, 20, [0; 4]);
+        hard.code = "hard".into();
+        let rocks = Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
+            drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] };
+        let k = Knowledge::build(vec![rocks], vec![tile(2, 0, "resource", "copper_rocks"), tile(4, 0, "workshop", "weaponcrafting"), tile(1, 0, "monster", "hard")],
+            vec![hard.clone()], vec![gear("stick", "weapon", &[("attack_earth", 4)]), gear("copper_ore", "resource", &[]),
+            sword("copper_sword", 14, 6), craftable("iron_armor", "body_armor", &[("res_earth", 60)], 1, "weaponcrafting", 1, &[("copper_ore", 4)])]);
+        let plan = plan_for(&k, &worn_stick(), 1, &crafter(), &[], &hard).expect("nenhuma vence sozinha; juntas sim");
+        assert_eq!(plan.items.len(), 2, "{:?}", plan.items);
     }
 
     #[test]
@@ -1591,6 +1750,7 @@ mod tests {
         let goal_at_pos = |pos: (i32, i32), market: Option<&MarketCtx>| {
             let pt = potential_target(&k, &base, &cur, &p, None, pos);
             best_gear_goal(&k, &GearCtx {
+                hunts: &HuntTable::new(),
                 base: &base, current: &cur, pool: &p, target: pt.as_ref(), level: 1, skills: &crafter(), skill_xp: &xp,
                 inventory: &[], bank: &[], pos, skip: &[], market,
             })
