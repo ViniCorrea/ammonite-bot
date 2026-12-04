@@ -72,7 +72,7 @@ fn blocked_text(r: &Ranked) -> String {
         let price = seconds.map_or_else(
             || match p {
                 // Gear sem preço = o plano de gear não achou nada que vença.
-                Prereq::GetGear { monster, .. } => format!("nenhum equipamento alcançável vence {monster}"),
+                Prereq::GetGear { monster, .. } => format!("nenhum equipamento que o bot saiba obter vence {monster}"),
                 _ => "sem preço".to_string(),
             },
             |s| format!("{whole}{:.1}h", s / 3600.0),
@@ -187,7 +187,7 @@ mod tests {
                     reason: BlockReason::MonsterTooStrong, prerequisite, prerequisite_seconds: seconds, locked_seconds: None } }] })
         };
         assert_eq!(line(Some(5400.0)), "MonsterTooStrong → gear de Ana contra wolf (1.5h)");
-        assert_eq!(line(None), "MonsterTooStrong → gear de Ana contra wolf (nenhum equipamento alcançável vence wolf)");
+        assert_eq!(line(None), "MonsterTooStrong → gear de Ana contra wolf (nenhum equipamento que o bot saiba obter vence wolf)");
     }
 
     #[tokio::test]

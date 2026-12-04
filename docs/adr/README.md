@@ -32,6 +32,7 @@ Documento de arquitetura que originou estas decisões: [`../superpowers/specs/20
 | [0020](0020-bot-como-servidor-ui.md) | Bot como servidor da interface: crate `protocol`, snapshot + eventos por WebSocket, frontend pronto para web | Aceito | 🟡 |
 | [0021](0021-bot-como-servico-ocioso.md) | O bot é um serviço que sobe parado; Start/Stop pela interface | Aceito | ✅ |
 | [0022](0022-efeitos-de-combate-com-autoconferencia.md) | Efeitos de combate (barreira, veneno) que o bot prova sozinho com uma luta real | Aceito | 🟡 |
+| [0023](0023-gear-no-planejador.md) | O planejador precifica e busca o gear que vence um monstro | Aceito | 🟡 |
 
 ## Status possíveis
 

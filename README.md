@@ -205,6 +205,10 @@ O supervisor nunca desiste de vez de um personagem: depois de 5 reinícios numa 
 
 ---
 
+### Gear no planejador de conquistas
+
+Uma conquista travada por falta de equipamento ganha preço quando o bot sabe obter peças que vencem o monstro; o personagem designado as busca e veste. Limite: o bot ainda não caça ingredientes que só caem de monstros ([ADR-0023](docs/adr/0023-gear-no-planejador.md)).
+
 ### Efeitos de combate
 
 O simulador modela `barrier` e `poison` (do monstro) e `antipoison` (poção equipada). Cada um começa **não provado**: o monstro continua recusado até o bot conferir a regra numa luta real, que ele faz sozinho quando algum personagem passa na régua normal de combate ([ADR-0022](docs/adr/0022-efeitos-de-combate-com-autoconferencia.md)).
