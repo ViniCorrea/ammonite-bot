@@ -69,7 +69,14 @@ fn blocked_text(r: &Ranked) -> String {
         };
         // No treino o preço é o do caminho inteiro, não o do passo mostrado.
         let whole = if matches!(p, Prereq::TrainSkill { .. }) { "caminho todo: " } else { "" };
-        let price = seconds.map_or("sem preço".to_string(), |s| format!("{whole}{:.1}h", s / 3600.0));
+        let price = seconds.map_or_else(
+            || match p {
+                // Gear sem preço = o plano de gear não achou nada que vença.
+                Prereq::GetGear { monster, .. } => format!("nenhum equipamento alcançável vence {monster}"),
+                _ => "sem preço".to_string(),
+            },
+            |s| format!("{whole}{:.1}h", s / 3600.0),
+        );
         let _ = write!(text, " → {what} ({price})");
     }
     text
@@ -166,6 +173,21 @@ mod tests {
             objectives: vec![RankedObjective { index: 0, remaining: 1, total: 1, estimate: Estimate::Blocked {
                 reason: BlockReason::SkillTooLow, prerequisite, prerequisite_seconds: Some(7200.0), locked_seconds: None } }] };
         assert_eq!(blocked_text(&r), "SkillTooLow → próximo passo: Ana mining 10 (caminho todo: 2.0h)");
+    }
+
+    #[test]
+    fn report_text_for_priced_and_unreachable_gear() {
+        use crate::planner::cost::BlockReason;
+        use crate::planner::rank::RankedObjective;
+        let line = |seconds| {
+            let prerequisite = Some(Prereq::GetGear { name: "Ana".into(), monster: "wolf".into() });
+            blocked_text(&Ranked { code: "x".into(), points: 1, value: 1.0, seconds: 1.0, points_per_hour: 0.5,
+                priced_points_per_hour: 0.5, blocked: Some(BlockReason::MonsterTooStrong),
+                objectives: vec![RankedObjective { index: 0, remaining: 1, total: 1, estimate: Estimate::Blocked {
+                    reason: BlockReason::MonsterTooStrong, prerequisite, prerequisite_seconds: seconds, locked_seconds: None } }] })
+        };
+        assert_eq!(line(Some(5400.0)), "MonsterTooStrong → gear de Ana contra wolf (1.5h)");
+        assert_eq!(line(None), "MonsterTooStrong → gear de Ana contra wolf (nenhum equipamento alcançável vence wolf)");
     }
 
     #[tokio::test]

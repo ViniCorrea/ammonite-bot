@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::brain::loadout::{best_loadout, build_pool, loadout_stats, GearPool};
+use crate::brain::loadout::{gear_plan, GearPlanInput, best_loadout, build_pool, loadout_stats, GearPool};
 use crate::brain::training::best_training;
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{Character, InventorySlot, ItemStack, Skills};
@@ -516,6 +516,8 @@ fn required_level(op: &str, value: i32) -> Option<i32> {
 #[derive(Debug, Default)]
 pub struct TrainCache {
     level_seconds: RefCell<HashMap<(String, String, i32), f64>>,
+    // (personagem, monstro) → segundos do gear que o vence (None: nada vence).
+    gear_seconds: RefCell<HashMap<(String, String), Option<f64>>>,
 }
 
 struct Cx<'a> {
@@ -665,17 +667,34 @@ impl Cx<'_> {
     // skill_blk). Nível: level_seconds até o nível pedido — o exigido pela condição do item quando
     // conhecido (LevelTooLow); para monstro forte demais (monster_blk) NÃO se sabe em que nível o
     // simulador passa a aceitar a luta, então fica o passo de 1 nível (v1, otimista quando faltam
-    // vários). Gear: SEM preço (review final, I3) — o esforço de gear (craft/compra do item que vence
-    // a luta) não está ligado aqui; fingir que é "subir 1 nível" fazia a L1 moer XP sem destravar
-    // nada. O objetivo fica bloqueado de vez até isso existir.
+    // vários). Gear: o plano de peças que faz o personagem vencer (loadout::gear_plan), em ações ×
+    // S.gather; None = nenhum equipamento alcançável vence.
     fn prereq_seconds(&self, chars: &[CharView], p: &Prereq) -> Option<f64> {
         let find = |name: &str| chars.iter().find(|c| c.name == name);
         let s = match p {
             Prereq::TrainSkill { .. } => return None, // precificado em skill_blk
             Prereq::LevelCharacter { name, level } => self.level_seconds(find(name)?, *level).ok()?,
-            Prereq::GetGear { .. } => return None,
+            Prereq::GetGear { name, monster } => self.gear_seconds(find(name)?, monster)?,
         };
         s.is_finite().then_some(s)
+    }
+
+    // Memo por (personagem, monstro): o mesmo par aparece em vários objetivos do mesmo refresh.
+    // PERF: gear_plan é caro (milhares de lutas estimadas por peça); roda 1x por par por refresh.
+    fn gear_seconds(&self, c: &CharView, monster: &str) -> Option<f64> {
+        let key = (c.name.clone(), monster.to_string());
+        if let Some(cached) = self.cache.gear_seconds.borrow().get(&key) {
+            return *cached;
+        }
+        let input = GearPlanInput {
+            base: &c.base, current: &c.loadout, pool: &c.pool, level: c.level, skills: &c.skills,
+            skill_xp: &c.skill_xp, inventory: &c.inventory, bank: &c.bank,
+        };
+        let seconds = self.k.monster(monster)
+            .and_then(|mob| gear_plan(self.k, &input, mob))
+            .map(|plan| plan.actions * S.gather);
+        self.cache.gear_seconds.borrow_mut().insert(key, seconds);
+        seconds
     }
 
     // Nível do monstro que trava um objetivo de luta (o que monster_blk viu): o alvo do kill; no
@@ -1320,6 +1339,69 @@ mod tests {
         }
     }
 
+    // ---- gear ----
+
+    // Javali: desarmado perde; uma espada fabricável vence. Titã: nada alcançável vence.
+    fn gear_world() -> Knowledge {
+        let mut sword = craft("iron_sword", "weapon", "weaponcrafting", 1, &[("copper_ore", 10)]);
+        sword.effects = vec![Effect { code: "attack_earth".into(), value: 20 }];
+        Knowledge::build(
+            vec![res("copper_rocks", "mining", 1, "copper_ore")],
+            vec![tile(1, 0, "monster", "boar"), tile(2, 2, "monster", "titan"), tile(2, 0, "resource", "copper_rocks"),
+                 tile(2, 1, "workshop", "weaponcrafting"), tile(4, 1, "bank", "bank")],
+            vec![mob("boar", 1, 60, 4, 0, 0, vec![]), mob("titan", 1, 100_000, 500, 0, 0, vec![])],
+            vec![raw("copper_ore"), sword],
+        )
+    }
+
+    fn kill(k: &Knowledge, chars: &[CharView], monster: &str) -> Estimate {
+        est(k, chars, &obj("combat_kill", Some(monster), 10), 10)
+    }
+
+    #[test]
+    fn a_gear_blocked_kill_is_priced_and_ranked_above_hard_blocked() {
+        let k = gear_world();
+        let chars = [view(&k, &plain("Ana", 5))];
+        let boar = kill(&k, &chars, "boar");
+        assert_eq!(blocked(&boar), (BlockReason::MonsterTooStrong, Some(Prereq::GetGear { name: "Ana".into(), monster: "boar".into() })));
+        assert!(prereq_seconds(&boar).is_some_and(|s| s >= 10.0 * S.gather), "{:?}", prereq_seconds(&boar));
+        let ach = |code: &str, target: &str| crate::world::models::Achievement {
+            code: code.into(), name: code.into(), points: 2,
+            objectives: vec![obj("combat_kill", Some(target), 10)],
+        };
+        let ranked = crate::planner::rank::rank(&[ach("a_titan", "titan"), ach("b_boar", "boar")], &[], |a, i, rem| {
+            est(&k, &chars, &a.objectives[i], rem)
+        });
+        assert_eq!(ranked[0].code, "b_boar");
+        assert!(!ranked[0].hard_blocked() && ranked[0].points_per_hour > 0.0);
+        assert!(ranked[1].hard_blocked());
+    }
+
+    #[test]
+    fn an_unreachable_monster_stays_unpriced() {
+        let k = gear_world();
+        let e = kill(&k, &[view(&k, &plain("Ana", 5))], "titan");
+        assert_eq!(blocked(&e).0, BlockReason::MonsterTooStrong);
+        assert_eq!(prereq_seconds(&e), None);
+    }
+
+    #[test]
+    fn pricing_uses_the_executing_characters_own_materials() {
+        let k = gear_world();
+        let bare = kill(&k, &[view(&k, &plain("Ana", 5))], "boar");
+        let mut stocked = plain("Ana", 5);
+        stocked.inventory = vec![InventorySlot { slot: 1, code: "copper_ore".into(), quantity: 10 }];
+        let rich = kill(&k, &[view(&k, &stocked)], "boar");
+        assert!(prereq_seconds(&rich).unwrap() < prereq_seconds(&bare).unwrap());
+        // O mesmo par é calculado uma vez por refresh.
+        let cache = TrainCache::default();
+        let chars = [view(&k, &plain("Ana", 5))];
+        let cx = Cx { k: &k, market: None, npc_items: &[], cache: &cache };
+        let p = Prereq::GetGear { name: "Ana".into(), monster: "boar".into() };
+        assert_eq!(cx.prereq_seconds(&chars, &p), cx.prereq_seconds(&chars, &p));
+        assert_eq!(cache.gear_seconds.borrow().len(), 1);
+    }
+
     // ---- combate ----
 
     #[test]
@@ -1375,7 +1457,7 @@ mod tests {
         // Gear SEM preço (review final, I3): o esforço de gear não está ligado ao planejador, então
         // o objetivo fica bloqueado de vez em vez de se passar por "subir 1 nível".
         let cx = Cx { k: &k, market: None, npc_items: &[], cache: &TrainCache::default() };
-        assert_eq!(cx.prereq_seconds(&chars, &Prereq::GetGear { name: "Vang".into(), monster: "chicken".into() }), None);
+        assert_eq!(cx.prereq_seconds(&chars, &Prereq::GetGear { name: "Vang".into(), monster: "chicken".into() }), Some(0.0), "já vence");
         assert!(cx.prereq_seconds(&chars, &Prereq::LevelCharacter { name: "Vang".into(), level: 6 }).is_some_and(|s| s.is_finite() && s > 0.0));
         // Quem não vence monstro nenhum não sobe de nível: sem preço (continua bloqueado de vez).
         assert_eq!(prereq_seconds(&est(&k, &[view(&k, &plain("Ana", 5))], &obj("combat_kill", Some("chicken"), 10), 10)), None);
