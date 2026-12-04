@@ -5,6 +5,19 @@ use crate::models::{InventorySlot, ItemStack, Skills};
 use crate::world::knowledge::Knowledge;
 use crate::world::market::{buy_effort, may_spend, BuyOffer, Market};
 
+/// Caçar um item: o monstro (que o personagem vence) e quantas AÇÕES custa cada unidade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hunt {
+    pub monster: String,
+    pub actions_per_unit: f64,
+}
+
+/// código do item → a caça mais barata. Vazia = ninguém caça (o resolvedor de sempre).
+pub type HuntTable = std::collections::BTreeMap<String, Hunt>;
+
+/// Ações por abate: a luta e a recuperação.
+pub const HUNT_ACTIONS_PER_KILL: f64 = 2.0;
+
 // Estoque possuído: inventário + banco. Emprestado (sem cópia) do estado do tick.
 pub struct Owned<'a> {
     pub inventory: &'a [InventorySlot],
@@ -20,6 +33,8 @@ pub enum Need {
     // pedidos): na lacuna de CRAFT é o item cuja receita exige a skill (o que um produtor pode
     // fabricar e deixar no banco) e `qty` o que falta dele; na lacuna de COLETA é o item cru.
     Blocked { skill: String, level: i32, item: String, qty: i32 },
+    // Lutar contra `monster` até juntar `qty` de `item` (drop).
+    Hunt { monster: String, item: String, qty: i32 },
     // Comprar `qty` (exatamente o que falta depois do estoque) pela oferta `offer` do mercado.
     Buy { item: String, qty: i32, offer: BuyOffer },
     Unresolvable,
@@ -50,20 +65,21 @@ pub const MAX_DEPTH: usize = 6;
 
 // Nó da árvore expandida. `short` = quanto falta PRODUZIR depois de descontar o estoque;
 // `from_bank` = quanto deste nó é coberto pelo banco (vira Withdraw antes de ser usado).
-struct Node<'a> {
+struct Node<'a, 's> {
     item: &'a str,
     qty: i32, // quanto o pai pediu deste nó (o lote decide "1 craft na mão" com qty / crafts do pai)
     from_bank: i32,
     short: i32,
-    kind: Kind<'a>,
+    kind: Kind<'a, 's>,
 }
 
-enum Kind<'a> {
+enum Kind<'a, 's> {
     Covered,                       // short == 0: o estoque cobre tudo
     Raw { resource: &'a str },     // folha crua com fonte de coleta
+    Hunted { monster: &'s str },   // folha crua obtida lutando
     // Folha crua cuja única fonte exige skill de coleta acima da atual (lacuna → Blocked).
     RawBlocked { skill: &'a str, level: i32 },
-    Craft { skill: &'a str, level: i32, gap: bool, crafts: i32, children: Vec<Node<'a>> },
+    Craft { skill: &'a str, level: i32, gap: bool, crafts: i32, children: Vec<Node<'a, 's>> },
     Unresolvable,                  // sem fonte / ciclo / profundidade / sem workshop
     // Comprar o `short` inteiro: mais barato que fabricar (ou única fonte). Filhos não expandidos.
     Buy { offer: BuyOffer },
@@ -110,6 +126,8 @@ struct Expander<'a, 's> {
     real_inv: std::collections::BTreeMap<&'a str, i32>,
     // Mercado (None = slice 3 exata: nenhuma oferta é consultada nem snapshot tirado).
     market: Option<&'s Market>,
+    // O que este personagem sabe caçar (vazia = como antes).
+    hunts: &'s HuntTable,
     // Orçamento CORRENTE da resolução: cada compra escolhida desconta do ouro e soma ao gasto do
     // dia, então a 2ª compra é checada (may_spend) contra o que a 1ª já consumiu.
     gold: i32,
@@ -143,7 +161,7 @@ impl<'a, 's> Expander<'a, 's> {
     // códigos + needs_skills) e faz 1 buy_offer (HashMap + varredura das ordens do item). Árvores
     // têm ~10 nós e best_gear_goal resolve ~dezenas de itens 1x por tick (TickCache): bem abaixo
     // de 1 ms frente a um cooldown de segundos. Sem mercado nada disso roda.
-    fn expand(&mut self, item: &'a str, qty: i32, depth: usize) -> Node<'a> {
+    fn expand(&mut self, item: &'a str, qty: i32, depth: usize) -> Node<'a, 's> {
         let (short, from_bank) = self.take(item, qty);
         let mut node = Node { item, qty, from_bank, short, kind: Kind::Covered };
         if short <= 0 { return node; }
@@ -195,7 +213,7 @@ impl<'a, 's> Expander<'a, 's> {
     }
 
     // Caminho "fabricar" (slice 3): receita, coleta, lacuna de skill ou inresolvível.
-    fn make(&mut self, item: &'a str, short: i32, depth: usize) -> Kind<'a> {
+    fn make(&mut self, item: &'a str, short: i32, depth: usize) -> Kind<'a, 's> {
         if depth > self.max_depth || self.path.contains(&item) {
             self.unresolvable = true;
             return Kind::Unresolvable;
@@ -223,15 +241,22 @@ impl<'a, 's> Expander<'a, 's> {
                 Kind::Craft { skill: &r.skill, level: r.level, gap, crafts, children }
             }
             Some(_) => { self.unresolvable = true; Kind::Unresolvable }
-            None => match self.k.best_drop_source(item, self.skills) {
-                Some((resource, per_unit)) => {
+            // Folha crua: coleta ao alcance contra caça, a mais barata (empate → coleta). Sem
+            // coleta ao alcance, caçar vale mais que treinar a coleta.
+            None => match (self.k.best_drop_source(item, self.skills), self.hunts.get(item)) {
+                (gather, Some(hunt)) if gather.as_ref().is_none_or(|(_, per)| hunt.actions_per_unit < *per) => {
+                    self.effort += short as f64 * hunt.actions_per_unit;
+                    *self.gather_totals.entry(item).or_default() += short;
+                    Kind::Hunted { monster: &hunt.monster }
+                }
+                (Some((resource, per_unit)), _) => {
                     self.effort += short as f64 * per_unit;
                     *self.gather_totals.entry(item).or_default() += short;
                     Kind::Raw { resource }
                 }
                 // Nenhuma fonte dentro da skill: se existe recurso (com tile) em nível mais alto,
                 // é uma lacuna de skill de COLETA (treinável), não ausência de fonte.
-                None => match self.k.lowest_level_source(item) {
+                (None, _) => match self.k.lowest_level_source(item) {
                     Some(res) => {
                         self.gap(&res.skill, res.level);
                         // Esforço como se a lacuna fechasse: mesma fórmula de best_drop_source
@@ -249,12 +274,20 @@ impl<'a, 's> Expander<'a, 's> {
 
     // Próxima ação para produzir o `short` de um nó (pós-ordem: filhos antes do pai).
     // `per_craft` = quanto 1 craft do PAI consome deste nó (None na raiz); só o lote o usa.
-    fn next(&self, node: &Node<'a>, per_craft: Option<i32>) -> Need {
+    fn next(&self, node: &Node<'a, 's>, per_craft: Option<i32>) -> Need {
         match &node.kind {
             Kind::Covered => Need::Done,
             Kind::Unresolvable => Need::Unresolvable,
             Kind::Buy { offer } => Need::Buy { item: node.item.to_string(), qty: node.short, offer: offer.clone() },
             Kind::RawBlocked { skill, level } => Need::Blocked { skill: skill.to_string(), level: *level, item: node.item.to_string(), qty: node.short },
+            Kind::Hunted { monster } => {
+                let total = self.gather_totals.get(node.item).copied().unwrap_or(node.short);
+                let qty = match (self.batch, per_craft) {
+                    (true, Some(per)) => (per - self.in_hand(node.item)).clamp(1, total.max(1)),
+                    _ => total,
+                };
+                Need::Hunt { monster: monster.to_string(), item: node.item.to_string(), qty }
+            }
             Kind::Raw { resource } => {
                 let total = self.gather_totals.get(node.item).copied().unwrap_or(node.short);
                 // Lote: só o que falta para o PRÓXIMO craft do pai (≥ 1), nunca acima do total.
@@ -287,7 +320,7 @@ impl<'a, 's> Expander<'a, 's> {
                 if !items.is_empty() { return Need::Withdraw { items }; }
                 // No lote, desce primeiro no ingrediente que AINDA não tem 1 craft na mão (senão
                 // seguiria coletando o 1º filho até o total da cadeia, sem nunca fabricar).
-                let pending = |c: &&Node<'a>| c.short > 0 && (!self.batch || self.in_hand(c.item) < c.qty / crafts);
+                let pending = |c: &&Node<'a, 's>| c.short > 0 && (!self.batch || self.in_hand(c.item) < c.qty / crafts);
                 match children.iter().find(pending).or_else(|| children.iter().find(|c| c.short > 0)) {
                     Some(c) => self.next(c, Some(c.qty / crafts)),
                     None => Need::Craft { item: node.item.to_string(), qty: *crafts },
@@ -312,7 +345,12 @@ impl<'a, 's> Expander<'a, 's> {
 // cooldown de segundos (project_cpu_budget_cooldown). Se virar hot path (ex.: avaliar todo o
 // catálogo por tick), memoizar best_drop_source por item dentro do tick.
 pub fn resolve(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, market: Option<&MarketCtx>) -> Resolution {
-    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, false, market)
+    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, false, market, &HuntTable::new())
+}
+
+/// `resolve` podendo caçar o que está em `hunts`.
+pub fn resolve_hunting(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, market: Option<&MarketCtx>, hunts: &HuntTable) -> Resolution {
+    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, false, market, hunts)
 }
 
 // Igual a `resolve` (mesma árvore, mesmo esforço, mesmas lacunas), mas o `next` trabalha EM
@@ -322,17 +360,22 @@ pub fn resolve(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i
 // guardar a matéria-prima da cadeia inteira (ex.: 60+ ore) — barras prontas podem ir ao banco
 // e voltam por Withdraw. Custo: mais idas e voltas entre recurso e workshop.
 pub fn resolve_batched(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, market: Option<&MarketCtx>) -> Resolution {
-    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, true, market)
+    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, true, market, &HuntTable::new())
+}
+
+/// `resolve_batched` podendo caçar o que está em `hunts`.
+pub fn resolve_batched_hunting(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, market: Option<&MarketCtx>, hunts: &HuntTable) -> Resolution {
+    resolve_with(k, skills, owned, item, qty, MAX_DEPTH, true, market, hunts)
 }
 
 // Igual a `resolve`, com a guarda de profundidade explícita (testes isolam a guarda de ciclo).
 #[cfg(test)]
 fn resolve_with_depth(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize) -> Resolution {
-    resolve_with(k, skills, owned, item, qty, max_depth, false, None)
+    resolve_with(k, skills, owned, item, qty, max_depth, false, None, &HuntTable::new())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_with(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize, batch: bool, market: Option<&MarketCtx>) -> Resolution {
+fn resolve_with(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: i32, max_depth: usize, batch: bool, market: Option<&MarketCtx>, hunts: &HuntTable) -> Resolution {
     if qty <= 0 { return Resolution { next: Need::Done, effort: 0.0, needs_skills: vec![] }; }
     let mut pool: std::collections::BTreeMap<&str, (i32, i32)> = std::collections::BTreeMap::new();
     for s in owned.inventory { pool.entry(s.code.as_str()).or_default().0 += s.quantity.max(0); }
@@ -349,6 +392,7 @@ fn resolve_with(k: &Knowledge, skills: &Skills, owned: &Owned, item: &str, qty: 
         path: vec![],
         max_depth,
         market: market.map(|m| m.market),
+        hunts,
         gold: market.map_or(0, |m| m.gold),
         spent: market.map_or(0, |m| m.spent_today),
     };
@@ -413,6 +457,53 @@ mod tests {
     fn bank(items: &[(&str, i32)]) -> Vec<ItemStack> {
         items.iter().map(|(c, q)| ItemStack { code: c.to_string(), quantity: *q }).collect()
     }
+    // ---- caça de drops ----
+
+    // casaco = 3 penas (só caem de monstro) + 1 minério.
+    fn coat_world() -> Knowledge {
+        Knowledge::build(vec![res("copper_rocks", "copper_ore", 1)], maps(), vec![],
+            vec![raw("copper_ore"), raw("feather"), crafted("coat", "weaponcrafting", 1, 1, &[("feather", 3), ("copper_ore", 1)])])
+    }
+
+    fn hunts(entries: &[(&str, f64)]) -> HuntTable {
+        entries.iter().map(|(item, per)| (item.to_string(), Hunt { monster: "chicken".into(), actions_per_unit: *per })).collect()
+    }
+
+    fn hunted(k: &Knowledge, owned_inv: &[(&str, i32)], item: &str, qty: i32, table: &HuntTable) -> Resolution {
+        let inventory = inv(owned_inv);
+        resolve_hunting(k, &skills1(), &Owned { inventory: &inventory, bank: &[] }, item, qty, None, table)
+    }
+
+    #[test]
+    fn a_drop_ingredient_is_hunted_and_priced_by_the_drop_rate() {
+        let k = coat_world();
+        let r = hunted(&k, &[], "coat", 1, &hunts(&[("feather", 16.0)]));
+        assert_eq!(r.next, Need::Hunt { monster: "chicken".into(), item: "feather".into(), qty: 3 });
+        assert_eq!(r.effort, 3.0 * 16.0 + 1.0 + 1.0, "penas + minério + o craft");
+        // Sem tabela é o resultado de sempre: não há como obter.
+        let none = hunted(&k, &[], "coat", 1, &HuntTable::new());
+        assert_eq!(none.next, Need::Unresolvable);
+        assert!(!none.effort.is_finite());
+    }
+
+    #[test]
+    fn stock_is_discounted_before_hunting() {
+        let r = hunted(&coat_world(), &[("feather", 2)], "coat", 1, &hunts(&[("feather", 16.0)]));
+        assert_eq!(r.next, Need::Hunt { monster: "chicken".into(), item: "feather".into(), qty: 1 });
+    }
+
+    #[test]
+    fn the_cheaper_of_gathering_and_hunting_wins() {
+        let k = coat_world();
+        // Coletar minério custa 1 por unidade; caçar a 0.5 ganha, a 5 perde.
+        let cheap = hunted(&k, &[], "copper_ore", 4, &hunts(&[("copper_ore", 0.5)]));
+        assert_eq!(cheap.next, Need::Hunt { monster: "chicken".into(), item: "copper_ore".into(), qty: 4 });
+        assert_eq!(cheap.effort, 2.0);
+        let dear = hunted(&k, &[], "copper_ore", 4, &hunts(&[("copper_ore", 5.0)]));
+        assert_eq!(dear.next, gather("copper_ore", 4));
+        assert_eq!(dear.effort, 4.0);
+    }
+
     fn gather(item: &str, qty: i32) -> Need {
         Need::Gather { resource: "copper_rocks".to_string(), item: item.to_string(), qty }
     }

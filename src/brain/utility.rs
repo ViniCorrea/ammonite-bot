@@ -681,7 +681,7 @@ pub(crate) fn gear_candidate(s: &WorldState, goal: &GearGoal) -> Option<Candidat
         // Comprar: só com o guarda de gasto re-checado AGORA (ouro e gasto do dia atuais) e a
         // quantidade capada (ver buy_candidate). Sem mercado o resolvedor nunca devolve Buy.
         Need::Buy { item, qty, offer } => buy_candidate(s, goal, item, qty, offer),
-        Need::Done | Need::Unresolvable => None,
+        Need::Done | Need::Unresolvable | Need::Hunt { .. } => None,
     }
 }
 
@@ -907,7 +907,7 @@ fn train_candidate(s: &WorldState, goal: &GearGoal, skill: &str, level: i32) -> 
             .and_then(|tile| train(TrainAction::Gather { resource, tile })),
         Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| train(TrainAction::Craft { item, tile })),
         Need::Withdraw { items } => gear_withdraw(s, goal, items),
-        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
+        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable | Need::Hunt { .. } => None,
     }
 }
 
@@ -975,7 +975,7 @@ fn fulfill_candidate(s: &WorldState, req: &Request) -> Option<Candidate> {
             if !items.is_empty() { return wrap(FulfillStep::Withdraw(items)); }
             stage_keep(s, &chain_per_craft(k, &req.item)).and_then(|keep| wrap(FulfillStep::Stage(keep)))
         }
-        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
+        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable | Need::Hunt { .. } => None,
     }
 }
 
@@ -1062,7 +1062,7 @@ fn role_train_candidate(s: &WorldState, goal: &RoleTrainGoal) -> Option<Candidat
             if !items.is_empty() { return rt(RoleTrainStep::Withdraw(items)); }
             stage_keep(s, &role_train_inputs(k, Some(goal))).and_then(|keep| rt(RoleTrainStep::Stage(keep)))
         }
-        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
+        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable | Need::Hunt { .. } => None,
     }
 }
 

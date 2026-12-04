@@ -343,7 +343,7 @@ fn chain_step(s: &WorldState, item: &str, qty: i32, fresh: bool) -> Option<Achie
         Need::Craft { item, .. } => workshop_for(s, &item).map(|tile| AchieveStep::Craft { item, tile }),
         Need::Withdraw { items } => withdraw_or_stage(s, items, &chain_per_craft(k, item)),
         Need::Blocked { skill, level, .. } => train_step(s, &skill, level),
-        Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
+        Need::Buy { .. } | Need::Done | Need::Unresolvable | Need::Hunt { .. } => None,
     }
 }
 
@@ -372,7 +372,7 @@ fn train_step(s: &WorldState, skill: &str, level: i32) -> Option<AchieveStep> {
             .and_then(|tile| train(TrainAction::Gather { resource, tile })),
         Need::Craft { item, .. } => workshop_for(s, &item).and_then(|tile| train(TrainAction::Craft { item, tile })),
         Need::Withdraw { items } => withdraw_or_stage(s, items, &without(chain_per_craft(k, &item), &item)),
-        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable => None,
+        Need::Blocked { .. } | Need::Buy { .. } | Need::Done | Need::Unresolvable | Need::Hunt { .. } => None,
     }
 }
 

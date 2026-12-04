@@ -13,7 +13,7 @@
 // bug flip-flop da slice 2: a escolha mudava conforme o personagem andava).
 use crate::models::{InventorySlot, ItemStack, Skills};
 use crate::world::knowledge::Knowledge;
-use crate::world::resolver::{resolve, Need, Owned};
+use crate::world::resolver::{HuntTable, Need, Owned, resolve_hunting};
 use crate::world::skills::{actions_to_level_with, craft_xp_for_skill, gather_xp, max_xp_at, SkillXp};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +92,15 @@ pub fn best_training(
     k: &Knowledge, skills: &Skills, xp: &SkillXp, skill: &str, target_level: i32,
     inventory: &[InventorySlot], bank: &[ItemStack], pos: (i32, i32),
 ) -> Option<TrainPlan> {
+    best_training_hunting(k, skills, xp, skill, target_level, inventory, bank, pos, &HuntTable::new())
+}
+
+/// `best_training` em que os insumos das receitas de treino também podem ser caçados.
+#[allow(clippy::too_many_arguments)]
+pub fn best_training_hunting(
+    k: &Knowledge, skills: &Skills, xp: &SkillXp, skill: &str, target_level: i32,
+    inventory: &[InventorySlot], bank: &[ItemStack], pos: (i32, i32), hunts: &HuntTable,
+) -> Option<TrainPlan> {
     let level = skills.level(skill);
     if level <= 0 { return None; } // skill desconhecida (ou nível 0): nada é elegível
 
@@ -119,7 +128,7 @@ pub fn best_training(
         // PERF: mais um Vec filtrado por receita elegível (só quando o banco tem itens).
         let bank_wo: Vec<ItemStack> = bank.iter().filter(|s| s.code != it.code).cloned().collect();
         // Um craft = `quantity` unidades → o resolvedor calcula exatamente 1 craft.
-        let res = resolve(k, skills, &Owned { inventory: &inv, bank: &bank_wo }, &it.code, r.quantity, None);
+        let res = resolve_hunting(k, skills, &Owned { inventory: &inv, bank: &bank_wo }, &it.code, r.quantity, None, hunts);
         // Lacuna de skill em qualquer nó (inclusive coleta de insumo) ou cadeia inresolvível → fora.
         if matches!(res.next, Need::Blocked { .. } | Need::Unresolvable | Need::Done)
             || !res.needs_skills.is_empty() || !res.effort.is_finite() {
@@ -414,5 +423,22 @@ mod tests {
         let at8 = best_training(&k, &s, &xp0(), "weaponcrafting", 8, &[], &[], (0, 0)).unwrap();
         let at12 = best_training(&k, &s, &xp0(), "weaponcrafting", 12, &[], &[], (0, 0)).unwrap();
         assert_eq!(retarget(&at8, &s, &xp0(), 12), at12);
+    }
+
+    // Receitas de treino também podem usar o que só cai de monstro.
+    #[test]
+    fn training_can_use_hunted_materials() {
+        use crate::world::resolver::{Hunt, HuntTable};
+        let mut feather_hat = raw("feather_hat");
+        feather_hat.craft = Some(CraftInfo { skill: "gearcrafting".into(), level: 1, quantity: 1,
+            items: vec![RecipeItem { code: "feather".into(), quantity: 2 }] });
+        let k = Knowledge::build(vec![], vec![tile(0, 0, "workshop", "gearcrafting")], vec![], vec![raw("feather"), feather_hat]);
+        let s = skills(|_| {});
+        let xp = SkillXp::default();
+        assert_eq!(best_training(&k, &s, &xp, "gearcrafting", 3, &[], &[], (0, 0)), None, "sem caça não há pena");
+        let hunts: HuntTable = [("feather".to_string(), Hunt { monster: "chicken".into(), actions_per_unit: 16.0 })].into_iter().collect();
+        let plan = best_training_hunting(&k, &s, &xp, "gearcrafting", 3, &[], &[], (0, 0), &hunts).expect("treina caçando penas");
+        assert_eq!(plan.action, TrainAction::Craft { item: "feather_hat".into(), tile: (0, 0) });
+        assert!(matches!(plan.xp_model, XpModel::Craft { actions_per_craft, .. } if actions_per_craft == 33.0), "{:?}", plan.xp_model);
     }
 }
