@@ -15,6 +15,8 @@ export interface PlatformAdapter {
   notificationPermission(): Promise<NotificationPermissionState>;
   requestNotificationPermission(): Promise<NotificationPermissionState>;
   notify(title: string, body: string): Promise<void>;
+  /** Dica do ícone na bandeja; sem efeito onde não há bandeja. */
+  setTrayStatus(text: string): Promise<void>;
   isAutostartEnabled(): Promise<boolean>;
   setAutostartEnabled(enabled: boolean): Promise<void>;
 }

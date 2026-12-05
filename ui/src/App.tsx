@@ -9,10 +9,12 @@ import { StatusBar } from "@/components/shell/StatusBar";
 import { TitleBar } from "@/components/shell/TitleBar";
 import { ToastStack } from "@/components/shell/ToastStack";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useAwayWatch } from "@/hooks/useAwayWatch";
 import { useBotConnection } from "@/hooks/useBotConnection";
 import { useNotifications } from "@/hooks/useNotifications";
 import { motionConfigValue, useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { useShortcuts } from "@/hooks/useShortcuts";
+import { useTrayStatus } from "@/hooks/useTrayStatus";
 import { useI18n } from "@/i18n";
 import { activeProfile, useSettings, type Workspace } from "@/state/settings";
 import { useBot } from "@/state/store";
@@ -38,6 +40,8 @@ function LiveApp() {
   const profile = useSettings(activeProfile);
   const { reconnectNow } = useBotConnection(profile);
   useNotifications(profile);
+  useAwayWatch(profile);
+  useTrayStatus();
   // Avisos (e o "Desfazer") de um bot não ficam na tela sob outro.
   const { id, url, token } = profile;
   useEffect(() => useToasts.getState().clear(), [id, url, token]);

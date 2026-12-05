@@ -131,6 +131,9 @@ it("arrow_keys_move_focus_and_escape_clears_it", async () => {
   render(<Fleet />);
   // Um só ponto de parada do Tab no grupo.
   expect(cards().filter((c) => c.tabIndex === 0)).toHaveLength(1);
+  // O item de "precisa de atenção" (Edric reiniciando) vem antes dos cartões.
+  await user.tab();
+  expect(screen.getByRole("button", { name: /Edric/ })).toHaveFocus();
   await user.tab();
   expect(card("Ayla")).toHaveFocus();
   expect(useSettings.getState().focusedCharacter).toBe("Ayla");

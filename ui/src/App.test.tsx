@@ -223,6 +223,7 @@ it("titlebar_window_controls_hidden_in_browser_and_wired_in_desktop", async () =
     notify: async () => {},
     isAutostartEnabled: async () => false,
     setAutostartEnabled: async () => {},
+    setTrayStatus: async () => {},
   };
   setPlatformForTest(desktop);
 
@@ -258,6 +259,7 @@ it("demo_mode_never_emits_notifications", () => {
     notify,
     isAutostartEnabled: async () => false,
     setAutostartEnabled: async () => {},
+    setTrayStatus: async () => {},
   });
 
   render(<App demo />);

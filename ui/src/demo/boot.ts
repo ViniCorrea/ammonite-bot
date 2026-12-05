@@ -3,6 +3,8 @@
 import { MotionGlobalConfig } from "motion/react";
 import { setDecisionsFetcher } from "@/connection/decisions";
 import { PROTOCOL_VERSION } from "@/connection/version";
+import { takeSeen } from "@/lib/away";
+import { useAway } from "@/state/away";
 import { useSettings, WORKSPACE_LABEL, type Workspace } from "@/state/settings";
 import { setCommandApiFactory } from "@/state/steering";
 import { useBot } from "@/state/store";
@@ -22,6 +24,7 @@ export function startDemo(
   palette = false,
   botState: string | null = null,
   tab: string | null = null,
+  away = false,
 ) {
   const now = Date.now();
   const bot = useBot.getState();
@@ -43,6 +46,14 @@ export function startDemo(
   }
   bot.onSnapshot(snap, now);
   bot.onConn({ phase: "live" }, now);
+  // Resumo inventado do "enquanto você esteve fora": parte do estado atual, um pouco menor.
+  const seen = away ? takeSeen(useBot.getState().data!, now - 7 * 3_600_000) : null;
+  if (seen) {
+    const characters = Object.fromEntries(
+      Object.entries(seen.characters).map(([n, c], i) => [n, i < 2 ? { ...c, level: c.level - 1, gold: c.gold - 120 } : c]),
+    );
+    useAway.setState({ from: { ...seen, points: seen.points - 3, characters } });
+  }
   if (state === "stale") bot.onConn({ phase: "down", reason: "lost", retryAt: now + 8_000 }, now);
   if (state === "incompatible") {
     bot.reset();

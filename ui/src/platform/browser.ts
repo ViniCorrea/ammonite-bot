@@ -53,6 +53,7 @@ export const browserAdapter: PlatformAdapter = {
       // Ambientes restritos (ou abas sem contexto seguro) podem lançar ao criar Notification.
     }
   },
+  setTrayStatus: noop,
   isAutostartEnabled: async () => false,
   setAutostartEnabled: noop,
 };
