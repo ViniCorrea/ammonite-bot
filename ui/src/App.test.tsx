@@ -1,3 +1,4 @@
+import { emptyEconomy } from "@/lib/economy";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
@@ -138,7 +139,7 @@ it("an_incompatible_bot_blocks_the_app", () => {
   act(() => socket().receive(hello(1)));
   expect(
     screen.getByText(
-      "The bot speaks protocol v1, this app speaks v7. Restart the bot with the current build, or reload this page.",
+      "The bot speaks protocol v1, this app speaks v8. Restart the bot with the current build, or reload this page.",
     ),
   ).toBeInTheDocument();
 });
@@ -285,6 +286,7 @@ it("demo_mode_never_emits_notifications", () => {
         },
         control: { pins: [], skips: [], paused: [] },
         bot: { state: "running", since: "2026-11-29T12:00:00Z", ended: null },
+        economy: emptyEconomy(),
         recent_events: [],
       },
       Date.now(),

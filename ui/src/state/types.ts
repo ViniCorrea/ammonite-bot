@@ -4,6 +4,7 @@ import type { BotView } from "@/protocol/BotView";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { ControlState } from "@/protocol/ControlState";
 import type { DecisionView } from "@/protocol/DecisionView";
+import type { EconomyView } from "@/protocol/EconomyView";
 import type { Event } from "@/protocol/Event";
 import type { EventPayload } from "@/protocol/EventPayload";
 import type { HealthView } from "@/protocol/HealthView";
@@ -41,6 +42,7 @@ export type BotData = {
   health: HealthView;
   control: ControlState;
   bot: BotView;
+  economy: EconomyView;
   activity: ActivityEvent[];
   feed: FeedEvent[];
   cooldowns: Record<string, CooldownAnchor>;

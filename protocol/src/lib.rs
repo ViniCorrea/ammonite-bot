@@ -15,7 +15,7 @@ use ts_rs::TS;
 // volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
 
 /// Versão do protocolo anunciada no `Hello`.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Mensagem do bot para a UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -54,6 +54,7 @@ pub struct Snapshot {
     pub health: HealthView,
     pub control: ControlState,
     pub bot: BotView,
+    pub economy: EconomyView,
     /// Só histórico de atividade (passos, logs, conquistas), do mais antigo ao mais novo. Os
     /// eventos de estado não entram aqui (o estado atual já está nos campos acima), então os
     /// `seq` têm buracos: não use esta lista para detectar evento perdido nem para reaplicar
@@ -89,6 +90,9 @@ pub enum EventPayload {
     BotChanged {
         bot: BotView,
     },
+    EconomyUpdated {
+        economy: Box<EconomyView>,
+    },
     StepStarted {
         character: String,
         step: StepInfo,
@@ -118,6 +122,129 @@ pub enum EventPayload {
         id: f64,
         outcome: DecisionOutcome,
     },
+}
+
+/// Aba Economia. `None` = ainda não lido (a UI mostra um traço, nunca zero).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct EconomyView {
+    /// Última leitura do mercado que alimentou a vista.
+    pub as_of: Option<String>,
+    pub bank_gold: Option<i32>,
+    pub hand_gold: Option<i32>,
+    pub spent_today: i32,
+    pub daily_cap: i32,
+    pub bank_slots: Option<u32>,
+    pub bank_slots_used: Option<u32>,
+    pub next_expansion_cost: Option<i32>,
+    pub sold_7d: i32,
+    pub bought_7d: i32,
+    /// Soma de preço × quantidade das ordens de venda abertas.
+    pub listed_asking: f64,
+    /// A mesma soma ao preço típico, só das ordens que têm preço típico.
+    pub listed_typical: f64,
+    /// Ordens fora de `listed_typical` por falta de vendas recentes.
+    pub unpriced_orders: u32,
+    /// Últimas 24 h, mais antigo → mais novo.
+    pub gold_day: Vec<GoldPoint>,
+    /// Toda a season, mais antigo → mais novo.
+    pub gold_all: Vec<GoldPoint>,
+    pub orders: Vec<OrderView>,
+    /// Mais novo → mais antigo.
+    pub trades: Vec<TradeView>,
+    pub items: Vec<ItemTotals>,
+    pub pending: Vec<PendingView>,
+    pub merchants: Vec<MerchantView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GoldPoint {
+    pub at: String,
+    pub total: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OrderView {
+    pub id: String,
+    pub code: String,
+    pub quantity: i32,
+    pub price: i32,
+    pub rival: Option<i32>,
+    pub typical: Option<f64>,
+    pub created_at: String,
+    pub overpriced: bool,
+    pub undercut: bool,
+    pub wont_cancel: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TradeKind {
+    Sold,
+    Bought,
+    NpcSold,
+    NpcBought,
+    Cancelled,
+    Withdrew,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TradeView {
+    pub at: String,
+    pub kind: TradeKind,
+    pub code: Option<String>,
+    pub quantity: i32,
+    /// Por unidade.
+    pub price: Option<i32>,
+    pub total: i32,
+    pub character: Option<String>,
+    pub reason: Option<ReasonView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ReasonView {
+    pub key: ReasonKey,
+    pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonKey {
+    GearBuy,
+    Purchase,
+    Surplus,
+    Undercut,
+    Old,
+    Withdraw,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ItemTotals {
+    pub code: String,
+    pub sold_qty: i32,
+    pub sold_gold: i32,
+    pub bought_qty: i32,
+    pub bought_gold: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PendingView {
+    pub id: String,
+    pub source: String,
+    pub description: String,
+    pub gold: i32,
+    pub items: Vec<ItemQty>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ItemQty {
+    pub code: String,
+    pub quantity: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MerchantView {
+    pub code: String,
+    pub expires_at: String,
 }
 
 /// De onde veio a ação: a disputa de scores da L1, a luta de prova ou uma espera forçada.

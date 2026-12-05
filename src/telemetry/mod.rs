@@ -11,6 +11,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use protocol::{
+    EconomyView,
     AccountView, BotView, DecisionOutcome, DecisionView, CharacterView, CircuitBreakerTrip, ControlState, CooldownView, ErrorCount, Event,
     EventPayload, GoalView, HealthSample, HealthView, PlannerView, RateView, RunState, Snapshot,
     StepInfo, SupervisorView,
@@ -49,6 +50,7 @@ struct State {
     scenery: Arc<Scenery>,
     seq: u64,
     account: AccountView,
+    economy: EconomyView,
     characters: Vec<CharacterView>,
     planner: PlannerView,
     health: HealthView,
@@ -85,6 +87,7 @@ fn is_activity(payload: &EventPayload) -> bool {
         | EventPayload::HealthUpdated { .. }
         | EventPayload::ControlChanged { .. }
         | EventPayload::BotChanged { .. }
+        | EventPayload::EconomyUpdated { .. }
         | EventPayload::DecisionMade { .. }
         | EventPayload::DecisionFinished { .. } => false,
     }
@@ -166,6 +169,8 @@ impl State {
         Snapshot {
             seq: self.seq as f64,
             account: self.account.clone(),
+            // PERF: clona a vista inteira (≤ ~200 negócios + 1000 pontos) por conexão/resync.
+            economy: self.economy.clone(),
             characters: self.characters.clone(),
             planner: self.planner.clone(),
             health: self.health.clone(),
@@ -193,6 +198,7 @@ impl Telemetry {
             scenery: Arc::default(),
             seq: 0,
             account: AccountView::default(),
+            economy: EconomyView::default(),
             characters,
             planner: PlannerView::default(),
             health: HealthView::default(),
@@ -352,6 +358,16 @@ impl Telemetry {
         }
         state.account = view.clone();
         state.emit(EventPayload::AccountUpdated { account: view });
+    }
+
+    /// Igual à guardada → não emite.
+    pub fn economy(&self, view: EconomyView) {
+        let Some(mut state) = self.lock() else { return };
+        if state.economy == view {
+            return;
+        }
+        state.economy = view.clone();
+        state.emit(EventPayload::EconomyUpdated { economy: Box::new(view) });
     }
 
     /// `trend` é daqui (o que vier em `view` é descartado): cada plano novo acrescenta o seu

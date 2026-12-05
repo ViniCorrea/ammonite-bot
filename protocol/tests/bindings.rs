@@ -78,7 +78,7 @@ fn bindings_are_up_to_date() {
 
 #[test]
 fn wire_shape_is_tagged_and_numbers_are_js_safe() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(PROTOCOL_VERSION, 8);
 
     let m = ServerMessage::Event(Event {
         seq: 7.0,

@@ -1,3 +1,4 @@
+import { emptyEconomy } from "@/lib/economy";
 // Dados inventados e tipados, para os testes e para o modo demo (só em desenvolvimento).
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { DecisionView } from "@/protocol/DecisionView";
@@ -70,6 +71,7 @@ export function snapshot(over: Partial<Snapshot> = {}): Snapshot {
     },
     control: { pins: [], skips: [], paused: [] },
     bot: { state: "running", since: "2026-11-29T12:00:00Z", ended: null },
+    economy: emptyEconomy(),
     recent_events: [],
     ...over,
   };

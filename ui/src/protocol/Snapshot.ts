@@ -3,6 +3,7 @@ import type { AccountView } from "./AccountView";
 import type { BotView } from "./BotView";
 import type { CharacterView } from "./CharacterView";
 import type { ControlState } from "./ControlState";
+import type { EconomyView } from "./EconomyView";
 import type { Event } from "./Event";
 import type { HealthView } from "./HealthView";
 import type { PlannerView } from "./PlannerView";
@@ -10,7 +11,7 @@ import type { PlannerView } from "./PlannerView";
 /**
  * Estado completo num instante; `seq` é o último evento já refletido.
  */
-export type Snapshot = { seq: number, account: AccountView, characters: Array<CharacterView>, planner: PlannerView, health: HealthView, control: ControlState, bot: BotView, 
+export type Snapshot = { seq: number, account: AccountView, characters: Array<CharacterView>, planner: PlannerView, health: HealthView, control: ControlState, bot: BotView, economy: EconomyView, 
 /**
  * Só histórico de atividade (passos, logs, conquistas), do mais antigo ao mais novo. Os
  * eventos de estado não entram aqui (o estado atual já está nos campos acima), então os

@@ -541,7 +541,7 @@ pub type BankGoldData = ActionData<BankGoldPayload>;
 
 // GET /my/bank (BankSchema): o OURO do banco (onde a venda de uma ordem no GE é creditada — visto
 // ao vivo na Task 6) + capacidade. serde(default): campo ausente não derruba a leitura.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BankDetails {
     #[serde(default)] pub slots: i32,
     #[serde(default)] pub expansions: i32,

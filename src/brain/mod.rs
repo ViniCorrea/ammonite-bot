@@ -7,6 +7,7 @@ pub mod economy;
 pub mod executor;
 pub mod food;
 pub mod ledger;
+pub mod ledger_view;
 pub mod loadout;
 pub mod plan_state;
 pub mod selling;

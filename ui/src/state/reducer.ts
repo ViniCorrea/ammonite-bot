@@ -43,6 +43,7 @@ export function fromSnapshot(s: Snapshot, clock: Clock): BotData {
     health: s.health,
     control: s.control,
     bot: s.bot,
+    economy: s.economy,
     // O histórico tem `seq` com buracos; só o conteúdo importa.
     // PERF: o anel do bot pode trazer até 20 mil eventos; filtrar de trás para frente e parar no
     // teto evitaria percorrer o excesso, mas isto só roda ao conectar ou num resync.
@@ -109,6 +110,8 @@ function change(d: BotData, e: Event, clock: Clock): BotData {
       return { ...d, control: p.control };
     case "BotChanged":
       return { ...d, bot: p.bot };
+    case "EconomyUpdated":
+      return { ...d, economy: p.economy };
     case "StepStarted": {
       // O bot não manda `CharacterUpdated` ao começar um passo: o passo atual vem daqui.
       const c = d.characters.find((c) => c.name === p.character);
