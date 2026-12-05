@@ -12,6 +12,8 @@ import { cn } from "@/lib/utils";
 import { getPlatform, type NotificationPermissionState } from "@/platform";
 import { useSettings, type NotificationPrefs, type ReducedMotion } from "@/state/settings";
 import { useBot } from "@/state/store";
+import { Section } from "./Section";
+import { UpdatesSection } from "./UpdatesSection";
 
 const EXPAND = {
   initial: { height: 0, opacity: 0 },
@@ -35,36 +37,12 @@ export function Settings() {
         <Connections />
         <NotificationsSection />
         {supportsAutostart && <AutostartSection />}
+        {getPlatform().supportsUpdates && <UpdatesSection />}
         <LanguageSection />
         <Motion />
         <About />
       </div>
     </div>
-  );
-}
-
-function Section({
-  title,
-  description,
-  action,
-  children,
-}: {
-  title: string;
-  description: string;
-  action?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="flex flex-col gap-3">
-      <div className="flex items-end justify-between gap-4">
-        <div>
-          <h2 className="font-medium text-foreground">{title}</h2>
-          <p className="mt-0.5 text-muted-foreground">{description}</p>
-        </div>
-        {action}
-      </div>
-      {children}
-    </section>
   );
 }
 
