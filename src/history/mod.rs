@@ -2,6 +2,9 @@
 // nada do que é gravado volta a influenciar uma decisão.
 
 pub mod store;
+mod writer;
+
+pub use writer::{History, Options, Status};
 
 use crate::models::{Character, ItemStack, Skills};
 
