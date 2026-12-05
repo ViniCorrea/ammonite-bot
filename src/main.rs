@@ -3,7 +3,6 @@ use artifactsmmo_bot::brain::account::AccountHandle;
 use artifactsmmo_bot::brain::control::CONTROL_PATH;
 use artifactsmmo_bot::client::{Bucket, HttpGameClient, RateBudget};
 use artifactsmmo_bot::fleet::{self, BotSwitch};
-use artifactsmmo_bot::live_log;
 use artifactsmmo_bot::logging;
 use artifactsmmo_bot::repl;
 use artifactsmmo_bot::server::{self, ServerConfig};
@@ -37,14 +36,14 @@ async fn main() {
     let boot_mode = match parse_boot_mode(&args) {
         Ok(m) => m,
         Err(e) => {
-            live_log::log_line(&format!("live: erro de boot — {e}"));
+            tracing::error!(event = "boot", error = %e, "live: erro de boot — {e}");
             std::process::exit(1);
         }
     };
     let token = match std::env::var("ARTIFACTSMMO_TOKEN") {
         Ok(t) => t,
         Err(_) => {
-            live_log::log_line("live: erro de boot — variável de ambiente ARTIFACTSMMO_TOKEN não definida");
+            tracing::error!(event = "boot", "live: erro de boot — variável de ambiente ARTIFACTSMMO_TOKEN não definida");
             std::process::exit(1);
         }
     };
@@ -66,7 +65,7 @@ async fn main() {
     ) {
         Ok(v) => v,
         Err(e) => {
-            live_log::log_line(&format!("live: erro de boot — {}", e));
+            tracing::error!(event = "boot", error = %e, "live: erro de boot — {}", e);
             std::process::exit(1);
         }
     };
@@ -77,7 +76,7 @@ async fn main() {
     if !matches!(boot_mode, BootMode::Live { .. })
         && let Some(n) = ignored_extra_notice(&specs, if is_verify { "verify" } else { "REPL" })
     {
-        live_log::log_line(&n);
+        tracing::info!(event = "boot", "{n}");
     }
     // REPL e verify usam o PRIMEIRO (ou único) personagem.
     let character_name = specs[0].name.clone();
@@ -88,11 +87,11 @@ async fn main() {
     let multi_mode = is_multi_mode(std::env::var("ARTIFACTSMMO_CHARACTERS").ok().as_deref());
     let task_types = match task_types_override(multi_mode, std::env::var("ARTIFACTSMMO_TASK_TYPES").ok().as_deref()) {
         Ok((p, notice)) => {
-            if let Some(n) = notice { live_log::log_line(&n); }
+            if let Some(n) = notice { tracing::info!(event = "boot", "{n}"); }
             p
         }
         Err(e) => {
-            live_log::log_line(&format!("live: erro de boot — {}", e));
+            tracing::error!(event = "boot", error = %e, "live: erro de boot — {}", e);
             std::process::exit(1);
         }
     };
@@ -121,7 +120,7 @@ async fn main() {
         // O estado dos efeitos de combate vive junto do mundo (REPL e `live` usam o mesmo).
         Ok(k) => Arc::new(k.with_effect_book(EffectBook::load(Path::new(EFFECTS_PATH)))),
         Err(e) => {
-            live_log::log_line(&format!("live: erro de boot — falha ao carregar world knowledge: {}", e));
+            tracing::error!(event = "boot", error = %e, "live: erro de boot — falha ao carregar world knowledge: {}", e);
             std::process::exit(1);
         }
     };
@@ -136,13 +135,13 @@ async fn main() {
             // control.json é carregado com ou sem UI (uma pausa persistida vale sempre).
             let ui_addr = ui_addr(&args, std::env::var("ARTIFACTSMMO_UI_ADDR").ok().as_deref());
             if let Err(e) = check_idle(&BootMode::Live { max_ticks, idle }, ui_addr.as_deref()) {
-                live_log::log_line(&format!("live: erro de boot — {e}"));
+                tracing::error!(event = "boot", error = %e, "live: erro de boot — {e}");
                 std::process::exit(1);
             }
             let (account, switch, ui) = start_account_and_ui(ui_addr.as_deref(), &specs, &knowledge, Path::new(CONTROL_PATH)).await;
             // Parado e sem interface ninguém conseguiria dar Start: sai para o systemd tentar de novo.
             if idle && ui.is_none() {
-                live_log::log_line("live: erro de boot — --idle precisa da interface no ar (ver a linha 'ui: desligada' acima)");
+                tracing::error!(event = "boot", "live: erro de boot — --idle precisa da interface no ar (ver a linha 'ui: desligada' acima)");
                 std::process::exit(1);
             }
             let has_ui = ui.is_some();
@@ -157,22 +156,22 @@ async fn main() {
                 let sink = ui.telemetry.clone();
                 logging::set_ui_sink(move |character, line| sink.log(character, line));
                 let sampler = tokio::spawn(sample_rates(ui.telemetry, budget.clone()));
-                live_log::log_line(&format!("ui: ouvindo em {}", ui.addr));
+                tracing::info!(event = "ui", addr = %ui.addr, "ui: ouvindo em {}", ui.addr);
                 [ui.server, sampler]
             });
             // Folga de taxa no início (best-effort): só observabilidade — falha vira 1 linha de log.
             match client.get_raw_data("my/rates").await {
-                Ok(v) => live_log::log_line(&format!("live: taxas da API (GET /my/rates): {}", rates_summary(&v))),
-                Err(e) => live_log::log_line(&format!("live: GET /my/rates falhou (segue sem) — {}", e)),
+                Ok(v) => tracing::info!(event = "live", "live: taxas da API (GET /my/rates): {}", rates_summary(&v)),
+                Err(e) => tracing::warn!(event = "live", error = %e, "live: GET /my/rates falhou (segue sem) — {}", e),
             }
             // Parada limpa: SIGINT/SIGTERM pedem o desligamento; cada loop sai no próximo limite
             // de tick (o passo em voo — inclusive compra/venda — completa e é lançado no livro),
             // o supervisor para de reiniciar e `main` retorna (código 0).
             tokio::spawn(watch_signals(switch.clone()));
             if idle {
-                live_log::log_line("live: modo ocioso — parado, esperando o Start pela interface");
+                tracing::info!(event = "live", "live: modo ocioso — parado, esperando o Start pela interface");
             } else if let Err(r) = switch.request_start() {
-                live_log::log_line(&format!("live: partida recusada ({})", r.code()));
+                tracing::info!(event = "live", error_code = %r.code(), "live: partida recusada ({})", r.code());
             }
             // Uma execução por Start. O future do live_loop é Send com o cliente concreto
             // (HttpGameClient): as traits usam `async fn` sem bound de Send, mas o auto-trait é
@@ -183,7 +182,7 @@ async fn main() {
                     let (client, knowledge, account, switch) = (client.clone(), knowledge.clone(), account.clone(), runner.clone());
                     let (specs, profile_for) = (specs.clone(), profile_for.clone());
                     async move {
-                        live_log::log_line("live: frota iniciando");
+                        tracing::info!(event = "fleet", "live: frota iniciando");
                         // Só com UI há quem mande comandos para um personagem que nasceu pausado.
                         let prepare = {
                             let (client, knowledge, account) = (client.clone(), knowledge.clone(), account.clone());
@@ -203,7 +202,7 @@ async fn main() {
                             }
                         };
                         let ended = fleet::run_once(&switch, account, specs, stop, RestartPolicy::default(), prepare, run_one).await;
-                        live_log::log_line("live: frota parada");
+                        tracing::info!(event = "fleet", "live: frota parada");
                         ended
                     }
                 })
@@ -213,7 +212,7 @@ async fn main() {
             }
             // Sem UI a frota também sai sozinha (fim normal): aí não houve parada a anunciar.
             if switch.shutting_down() {
-                live_log::log_line("live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
+                tracing::info!(event = "fleet", "live: parada limpa concluída — todos os personagens pararam no limite do tick; saindo");
             }
         }
         BootMode::Plan => unreachable!("tratado antes do boot dos personagens"),
@@ -259,7 +258,7 @@ async fn start_account_and_ui(
     if let Some(addr) = addr {
         match start_ui(addr, specs, knowledge, control_path).await {
             Ok((account, switch, ui)) => return (account, switch, Some(ui)),
-            Err(e) => live_log::log_line(&format!("ui: desligada — {e}")),
+            Err(e) => tracing::warn!(event = "ui", error = %e, "ui: desligada — {e}"),
         }
     }
     let account = boot_account(Telemetry::disabled(), control_path).await;
@@ -330,7 +329,7 @@ async fn next_signal() -> &'static str {
                 _ = term.recv() => "SIGTERM",
             },
             Err(e) => {
-                live_log::log_line(&format!("live: sem handler de SIGTERM ({e}) — só Ctrl-C para a parada limpa"));
+                tracing::warn!(event = "live", error = %e, "live: sem handler de SIGTERM ({e}) — só Ctrl-C para a parada limpa");
                 let _ = tokio::signal::ctrl_c().await;
                 "SIGINT"
             }
@@ -348,9 +347,9 @@ async fn next_signal() -> &'static str {
 async fn watch_signals(switch: BotSwitch) {
     let first = next_signal().await;
     switch.request_shutdown();
-    live_log::log_line(&format!("live: {first} recebido — parada limpa: cada personagem termina o passo em curso; outro sinal força a saída"));
+    tracing::info!(event = "live", "live: {first} recebido — parada limpa: cada personagem termina o passo em curso; outro sinal força a saída");
     let second = next_signal().await;
-    live_log::log_line(&format!("live: {second} de novo — saída forçada sem esperar os passos em curso"));
+    tracing::warn!(event = "live", "live: {second} de novo — saída forçada sem esperar os passos em curso");
     std::process::exit(130);
 }
 

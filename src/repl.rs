@@ -4294,7 +4294,11 @@ mod tests {
     // compartilhada: com 1 personagem, a conta compartilhada tem que dar exatamente o mesmo.
     // Regravar (só de propósito): ORACLE_RECORD=1 cargo test single_character_identical_to_slice4
     async fn slice4_trace() -> String {
-        fn strip_ts(l: &str) -> String { l.split_once("] ").map_or(l.to_string(), |(_, r)| r.to_string()) }
+        // Tira o horário e a marca de nível: o oráculo prova o comportamento, não o formato.
+        fn strip_ts(l: &str) -> String {
+            let r = l.split_once("] ").map_or(l, |(_, r)| r);
+            r.trim_start_matches("WARN ").trim_start_matches("ERRO ").to_string()
+        }
         let mut out = String::new();
         let mut record = |label: &str, mock: &MockGameClient, spent: i32| {
             out.push_str(&format!("== {label}\nspent {spent}\n"));
@@ -4545,7 +4549,11 @@ mod tests {
     }
 
     async fn sell_trace() -> String {
-        fn strip_ts(l: &str) -> String { l.split_once("] ").map_or(l.to_string(), |(_, r)| r.to_string()) }
+        // Tira o horário e a marca de nível: o oráculo prova o comportamento, não o formato.
+        fn strip_ts(l: &str) -> String {
+            let r = l.split_once("] ").map_or(l, |(_, r)| r);
+            r.trim_start_matches("WARN ").trim_start_matches("ERRO ").to_string()
+        }
         crate::live_log::take_captured();
         let k = sell_world();
         let mut hero = trader(1_000, 3, 0);

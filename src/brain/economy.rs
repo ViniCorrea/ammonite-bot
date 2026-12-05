@@ -200,9 +200,9 @@ enum Read {
     History(String, Result<Vec<GeHistoryEntry>, GameError>),
 }
 
-fn log_failure(a: &mut AccountState, what: &str, e: &GameError, logs: &mut Vec<String>) {
+fn log_failure(a: &mut AccountState, what: &str, e: &GameError, logs: &mut Vec<(tracing::Level, String)>) {
     if !a.failing {
-        logs.push(format!("economia: falha lendo {what} (mantém o snapshot anterior): {e}"));
+        logs.push((tracing::Level::WARN, format!("economia: falha lendo {what} (mantém o snapshot anterior): {e}")));
     }
     a.failing = true;
 }
@@ -252,9 +252,8 @@ impl Economy {
             stale
         }).await;
         if stale > 0 {
-            crate::live_log::log_line(&format!(
-                "economia: reserva de {stale} ouro da execução anterior largada (fica no gasto do dia: pode ter sido cobrada)"
-            ));
+            tracing::warn!(event = "economy", stale_gold = stale,
+                "economia: reserva de {stale} ouro da execução anterior largada (fica no gasto do dia: pode ter sido cobrada)");
         }
         e
     }
@@ -307,9 +306,8 @@ impl Economy {
         if l.refusals.1 >= MAX_REFUSALS_PER_TICK {
             l.paused_until = Some(tick + MARKET_SKIP_WINDOW);
             l.view = None;
-            crate::live_log::log_line(&format!(
-                "economia: {} recusas seguidas no tick {} — mercado pausado por {} ticks", l.refusals.1, tick + 1, MARKET_SKIP_WINDOW
-            ));
+            tracing::warn!(event = "economy", tick = tick + 1,
+                "economia: {} recusas seguidas no tick {} — mercado pausado por {} ticks", l.refusals.1, tick + 1, MARKET_SKIP_WINDOW);
         }
     }
 
@@ -402,7 +400,7 @@ impl Economy {
                 bank_ver: a.bank_ver(), own_seq: a.own_seq(), codes, unread, extra, known_history }), false)
         }).await;
         if throttle_log {
-            crate::live_log::log_line("economia: orçamento de dados da última hora quase no fim (< 10%) — refresh do mercado adiado até a janela andar");
+            tracing::warn!(event = "economy", "economia: orçamento de dados da última hora quase no fim (< 10%) — refresh do mercado adiado até a janela andar");
         }
 
         // Fase 2 (SEM lock): as leituras HTTP. Outro personagem segue o tick dele enquanto isso.
@@ -478,8 +476,8 @@ impl Economy {
                 let (mut changed, mut book_read, mut npc_read, mut history_calls) = (false, None, false, 0usize);
                 if timed_out {
                     if !a.failing {
-                        logs.push(format!("economia: leitura do mercado com tempo esgotado ({}s) — mantém o snapshot anterior",
-                            REFRESH_TIMEOUT.as_secs()));
+                        logs.push((tracing::Level::WARN, format!("economia: leitura do mercado com tempo esgotado ({}s) — mantém o snapshot anterior",
+                            REFRESH_TIMEOUT.as_secs())));
                     }
                     a.failing = true;
                 }
@@ -487,7 +485,7 @@ impl Economy {
                     match r {
                         Read::Bank(Ok(b)) => {
                             if let (true, Some(x)) = a.observe_bank_read(b.gold, p.bank_ver) {
-                                logs.push(format!("economia: vendas creditaram {x} ouro no banco (sessão: {})", a.sales_income));
+                                logs.push((tracing::Level::INFO, format!("economia: vendas creditaram {x} ouro no banco (sessão: {})", a.sales_income)));
                             }
                         }
                         Read::Bank(Err(e)) => log_failure(a, "ouro do banco", &e, &mut logs),
@@ -516,7 +514,7 @@ impl Economy {
                 }
                 if book_read.is_some() || history_calls > 0 {
                     // tick + 1: mesma numeração das linhas "[n]" do live_loop deste personagem.
-                    logs.push(refresh_line(tick + 1, book_read, a.own_orders.len(), history_calls, npc_read));
+                    logs.push((tracing::Level::INFO, refresh_line(tick + 1, book_read, a.own_orders.len(), history_calls, npc_read)));
                 }
                 if changed {
                     // PERF: Market::build O(ordens log ordens) — só quando algo foi lido (≤ 1x a
@@ -540,8 +538,11 @@ impl Economy {
             }
             // `p` (e o claim) sai de escopo aqui: `refreshing` volta a false.
             drop(p);
-            for l in logs {
-                crate::live_log::log_line(&l);
+            for (level, l) in logs {
+                match level {
+                    tracing::Level::WARN => tracing::warn!(event = "economy", "{l}"),
+                    _ => tracing::info!(event = "economy", "{l}"),
+                };
             }
         }
 
@@ -571,7 +572,7 @@ impl Economy {
         if stale {
             // O book não é lido há 3 refreshes: preço velho demais para gastar/vender com ele.
             if l.view.is_some() {
-                crate::live_log::log_line("economia: snapshot do mercado velho demais (leituras falhando) — economia parada até ler de novo");
+                tracing::warn!(event = "economy", "economia: snapshot do mercado velho demais (leituras falhando) — economia parada até ler de novo");
             }
             l.view = None;
             return;
@@ -732,9 +733,8 @@ impl Economy {
         if let Some(t) = self.local.in_flight.take() {
             let cost = t.cost;
             self.account.with(|a| a.settle(t, now, cost)).await;
-            crate::live_log::log_line(&format!(
-                "economia: passo de mercado falhou sem releitura do personagem — {cost} ouro planejados ficam no gasto do dia"
-            ));
+            tracing::warn!(event = "economy", planned_gold = cost,
+                "economia: passo de mercado falhou sem releitura do personagem — {cost} ouro planejados ficam no gasto do dia");
         }
     }
 
@@ -863,9 +863,8 @@ impl Economy {
             }
         }).await;
         if drop > 0 {
-            crate::live_log::log_line(&format!(
-                "economia: passo de mercado falhou mas o ouro caiu {drop} — contabilizado no gasto do dia"
-            ));
+            tracing::warn!(event = "economy", spent_gold = drop,
+                "economia: passo de mercado falhou mas o ouro caiu {drop} — contabilizado no gasto do dia");
             if let (Step::GeBuy { .. } | Step::NpcBuy { .. }, Some(code)) = (step, code) {
                 self.local.recent.push((code.to_string(), tick));
             }
@@ -877,9 +876,8 @@ impl Economy {
     pub(crate) fn track_delivery(&mut self, code: &str, before: i32, after: i32, tick: usize) {
         self.local.deliveries.retain(|(c, _, _)| c != code);
         if after <= before {
-            crate::live_log::log_line(&format!(
-                "economia: compra nao refletiu no inventario ({code}: {before} → {after}); sem nova compra dele por enquanto"
-            ));
+            tracing::warn!(event = "economy", item = %code,
+                "economia: compra nao refletiu no inventario ({code}: {before} → {after}); sem nova compra dele por enquanto");
             self.local.deliveries.push((code.to_string(), before, tick));
         }
     }

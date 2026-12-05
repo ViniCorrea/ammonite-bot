@@ -207,7 +207,7 @@ where
         // O laço por personagem não deveria falhar (o pânico da execução é pego dentro dele);
         // se falhar mesmo assim, fica no log em vez de sumir.
         if let Err(e) = h.await {
-            crate::live_log::log_line_for(&name, &format!("supervisor: o laço de supervisão falhou — {}; personagem parado", join_error_text(e)));
+            tracing::error!(event = "supervisor", character = %name, "supervisor: o laço de supervisão falhou — {}; personagem parado", join_error_text(e));
         }
     }
     reporter.abort();
@@ -405,22 +405,22 @@ where
     let status = Status { fleet: &fleet, telemetry: &telemetry, name: name.clone() };
     loop {
         if stop.load(Ordering::SeqCst) {
-            crate::live_log::log_line_for(&name, "supervisor: parada pedida — não inicia");
+            tracing::info!(event = "supervisor", character = %name, "supervisor: parada pedida — não inicia");
             status.set(CharState::Finished, &restarts, None, None);
             return;
         }
         if is_paused(name.clone()).await {
-            crate::live_log::log_line_for(&name, "supervisor: pausado — aguardando retomada");
+            tracing::info!(event = "supervisor", character = %name, "supervisor: pausado — aguardando retomada");
             // Todo caminho de pausa passa por aqui (boot, sono ou fim do loop): libera o quadro.
             // Idempotente quando o live_loop já liberou.
             on_pause(name.clone()).await;
             status.set(CharState::Paused, &restarts, None, None);
             if wait_while_paused(&name, &is_paused, &pause_notify, &stop).await {
-                crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a pausa — sem reinício");
+                tracing::info!(event = "supervisor", character = %name, "supervisor: parada pedida durante a pausa — sem reinício");
                 status.set(CharState::Finished, &restarts, None, None);
                 return;
             }
-            crate::live_log::log_line_for(&name, "supervisor: retomado");
+            tracing::info!(event = "supervisor", character = %name, "supervisor: retomado");
             continue;
         }
         status.set(CharState::Running, &restarts, None, None);
@@ -432,13 +432,13 @@ where
                 } else {
                     "supervisor: terminou normalmente — sem reinício"
                 };
-                crate::live_log::log_line_for(&name, msg);
+                tracing::info!(event = "supervisor", character = %name, "{msg}");
                 status.set(CharState::Finished, &restarts, None, None);
                 return;
             }
             // Nome errado/apagado: repetir não muda nada — 1 linha e para de vez (review final, item 4).
             Ok(RunEnd::NotFound) => {
-                crate::live_log::log_line_for(&name, "supervisor: personagem não existe na conta (498) — parado de vez, sem reinícios");
+                tracing::error!(event = "supervisor", character = %name, "supervisor: personagem não existe na conta (498) — parado de vez, sem reinícios");
                 status.set(CharState::GivenUp, &restarts, None, Some(SupervisorReason::NotFound));
                 on_give_up(name).await;
                 return;
@@ -447,7 +447,7 @@ where
             // espera pausada (ou já retoma se o operador desfez a pausa antes).
             Ok(RunEnd::Paused) => {
                 if stop.load(Ordering::SeqCst) {
-                    crate::live_log::log_line_for(&name, "supervisor: parada pedida — personagem parou limpo, sem reinício");
+                    tracing::info!(event = "supervisor", character = %name, "supervisor: parada pedida — personagem parou limpo, sem reinício");
                     status.set(CharState::Finished, &restarts, None, None);
                     return;
                 }
@@ -456,12 +456,12 @@ where
             // Idle esgotado não é falha: dorme e volta (o mundo muda); não gasta o teto de reinícios.
             Ok(RunEnd::Idle) => {
                 if stop.load(Ordering::SeqCst) { status.set(CharState::Finished, &restarts, None, None); return; }
-                crate::live_log::log_line_for(&name, &format!("supervisor: idle esgotado — reinicia em {}s", IDLE_RESTART.as_secs()));
+                tracing::info!(event = "supervisor", character = %name, "supervisor: idle esgotado — reinicia em {}s", IDLE_RESTART.as_secs());
                 status.set(CharState::Sleeping, &restarts, Some(IDLE_RESTART), Some(SupervisorReason::Idle));
                 match sleep_unless_stopped_or_paused(IDLE_RESTART, &name, &is_paused, &pause_notify, &stop).await {
                     SleepEnd::Elapsed | SleepEnd::Paused => continue,
                     SleepEnd::Stopped => {
-                        crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do idle — sem reinício");
+                        tracing::info!(event = "supervisor", character = %name, "supervisor: parada pedida durante a espera do idle — sem reinício");
                         status.set(CharState::Finished, &restarts, None, None);
                         return;
                     }
@@ -471,7 +471,7 @@ where
             Err(e) => join_error_text(e),
         };
         if stop.load(Ordering::SeqCst) {
-            crate::live_log::log_line_for(&name, &format!("supervisor: {why}; parada pedida — sem reinício"));
+            tracing::info!(event = "supervisor", character = %name, reason = %why, "supervisor: {why}; parada pedida — sem reinício");
             status.set(CharState::Finished, &restarts, None, None);
             return;
         }
@@ -481,10 +481,11 @@ where
             status.set(CharState::Sleeping, &restarts, Some(CAP_SLEEP), Some(SupervisorReason::RestartCap));
             // Teto batido: não desiste para sempre (review final, I1) — solta o estado de conta dele
             // (claims, reservas em voo: não travam os outros enquanto dorme), dorme, zera a janela.
-            crate::live_log::log_line_for(&name, &format!(
+            tracing::error!(
+                event = "supervisor_restart", character = %name, reason = %why, restarts = restarts.len(),
                 "supervisor: {why}; {} reinícios na última hora (teto {}) — dormindo {} min e tentando de novo",
                 restarts.len(), policy.max_restarts_per_hour, CAP_SLEEP.as_secs() / 60
-            ));
+            );
             on_give_up(name.clone()).await;
             match sleep_unless_stopped_or_paused(CAP_SLEEP, &name, &is_paused, &pause_notify, &stop).await {
                 SleepEnd::Elapsed => {
@@ -496,17 +497,18 @@ where
                     continue;
                 }
                 SleepEnd::Stopped => {
-                    crate::live_log::log_line_for(&name, "supervisor: parada pedida durante a espera do teto — sem reinício");
+                    tracing::info!(event = "supervisor", character = %name, "supervisor: parada pedida durante a espera do teto — sem reinício");
                     status.set(CharState::Finished, &restarts, None, None);
                     return;
                 }
             }
         }
         let wait = backoff_secs(policy.base_backoff_secs, restarts.len() as u32);
-        crate::live_log::log_line_for(&name, &format!(
+        tracing::warn!(
+            event = "supervisor_restart", character = %name, reason = %why, wait_s = wait,
             "supervisor: {why}; reinício {}/{} da última hora em {wait}s",
             restarts.len() + 1, policy.max_restarts_per_hour
-        ));
+        );
         status.set(CharState::Sleeping, &restarts, Some(Duration::from_secs(wait)), Some(SupervisorReason::Failure));
         match sleep_unless_stopped_or_paused(Duration::from_secs(wait), &name, &is_paused, &pause_notify, &stop).await {
             SleepEnd::Elapsed => {
@@ -518,7 +520,7 @@ where
                 continue;
             }
             SleepEnd::Stopped => {
-                crate::live_log::log_line_for(&name, "supervisor: parada pedida durante o backoff — sem reinício");
+                tracing::info!(event = "supervisor", character = %name, "supervisor: parada pedida durante o backoff — sem reinício");
                 status.set(CharState::Finished, &restarts, None, None);
                 return;
             }
@@ -1111,5 +1113,35 @@ mod tests {
         assert!(t0.elapsed() <= Duration::from_secs(1), "acordou rápido da pausa: {:?}", t0.elapsed());
         assert_eq!(*runs.lock().unwrap(), 0);
         assert_eq!(t.snapshot().unwrap().characters[0].supervisor.state, RunState::Finished);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn logs_do_supervisor_tem_nivel_evento_e_personagem() {
+        crate::logging::capture::start();
+        let runs = Arc::new(Mutex::new(0u32));
+        let r = runs.clone();
+        // 1ª execução falha (reinicia com backoff), a 2ª descobre que o personagem não existe.
+        let run_one = move |_spec: CharacterSpec| {
+            let r = r.clone();
+            async move {
+                let mut n = r.lock().unwrap();
+                *n += 1;
+                if *n == 1 { RunEnd::Stopped } else { RunEnd::NotFound }
+            }
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        supervise_until(specs(&["Ana"]), run_one, RestartPolicy::default(), |_: String| std::future::ready(()), stop.clone()).await;
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        supervise_until(specs(&["Bia"]), |_| std::future::ready(RunEnd::Finished), RestartPolicy::default(),
+            |_: String| std::future::ready(()), stopped).await;
+        let logs = crate::logging::capture::take();
+        let find = |m: &str| logs.iter().find(|l| l.message.contains(m)).unwrap_or_else(|| panic!("{m}: {logs:?}"));
+        let event = |l: &crate::logging::Record| l.field("event").cloned();
+        let restart = find("reinício 1/");
+        assert_eq!((restart.level, event(restart)), (tracing::Level::WARN, Some(serde_json::json!("supervisor_restart"))));
+        assert_eq!(restart.character.as_deref(), Some("Ana"));
+        assert_eq!(find("não existe").level, tracing::Level::ERROR);
+        let asked = find("parada pedida — não inicia");
+        assert_eq!((asked.level, event(asked)), (tracing::Level::INFO, Some(serde_json::json!("supervisor"))));
     }
 }
