@@ -192,7 +192,7 @@ pub async fn fight<C: ActionClient>(client: &C, name: &str) -> Result<FightData,
     let data = client.fight(name).await?;
     let rtt = sent.elapsed();
     // A resposta traz a party inteira: só ESTE personagem é deste escopo.
-    if let Some(c) = data.characters.iter().find(|c| c.name == name) {
+    if let Some(c) = data.characters.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
         publish_character(c);
     }
     wait_for_cooldown(&data.cooldown, rtt).await;

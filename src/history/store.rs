@@ -51,11 +51,12 @@ fn known_skill(name: &str) -> Option<&'static str> {
     Skills::KNOWN.into_iter().find(|k| *k == name)
 }
 
+// Ordem de gravação (`rowid`; a tabela só recebe inserções), não `at_ms`: o relógio pode voltar.
 // PERF: varre a tabela `level` inteira no boot; ela só cresce quando um nível muda (centenas de
 // linhas por season).
 fn load_levels(conn: &Connection) -> Result<LevelMap, rusqlite::Error> {
     let mut levels = LevelMap::new();
-    let mut stmt = conn.prepare("SELECT character, skill, level FROM level ORDER BY at_ms, rowid")?;
+    let mut stmt = conn.prepare("SELECT character, skill, level FROM level ORDER BY rowid")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i32>(2)?)))?;
     for row in rows {
         let (character, skill, level) = row?;
@@ -233,6 +234,20 @@ mod tests {
         let mut store = Store::open(&db(&dir), BUSY).unwrap();
         store.write(&[levels(1)]).unwrap();
         store.write(&[levels(2)]).unwrap();
+        drop(store);
+        let mut store = Store::open(&db(&dir), BUSY).unwrap();
+        store.write(&[levels(2)]).unwrap();
+        assert_eq!(count(&db(&dir), "SELECT COUNT(*) FROM level"), 10);
+    }
+
+    // O relógio do WSL2 volta quando ressincroniza: vale a ordem de gravação, não o horário.
+    #[test]
+    fn relogio_que_volta_nao_repete_nivel_depois_de_reabrir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&db(&dir), BUSY).unwrap();
+        store.write(&[levels(1)]).unwrap();
+        let Record::Levels { character, levels: newer, .. } = levels(2) else { unreachable!() };
+        store.write(&[Record::Levels { at_ms: 1_000, character, levels: newer }]).unwrap();
         drop(store);
         let mut store = Store::open(&db(&dir), BUSY).unwrap();
         store.write(&[levels(2)]).unwrap();

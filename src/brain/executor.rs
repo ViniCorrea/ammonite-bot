@@ -102,7 +102,7 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
             // e a L1 no próximo tick vê o HP e descansa.
             let data = game::fight(client, name).await?;
             let won = data.fight.result == "win";
-            let character = data.characters.into_iter().find(|c| c.name == name)
+            let character = data.characters.into_iter().find(|c| c.name.eq_ignore_ascii_case(name))
                 .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })?;
             let gain = fight_gain(&data.fight, name);
             return Ok(StepOutcome { character, fight_won: Some(won), fight: Some(data.fight), trade: None, bank_gold: None, bank_full: Vec::new(), acted: true, gain });
@@ -860,6 +860,20 @@ mod tests {
             characters: vec![me],
         }));
         assert_eq!(gain_of(&mock, Step::Fight).await, Gain { xp: Some(12), gold: Some(3), items: vec![stack("feather", 2)] });
+    }
+
+    #[tokio::test]
+    async fn luta_aceita_o_nome_com_outra_grafia() {
+        let mut me = character_at(0, 0);
+        me.name = "Hero".into();
+        let mock = MockGameClient::new(me.clone());
+        mock.push_fight(Ok(crate::models::FightData {
+            cooldown: done(),
+            fight: crate::models::FightResult { result: "win".into(), turns: 1, opponent: "chicken".into(), logs: vec![], characters: vec![] },
+            characters: vec![me],
+        }));
+        let outcome = execute_step_outcome(&mock, "hero", &Step::Fight).await.unwrap();
+        assert_eq!((outcome.character.name.as_str(), outcome.fight_won), ("Hero", Some(true)));
     }
 
     #[tokio::test]
