@@ -55,7 +55,7 @@
    Fight, gather, craft e critical foram validadas juntas para daltonismo: não mude uma sozinha. */
 @theme inline static {
     --color-chrome: #0f1115;
-    --color-accent-track: #1d2547;
+    --color-accent-track: #1b3a30;
     --color-status-good: #0aac23;
     --color-status-warning: #fbb315;
     --color-status-serious: #f18a59;
@@ -112,18 +112,18 @@
     --card-foreground: #e6e8ec;
     --popover: #111318;
     --popover-foreground: #e6e8ec;
-    --primary: #6c8cff;
+    --primary: #8ee6c4;
     --primary-foreground: #0b0c0f;
     --secondary: #1f232a;
     --secondary-foreground: #e6e8ec;
     --muted: #1f232a;
     --muted-foreground: #8a909c;
-    --accent: #1d2547;
+    --accent: #1b3a30;
     --accent-foreground: #e6e8ec;
     --destructive: #dc3c3d;
     --border: #1f232a;
     --input: #1f232a;
-    --ring: #6c8cff;
+    --ring: #8ee6c4;
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
@@ -131,12 +131,12 @@
     --chart-5: oklch(0.269 0 0);
     --sidebar: #0f1115;
     --sidebar-foreground: #e6e8ec;
-    --sidebar-primary: #6c8cff;
+    --sidebar-primary: #8ee6c4;
     --sidebar-primary-foreground: #0b0c0f;
-    --sidebar-accent: #1d2547;
+    --sidebar-accent: #1b3a30;
     --sidebar-accent-foreground: #e6e8ec;
     --sidebar-border: #1f232a;
-    --sidebar-ring: #6c8cff;
+    --sidebar-ring: #8ee6c4;
 }
 
 @layer base {
