@@ -246,7 +246,7 @@ async fn real_market_refusals_map_to_typed_errors_and_are_refusals() {
 #[tokio::test]
 async fn real_book_with_own_order_never_offers_or_prices_against_it() {
     // Book REAL de raw_chicken (GET /grandexchange/orders?code=raw_chicken) + a nossa ordem como a
-    // API a listou (`account: "Vangorime"`, 2 × 13). Sem as 3 ordens de eruphoria a 13, a mais
+    // API a listou (`account: "Vangorime"`, 2 × 13). Sem as 3 ordens de OtherPlayerA a 13, a mais
     // barata de OUTRA conta é 14: se a nossa contasse, seria 13 (e o bot "compraria de si").
     use ammonite_bot::client::DataClient;
     use ammonite_bot::world::market::{Market, OfferSource};

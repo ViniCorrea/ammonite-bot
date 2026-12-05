@@ -1,6 +1,8 @@
 docs/superpowers/
 .superpowers/
 .env
+.env.*
+!.env.example
 target/
 cache/
 

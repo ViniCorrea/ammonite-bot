@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 
-# Um push novo cancela a execução anterior do mesmo ramo: repositório privado, minutos contados.
+# Um push novo cancela a execução anterior do mesmo ramo.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

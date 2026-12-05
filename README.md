@@ -471,3 +471,9 @@ As decisões de design estão registradas em [`docs/adr/`](docs/adr/) (formato N
 - **Verificação ao vivo** dos itens marcados como não verificados neste documento.
 
 Follow-ups antigos da L1: histerese anti-churn Gather↔Deposit↔Fight; override *life-first*; idle gracioso com inventário cheio e sem banco no mapa; calibrar o simulador de combate contra mais lutas reais.
+
+---
+
+## Licença
+
+[MIT](LICENSE).
