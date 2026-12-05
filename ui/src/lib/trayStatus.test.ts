@@ -12,15 +12,15 @@ it("says_how_the_fleet_is", () => {
       character({ name: "B", supervisor: { state: "sleeping", reason: "failure", restarts_last_hour: 1, next_restart_at: null } }),
     ],
   });
-  expect(trayStatus(d, true, "en")).toBe("Artifacts Control\n1 running · 1 restarting\n1 need attention");
-  expect(trayStatus(d, true, "pt-BR")).toBe("Artifacts Control\n1 rodando · 1 reiniciando\n1 precisando de atenção");
+  expect(trayStatus(d, true, "en")).toBe("AMMOnite\n1 running · 1 restarting\n1 need attention");
+  expect(trayStatus(d, true, "pt-BR")).toBe("AMMOnite\n1 rodando · 1 reiniciando\n1 precisando de atenção");
 });
 
 it("stopped_and_offline", () => {
   const stopped = data({ bot: { state: "stopped", since: "2026-11-29T12:00:00Z", ended: null } });
-  expect(trayStatus(stopped, true, "en")).toBe("Artifacts Control\nBot stopped");
-  expect(trayStatus(stopped, false, "en")).toBe("Artifacts Control\nNot connected");
-  expect(trayStatus(null, false, "pt-BR")).toBe("Artifacts Control\nSem conexão");
+  expect(trayStatus(stopped, true, "en")).toBe("AMMOnite\nBot stopped");
+  expect(trayStatus(stopped, false, "en")).toBe("AMMOnite\nNot connected");
+  expect(trayStatus(null, false, "pt-BR")).toBe("AMMOnite\nSem conexão");
 });
 
 // O Windows corta a dica da bandeja em 127 caracteres.

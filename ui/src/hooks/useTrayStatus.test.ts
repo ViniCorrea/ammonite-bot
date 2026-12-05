@@ -12,12 +12,12 @@ it("sends_the_tooltip_only_when_it_changes", () => {
   const setTrayStatus = vi.fn(async () => {});
   setPlatformForTest({ ...browserAdapter, setTrayStatus });
   renderHook(() => useTrayStatus());
-  expect(setTrayStatus).toHaveBeenLastCalledWith("Artifacts Control\nNot connected");
+  expect(setTrayStatus).toHaveBeenLastCalledWith("AMMOnite\nNot connected");
   act(() => {
     useBot.getState().onSnapshot(snapshot(), Date.now());
     useBot.getState().onConn({ phase: "live" }, Date.now());
   });
-  expect(setTrayStatus).toHaveBeenLastCalledWith("Artifacts Control\n1 running");
+  expect(setTrayStatus).toHaveBeenLastCalledWith("AMMOnite\n1 running");
   const calls = setTrayStatus.mock.calls.length;
   act(() => useBot.getState().onSnapshot(snapshot({ characters: [character({ gold: 999 })] }), Date.now()));
   expect(setTrayStatus).toHaveBeenCalledTimes(calls);

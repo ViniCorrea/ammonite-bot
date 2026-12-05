@@ -76,7 +76,7 @@ type SavedPrefs = {
   notifications: NotificationPrefs;
 };
 
-const PREFS_KEY = "artifacts-control.prefs";
+const PREFS_KEY = "ammonite.prefs";
 const MOTION: readonly ReducedMotion[] = ["system", "on", "off"];
 
 const defaultPrefs = (): SavedPrefs => ({

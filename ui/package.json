@@ -1,5 +1,5 @@
 {
-  "name": "artifacts-control-ui",
+  "name": "ammonite-ui",
   "private": true,
   "type": "module",
   "scripts": {

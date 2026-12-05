@@ -19,7 +19,7 @@ export type AwayStore = {
   dismiss(): void;
 };
 
-const storageKey = (key: string) => `artifacts-control.away.${key}`;
+const storageKey = (key: string) => `ammonite.away.${key}`;
 
 const isSeen = (v: unknown): v is Seen => {
   const s = v as Partial<Seen> | null;

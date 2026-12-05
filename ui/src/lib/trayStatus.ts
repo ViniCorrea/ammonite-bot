@@ -7,7 +7,7 @@ import { fleetHealth } from "./fleet";
 
 export function trayStatus(data: BotData | null, live: boolean, lang: Language): string {
   const t = messages(lang).tray;
-  const lines = (...rest: string[]) => ["Artifacts Control", ...rest].join("\n");
+  const lines = (...rest: string[]) => ["AMMOnite", ...rest].join("\n");
   if (!data || !live) return lines(t.offline);
   if (data.bot.state !== "running") return lines(t[data.bot.state]);
   const h = fleetHealth(data.characters);

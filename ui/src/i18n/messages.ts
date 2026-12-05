@@ -703,7 +703,7 @@ const en = {
     },
     requestPermission: "Allow notifications",
     testButton: "Send test",
-    testTitle: "Artifacts Control",
+    testTitle: "AMMOnite",
     testBody: "Notifications are working.",
     triggers: {
       characterStopped: {
@@ -745,7 +745,7 @@ const en = {
   },
   desktop: {
     autostartTitle: "Startup",
-    autostartDesc: "Launch Artifacts Control automatically when you sign in.",
+    autostartDesc: "Launch AMMOnite automatically when you sign in.",
     autostartLabel: "Launch on system startup",
   },
 } as const;
@@ -1460,7 +1460,7 @@ const ptBR: Messages = {
     },
     requestPermission: "Permitir notificações",
     testButton: "Enviar teste",
-    testTitle: "Artifacts Control",
+    testTitle: "AMMOnite",
     testBody: "As notificações estão funcionando.",
     triggers: {
       characterStopped: {
@@ -1501,7 +1501,7 @@ const ptBR: Messages = {
   },
   desktop: {
     autostartTitle: "Inicialização",
-    autostartDesc: "Abrir o Artifacts Control automaticamente ao iniciar a sessão.",
+    autostartDesc: "Abrir o AMMOnite automaticamente ao iniciar a sessão.",
     autostartLabel: "Iniciar com o sistema",
   },
 };

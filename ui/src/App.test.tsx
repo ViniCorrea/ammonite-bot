@@ -38,7 +38,7 @@ const socket = () => {
 
 it("shows_the_app_name", () => {
   renderApp();
-  expect(screen.getByText("Artifacts Control")).toBeInTheDocument();
+  expect(screen.getByText("AMMOnite")).toBeInTheDocument();
 });
 
 it("strict_mode_leaves_exactly_one_socket_open", () => {

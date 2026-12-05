@@ -5,7 +5,7 @@ export type ProfileState = { profiles: Profile[]; activeId: string };
 
 export const DEFAULT_PROFILE: Profile = { id: "wsl", name: "WSL", url: "http://localhost:7878", token: "" };
 
-const STORAGE_KEY = "artifacts-control.profiles";
+const STORAGE_KEY = "ammonite.profiles";
 
 const isProfile = (p: unknown): p is Profile => {
   if (typeof p !== "object" || p === null) return false;

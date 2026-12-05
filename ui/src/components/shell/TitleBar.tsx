@@ -40,7 +40,7 @@ export function TitleBar() {
         <span aria-hidden className="text-[11px] text-primary">
           ◆
         </span>
-        <span className="font-semibold tracking-[-0.01em] text-foreground">Artifacts Control</span>
+        <span className="font-semibold tracking-[-0.01em] text-foreground">AMMOnite</span>
         <span aria-hidden className="text-white/15">
           /
         </span>

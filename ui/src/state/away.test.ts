@@ -48,7 +48,7 @@ it("each_bot_has_its_own_memory_and_corrupted_storage_is_ignored", () => {
   useAway.getState().check("a", data(10), T0);
   useAway.getState().check("b", data(10), T0 + AWAY_MS);
   expect(useAway.getState().from).toBeNull();
-  localStorage.setItem("artifacts-control.away.c", "{nope");
+  localStorage.setItem("ammonite.away.c", "{nope");
   useAway.getState().check("c", data(10), T0);
   expect(useAway.getState().from).toBeNull();
 });

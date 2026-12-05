@@ -61,8 +61,8 @@ it("constructs_Notification_with_title_and_body_when_permission_is_granted", asy
   vi.stubGlobal("Notification", GrantedNotification);
 
   expect(await browserAdapter.notificationPermission()).toBe("granted");
-  await browserAdapter.notify("Artifacts Control", "Notifications are working.");
-  expect(ctor).toHaveBeenCalledWith("Artifacts Control", { body: "Notifications are working." });
+  await browserAdapter.notify("AMMOnite", "Notifications are working.");
+  expect(ctor).toHaveBeenCalledWith("AMMOnite", { body: "Notifications are working." });
 });
 
 it("catches_errors_from_Notification_constructor_permission_and_requestPermission", async () => {

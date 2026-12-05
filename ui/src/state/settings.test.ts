@@ -122,7 +122,7 @@ it("language_persists_alongside_reduced_motion", () => {
 
 it("legacy_prefs_without_language_keeps_motion_and_defaults_to_pt_br", () => {
   const storage = memory();
-  storage.setItem("artifacts-control.prefs", JSON.stringify({ reducedMotion: "on" }));
+  storage.setItem("ammonite.prefs", JSON.stringify({ reducedMotion: "on" }));
   const state = createSettings(storage).getState();
   expect(state.reducedMotion).toBe("on");
   expect(state.language).toBe("pt-BR");
@@ -138,7 +138,7 @@ it("split_sizes_persist_clamped_and_detail_character_is_per_session", () => {
   const b = createSettings(storage).getState();
   expect(b.splitSizes).toEqual({ detail: 62, planner: 100 });
   expect(b.detailCharacter).toBeNull();
-  storage.setItem("artifacts-control.prefs", JSON.stringify({ splitSizes: { detail: "x", planner: 30, huge: 900 } }));
+  storage.setItem("ammonite.prefs", JSON.stringify({ splitSizes: { detail: "x", planner: 30, huge: 900 } }));
   expect(createSettings(storage).getState().splitSizes).toEqual({ planner: 30 });
 });
 
@@ -168,7 +168,7 @@ it("notifications_default_to_all_true_persist_and_tolerate_corrupt_storage", () 
 
   // Objeto parcial ou com valores inválidos cai no padrão `true` para chaves ruins/ausentes.
   storage.setItem(
-    "artifacts-control.prefs",
+    "ammonite.prefs",
     JSON.stringify({ notifications: { enabled: false, restartBurst: "nope", pinnedStuck: 123 } }),
   );
   expect(createSettings(storage).getState().notifications).toEqual({
@@ -180,6 +180,6 @@ it("notifications_default_to_all_true_persist_and_tolerate_corrupt_storage", () 
     connectionLost: true,
   });
 
-  storage.setItem("artifacts-control.prefs", JSON.stringify({ notifications: "corrupt" }));
+  storage.setItem("ammonite.prefs", JSON.stringify({ notifications: "corrupt" }));
   expect(createSettings(storage).getState().notifications.enabled).toBe(true);
 });

@@ -121,7 +121,7 @@ it("notifications_section_renders_toggles_permission_and_test_button", async () 
   expect(badge).toHaveClass("bg-status-good/15", "text-status-good");
   const testBtn = screen.getByRole("button", { name: "Send test" });
   await user.click(testBtn);
-  expect(notify).toHaveBeenCalledWith("Artifacts Control", "Notifications are working.");
+  expect(notify).toHaveBeenCalledWith("AMMOnite", "Notifications are working.");
 
   // Chave geral + 5 gatilhos.
   const master = screen.getByRole("switch", { name: "Enable notifications" });
@@ -238,7 +238,7 @@ it("send_test_disables_buttons_while_requesting_permission_and_notifies_when_gra
   await act(async () => {
     resolvePermission("granted");
   });
-  await waitFor(() => expect(notify).toHaveBeenCalledWith("Artifacts Control", "Notifications are working."));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("AMMOnite", "Notifications are working."));
   expect(await screen.findByText("Allowed")).toBeInTheDocument();
   expect(testBtn).toBeEnabled();
 });
