@@ -1,0 +1,46 @@
+name: Release
+
+# Publicar é criar uma tag `v*`. A chave de assinatura vive no environment `release`, que só
+# aceita essas tags: nem o CI comum nem um pull request a alcançam.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Sem cache de nenhum tipo: um build assinado não herda nada de execuções comuns.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/.nvmrc
+          package-manager-cache: false
+      - run: rustup toolchain install
+        working-directory: .
+      - run: node scripts/release-manifest.mjs check "$GITHUB_REF_NAME"
+      - run: npm ci
+      - run: npm run tauri build -- --config src-tauri/tauri.release.conf.json
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - run: node scripts/release-manifest.mjs write "$GITHUB_REF_NAME"
+      # Um comando só: a release só fica visível com os três arquivos.
+      - name: Publica a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd src-tauri/target/release/bundle/nsis
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            *-setup.exe *-setup.exe.sig latest.json

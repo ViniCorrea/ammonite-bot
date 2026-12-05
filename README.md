@@ -434,6 +434,7 @@ cd ui && npm ci && npm run typecheck && npm run lint && npm test && npm run buil
 
 A versão do Rust é fixada em `rust-toolchain.toml`. O app Windows (`ui/src-tauri`) é compilado num runner Windows (sem gerar
 instalador). Não há checagem de `rustfmt`.
+Uma tag `v*` publica o app assinado (`.github/workflows/release.yml`; ver [`ui/README.md`](ui/README.md#publicar-uma-versão-do-app)).
 
 ## Invariantes da API (resumo)
 

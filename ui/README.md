@@ -86,6 +86,21 @@ npm run tauri build
 
 Os artefatos finais ficam em `ui/src-tauri/target/release/bundle/`.
 
+## Publicar uma versão do app
+
+O app instalado se atualiza sozinho a partir das [releases do GitHub](https://github.com/ViniCorrea/ammonite-bot/releases). Publicar é criar uma tag:
+
+1. Suba `version` em `src-tauri/tauri.conf.json` e faça o commit no `master`.
+2. `git tag vX.Y.Z && git push origin master vX.Y.Z` (a tag tem de ser `v` + a versão).
+
+O workflow `release.yml` compila o instalador NSIS, assina e publica `latest.json` junto, com o número do protocolo do bot.
+
+- **Protocolo:** se a versão muda o protocolo, atualize e reinicie o bot antes. O app não instala sozinho uma versão que não fala com o bot; pelo botão, ele avisa.
+- **Quando instala:** sozinho só na abertura (com a chave em **Ajustes → Atualizações** ligada), cada versão uma única vez. A verificação a cada 6 h só notifica.
+- **Primeira vez:** a primeira versão com atualização automática é instalada à mão.
+- **Chave de assinatura:** a privada fica nos segredos do environment `release` e no gerenciador de senhas. Perdê-la significa trocar a `pubkey` e reinstalar à mão uma vez.
+- Um `npm run tauri build` local continua funcionando sem a chave.
+
 ## Modo demo (apenas desenvolvimento)
 
 Para ver a tela com dados simulados sem conectar a um bot real (não entra no build de produção):

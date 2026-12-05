@@ -13,4 +13,6 @@ export default tseslint.config(
     rules: reactHooks.configs.recommended.rules,
     languageOptions: { globals: globals.browser },
   },
+  // Os scripts rodam no Node, não no navegador.
+  { files: ["scripts/**/*.mjs"], languageOptions: { globals: globals.node } },
 );

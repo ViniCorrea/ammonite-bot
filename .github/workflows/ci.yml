@@ -43,6 +43,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      - run: node --test scripts/release-manifest.test.mjs
       - run: npm run build
 
   # O app Tauri fica fora do workspace raiz (Cargo.lock próprio) e é o único alvo Windows.

@@ -29,6 +29,8 @@ export default defineConfig({
   },
   server: { host: "127.0.0.1", port: 5173, strictPort: true },
   test: {
+    // `scripts/*.test.mjs` usa o `node:test`, rodado à parte.
+    include: ["src/**/*.test.{ts,tsx}"],
     environment: "jsdom",
     globals: true,
     setupFiles: ["src/test/setup.ts"],
