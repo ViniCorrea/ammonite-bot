@@ -1,4 +1,5 @@
 use crate::client::{ActionClient, DataClient};
+use protocol::{DecisionOutcome, DecisionSource, DecisionView};
 use crate::world::knowledge::Knowledge;
 
 // Um enum é um "tipo soma": um valor que é EXATAMENTE UMA das variantes abaixo.
@@ -527,6 +528,48 @@ const STUCK_NO_STEP: &str = "sem passo possível";
 /// erro permanente viraria tentativa sem fim).
 const PROOF_MAX_FAILURES: u32 = 3;
 
+// O contexto de uma decisão, tirado do personagem no momento em que ela é tomada.
+fn decision_of(c: &crate::models::Character, tick: usize, source: DecisionSource, label: String) -> DecisionView {
+    DecisionView {
+        tick: tick as u32,
+        source,
+        label,
+        hp: c.hp,
+        max_hp: c.max_hp,
+        bag_used: c.inventory.iter().map(|x| x.quantity).sum(),
+        bag_max: c.inventory_max_items,
+        x: c.x,
+        y: c.y,
+        ..Default::default()
+    }
+}
+
+// Um tick que não manda ação nenhuma ainda aparece no histórico, com o motivo (chave fixa que a
+// UI traduz).
+fn record_wait(telemetry: &crate::telemetry::Telemetry, name: &str, c: &crate::models::Character, tick: usize, reason: &str) {
+    if !telemetry.is_enabled() {
+        return;
+    }
+    let mut view = decision_of(c, tick, DecisionSource::Wait, reason.to_string());
+    view.outcome = Some(DecisionOutcome { ok: false, message: None });
+    telemetry.decision(name, view);
+}
+
+// Resultado de um passo: fecha o passo na tela e a decisão no histórico.
+fn report_step<T>(telemetry: &crate::telemetry::Telemetry, name: &str, decision: Option<f64>, result: &Result<T, crate::client::GameError>) {
+    if !telemetry.is_enabled() {
+        return;
+    }
+    let (ok, code, message) = match result {
+        Ok(_) => (true, None, None),
+        Err(e) => (false, crate::telemetry::convert::error_code(e), Some(e.to_string())),
+    };
+    telemetry.step_finished(name, ok, code, message.clone());
+    if let Some(id) = decision {
+        telemetry.decision_finished(name, id, DecisionOutcome { ok, message });
+    }
+}
+
 // Dorme `total`, acordando cedo em parada externa ou pausa deste personagem.
 // Devolve true se interrompido (parada ou pausa); false se o tempo venceu inteiro.
 // PERF: acorda a cada ≤ 500 ms e toma o lock da conta para ler a pausa; um `watch` por personagem
@@ -786,8 +829,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             let fighting = matches!(step, crate::brain::step::Step::Fight);
             let what = format!("prova de {} contra {}", plan.effect.code(), plan.monster);
             crate::live_log::log_line(&format!("[{}] {what} → {:?}", tick + 1, step));
+            let mut decision = None;
             if telemetry.is_enabled() {
-                telemetry.step_started(name, crate::telemetry::convert::proof_step_info(tick + 1, &what, &step));
+                let info = crate::telemetry::convert::proof_step_info(tick + 1, &what, &step);
+                decision = Some(telemetry.decision(name, decision_of(&character, tick + 1, DecisionSource::Proof, info.label.clone())));
+                telemetry.step_started(name, info);
             }
             // A tentativa é contada ANTES do envio: se o processo cair no meio, não se repete. E a
             // luta não passa pelo executor que retenta — um erro de rede viraria 2ª luta.
@@ -797,12 +843,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             } else {
                 crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await
             };
-            if telemetry.is_enabled() {
-                match &result {
-                    Ok(_) => telemetry.step_finished(name, true, None, None),
-                    Err(e) => telemetry.step_finished(name, false, crate::telemetry::convert::error_code(e), Some(e.to_string())),
-                }
-            }
+            report_step(&telemetry, name, decision, &result);
             match result {
                 Ok(outcome) => {
                     if let Some(fight) = &outcome.fight {
@@ -1166,7 +1207,16 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         } else {
             stuck_ticks = 0;
         }
-        let Some(candidate) = crate::brain::utility::decide(&state) else {
+        // Com a UI ligada, a disputa inteira é guardada para a tela de Decisões (a escolha é a mesma).
+        let (chosen, options) = if telemetry.is_enabled() {
+            let traced = crate::brain::utility::decide_traced(&state);
+            let options = crate::brain::trace::options(&traced);
+            (traced.chosen, options)
+        } else {
+            (crate::brain::utility::decide(&state), Vec::new())
+        };
+        let Some(candidate) = chosen else {
+            record_wait(&telemetry, name, &character, tick + 1, "idle");
             idle_attempts += 1;
             if idle_attempts >= IDLE_MAX_RETRIES {
                 log_summary(&StopReason::IdleExhausted, tick, &counts, &character, &economy.summary(clock()).await);
@@ -1190,6 +1240,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         {
             if !account.with(|a| a.requests.claim(tid, name, acct_now)).await {
                 crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) já pego por outro produtor", tick + 1, tid, item));
+                record_wait(&telemetry, name, &character, tick + 1, "claim_taken");
                 // Sem ação no servidor: pausa de no-op (o próximo tick já não vê o pedido como Open).
                 sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                 continue;
@@ -1202,6 +1253,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         let inv_before = character.inventory.clone();
 
         let step = crate::brain::utility::next_step(&candidate, &state);
+        // A cadeia lê o estado deste tick: calculada aqui, antes de a economia mudar.
+        let chain = if telemetry.is_enabled() { crate::brain::trace::chain(&state, &candidate) } else { Vec::new() };
         // `state` empresta o snapshot da economia: daqui em diante só a economia muda (on_*).
         economy.note_goal(goal_item.as_deref());
         prev_goal = goal_item;
@@ -1221,6 +1274,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         if deposit_suppressed_until.is_some_and(|t| tick < t)
             && matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. })
         {
+            record_wait(&telemetry, name, &character, tick + 1, "deposit_suppressed");
             tick += 1;
             sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
             continue;
@@ -1237,20 +1291,20 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 tick + 1, candidate, step, crate::brain::economy::MARKET_SKIP_WINDOW
             ));
             economy.on_reserve_refused(&step, tick);
+            record_wait(&telemetry, name, &character, tick + 1, "spend_refused");
             continue;
         }
         // UI: o tick é o mesmo `[n]` das linhas de log (tick + 1).
+        let mut decision = None;
         if telemetry.is_enabled() {
-            telemetry.step_started(name, crate::telemetry::convert::step_info(tick + 1, &candidate, &step));
+            let info = crate::telemetry::convert::step_info(tick + 1, &candidate, &step);
+            let view = decision_of(&character, tick + 1, DecisionSource::Contest, info.label.clone());
+            decision = Some(telemetry.decision(name, DecisionView { options, chain, ..view }));
+            telemetry.step_started(name, info);
         }
         let result = crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await;
         // Um só ponto antes do `match`: cobre todo braço de sucesso e de falha.
-        if telemetry.is_enabled() {
-            match &result {
-                Ok(_) => telemetry.step_finished(name, true, None, None),
-                Err(e) => telemetry.step_finished(name, false, crate::telemetry::convert::error_code(e), Some(e.to_string())),
-            }
-        }
+        report_step(&telemetry, name, decision, &result);
         match result {
             Ok(outcome) => {
                 // Luta com efeito de combate: confere o relato contra o simulador (`character`
@@ -2307,12 +2361,77 @@ mod tests {
         assert_eq!((hero.name.as_str(), hero.loaded), ("hero", true));
     }
 
+    // ---- histórico de decisões (tela Decisões) ----
+
+    #[tokio::test]
+    async fn each_executed_step_records_one_decision_with_its_outcome() {
+        use protocol::{DecisionSource, EventPayload};
+        let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
+        two_tick_run(&crate::brain::account::AccountHandle::with_telemetry(t.clone())).await;
+        let list = t.decisions("hero").unwrap();
+        assert_eq!(list.iter().map(|d| (d.tick, d.source, d.x, d.hp, d.max_hp, d.bag_max)).collect::<Vec<_>>(),
+            vec![(1, DecisionSource::Contest, 0, 100, 100, 100), (2, DecisionSource::Contest, 2, 100, 100, 100)]);
+        for d in &list {
+            assert_eq!(d.outcome.as_ref().map(|o| o.ok), Some(true));
+            let chosen: Vec<_> = d.options.iter().filter(|o| o.chosen).map(|o| (o.kind.as_str(), o.target.as_str())).collect();
+            assert_eq!(chosen, vec![("Gather", "copper_rocks")], "{:?}", d.options);
+        }
+        // O rótulo é o mesmo do passo mostrado na tela.
+        let started: Vec<String> = t.snapshot().unwrap().recent_events.iter().filter_map(|e| match &e.payload {
+            EventPayload::StepStarted { step, .. } => Some(step.label.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(list.iter().map(|d| d.label.clone()).collect::<Vec<_>>(), started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_step_records_the_error() {
+        let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
+        let mock = MockGameClient::new(character_at(0, 0));
+        for _ in 0..10 { mock.push_move(Err(GameError::Api { code: 999, message: "falha de teste".into() })); }
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        live_loop_shared(&mock, "hero", &world(), &crate::brain::profile::CharacterProfile::default(), Some(1), &account).await;
+        let first = t.decisions("hero").unwrap()[0].clone();
+        let outcome = first.outcome.expect("terminada");
+        assert!(!outcome.ok && outcome.message.unwrap().contains("falha de teste"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_tick_is_recorded_as_a_wait() {
+        use protocol::DecisionSource;
+        let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
+        let mock = MockGameClient::new(Character { level: 0, ..character_full_hp(2, 0) });
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        live_loop_shared(&mock, "hero", &world(), &crate::brain::profile::CharacterProfile::default(), None, &account).await;
+        let list = t.decisions("hero").unwrap();
+        let first = &list[0];
+        assert_eq!((first.source, first.label.as_str(), first.options.len(), first.chain.len()), (DecisionSource::Wait, "idle", 0, 0));
+        assert_eq!(first.outcome.as_ref().map(|o| o.ok), Some(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proof_step_is_recorded_without_options() {
+        use protocol::DecisionSource;
+        let k = crate::brain::proof::tests::venom_world();
+        let hero = venom_hero();
+        let mock = venom_mock(&hero);
+        mock.push_fight(Ok(venom_fight(&hero, "loss")));
+        let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
+        let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        run_venom(&mock, &k, &account, 3).await;
+        let list = t.decisions("hero").unwrap();
+        let proofs: Vec<_> = list.iter().filter(|d| d.source == DecisionSource::Proof).collect();
+        assert_eq!(proofs.len(), 3, "mover, descansar, lutar: {list:?}");
+        assert!(proofs.iter().all(|d| d.options.is_empty() && d.outcome.as_ref().is_some_and(|o| o.ok)));
+    }
+
     #[tokio::test]
     async fn live_loop_with_disabled_telemetry_sends_the_same_actions() {
         let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
         let on = two_tick_run(&crate::brain::account::AccountHandle::with_telemetry(t)).await;
         let off = two_tick_run(&crate::brain::account::AccountHandle::new()).await;
         assert!(!crate::brain::account::AccountHandle::new().telemetry().is_enabled());
+        assert_eq!(crate::brain::account::AccountHandle::new().telemetry().decisions("hero"), None);
         assert_eq!(on, off);
         assert_eq!(off.len(), 3, "{off:?}");
     }
