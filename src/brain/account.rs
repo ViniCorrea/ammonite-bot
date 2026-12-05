@@ -531,6 +531,9 @@ pub struct AccountState {
     pub(crate) orders: Vec<GeOrder>,
     pub(crate) npc_items: Option<Vec<NpcItem>>,
     pub(crate) history: HashMap<String, Vec<GeHistoryEntry>>,
+    // Códigos cujo histórico já foi pedido neste ciclo (mesmo com falha): a leitura avulsa de
+    // item sem histórico não se repete a cada tick. Zera no refresh agendado.
+    pub(crate) history_tried: HashSet<String>,
     // PERF: Arc — cada personagem pega o snapshot do tick com um incremento de contador, sem
     // clonar o Market inteiro (só clona se tiver exclusões próprias de skip-list).
     pub(crate) market: Option<Arc<Market>>,

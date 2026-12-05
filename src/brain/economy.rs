@@ -181,6 +181,8 @@ struct ReadPlan {
     own_seq: u64,
     // Históricos a ler pelo book ATUAL (se o book for relido com sucesso, recalcula).
     codes: Vec<String>,
+    // Pedidos sem histórico (para recalcular `codes` sobre o book recém-lido).
+    unread: Vec<String>,
 }
 
 // Resultado de cada leitura, na ordem em que aconteceu (o log de falhas depende da ordem).
@@ -358,7 +360,17 @@ impl Economy {
             let at = a.observe_tick(who, tick);
             let scheduled = a.orders_read_at.is_none_or(|t| at >= t + MARKET_REFRESH_TICKS);
             let (book, bank, hist) = (scheduled || a.orders_due, scheduled || a.bank_due, scheduled || hist_due);
-            if !(book || bank || hist) {
+            if scheduled {
+                a.history_tried.clear();
+            }
+            // Itens pedidos cujo histórico nunca foi lido (entraram na mochila entre refreshes, ou
+            // são de um personagem que não é o leitor): sem ele não há teto de preço.
+            let unread: Vec<String> = wanted.iter()
+                .filter(|c| !a.history.contains_key(*c) && !a.history_tried.contains(*c))
+                .cloned()
+                .collect();
+            let top_up = listed_codes(&a.orders, &own_lc, &unread);
+            if !(book || bank || hist) && top_up.is_empty() {
                 return (at, None, false);
             }
             if throttled {
@@ -373,9 +385,9 @@ impl Economy {
                 a.orders_read_at = Some(at);
                 a.orders_due = false;
             }
-            let codes = if hist { listed_codes(&a.orders, &own_lc, wanted) } else { Vec::new() };
+            let codes = if hist { listed_codes(&a.orders, &own_lc, wanted) } else { top_up };
             (at, Some(ReadPlan { _claim: claim, book, bank, hist, npc: book && a.npc_items.is_none() && has_npc,
-                bank_ver: a.bank_ver(), own_seq: a.own_seq(), codes }), false)
+                bank_ver: a.bank_ver(), own_seq: a.own_seq(), codes, unread }), false)
         }).await;
         if throttle_log {
             crate::live_log::log_line("economia: orçamento de dados da última hora quase no fim (< 10%) — refresh do mercado adiado até a janela andar");
@@ -399,7 +411,7 @@ impl Economy {
                 if do_book {
                     let r = client.get_ge_orders().await;
                     if let Ok(o) = &r {
-                        *codes = if do_hist { listed_codes(o, &own_lc, wanted) } else { Vec::new() };
+                        *codes = listed_codes(o, &own_lc, if do_hist { wanted } else { &p.unread });
                     }
                     reads.push(Read::Book(r));
                     if ge_tile.is_some() {
@@ -409,13 +421,11 @@ impl Economy {
                         reads.push(Read::Npc(client.get_npc_items().await));
                     }
                 }
-                if do_hist {
-                    for code in std::mem::take(codes) {
-                        let r = client.get_ge_history(&code).await;
-                        let failed = r.is_err();
-                        reads.push(Read::History(code, r));
-                        if failed { break; }
-                    }
+                for code in std::mem::take(codes) {
+                    let r = client.get_ge_history(&code).await;
+                    let failed = r.is_err();
+                    reads.push(Read::History(code, r));
+                    if failed { break; }
                 }
             };
             // Teto da fase inteira: leitura pendurada não segura `refreshing` para sempre. O que
@@ -461,6 +471,7 @@ impl Economy {
                         Read::Npc(Err(e)) => log_failure(a, "itens de NPC", &e, &mut logs),
                         Read::History(code, r) => {
                             history_calls += 1;
+                            a.history_tried.insert(code.clone());
                             match r {
                                 Ok(h) => { a.history.insert(code, h); changed = true; }
                                 Err(e) => log_failure(a, "histórico", &e, &mut logs),
@@ -476,7 +487,15 @@ impl Economy {
                     // PERF: Market::build O(ordens log ordens) — só quando algo foi lido (≤ 1x a
                     // cada ~20 ticks da conta).
                     let npcs = a.npc_items.as_deref().unwrap_or(&[]);
-                    a.market = Some(Arc::new(Market::build(&a.orders, npcs, &a.history, account_name, ge_tile, npc_tiles)));
+                    let mut market = Market::build(&a.orders, npcs, &a.history, account_name, ge_tile, npc_tiles);
+                    // Listado mas com histórico nunca lido: sem venda (GE nem NPC) até ele chegar.
+                    // PERF: O(ordens) com um lookup por ordem; só quando algo foi lido.
+                    // Só listagem de OUTRA conta (a nossa não vira preço, ver listed_codes).
+                    for o in a.orders.iter().filter(|o| o.is_sell() && !a.history.contains_key(&o.code)
+                        && o.account.as_deref().is_none_or(|x| !x.trim().eq_ignore_ascii_case(account_name))) {
+                        market.exclude_sell(&o.code);
+                    }
+                    a.market = Some(Arc::new(market));
                     a.market_gen += 1;
                 }
                 logs
@@ -920,6 +939,34 @@ mod tests {
         e.refresh(&mock, 0, &many).await;
         let n = mock.data_calls()[before..].iter().filter(|c| c.starts_with("get_ge_history")).count();
         assert_eq!(n, MAX_HISTORY_CALLS);
+    }
+
+    // Item que entrou na mochila entre dois refreshes (ou de um personagem que nunca é o leitor):
+    // o histórico dele é lido antes de precificar, sem reler o book e só uma vez.
+    #[tokio::test]
+    async fn listed_item_without_history_is_fetched_before_the_next_refresh() {
+        let mock = mock_with_book();
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &[]).await;
+        e.refresh(&mock, 1, &wanted(&["copper_bar"])).await;
+        e.refresh(&mock, 2, &wanted(&["copper_bar"])).await;
+        assert_eq!(count(&mock, "get_ge_history(copper_bar)"), 1);
+        assert_eq!(count(&mock, "get_ge_orders"), 1);
+    }
+
+    // Sem o histórico lido não há teto: o item não é cotado no GE até ele chegar.
+    #[tokio::test]
+    async fn unread_history_blocks_ge_pricing() {
+        let mock = mock_with_book();
+        let book: Vec<GeOrder> = (0..30).map(|i| order(&format!("x{i}"), ["a", "b", "c"][i % 3], &format!("item{:02}", i / 3), 1, 100)).collect();
+        mock.set_ge_book(book.clone());
+        let many: Vec<String> = (0..10).map(|i| format!("item{i:02}")).collect();
+        let mut e = Economy::new(&world(), ACC);
+        e.refresh(&mock, 0, &many[..9]).await;
+        assert!(e.market().unwrap().ge_sell_price("item00").is_some(), "histórico lido (vazio) → cotável");
+        assert!(e.market().unwrap().ge_sell_price("item09").is_none(), "histórico nunca lido → não cotável");
+        e.refresh(&mock, 1, &many).await;
+        assert!(e.market().unwrap().ge_sell_price("item09").is_some());
     }
 
     #[tokio::test]

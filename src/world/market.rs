@@ -136,6 +136,8 @@ struct ItemMarket {
     npc_sell: Option<NpcQuote>,
     // Mediana do histórico; só existe com ≥ MIN_HISTORY_FOR_MEDIAN preços > 0.
     median: Option<f64>,
+    // Mediana de QUALQUER número de vendas (≥ 1): só serve ao teto de venda no GE.
+    sales_median: Option<f64>,
     // Mediana dos preços das listagens de outras contas (uma por ordem, sem peso de quantidade);
     // referência do piso de venda quando não há histórico.
     listing_median: Option<f64>,
@@ -234,8 +236,10 @@ impl Market {
         }
 
         for (code, entries) in history {
-            if let Some(median) = median_price(entries) {
-                items.entry(code.clone()).or_default().median = Some(median);
+            if let Some(sales) = median_price(entries, 1) {
+                let m = items.entry(code.clone()).or_default();
+                m.sales_median = Some(sales);
+                m.median = median_price(entries, MIN_HISTORY_FOR_MEDIAN);
             }
         }
 
@@ -340,7 +344,7 @@ impl Market {
     /// - Piso NPC: o maior `sell_price` em ouro (tile conhecido).
     /// - GE: só se existe ordem de venda de OUTRA conta (não inventamos preço a partir do
     ///   histórico) e o tile do GE é conhecido: preço = mais barata − 1 (mínimo 1), limitado a
-    ///   `PRICE_CAP_FACTOR × mediana` (arredondado para baixo) quando há mediana.
+    ///   `PRICE_CAP_FACTOR × mediana das vendas` (arredondado para baixo) com ≥ 1 venda registrada.
     /// - Piso de sanidade: o preço do GE precisa ser ≥ `SELL_FLOOR_FACTOR × referência`, onde a
     ///   referência é a mediana do histórico (≥ 3 vendas) ou, sem ela, a mediana das listagens
     ///   atuais de outras contas — esta última só com ≥ `MIN_LISTINGS_FOR_SELL` ordens de ≥ 2
@@ -389,7 +393,9 @@ impl Market {
     fn ge_price_of(&self, m: &ItemMarket) -> Option<i32> {
         let ge_price = self.ge_tile.and(m.listings.first()).map(|l| {
             let mut p = (l.price - 1).max(1);
-            if let Some(med) = m.median {
+            // O teto vale com qualquer venda registrada: raros quase nunca juntam 3 em 7 dias, e sem
+            // teto o preço seguia a concorrente inflada (esmeralda a 2497 vendendo a ~900).
+            if let Some(med) = m.sales_median {
                 // Mediana > 0 garantida (só preços > 0 entram) → teto ≥ 1 após o max.
                 p = p.min((PRICE_CAP_FACTOR * med).floor() as i32).max(1);
             }
@@ -434,12 +440,13 @@ fn npc_route(n: &NpcQuote) -> SellQuote {
 }
 
 /// Mediana dos preços > 0 do histórico (média dos dois do meio em quantidade par); `None` com
-/// menos de `MIN_HISTORY_FOR_MEDIAN` preços válidos.
-fn median_price(entries: &[GeHistoryEntry]) -> Option<f64> {
+/// menos de `min` preços válidos.
+// PERF: chamada 2x por item (piso/compra e teto), cada uma com seu Vec + sort; irrelevante aqui.
+fn median_price(entries: &[GeHistoryEntry], min: usize) -> Option<f64> {
     // PERF: aloca um Vec por item com histórico a cada refresh; poderia usar
     // `select_nth_unstable` (O(n)) em vez de sort (O(n log n)), mas são ≤ dezenas de entradas.
     let mut prices: Vec<i32> = entries.iter().map(|e| e.price).filter(|p| *p > 0).collect();
-    if prices.len() < MIN_HISTORY_FOR_MEDIAN {
+    if prices.len() < min {
         return None;
     }
     prices.sort_unstable();
@@ -756,6 +763,22 @@ mod tests {
         // Concorrente a 100, mediana 10 → teto 15.
         let m = market(&[sell("a", Some("x"), "raw_chicken", 5, 100)], &[], &hist("raw_chicken", &[10, 10, 10]));
         assert_eq!(m.sell_quote("raw_chicken", 1).unwrap().route, SellRoute::Ge { price: 15 });
+    }
+
+    // Raros quase nunca têm 3 vendas em 7 dias: com 1 ou 2 o teto já vale (safira: 1 venda a 900,
+    // concorrentes a ~2500 → 1350, não 2496). O teto de COMPRA e o piso seguem exigindo 3.
+    #[test]
+    fn sell_quote_caps_ge_price_with_fewer_than_three_sales() {
+        let orders = [
+            sell("a", Some("x"), "sapphire", 1, 2497),
+            sell("b", Some("y"), "sapphire", 1, 2498),
+            sell("c", Some("y"), "sapphire", 1, 2499),
+        ];
+        let m = market(&orders, &[], &hist("sapphire", &[900]));
+        assert_eq!(m.sell_quote("sapphire", 1).unwrap().route, SellRoute::Ge { price: 1350 });
+        assert_eq!(m.median("sapphire"), None, "1 venda não vira mediana confiável");
+        let m = market(&orders, &[], &hist("sapphire", &[1500, 900]));
+        assert_eq!(m.sell_quote("sapphire", 1).unwrap().route, SellRoute::Ge { price: 1800 });
     }
 
     #[test]
