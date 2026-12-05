@@ -23,6 +23,7 @@ tracing-appender = "0.2.5"
 protocol = { package = "artifactsmmo-protocol", path = "protocol" }
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.7.1", features = ["cors"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [dev-dependencies]
 wiremock = "0.6"

@@ -13,3 +13,4 @@ pub mod plan_report;
 pub mod telemetry;
 pub mod server;
 pub mod fleet;
+pub mod history;

@@ -25,3 +25,6 @@ economy-last.json.tmp
 ui/node_modules/
 ui/dist/
 ui/src-tauri/gen/
+
+# Histórico (SQLite, um por season)
+history*.db*
