@@ -9,6 +9,7 @@ import { StatusBar } from "@/components/shell/StatusBar";
 import { TitleBar } from "@/components/shell/TitleBar";
 import { ToastStack } from "@/components/shell/ToastStack";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useAutoUpdate } from "@/hooks/useAutoUpdate";
 import { useAwayWatch } from "@/hooks/useAwayWatch";
 import { useBotConnection } from "@/hooks/useBotConnection";
 import { useNotifications } from "@/hooks/useNotifications";
@@ -43,6 +44,7 @@ function LiveApp() {
   useNotifications(profile);
   useAwayWatch(profile);
   useTrayStatus();
+  useAutoUpdate();
   // Avisos (e o "Desfazer") de um bot não ficam na tela sob outro.
   const { id, url, token } = profile;
   useEffect(() => useToasts.getState().clear(), [id, url, token]);

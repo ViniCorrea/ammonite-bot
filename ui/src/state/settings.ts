@@ -42,6 +42,8 @@ export type SettingsStore = {
   reducedMotion: ReducedMotion;
   language: Language;
   notifications: NotificationPrefs;
+  /** Instalar atualizações do app na abertura. Persistida. */
+  autoUpdate: boolean;
   workspace: Workspace;
   focusedCharacter: string | null;
   /** Sobe a cada pedido de foco num personagem, mesmo repetido: "Show Ayla" com a Ayla já em foco
@@ -63,6 +65,7 @@ export type SettingsStore = {
   setReducedMotion(v: ReducedMotion): void;
   setLanguage(v: Language): void;
   setNotificationPref(key: keyof NotificationPrefs, value: boolean): void;
+  setAutoUpdate(v: boolean): void;
   go(w: Workspace): void;
   focusCharacter(name: string | null): void;
   setPaletteOpen(v: boolean): void;
@@ -74,6 +77,7 @@ type SavedPrefs = {
   language: Language;
   splitSizes: Record<string, number>;
   notifications: NotificationPrefs;
+  autoUpdate: boolean;
 };
 
 const PREFS_KEY = "ammonite.prefs";
@@ -84,6 +88,7 @@ const defaultPrefs = (): SavedPrefs => ({
   language: DEFAULT_LANGUAGE,
   splitSizes: {},
   notifications: { ...DEFAULT_NOTIFICATION_PREFS },
+  autoUpdate: true,
 });
 const isPct = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
 
@@ -113,6 +118,7 @@ function loadPrefs(storage: KeyValue): SavedPrefs {
       language?: unknown;
       splitSizes?: unknown;
       notifications?: unknown;
+      autoUpdate?: unknown;
     };
     const reducedMotion = MOTION.includes(parsed.reducedMotion as ReducedMotion)
       ? (parsed.reducedMotion as ReducedMotion)
@@ -123,6 +129,7 @@ function loadPrefs(storage: KeyValue): SavedPrefs {
       language,
       splitSizes: validSizes(parsed.splitSizes),
       notifications: validNotifications(parsed.notifications),
+      autoUpdate: typeof parsed.autoUpdate === "boolean" ? parsed.autoUpdate : true,
     };
   } catch {
     return defaultPrefs();
@@ -160,6 +167,7 @@ export function createSettings(storage: KeyValue) {
         language: s.language,
         splitSizes: s.splitSizes,
         notifications: s.notifications,
+        autoUpdate: s.autoUpdate,
       });
     };
     return {
@@ -168,6 +176,7 @@ export function createSettings(storage: KeyValue) {
       reducedMotion: prefs.reducedMotion,
       language: prefs.language,
       notifications: prefs.notifications,
+      autoUpdate: prefs.autoUpdate,
       workspace: "fleet",
       focusedCharacter: null,
       focusRequest: 0,
@@ -226,6 +235,10 @@ export function createSettings(storage: KeyValue) {
       },
       setNotificationPref(key, value) {
         set((s) => ({ notifications: { ...s.notifications, [key]: value } }));
+        persistPrefs();
+      },
+      setAutoUpdate(autoUpdate) {
+        set({ autoUpdate });
         persistPrefs();
       },
       go: (workspace) => set({ workspace, detailCharacter: null }),

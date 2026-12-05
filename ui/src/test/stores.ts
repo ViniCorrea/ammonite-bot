@@ -5,6 +5,7 @@ import { useSteering } from "@/state/steering";
 import { useStopConfirm } from "@/state/stopConfirm";
 import { useBot } from "@/state/store";
 import { useToasts } from "@/state/toasts";
+import { useUpdate } from "@/state/update";
 
 /** Volta as duas lojas (e o localStorage) ao estado de um app recém-aberto.
  *  Mantém o idioma em inglês para os testes de regressão em inglês; testes de i18n escolhem `"pt-BR"`. */
@@ -15,6 +16,7 @@ export function resetStores() {
   useToasts.getState().clear();
   useSteering.setState({ pending: {} });
   useStopConfirm.setState({ open: false });
+  useUpdate.setState({ status: "idle", available: null, lastCheck: null, progress: null, error: null });
   useSettings.setState({
     profiles: [{ ...DEFAULT_PROFILE }],
     activeId: DEFAULT_PROFILE.id,
@@ -28,5 +30,6 @@ export function resetStores() {
     detailCharacter: null,
     detailTab: "overview",
     splitSizes: {},
+    autoUpdate: true,
   });
 }

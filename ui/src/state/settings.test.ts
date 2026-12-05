@@ -183,3 +183,12 @@ it("notifications_default_to_all_true_persist_and_tolerate_corrupt_storage", () 
   storage.setItem("ammonite.prefs", JSON.stringify({ notifications: "corrupt" }));
   expect(createSettings(storage).getState().notifications.enabled).toBe(true);
 });
+
+it("auto_update_defaults_on_and_survives_reload", () => {
+  localStorage.clear();
+  expect(createSettings(localStorage).getState().autoUpdate).toBe(true);
+  createSettings(localStorage).getState().setAutoUpdate(false);
+  expect(createSettings(localStorage).getState().autoUpdate).toBe(false);
+  localStorage.setItem("ammonite.prefs", JSON.stringify({ autoUpdate: "nope" }));
+  expect(createSettings(localStorage).getState().autoUpdate).toBe(true);
+});

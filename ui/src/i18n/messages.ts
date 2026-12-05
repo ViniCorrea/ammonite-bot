@@ -743,6 +743,10 @@ const en = {
       connectionLostBody: (profile: string) => `Disconnected from ${profile} for more than 30 seconds.`,
     },
   },
+  updates: {
+    notifyTitle: (version: string) => `AMMOnite ${version} is available`,
+    notifyBody: "Open Settings to install it.",
+  },
   desktop: {
     autostartTitle: "Startup",
     autostartDesc: "Launch AMMOnite automatically when you sign in.",
@@ -1498,6 +1502,10 @@ const ptBR: Messages = {
       connectionLostTitle: "Conexão perdida",
       connectionLostBody: (profile) => `Desconectado de ${profile} há mais de 30 segundos.`,
     },
+  },
+  updates: {
+    notifyTitle: (version: string) => `AMMOnite ${version} disponível`,
+    notifyBody: "Abra os Ajustes para instalar.",
   },
   desktop: {
     autostartTitle: "Inicialização",
