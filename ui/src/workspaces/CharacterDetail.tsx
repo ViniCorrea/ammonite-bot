@@ -1,5 +1,5 @@
 // Detalhe de um personagem: cabeçalho com os controles, objetivo e explicações à esquerda,
-// atividade, equipamento e habilidades à direita. ↑/↓ troca de personagem; Esc volta à Frota.
+// equipamento, habilidades e atividade à direita. ↑/↓ troca de personagem; Esc volta à Frota.
 import { ArrowLeft, Check, LoaderCircle, Pause, Pin, PinOff, Play, RotateCcw, SkipForward, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useId, useRef } from "react";
@@ -13,7 +13,7 @@ import { ProgressBar } from "@/components/viz/ProgressBar";
 import { useNow } from "@/hooks/useNow";
 import { useRefusalShake } from "@/hooks/useRefusalShake";
 import { translateBot, translateRole, useI18n } from "@/i18n";
-import { characterStatus, goalSummary } from "@/lib/fleet";
+import { characterStatus, goalSummary, hpTone } from "@/lib/fleet";
 import { humanize, integer, readable } from "@/lib/format";
 import { clockTime } from "@/lib/status";
 import { nextSteps, whySentences } from "@/lib/why";
@@ -116,8 +116,9 @@ export function CharacterDetail({ name }: { name: string }) {
           }
           right={
             <div className="flex flex-col gap-3 p-4">
-              <ActivityCard name={c.name} />
+              {/* A lista de atividade é longa: depois dela ninguém veria o equipamento. */}
               <GearCards c={c} />
+              <ActivityCard name={c.name} />
             </div>
           }
         />
@@ -164,7 +165,6 @@ function Header({ c }: { c: CharacterView }) {
   const now = useNow(1_000, counting && live);
   const known = c.loaded;
   const hpKnown = known && c.max_hp > 0 && Number.isFinite(c.hp);
-  const ratio = hpKnown ? c.hp / c.max_hp : 0;
   const stat = (label: string, value: string) => (
     <div className="min-w-0">
       <dt className="text-[11px] text-muted-foreground">{label}</dt>
@@ -193,7 +193,7 @@ function Header({ c }: { c: CharacterView }) {
               value={c.hp}
               max={c.max_hp}
               label={t.detail.hp}
-              tone={ratio < 0.3 ? "critical" : ratio < 0.6 ? "warning" : "good"}
+              tone={hpTone(c.hp, c.max_hp)}
             />
           )}
         </div>

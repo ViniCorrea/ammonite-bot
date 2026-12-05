@@ -5,13 +5,15 @@ import { memo, useLayoutEffect, useState } from "react";
 import { SceneStrip } from "@/components/scene/SceneStrip";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { CooldownRing } from "@/components/viz/CooldownRing";
+import { Meter } from "@/components/viz/Meter";
 import { ProgressBar } from "@/components/viz/ProgressBar";
 import { useCountdownRunning } from "@/hooks/useCountdownRunning";
 import { useHeldScene } from "@/hooks/useHeldScene";
 import { useNow } from "@/hooks/useNow";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { translateBot, translateRole, useI18n } from "@/i18n";
-import { characterStatus, goalSummary, type Tone } from "@/lib/fleet";
+import { characterStatus, goalSummary, hpTone, spendTone, type Tone } from "@/lib/fleet";
+import { integer } from "@/lib/format";
 import { sceneFor } from "@/lib/scene";
 import { STEP_COLOR, STEP_ICON } from "@/lib/stepIcons";
 import { remaining } from "@/lib/time";
@@ -128,6 +130,8 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
 
           <Step c={c} running={running} />
 
+          <Vitals c={c} />
+
           <div className="mt-3 flex flex-1 flex-col border-t border-white/[0.05] pt-3">
             <div className="mt-auto">
               <p className={cn("line-clamp-2 text-[13px] leading-[18px] font-medium", c.goal ? "text-foreground" : "text-muted-foreground")}>
@@ -154,6 +158,39 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
     </ContextMenu>
   );
 });
+
+/** HP, mochila e ouro à vista, sem abrir o personagem. Antes de carregar, só traços. */
+function Vitals({ c }: { c: CharacterView }) {
+  const { lang, t } = useI18n();
+  const v = t.fleet.vitals;
+  const row = (label: string, value: number, max: number, tone: Tone) => {
+    const known = c.loaded && max > 0 && Number.isFinite(value);
+    return (
+      <>
+        <dt className="text-muted-foreground">{label}</dt>
+        <dd className="col-span-2 grid grid-cols-subgrid items-center">
+          {known ? (
+            <>
+              <Meter value={value} max={max} tone={tone} label={label} />
+              <span className="text-right">{`${integer(value, lang)}/${integer(max, lang)}`}</span>
+            </>
+          ) : (
+            <span className="col-span-2 text-right text-muted-foreground">—</span>
+          )}
+        </dd>
+      </>
+    );
+  };
+  return (
+    <dl className="mt-2.5 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 text-[11.5px] leading-4 tabular-nums">
+      {row(v.hp, c.hp, c.max_hp, hpTone(c.hp, c.max_hp))}
+      {/* Mochila cheia trava a coleta: o tom sobe como o do teto de gasto. */}
+      {row(v.bag, c.inventory_used, c.inventory_max, spendTone(c.inventory_used, c.inventory_max))}
+      <dt className="text-muted-foreground">{v.gold}</dt>
+      <dd className="col-span-2 text-right">{c.loaded ? integer(c.gold, lang) : "—"}</dd>
+    </dl>
+  );
+}
 
 const BADGE: Record<Tone, string> = {
   good: "bg-status-good/10 text-[#3cc954]",

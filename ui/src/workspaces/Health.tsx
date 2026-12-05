@@ -430,7 +430,7 @@ export function Health(): JSX.Element | null {
                   <AreaChart data={latencyPoints} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                     <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
                     <XAxis dataKey="label" stroke="var(--border)" tick={AXIS_TICK} minTickGap={28} />
-                    <YAxis stroke="var(--border)" tick={AXIS_TICK} width={48} unit=" ms" />
+                    <YAxis stroke="var(--border)" tick={AXIS_TICK} width={60} unit=" ms" />
                     <Tooltip
                       content={(props) => (
                         <LatencyTooltip

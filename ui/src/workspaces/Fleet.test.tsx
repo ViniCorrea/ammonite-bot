@@ -45,6 +45,28 @@ it("demo_shows_five_cards_with_their_status", () => {
   expect(within(card("Edric")).getByText("No goal assigned")).toBeInTheDocument();
 });
 
+it("cards_show_hp_bag_and_gold", () => {
+  load(demoSnapshot(Date.now()));
+  render(<Fleet />);
+  const hp = within(card("Ayla")).getByRole("meter", { name: "HP" });
+  expect(hp).toHaveAttribute("aria-valuenow", "310");
+  expect(hp).toHaveAttribute("aria-valuemax", "420");
+  expect(card("Ayla")).toHaveTextContent("310/420");
+  const bag = within(card("Ayla")).getByRole("meter", { name: "Bag" });
+  expect(bag).toHaveAttribute("aria-valuenow", "10");
+  expect(card("Ayla")).toHaveTextContent("10/100");
+  expect(card("Ayla")).toHaveTextContent("Gold940");
+});
+
+it("an_unloaded_card_shows_dashes_for_hp_bag_and_gold", () => {
+  load(snapshot({ characters: [character({ loaded: false, hp: 0, max_hp: 0, gold: 0, inventory_max: 0 })] }));
+  render(<Fleet />);
+  expect(within(card("Ayla")).queryByRole("meter", { name: "HP" })).toBeNull();
+  expect(card("Ayla")).toHaveTextContent("HP—");
+  expect(card("Ayla")).toHaveTextContent("Bag—");
+  expect(card("Ayla")).toHaveTextContent("Gold—");
+});
+
 it("demo_tiles", () => {
   load(demoSnapshot(Date.now()));
   render(<Fleet />);

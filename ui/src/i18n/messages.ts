@@ -220,6 +220,7 @@ const en = {
     bot: "Bot",
   },
   fleet: {
+    vitals: { hp: "HP", bag: "Bag", gold: "Gold" },
     achievementPoints: "Achievement points",
     plannedPointsPerHour: "Planned points / hour",
     estimateCurrentPlan: "estimate from the current plan",
@@ -897,6 +898,7 @@ const ptBR: Messages = {
     bot: "Bot",
   },
   fleet: {
+    vitals: { hp: "HP", bag: "Mochila", gold: "Ouro" },
     achievementPoints: "Pontos de conquista",
     plannedPointsPerHour: "Pontos planejados / hora",
     estimateCurrentPlan: "estimativa do plano atual",

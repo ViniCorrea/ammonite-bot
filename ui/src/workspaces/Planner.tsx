@@ -51,7 +51,9 @@ export function Planner() {
 
   // PERF: refiltra o ranking a cada mudança de plano ou tecla; ~100 itens, não paga memorizar.
   const visible = filterRanked(planner.ranked, filter, search);
-  const current = planner.ranked.find((r) => r.code === selected);
+  // Sem escolha (ou com a escolhida sumida do plano), o inspetor abre na primeira da lista visível.
+  // PERF: busca linear no ranking (~100 itens) a cada render.
+  const current = planner.ranked.find((r) => r.code === selected) ?? visible[0];
   const planned = planner.generation > 0;
   const left = planner.next_refresh_tick - tick;
 
@@ -89,7 +91,7 @@ export function Planner() {
             visible.length === 0 ? (
               <p className="p-4 text-muted-foreground">{planner.ranked.length === 0 ? t.planner.noPlan : t.planner.empty}</p>
             ) : (
-              <RankedList items={visible} selected={selected} onSelect={setSelected} />
+              <RankedList items={visible} selected={current?.code ?? null} onSelect={setSelected} />
             )
           }
           right={

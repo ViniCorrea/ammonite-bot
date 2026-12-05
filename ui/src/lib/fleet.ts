@@ -110,6 +110,12 @@ export function totalGold(cs: CharacterView[], bankGold: number): number | null 
   return loaded.reduce((sum, c) => sum + c.gold, Number.isFinite(bankGold) ? bankGold : 0);
 }
 
+/** HP baixo chama atenção: abaixo de 60 % avisa, abaixo de 30 % é crítico. */
+export function hpTone(hp: number, max: number): Tone {
+  const ratio = max > 0 ? hp / max : 0;
+  return ratio < 0.3 ? "critical" : ratio < 0.6 ? "warning" : "good";
+}
+
 /** Gasto do dia contra o teto: sem teto é neutro; 80 % já avisa; no teto ou acima, crítico. */
 export function spendTone(spent: number, cap: number): Tone {
   if (!(cap > 0)) return "neutral";
