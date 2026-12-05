@@ -347,3 +347,19 @@ it("each card has a scene, grey when the character is not running", () => {
   expect(card("Ayla").querySelector("[data-scene]")).toHaveAttribute("data-scene", "waiting");
   expect(card("Dara").querySelector("[data-scene]")).toHaveAttribute("data-scene", "frozen");
 });
+
+it("a_broken_history_asks_for_attention_even_with_the_bot_stopped", () => {
+  useSettings.setState({ language: "pt-BR" });
+  const stopped = snapshot().bot;
+  load(snapshot({ bot: { ...stopped, state: "stopped" }, history: "unavailable" }));
+  render(<Fleet />);
+  const panel = screen.getByRole("region", { name: "Precisa de atenção" });
+  fireEvent.click(within(panel).getByRole("button", { name: /O histórico não está sendo gravado/ }));
+  expect(useSettings.getState().workspace).toBe("history");
+  expect(within(panel).getByText("O histórico não está sendo gravado")).toBeInTheDocument();
+
+  load(snapshot({ history: "degraded" }));
+  expect(screen.getByText("O histórico está incompleto")).toBeInTheDocument();
+  load(snapshot({ history: "ok" }));
+  expect(screen.queryByRole("region", { name: "Precisa de atenção" })).not.toBeInTheDocument();
+});

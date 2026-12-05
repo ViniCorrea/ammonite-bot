@@ -1,6 +1,6 @@
 import { character } from "@/demo/fixtures";
 import type { SupervisorView } from "@/protocol/SupervisorView";
-import { attentionItems } from "./attention";
+import { attentionItems, historyProblem } from "./attention";
 
 const sup = (over: Partial<SupervisorView>): SupervisorView => ({
   state: "running",
@@ -43,4 +43,10 @@ it("lists_problems_with_the_worst_first", () => {
 it("a_stopped_bot_asks_for_nothing", () => {
   expect(attentionItems([character({ stuck: "x" })], "stopped")).toEqual([]);
   expect(attentionItems([character({ supervisor: sup({ state: "finished" }) })], "stopping")).toEqual([]);
+});
+
+it("history_problems_come_from_the_status", () => {
+  expect([historyProblem("ok"), historyProblem(null)]).toEqual([null, null]);
+  expect(historyProblem("degraded")).toBe("history_incomplete");
+  expect(historyProblem("unavailable")).toBe("history_unavailable");
 });

@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-12-05
 - **Relacionado:** ADR-0012 e ADR-0027 (substitui o "sem banco de dados" dos dois), ADR-0004 (bot I/O-bound), ADR-0034 (logs)
-- **Implementação:** 🟡 Parcial: gravação e `history` em `/api/health` (`history/`). **Falta:** a rota de consulta, a aba Histórico e o aviso na interface. Ainda não observado no jogo real.
+- **Implementação:** ✅ Completa: gravação e `history` em `/api/health` (`history/`), consulta em `/api/history` (`history/query.rs`), aba Histórico e aviso na interface. A gravação foi conferida no jogo real; a tela ainda não foi observada com dados reais.
 
 ## Contexto
 

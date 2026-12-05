@@ -1,6 +1,7 @@
 // A lista única do que pede um olhar: tirada das mesmas views que os cartões e a tela de Saúde.
 import type { BotRunState } from "@/protocol/BotRunState";
 import type { CharacterView } from "@/protocol/CharacterView";
+import type { HistoryStatus } from "@/protocol/HistoryStatus";
 import { RESTART_BURST_THRESHOLD } from "./notifications";
 
 /** Em ordem de gravidade. */
@@ -23,6 +24,12 @@ function supervisorProblem(c: CharacterView): Problem | null {
   if (s.state === "sleeping" && s.reason === "restart_cap") return "restart_cap";
   if (s.state === "sleeping" && s.reason === "failure") return "restarting";
   return null;
+}
+
+/** O que se perde do histórico não volta, então o aviso vale mesmo com o bot parado. */
+export function historyProblem(status: HistoryStatus | null): "history_unavailable" | "history_incomplete" | null {
+  if (status === "unavailable") return "history_unavailable";
+  return status === "degraded" ? "history_incomplete" : null;
 }
 
 // PERF: refeito a cada evento do bot; cinco personagens e no máximo dois itens por um.

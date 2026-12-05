@@ -30,7 +30,7 @@ ssh -L 7878:localhost:7878 vm
 
 Depois use o perfil `http://localhost:7878` (ou cadastre outro perfil em **Ajustes → Conexões**). Se o bot exigir `ARTIFACTSMMO_UI_TOKEN`, preencha o campo **Token** no perfil.
 
-Bot e interface precisam falar a mesma versão do protocolo (atualmente **8**); versões diferentes mostram a tela de incompatibilidade.
+Bot e interface precisam falar a mesma versão do protocolo (atualmente **9**); versões diferentes mostram a tela de incompatibilidade.
 
 ## Telas e controles
 

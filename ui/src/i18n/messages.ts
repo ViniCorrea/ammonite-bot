@@ -260,6 +260,8 @@ const en = {
   },
   attention: {
     title: "Needs attention",
+    history_unavailable: "History is not being recorded",
+    history_incomplete: "History is incomplete",
     given_up: "Given up after repeated failures",
     not_found: "Character not found in the account",
     restart_cap: "Too many restarts, backing off",
@@ -1014,6 +1016,8 @@ const ptBR: Messages = {
   },
   attention: {
     title: "Precisa de atenção",
+    history_unavailable: "O histórico não está sendo gravado",
+    history_incomplete: "O histórico está incompleto",
     given_up: "Desistido depois de falhas seguidas",
     not_found: "Personagem não encontrado na conta",
     restart_cap: "Reinícios demais, esperando",

@@ -335,7 +335,7 @@ ssh -L 7878:localhost:7878 vm
 Variáveis de ambiente (opcionais):
 
 - `ARTIFACTSMMO_UI_ADDR` — liga a UI neste `IP:porta` sem a flag (a flag vence).
-- `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot` e `/api/decisions` (`Authorization: Bearer`) `/api/ws` (`?token=`) e `/api/control/*` (`Authorization: Bearer`); obrigatório fora de loopback. `/api/health` não exige. **Recomendado mesmo em loopback**: sem token, qualquer processo local ou página numa origem permitida consegue comandar o bot.
+- `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot`, `/api/decisions` e `/api/history` (`Authorization: Bearer`), `/api/ws` (`?token=`) e `/api/control/*` (`Authorization: Bearer`); obrigatório fora de loopback. `/api/health` não exige. **Recomendado mesmo em loopback**: sem token, qualquer processo local ou página numa origem permitida consegue comandar o bot.
 - `ARTIFACTSMMO_UI_ORIGINS` — origens extras aceitas, separadas por vírgula (as do Vite e do Tauri locais já entram).
 
 ### Logs
@@ -385,7 +385,9 @@ Fixações, pausas e pulos de 1 h são gravados em `control.json` (ignorado pelo
 
 `GET /api/decisions?character=NOME` (mesma autenticação do snapshot) devolve as últimas 100 decisões do personagem, da mais antiga à mais nova: o que foi pontuado, a cadeia de objetivos e o resultado. Ficam só em memória.
 
-A versão atual do protocolo é a **8** (`PROTOCOL_VERSION` em `protocol/src/lib.rs`): bot e interface precisam usar a mesma.
+`GET /api/history?range=24h|7d|season&character=NOME&tz=MINUTOS` (mesma autenticação do snapshot) devolve o histórico já somado: XP e erros por intervalo (hora; dia local na season), mudanças de nível, reinícios e disparos, drops com a taxa por ação e o estado da gravação. `character` e `tz` (minutos a leste de UTC) são opcionais.
+
+A versão atual do protocolo é a **9** (`PROTOCOL_VERSION` em `protocol/src/lib.rs`): bot e interface precisam usar a mesma.
 
 O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a frota em tempo real (indicadores, cartões com cooldown e linha do tempo da última hora), em português brasileiro por padrão com troca para inglês. Veja [`ui/README.md`](ui/README.md) para rodar localmente, usar o modo demo, testar e regenerar os tipos do protocolo.
 
@@ -402,7 +404,7 @@ No `live` (com ou sem `--ui`) o bot grava cada ação em SQLite, em `history-s{n
 | `level` | cada mudança de nível; `skill` vazio = nível do personagem |
 | `event` | `restart` e `breaker_trip`, com o motivo em `detail` |
 
-`GET /api/health` traz o campo `history`: `ok`, `degraded` (uma gravação falhou ou algo foi descartado) ou `unavailable` (o banco não abriu). Ainda não há tela; dá para consultar o arquivo, por exemplo a taxa de drop do frango:
+`GET /api/health` traz o campo `history`: `ok`, `degraded` (uma gravação falhou ou algo foi descartado) ou `unavailable` (o banco não abriu). A aba **Histórico** do app (tecla `6`) mostra XP, ouro, níveis, erros e drops por período e personagem; o "Precisa de atenção" avisa quando a gravação falha. O ouro vem do registro de economia e não é filtrado por personagem. Para perguntas que a tela não responde, consulte o arquivo, por exemplo a taxa de drop do frango:
 
 ```bash
 sqlite3 -readonly history-s9.db "
