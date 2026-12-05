@@ -35,3 +35,43 @@ pub enum Step {
     Use { code: String, quantity: i32 },     // consome um item do inventário (comida, poção...) onde estiver
     Recycle { code: String, quantity: i32 }, // recicla itens no workshop da skill da receita
 }
+
+/// Id estável de cada ação, para o log (`action`).
+pub fn action_name(step: &Step) -> &'static str {
+    match step {
+        Step::Move { .. } => "move",
+        Step::Gather => "gather",
+        Step::Rest => "rest",
+        Step::Deposit => "deposit",
+        Step::DepositExcept { .. } => "deposit_except",
+        Step::Fight => "fight",
+        Step::Craft { .. } => "craft",
+        Step::Withdraw { .. } => "withdraw",
+        Step::Equip { .. } => "equip",
+        Step::Unequip { .. } => "unequip",
+        Step::AcceptTask => "accept_task",
+        Step::TradeTask { .. } => "trade_task",
+        Step::CancelTask => "cancel_task",
+        Step::CompleteTask => "complete_task",
+        Step::GeBuy { .. } => "ge_buy",
+        Step::GeCreateSell { .. } => "ge_create_sell",
+        Step::GeCancel { .. } => "ge_cancel",
+        Step::NpcBuy { .. } => "npc_buy",
+        Step::NpcSell { .. } => "npc_sell",
+        Step::WithdrawGold { .. } => "withdraw_gold",
+        Step::Use { .. } => "use",
+        Step::Recycle { .. } => "recycle",
+    }
+}
+
+#[cfg(test)]
+mod action_name_tests {
+    use super::*;
+
+    #[test]
+    fn action_name_is_snake_case_per_variant() {
+        assert_eq!(action_name(&Step::Move { x: 1, y: 2 }), "move");
+        assert_eq!(action_name(&Step::DepositExcept { keep: vec![] }), "deposit_except");
+        assert_eq!(action_name(&Step::GeCreateSell { code: "x".into(), quantity: 1, price: 2 }), "ge_create_sell");
+    }
+}

@@ -21,6 +21,8 @@ pub(crate) fn take_captured() -> Vec<String> {
     crate::logging::capture::install();
     crate::logging::capture::take()
         .iter()
+        // Como o `live.log`: os registros de ação vão só para o JSON.
+        .filter(|r| r.target != crate::logging::ACTION_TARGET)
         .map(|r| format!("[{}] {}", chrono::Utc::now().to_rfc3339(), r.line()))
         .collect()
 }

@@ -401,7 +401,7 @@ impl StopReason {
 // motivo de parada conta a mesma história: por quê, quanto rodou, e em que
 // estado o personagem ficou (o que o usuário precisa saber ao voltar depois).
 fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character: &crate::models::Character, econ: &str) {
-    crate::live_log::log_line(&format!(
+    tracing::info!(event = "live", 
         "live: parando — {}. ticks={} ações=[{}] estado: hp={}/{} nivel={} pos=({},{}) inventario={}{}",
         reason.describe(),
         tick,
@@ -410,7 +410,7 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
         character.x, character.y,
         character.inv_count(),
         econ,
-    ));
+    );
 }
 
 // L1 utility: decide+age a cada tick até max_ticks/idle-esgotado/circuit-breaker.
@@ -574,6 +574,25 @@ fn record_wait(
 }
 
 // Resultado de um passo: fecha o passo na tela e a decisão no histórico.
+/// Um registro por ação executada, só no JSON (o texto já tem a linha da decisão).
+/// `duration_ms` vai do envio ao resultado final: inclui o cooldown e os retries do executor.
+fn log_action<T>(tick: usize, step: &crate::brain::step::Step, started: tokio::time::Instant, result: &Result<T, crate::client::GameError>) {
+    let action = crate::brain::step::action_name(step);
+    // PERF: `as_millis` devolve u128; o corte para u64 só importaria depois de milhões de anos.
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(_) => tracing::info!(
+            target: crate::logging::ACTION_TARGET,
+            event = "action", tick, action, ok = true, duration_ms, "ação {action}"
+        ),
+        Err(e) => tracing::warn!(
+            target: crate::logging::ACTION_TARGET,
+            event = "action", tick, action, ok = false, duration_ms,
+            error_code = crate::telemetry::convert::error_code(e), error = %e, "ação {action} falhou"
+        ),
+    }
+}
+
 fn report_step<T>(telemetry: &crate::telemetry::Telemetry, name: &str, decision: Option<f64>, result: &Result<T, crate::client::GameError>) {
     if !telemetry.is_enabled() {
         return;
@@ -648,7 +667,7 @@ fn report_stuck(
     reason: String,
 ) {
     if stuck_reason.as_deref() != Some(reason.as_str()) {
-        crate::live_log::log_line(&format!("[{}] meta fixada {} travada: {}", tick + 1, key, reason));
+        tracing::warn!(event = "goal", tick = tick + 1, goal = %key, reason = %reason, "[{}] meta fixada {} travada: {}", tick + 1, key, reason);
         *stuck_reason = Some(reason.clone());
         telemetry.character_stuck(name, Some(reason));
     }
@@ -676,11 +695,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // Personagem não existe (498: nome errado/apagado): 1 linha e para de vez — reiniciar 5× não
         // muda nada (review final, item 4).
         Err(crate::client::GameError::CharacterNotFound) => {
-            crate::live_log::log_line("live: personagem não existe na conta — parado de vez (confira ARTIFACTSMMO_CHARACTERS)");
+            tracing::error!(event = "live", "live: personagem não existe na conta — parado de vez (confira ARTIFACTSMMO_CHARACTERS)");
             return LoopOutcome { end: crate::supervisor::RunEnd::NotFound, spent: 0 };
         }
         Err(e) => {
-            crate::live_log::log_line(&format!("live: erro lendo estado inicial: {}", e));
+            tracing::warn!(event = "live", error = %e, "live: erro lendo estado inicial: {}", e);
             // Erro (rede/API) antes do 1º tick: parada reiniciável — o supervisor tenta de novo.
             return LoopOutcome { end: crate::supervisor::RunEnd::Stopped, spent: 0 };
         }
@@ -691,7 +710,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
     // (slice 5) vem de `account`, compartilhada com os outros personagens.
     let mut economy = crate::brain::economy::Economy::attach(knowledge, &character.account, account, name).await;
     if !economy.enabled() && (knowledge.ge_tile().is_some() || !knowledge.npc_tiles().is_empty()) {
-        crate::live_log::log_line("economia: desligada — conta do personagem desconhecida (campo `account` vazio)");
+        tracing::warn!(event = "economy", "economia: desligada — conta do personagem desconhecida (campo `account` vazio)");
     }
     // Meta de gear do tick anterior: escolhe de quais itens ler histórico no próximo refresh.
     let mut prev_goal: Option<String> = None;
@@ -816,7 +835,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // mensurável num bot limitado por cooldown.
         if account.is_paused(name).await {
             account.release_for_pause(name).await;
-            crate::live_log::log_line("live: pausado pelo operador — parando no limite do tick");
+            tracing::info!(event = "live", "live: pausado pelo operador — parando no limite do tick");
             end = crate::supervisor::RunEnd::Paused;
             break;
         }
@@ -845,7 +864,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             let step = crate::brain::proof::proof_step(plan, &character);
             let fighting = matches!(step, crate::brain::step::Step::Fight);
             let what = format!("prova de {} contra {}", plan.effect.code(), plan.monster);
-            crate::live_log::log_line(&format!("[{}] {what} → {:?}", tick + 1, step));
+            tracing::info!(event = "decision", tick = tick + 1, "[{}] {what} → {:?}", tick + 1, step);
             let mut decision = None;
             if telemetry.is_enabled() {
                 let info = crate::telemetry::convert::proof_step_info(tick + 1, &what, &step);
@@ -854,12 +873,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             }
             // A tentativa é contada ANTES do envio: se o processo cair no meio, não se repete. E a
             // luta não passa pelo executor que retenta — um erro de rede viraria 2ª luta.
+            let started = tokio::time::Instant::now();
             let result = if fighting {
                 knowledge.effects().mark_attempted(plan.effect);
                 crate::brain::executor::execute_step_outcome(client, name, &step).await
             } else {
                 crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await
             };
+            log_action(tick + 1, &step, started, &result);
             report_step(telemetry, name, decision, &result);
             match result {
                 Ok(outcome) => {
@@ -887,7 +908,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     }
                     proof_failures += 1;
                     knowledge.effects().release(plan.effect, name);
-                    crate::live_log::log_line(&format!("[{}] {what} ✗ ({proof_failures}/{PROOF_MAX_FAILURES}) — {e}", tick + 1));
+                    tracing::warn!(event = "decision", tick = tick + 1, error = %e, "[{}] {what} ✗ ({proof_failures}/{PROOF_MAX_FAILURES}) — {e}", tick + 1);
                     tick += 1;
                     sleep_loop_wait(std::time::Duration::from_secs(FAIL_BACKOFF_SECS), name, account, stop).await;
                     if let Ok(c) = crate::game::status(client, name).await {
@@ -924,16 +945,16 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         }
         for ev in &board_events {
             match ev {
-                crate::brain::account::BoardEvent::Expired { id, item, requester, was_ready } => crate::live_log::log_line(&format!(
+                crate::brain::account::BoardEvent::Expired { id, item, requester, was_ready } => tracing::info!(event = "board", tick = tick + 1, request_id = id, item = %item, 
                     "[{}] quadro: pedido {} ({} de {}) expirou{}", tick + 1, id, item, requester,
-                    if *was_ready { " pronto e não sacado — reserva largada" } else { " sem ficar pronto" })),
+                    if *was_ready { " pronto e não sacado — reserva largada" } else { " sem ficar pronto" }),
                 crate::brain::account::BoardEvent::ClaimReleased { id, item, by } =>
-                    crate::live_log::log_line(&format!("[{}] quadro: claim de {} no pedido {} ({}) sem progresso — liberado", tick + 1, by, id, item)),
+                    tracing::info!(event = "board", tick = tick + 1, request_id = id, item = %item, "[{}] quadro: claim de {} no pedido {} ({}) sem progresso — liberado", tick + 1, by, id, item),
             }
         }
         // Perdi o claim (não pego de novo nesta sessão: pegaria/largaria em ciclo, travando o pedido).
         if let Some(item) = claim_lost(last_claim.as_ref(), board.claim.as_ref(), last_now.as_ref()) {
-            crate::live_log::log_line(&format!("[{}] quadro: perdi o claim de {} — fora pela sessão", tick + 1, item));
+            tracing::warn!(event = "board", tick = tick + 1, item = %item, "[{}] quadro: perdi o claim de {} — fora pela sessão", tick + 1, item);
             if !skip_fulfill_session.contains(&item) { skip_fulfill_session.push(item.clone()); }
             { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
             deposit_full_fails = 0;
@@ -1125,8 +1146,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     if g.pinned {
                         report_stuck(telemetry, name, &mut stuck_reason, tick, key, STUCK_NO_STEP.to_string());
                     } else {
-                        crate::live_log::log_line(&format!("[{}] meta de conquista {} travada há {} ticks (sem passo possível) — pulada por {} ticks da conta",
-                            tick + 1, key, ach_stuck, ACH_SKIP_WINDOW));
+                        tracing::warn!(event = "goal", tick = tick + 1, goal = %key, "[{}] meta de conquista {} travada há {} ticks (sem passo possível) — pulada por {} ticks da conta",
+                            tick + 1, key, ach_stuck, ACH_SKIP_WINDOW);
                         account.with(|a| a.skip_goal(name, g.goal.clone(), acct_now + ACH_SKIP_WINDOW)).await;
                         ach_stuck = 0;
                     }
@@ -1151,7 +1172,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             && ach_reached.as_deref() != Some(key.as_str())
         {
             ach_reached = Some(key.clone());
-            crate::live_log::log_line(&format!("[{}] meta de conquista {} alcançada — replanejando", tick + 1, key));
+            tracing::info!(event = "goal", tick = tick + 1, goal = %key, "[{}] meta de conquista {} alcançada — replanejando", tick + 1, key);
             account.with(|a| a.request_replan()).await;
         }
         // Trabalho contado localmente zerado (Task 6: kill cumprido) → leitura de progresso já, 1x
@@ -1161,7 +1182,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             && ach_read_asked.as_ref() != Some(&(key.clone(), g.generation))
         {
             ach_read_asked = Some((key.clone(), g.generation));
-            crate::live_log::log_line(&format!("[{}] meta de conquista {} cumprida localmente — lendo o progresso", tick + 1, key));
+            tracing::info!(event = "goal", tick = tick + 1, goal = %key, "[{}] meta de conquista {} cumprida localmente — lendo o progresso", tick + 1, key);
             account.with(|a| a.request_progress_read()).await;
         }
         // Meta de gear do tick, calculada 1x (log, orçamento, skip-list na falha).
@@ -1186,19 +1207,19 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             // O pedido de comida não depende da meta de gear: fica.
             let keep: Vec<&str> = wanted.iter().chain(&food).map(|(i, _)| i.as_str()).collect();
             let gone = account.with(|a| a.requests.cancel_open_except(name, &keep)).await;
-            for r in gone { crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) cancelado — a meta mudou", tick + 1, r.id, r.item)); }
+            for r in gone { tracing::info!(event = "board", tick = tick + 1, request_id = r.id, item = %r.item, "[{}] quadro: pedido {} ({}) cancelado — a meta mudou", tick + 1, r.id, r.item); }
         }
         if let Some((item, qty)) = &wanted && board.mine_for(item).is_none() {
             let fighter = profile.role() == crate::brain::profile::Role::Fighter;
             match account.with(|a| a.requests.post_for(item, *qty, name, fighter, acct_now)).await {
-                Some(id) => crate::live_log::log_line(&format!("[{}] quadro: pedido {} postado — {}× {} (falta a skill de craft; um produtor da conta faz)", tick + 1, id, qty, item)),
-                None => crate::live_log::log_line(&format!("[{}] quadro: pedido de {} recusado (teto/cooldown) — volta ao treino por {} ticks", tick + 1, item, crate::brain::account::REPOST_COOLDOWN_TICKS)),
+                Some(id) => tracing::info!(event = "board", tick = tick + 1, request_id = id, item = %item, "[{}] quadro: pedido {} postado — {}× {} (falta a skill de craft; um produtor da conta faz)", tick + 1, id, qty, item),
+                None => tracing::warn!(event = "board", tick = tick + 1, item = %item, "[{}] quadro: pedido de {} recusado (teto/cooldown) — volta ao treino por {} ticks", tick + 1, item, crate::brain::account::REPOST_COOLDOWN_TICKS),
             }
         }
         if let Some((item, qty)) = &food && board.mine_for(item).is_none()
             && let Some(id) = account.with(|a| a.requests.post_for(item, *qty, name, true, acct_now)).await
         {
-            crate::live_log::log_line(&format!("[{}] quadro: pedido {} postado — {}× {} (comida acabando; um produtor cozinha)", tick + 1, id, qty, item));
+            tracing::info!(event = "board", tick = tick + 1, request_id = id, item = %item, "[{}] quadro: pedido {} postado — {}× {} (comida acabando; um produtor cozinha)", tick + 1, id, qty, item);
         }
         // Produtor com claim de execução anterior (reinício): orçamento novo pelo esforço de agora.
         if let Some(r) = &board.claim && tentative.is_none() {
@@ -1208,7 +1229,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         }
         let goal_line = crate::brain::utility::describe_gear_goal(goal.as_ref());
         if goal_line != last_goal {
-            crate::live_log::log_line(&format!("[{}] {}", tick + 1, goal_line));
+            tracing::info!(event = "goal", tick = tick + 1, "[{}] {}", tick + 1, goal_line);
             last_goal = goal_line;
         }
         // Claim travado (sem passo possível, nada entregue, sem a espera do 462) por 3 ticks → larga já
@@ -1222,7 +1243,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             if stuck_ticks >= STUCK_CLAIM_TICKS {
                 let (id, item) = (r.id, r.item.clone());
                 account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == id) { a.requests.release(id) }).await;
-                crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) sem passo possível há {} ticks — claim largado, fora pela sessão", tick + 1, id, item, stuck_ticks));
+                tracing::warn!(event = "board", tick = tick + 1, request_id = id, item = %item, "[{}] quadro: pedido {} ({}) sem passo possível há {} ticks — claim largado, fora pela sessão", tick + 1, id, item, stuck_ticks);
                 if !skip_fulfill_session.contains(&item) { skip_fulfill_session.push(item.clone()); }
                 { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
                 last_claim = None;
@@ -1248,10 +1269,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 end = crate::supervisor::RunEnd::Idle;
                 break;
             }
-            crate::live_log::log_line(&format!(
+            tracing::info!(event = "live", 
                 "live: idle ({}/{}) — reavaliando em {}s",
                 idle_attempts, IDLE_MAX_RETRIES, IDLE_RETRY_SECS
-            ));
+            );
             // Espera de idle não é passo: a parada ou pausa a interrompem e saem no topo do laço.
             sleep_loop_wait(std::time::Duration::from_secs(IDLE_RETRY_SECS), name, account, stop).await;
             continue;
@@ -1263,7 +1284,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             && *request_id == tid
         {
             if !account.with(|a| a.requests.claim(tid, name, acct_now)).await {
-                crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) já pego por outro produtor", tick + 1, tid, item));
+                tracing::info!(event = "board", tick = tick + 1, request_id = tid, item = %item, "[{}] quadro: pedido {} ({}) já pego por outro produtor", tick + 1, tid, item);
                 record_wait(telemetry, name, &character, tick + 1, "claim_taken", options, Vec::new());
                 // Sem ação no servidor: pausa de no-op (o próximo tick já não vê o pedido como Open).
                 sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
@@ -1271,7 +1292,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             }
             budget.observe_with_budget(&crate::brain::requests::fulfill_key(tid), e, tick, crate::brain::requests::fulfill_budget_for(e));
             last_claim = Some((tid, item.clone()));
-            crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) reivindicado (esforço {:.1})", tick + 1, tid, item, e));
+            tracing::info!(event = "board", tick = tick + 1, request_id = tid, item = %item, "[{}] quadro: pedido {} ({}) reivindicado (esforço {:.1})", tick + 1, tid, item, e);
         }
         let claim_now = board.claim.clone().filter(|r| tentative.is_none_or(|(tid, _)| tid != r.id || matches!(candidate, crate::brain::utility::Candidate::FulfillRequest { .. })));
         let inv_before = character.inventory.clone();
@@ -1310,10 +1331,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 (crate::brain::utility::buy_of(&candidate), &step)
             && !economy.reserve_spend(clock(), character.gold, offer.unit_price, qty).await
         {
-            crate::live_log::log_line(&format!(
+            tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), 
                 "[{}] {:?} → {:?} ✗ teto/reserva da conta já comprometidos por outro personagem; compra fora por {} ticks",
                 tick + 1, candidate, step, crate::brain::economy::MARKET_SKIP_WINDOW
-            ));
+            );
             economy.on_reserve_refused(&step, tick);
             record_wait(telemetry, name, &character, tick + 1, "spend_refused", options, chain);
             continue;
@@ -1326,7 +1347,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             decision = Some(telemetry.decision(name, DecisionView { options, chain, ..view }));
             telemetry.step_started(name, info);
         }
+        let started = tokio::time::Instant::now();
         let result = crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await;
+        log_action(tick + 1, &step, started, &result);
         // Um só ponto antes do `match`: cobre todo braço de sucesso e de falha.
         report_step(telemetry, name, decision, &result);
         match result {
@@ -1351,10 +1374,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         last_claim = None;
                         deposit_full_fails = 0;
                         deposit_block_until = None;
-                        crate::live_log::log_line(&format!("[{}] quadro: banco cheio {}× no depósito de {} — pedido {} largado, fora pela sessão", tick + 1, DEPOSIT_FULL_MAX_FAILS, item, id));
+                        tracing::warn!(event = "board", tick = tick + 1, request_id = id, item = %item, "[{}] quadro: banco cheio {}× no depósito de {} — pedido {} largado, fora pela sessão", tick + 1, DEPOSIT_FULL_MAX_FAILS, item, id);
                     } else {
                         deposit_block_until = Some(tick + BANK_GEAR_REFRESH_TICKS);
-                        crate::live_log::log_line(&format!("[{}] quadro: banco cheio no depósito de {} ({}/{}) — tenta de novo em {} ticks", tick + 1, item, deposit_full_fails, DEPOSIT_FULL_MAX_FAILS, BANK_GEAR_REFRESH_TICKS));
+                        tracing::warn!(event = "board", tick = tick + 1, item = %item, "[{}] quadro: banco cheio no depósito de {} ({}/{}) — tenta de novo em {} ticks", tick + 1, item, deposit_full_fails, DEPOSIT_FULL_MAX_FAILS, BANK_GEAR_REFRESH_TICKS);
                     }
                 }
                 // Varredura de depósito que não depositou NADA: não é tick bem-sucedido. Os códigos
@@ -1364,7 +1387,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     for x in outcome.character.inventory.iter().filter(|x| x.quantity > 0 && !x.code.is_empty()) {
                         if !bank_full_window.iter().any(|(c, _)| *c == x.code) { bank_full_window.push((x.code.clone(), tick)); }
                     }
-                    crate::live_log::log_line(&format!("[{}] {:?} → {:?} — nada depositado; Deposit fora por {} ticks", tick + 1, candidate, step, BANK_FULL_WINDOW_TICKS));
+                    tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), "[{}] {:?} → {:?} — nada depositado; Deposit fora por {} ticks", tick + 1, candidate, step, BANK_FULL_WINDOW_TICKS);
                     character = outcome.character;
                     // Conta como tick SEM progresso (re-check): o tick avança, então toda janela medida
                     // em ticks expira mesmo se nada mais der certo; 3 seguidas suprimem depósito/staging.
@@ -1373,7 +1396,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     if empty_sweeps >= EMPTY_SWEEP_MAX {
                         deposit_suppressed_until = Some(tick + BANK_FULL_WINDOW_TICKS);
                         empty_sweeps = 0;
-                        crate::live_log::log_line(&format!("[{}] {} varreduras de depósito vazias seguidas — depósito/staging fora por {} ticks", tick, EMPTY_SWEEP_MAX, BANK_FULL_WINDOW_TICKS));
+                        tracing::warn!(event = "decision", tick, "[{}] {} varreduras de depósito vazias seguidas — depósito/staging fora por {} ticks", tick, EMPTY_SWEEP_MAX, BANK_FULL_WINDOW_TICKS);
                     }
                     // Parada/pausa durante a espera: o topo do laço vê de qualquer jeito.
                     sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
@@ -1395,14 +1418,14 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 log_market_success(&mut economy, &step, outcome.trade.as_ref(), planned_cost, gold_before, &c, tick, clock()).await;
                 if let (crate::brain::step::Step::WithdrawGold { quantity }, Some(bank)) = (&step, outcome.bank_gold) {
                     economy.set_bank_gold_from_response(bank).await;
-                    crate::live_log::log_line(&format!(
+                    tracing::info!(event = "economy", tick = tick + 1, 
                         "[{}] saque de ouro: {} — na mão {}, banco {}", tick + 1, quantity, c.gold, bank
-                    ));
+                    );
                 }
                 if let (crate::brain::step::Step::GeBuy { .. } | crate::brain::step::Step::NpcBuy { .. }, Some(code)) = (&step, &market_code) {
                     economy.track_delivery(code, qty_before, c.quantity_of(code), tick);
                 }
-                crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✓", tick + 1, candidate, step));
+                tracing::info!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), "[{}] {:?} → {:?} ✓", tick + 1, candidate, step);
                 counts.record(&step);
                 if matches!(candidate, crate::brain::utility::Candidate::Train { .. } | crate::brain::utility::Candidate::RoleTrain { .. })
                     && !matches!(step, crate::brain::step::Step::Move { .. })
@@ -1418,9 +1441,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     for code in &outcome.bank_full {
                         if !bank_full_window.iter().any(|(c, _)| c == code) { bank_full_window.push((code.clone(), tick)); }
                     }
-                    crate::live_log::log_line(&format!("[{}] banco cheio: {:?} não couberam — ficam na mochila por {} ticks", tick + 1, outcome.bank_full, BANK_FULL_WINDOW_TICKS));
+                    tracing::warn!(event = "decision", tick = tick + 1, "[{}] banco cheio: {:?} não couberam — ficam na mochila por {} ticks", tick + 1, outcome.bank_full, BANK_FULL_WINDOW_TICKS);
                     if let Some(used) = account.with(|a| a.note_bank_full(tokio::time::Instant::now())).await {
-                        crate::live_log::log_line(&format!("conta: banco cheio ({}/{}) — códigos novos não cabem; vender/limpar o banco", used, crate::brain::account::BANK_BASE_SLOTS));
+                        tracing::warn!(event = "economy", "conta: banco cheio ({}/{}) — códigos novos não cabem; vender/limpar o banco", used, crate::brain::account::BANK_BASE_SLOTS);
                     }
                 }
                 // Quadro de pedidos: progresso/orçamento do produtor, depósito do produto (→ Ready) e
@@ -1433,13 +1456,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     let delta = qty(&inv_before, &r.item) - c.quantity_of(&r.item);
                     if matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. }) && delta > 0 {
                         if account.with(|a| a.requests.deliver(r.id, name, delta, acct_now)).await {
-                            crate::live_log::log_line(&format!("[{}] quadro: pedido {} pronto — {}× {} no banco, reservado para {}", tick + 1, r.id, r.qty, r.item, r.requester));
+                            tracing::info!(event = "board", tick = tick + 1, request_id = r.id, item = %r.item, "[{}] quadro: pedido {} pronto — {}× {} no banco, reservado para {}", tick + 1, r.id, r.qty, r.item, r.requester);
                             budget.forget_owned(|k| k == key);
                             last_claim = None; // entregue: não é perda
                         }
                         deposit_full_fails = 0;
                     } else if let crate::brain::budget::BudgetVerdict::Exhausted { spent, budget: limit, .. } = budget.record(&key, mine) {
-                        crate::live_log::log_line(&format!("[{}] quadro: orçamento do pedido {} ({}) esgotado ({} de {} ações) — claim largado, item fora pela sessão", tick + 1, r.id, r.item, spent, limit));
+                        tracing::warn!(event = "board", tick = tick + 1, request_id = r.id, item = %r.item, "[{}] quadro: orçamento do pedido {} ({}) esgotado ({} de {} ações) — claim largado, item fora pela sessão", tick + 1, r.id, r.item, spent, limit);
                         account.with(|a| if a.requests.claim_of(name).is_some_and(|x| x.id == r.id) { a.requests.release(r.id) }).await;
                         if !skip_fulfill_session.contains(&r.item) { skip_fulfill_session.push(r.item.clone()); }
                         { let it = r.item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
@@ -1451,7 +1474,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         let delta = c.quantity_of(code) - qty(&inv_before, code);
                         if delta <= 0 { continue; }
                         for id in account.with(|a| a.requests.on_withdrawn(name, code, delta)).await {
-                            crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) sacado — completo", tick + 1, id, code));
+                            tracing::info!(event = "board", tick = tick + 1, request_id = id, item = %code, "[{}] quadro: pedido {} ({}) sacado — completo", tick + 1, id, code);
                         }
                     }
                 }
@@ -1461,10 +1484,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     && let crate::brain::budget::BudgetVerdict::Exhausted { item, spent, budget: limit, start_tick, effort_at_start } =
                         budget.record(&g.item, crate::brain::utility::is_gear_candidate(&candidate))
                 {
-                    crate::live_log::log_line(&format!(
+                    tracing::warn!(event = "goal", tick = tick + 1, item = %item, 
                         "[{}] orçamento da meta {} esgotado: {} ações desde o tick {} (esforço inicial {:.1}, orçamento {}); meta fora pela sessão",
                         tick + 1, item, spent, start_tick + 1, effort_at_start, limit
-                    ));
+                    );
                     if !skip_gear_session.contains(&item) { skip_gear_session.push(item); }
                 }
                 // Treino de papel: mesmo orçamento, só os passos do RoleTrain contam (Move incluso).
@@ -1472,18 +1495,18 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     && let crate::brain::budget::BudgetVerdict::Exhausted { item, spent, budget: limit, start_tick, effort_at_start } =
                         budget.record(&rg.key(), matches!(candidate, crate::brain::utility::Candidate::RoleTrain { .. }))
                 {
-                    crate::live_log::log_line(&format!(
+                    tracing::warn!(event = "goal", tick = tick + 1, item = %item, 
                         "[{}] orçamento da meta {} esgotado: {} ações desde o tick {} (esforço inicial {:.1}, orçamento {}); meta fora pela sessão",
                         tick + 1, item, spent, start_tick + 1, effort_at_start, limit
-                    ));
+                    );
                     role_train_start.retain(|(k, _, _)| *k != item);
                     if !skip_gear_session.contains(&item) { skip_gear_session.push(item); }
                 }
                 // Task de monstro cancelada (a impossível): janela sem outro cancelamento desses.
                 if matches!(step, crate::brain::step::Step::CancelTask) && character.task_type == "monsters" {
                     cancel_block_until = Some(tick + cancel_window);
-                    crate::live_log::log_line(&format!("[{}] task de monstro {} cancelada (impossível com o gear possuído); sem outro cancelamento por {} ticks",
-                        tick + 1, character.task, cancel_window));
+                    tracing::warn!(event = "goal", tick = tick + 1, "[{}] task de monstro {} cancelada (impossível com o gear possuído); sem outro cancelamento por {} ticks",
+                        tick + 1, character.task, cancel_window);
                     cancel_window = next_cancel_window(cancel_window);
                 }
                 // Meta de conquista: unidades cumpridas pelo passo (usar/reciclar/comprar/vender; vitória
@@ -1509,9 +1532,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                             budget_stuck = Some(reason.clone());
                             report_stuck(telemetry, name, &mut stuck_reason, tick, key, reason);
                         } else {
-                            crate::live_log::log_line(&format!(
+                            tracing::warn!(event = "goal", tick = tick + 1, goal = %key, 
                                 "[{}] orçamento da meta de conquista {} esgotado ({} de {} ações sem progresso medido) — pulada por {} ticks da conta",
-                                tick + 1, key, spent, limit, ACH_SKIP_LONG));
+                                tick + 1, key, spent, limit, ACH_SKIP_LONG);
                             account.with(|a| a.skip_goal(name, g.goal.clone(), acct_now + ACH_SKIP_LONG)).await;
                             ach_starts.retain(|(k, _)| k != key);
                         }
@@ -1536,10 +1559,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     && let Some(code) = fought
                 {
                     let sig = crate::gear::gear_signature(&c.loadout());
-                    crate::live_log::log_line(&format!(
+                    tracing::warn!(event = "decision", tick = tick + 1, monster = %code, 
                         "[{}] luta PERDIDA contra {} (HP {}/{}); fora da escolha até o equipamento mudar (assinatura {:016x})",
                         tick + 1, code, c.hp, c.max_hp, sig
-                    ));
+                    );
                     if !lost.iter().any(|(m, g)| m == code && *g == sig) { lost.push((code.clone(), sig)); }
                 }
                 character = c;
@@ -1577,17 +1600,17 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         crate::world::market::OfferSource::Npc { .. } => crate::brain::economy::MarketKey::NpcBuy(item.to_string()),
                     });
                     if economy.on_withdraw_failure(buy_key, &e, tick).await {
-                        crate::live_log::log_line(&format!(
+                        tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, 
                             "[{}] {:?} → {:?} ✗ saque recusado; compra fora por {} ticks — {}",
                             tick + 1, candidate, step, crate::brain::economy::MARKET_SKIP_WINDOW, e
-                        ));
+                        );
                         continue;
                     }
                 }
                 if economy.on_failure(&step, &e, tick).await == Some(true) {
-                    crate::live_log::log_line(&format!(
+                    tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, 
                         "[{}] {:?} → {:?} ✗ recusado, no skip-list do mercado — {}", tick + 1, candidate, step, e
-                    ));
+                    );
                     continue;
                 }
                 // Equip/unequip recusado pela API: vai para o skip-list e NÃO conta para o
@@ -1602,9 +1625,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     && e.is_gear_refusal()
                     && let Some(slot) = crate::gear::Slot::from_api(slot)
                 {
-                    crate::live_log::log_line(&format!(
+                    tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, 
                         "[{}] {:?} → {:?} ✗ recusado, no skip-list — {}", tick + 1, candidate, step, e
-                    ));
+                    );
                     skip_equip.push((code, slot));
                     continue;
                 }
@@ -1613,9 +1636,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 if matches!(e, crate::client::GameError::InventoryFull)
                     && matches!(step, crate::brain::step::Step::Gather | crate::brain::step::Step::Fight)
                 {
-                    crate::live_log::log_line(&format!(
+                    tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, 
                         "[{}] {:?} → {:?} ✗ mochila cheia (497) — ocioso por {}s, sem strike", tick + 1, candidate, step, INVENTORY_FULL_IDLE.as_secs()
-                    ));
+                    );
                     // A meta/skill/pedido do passo sai por uma janela (como outro erro de estado).
                     use crate::brain::utility::Candidate as C;
                     match &candidate {
@@ -1674,10 +1697,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         }
                         _ => skip_withdraw.extend(items.iter().map(|(c, _)| (c.clone(), tick))),
                     }
-                    crate::live_log::log_line(&format!(
+                    tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, 
                         "[{}] {:?} → {:?} ✗ estoque do banco já levado (vista velha) — relê o banco, fora por {} ticks — {}",
                         tick + 1, candidate, step, BANK_GEAR_REFRESH_TICKS, e
-                    ));
+                    );
                     // Recusa sem cooldown: pausa de no-op antes do próximo tick (re-check).
                     sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                     continue;
@@ -1700,9 +1723,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     // um sub-craft do treino) tira a META inteira (o item de gear) pela sessão. Custo
                     // limitado: só aquela meta sai, e a próxima melhor assume no tick seguinte.
                     if e.is_gear_refusal() {
-                        crate::live_log::log_line(&format!(
+                        tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, item = %item, 
                             "[{}] {:?} → {:?} ✗ recusado, meta {} fora pela sessão — {}", tick + 1, candidate, step, item, e
-                        ));
+                        );
                         skip_gear_session.push(item);
                         continue;
                     }
@@ -1730,18 +1753,18 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                             let wait = pinned_refusal_backoff(pinned_refusals);
                             pinned_refusals = pinned_refusals.saturating_add(1);
                             if pinned_refusals > 1 {
-                                crate::live_log::log_line(&format!(
+                                tracing::warn!(event = "goal", tick = tick + 1, goal = %key, 
                                     "[{}] meta fixada {} recusada {}× seguidas — nova tentativa em {}s", tick + 1, key, pinned_refusals, wait.as_secs()
-                                ));
+                                );
                             }
                             if wait_pinned_refusal(wait, name, account, stop, seen_control_gen).await {
                                 pinned_refusals = 0;
                             }
                             continue;
                         } else {
-                            crate::live_log::log_line(&format!(
+                            tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, goal = %key, 
                                 "[{}] {:?} → {:?} ✗ recusado, meta de conquista {} pulada por {} ticks da conta — {}", tick + 1, candidate, step, key, ACH_SKIP_LONG, e
-                            ));
+                            );
                             let g = g.goal.clone();
                             account.with(|a| a.skip_goal(name, g, acct_now + ACH_SKIP_LONG)).await;
                         }
@@ -1766,9 +1789,9 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     }
                     let key = crate::brain::utility::role_train_key(skill);
                     if e.is_gear_refusal() {
-                        crate::live_log::log_line(&format!(
+                        tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, goal = %key, 
                             "[{}] {:?} → {:?} ✗ recusado, meta {} fora pela sessão — {}", tick + 1, candidate, step, key, e
-                        ));
+                        );
                         skip_gear_session.push(key);
                         continue;
                     }
@@ -1790,7 +1813,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                         if refusal {
                             if !skip_fulfill_session.contains(item) { skip_fulfill_session.push(item.clone()); }
                             { let it = item.clone(); account.with(|a| a.requests.note_skip(&it, name, None)).await; }
-                            crate::live_log::log_line(&format!("[{}] {:?} → {:?} ✗ recusado, pedido {} largado e {} fora pela sessão — {}", tick + 1, candidate, step, id, item, e));
+                            tracing::warn!(event = "board", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, request_id = id, item = %item, "[{}] {:?} → {:?} ✗ recusado, pedido {} largado e {} fora pela sessão — {}", tick + 1, candidate, step, id, item, e);
                             continue;
                         }
                         skip_fulfill_window.push((item.clone(), tick));
@@ -1805,10 +1828,10 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     account.with(|a| a.invalidate_bank_items()).await;
                 }
                 consecutive_failures += 1;
-                crate::live_log::log_line(&format!(
+                tracing::warn!(event = "decision", tick = tick + 1, action = crate::brain::step::action_name(&step), error_code = crate::telemetry::convert::error_code(&e), error = %e, 
                     "[{}] {:?} → {:?} ✗ ({}/{}) — {}",
                     tick + 1, candidate, step, consecutive_failures, MAX_CONSECUTIVE_FAILURES, e
-                ));
+                );
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     crate::telemetry::current(|t, n| t.circuit_breaker_trip(n, &e.to_string()));
                     log_summary(
@@ -1870,7 +1893,7 @@ async fn log_market_success(
         (Step::GeCancel { id }, _) => format!("ordem {} cancelada: {}× {} voltaram ao inventário — ouro agora {}", id, qty, code, c.gold),
         _ => return,
     };
-    crate::live_log::log_line(&format!("[{}] {}", tick + 1, line));
+    tracing::info!(event = "economy", tick = tick + 1, "[{}] {}", tick + 1, line);
 }
 
 // Planeja (A*, encadeamento de 1 nível) E executa `n` unidades de `code`.
@@ -2640,6 +2663,49 @@ mod tests {
 
         let gathers = mock.calls().iter().filter(|c| *c == "gather()").count();
         assert_eq!(gathers, 3); // 2 falhas + 1 sucesso, sem disparar o breaker
+    }
+
+    fn action_records() -> Vec<crate::logging::Record> {
+        crate::logging::capture::take().into_iter()
+            .filter(|r| r.field("event") == Some(&serde_json::json!("action"))).collect()
+    }
+
+    #[tokio::test]
+    async fn each_action_logs_exactly_one_action_record() {
+        let k = world();
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Ok(move_ok(2, 0)));
+        mock.push_gather(Ok(gather_ok()));
+        crate::logging::capture::start();
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(2)).await;
+        let r = action_records();
+        assert_eq!(r.len(), 2, "{r:?}");
+        for (i, (a, kind)) in r.iter().zip(["move", "gather"]).enumerate() {
+            assert_eq!(a.level, tracing::Level::INFO);
+            assert_eq!(a.target, crate::logging::ACTION_TARGET);
+            assert_eq!(a.character.as_deref(), Some("hero"));
+            assert_eq!(a.field("tick"), Some(&serde_json::json!(i + 1)));
+            assert_eq!(a.field("action"), Some(&serde_json::json!(kind)));
+            assert_eq!(a.field("ok"), Some(&serde_json::json!(true)));
+            assert!(a.field("duration_ms").is_some_and(|v| v.is_u64()), "{a:?}");
+            assert!(a.field("error_code").is_none(), "{a:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_action_record_has_code_and_error() {
+        let k = world();
+        let mock = MockGameClient::new(character_full_hp(2, 0));
+        mock.push_gather(Err(GameError::CharacterNotFound));
+        mock.push_gather(Ok(gather_ok()));
+        crate::logging::capture::start();
+        live_loop(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1)).await;
+        let r = action_records();
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(r[0].level, tracing::Level::WARN);
+        assert_eq!(r[0].field("ok"), Some(&serde_json::json!(false)));
+        assert_eq!(r[0].field("error_code"), Some(&serde_json::json!(498)));
+        assert!(r[0].field("error").is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty())), "{r:?}");
     }
 
     fn craft_world_for_repl() -> Knowledge {
