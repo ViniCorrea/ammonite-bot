@@ -80,7 +80,7 @@ async fn gather_also_waits_for_its_cooldown() {
     let client = HttpGameClient::new(mock_server.uri(), "test-token").without_timeouts(); // relógio pausado (ver without_timeouts)
 
     let start = tokio::time::Instant::now();
-    let character = game::gather(&client, "Aeloria").await.unwrap();
+    let character = game::gather(&client, "Aeloria").await.unwrap().character;
     let elapsed = start.elapsed();
 
     assert_eq!(character.name, "Aeloria");
