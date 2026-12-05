@@ -9,6 +9,7 @@
 //! olhar o corpo, só aceitam corpo JSON (o que força preflight num navegador) e com teto de tamanho.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use protocol::{CommandError, 
+use protocol::{HistoryDetails, HistoryView, CommandError, 
     CharacterRequest, ClientMessage, CommandResult, Hello, PROTOCOL_VERSION, PinRequest, ServerMessage, SkipRequest,
     Snapshot, UnpinRequest, UnskipRequest,
 };
@@ -32,6 +33,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::brain::account::AccountHandle;
 use crate::fleet::{BotSwitch, Refusal};
+use crate::history::query::{self, Params, Range, Series};
+use crate::history::store::StoreError;
+use crate::history::{Details, Status};
 use crate::telemetry::Telemetry;
 use crate::world::knowledge::Knowledge;
 
@@ -106,6 +110,9 @@ struct AppState {
     // PERF: comandos são manuais e raros; a fila também limita uma rajada de `replan` (cálculo
     // síncrono) a UMA thread do runtime, sem roubar as outras dos loops dos personagens.
     command_gate: Arc<Mutex<()>>,
+    // Uma consulta ao histórico por vez.
+    // PERF: pedidos repetidos esperam em vez de empilhar varreduras do banco em threads.
+    history_gate: Arc<Semaphore>,
 }
 
 /// Porta única para tudo que clona o estado: no máximo um clone a cada CLONE_EVERY, e quem
@@ -147,6 +154,7 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String, control: Opt
         sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
         control,
         command_gate: Arc::default(),
+        history_gate: Arc::new(Semaphore::new(1)),
     });
     // `route_layer`: o Bearer é conferido antes de o corpo ser lido, e só nas rotas que existem.
     let control_routes = Router::new()
@@ -170,6 +178,7 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String, control: Opt
         .route("/api/health", get(health))
         .route("/api/snapshot", get(snapshot))
         .route("/api/decisions", get(decisions))
+        .route("/api/history", get(history))
         .route("/api/ws", get(ws))
         .merge(control_routes)
         .layer(cors)
@@ -403,6 +412,83 @@ async fn decisions(State(state): State<Arc<AppState>>, headers: HeaderMap, Query
 }
 
 #[derive(serde::Deserialize)]
+struct HistoryQuery {
+    range: Option<String>,
+    character: Option<String>,
+    /// Minutos a leste de UTC.
+    tz: Option<i32>,
+}
+
+// Fusos reais vão de -12 h a +14 h.
+const MAX_TZ_MINUTES: i32 = 14 * 60;
+
+async fn history(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<HistoryQuery>) -> Response {
+    if !authorized(&state, bearer(&headers)) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let tz_minutes = q.tz.unwrap_or(0);
+    let (Some(range), true) = (q.range.as_deref().and_then(Range::parse), tz_minutes.abs() <= MAX_TZ_MINUTES) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(history) = state.control.as_ref().map(|(account, _, _)| account.history()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (Some(details), Some(path)) = (history.details(), history.path()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let character = q.character.filter(|c| !c.is_empty());
+    let params = Params { range, character, tz_minutes, now_ms: chrono::Utc::now().timestamp_millis() };
+    let Ok(permit) = state.history_gate.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // SQLite é síncrono: fora dos workers do runtime, que atendem os personagens. A permissão vai
+    // junto, para um cliente que desiste não liberar a vez com a leitura em curso.
+    let view = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        history_view(&path, details, &params)
+    })
+    .await;
+    match view {
+        Ok(Ok(view)) => Json(view).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(event = "history", error = %e, "histórico: consulta falhou — {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+// Banco que não abriu não é lido: séries vazias, e os detalhes dizem o motivo.
+fn history_view(path: &Path, details: Details, params: &Params) -> Result<HistoryView, StoreError> {
+    let series = if details.status == Status::Unavailable {
+        Series::empty(params)
+    } else {
+        query::read(path, params)?
+    };
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    Ok(HistoryView {
+        from: series.from,
+        to: series.to,
+        bucket_ms: series.bucket_ms,
+        tz_offset_ms: series.tz_offset_ms,
+        details: HistoryDetails {
+            status: details.status.into(),
+            last_error: details.last_error,
+            last_write_at: details.last_write_ms.map(|t| t as f64),
+            dropped: details.dropped as f64,
+            size_bytes: (size(path) + size(Path::new(&wal))) as f64,
+        },
+        xp: series.xp,
+        errors: series.errors,
+        levels: series.levels,
+        events: series.events,
+        drops: series.drops,
+    })
+}
+
+#[derive(serde::Deserialize)]
 struct WsQuery {
     token: Option<String>,
 }
@@ -587,6 +673,93 @@ mod tests {
         let addr = serve_control(t, Some(deps), Some("s3cret")).await;
         let resp = reqwest::get(format!("http://{addr}/api/health")).await.unwrap();
         (resp.status().as_u16(), resp.json().await.unwrap())
+    }
+
+    // Sobe o servidor com o histórico dado (ou nenhum) e o token "s3cret".
+    async fn serve_history(dir: &std::path::Path, history: Option<crate::history::History>) -> SocketAddr {
+        let (t, deps) = control_fixture(dir.join("control.json")).await;
+        if let Some(history) = history {
+            deps.0.install_history(history);
+        }
+        serve_control(t, Some(deps), Some("s3cret")).await
+    }
+
+    async fn get_history(addr: SocketAddr, query: &str) -> reqwest::Response {
+        reqwest::Client::new().get(format!("http://{addr}/api/history{query}")).bearer_auth("s3cret").send().await.unwrap()
+    }
+
+    fn one_gather() -> crate::history::Record {
+        crate::history::Record::Action(crate::history::ActionRecord {
+            at_ms: chrono::Utc::now().timestamp_millis() - 1_000, character: "A".into(), kind: "gather",
+            target: Some("iron_rocks".into()), ok: true, error_code: None, xp: Some(7), gold: None, duration_ms: 1, items: vec![],
+        })
+    }
+
+    #[tokio::test]
+    async fn history_pede_o_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = serve_history(dir.path(), Some(crate::history::History::open(dir.path(), Some(9)))).await;
+        let url = format!("http://{addr}/api/history?range=24h");
+        assert_eq!(reqwest::get(&url).await.unwrap().status(), 401);
+        assert_eq!(get_history(addr, "?range=24h").await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn history_devolve_series_e_detalhes() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open(dir.path(), Some(9));
+        history.record(one_gather());
+        assert!(history.close(std::time::Duration::from_secs(5)));
+        let addr = serve_history(dir.path(), Some(history)).await;
+        let resp = get_history(addr, "?range=24h&tz=-180&character=").await;
+        assert_eq!(resp.status(), 200);
+        let view: protocol::HistoryView = resp.json().await.unwrap();
+        assert_eq!(view.details.status, protocol::HistoryStatus::Ok);
+        assert!(view.details.size_bytes > 0.0 && view.details.last_write_at.is_some());
+        assert_eq!((view.tz_offset_ms, view.bucket_ms), (-10_800_000.0, 3_600_000.0));
+        assert_eq!(view.xp.iter().map(|x| (x.character.as_str(), x.xp)).collect::<Vec<_>>(), [("A", 7.0)]);
+        let other: protocol::HistoryView = get_history(addr, "?range=season&character=B").await.json().await.unwrap();
+        assert!(other.xp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_recusa_parametros_ruins() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = serve_history(dir.path(), Some(crate::history::History::open(dir.path(), Some(9)))).await;
+        for query in ["", "?range=1y", "?range=24h&tz=9999", "?range=24h&tz=-841", "?range=24h&tz=abc"] {
+            assert_eq!(get_history(addr, query).await.status(), 400, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn history_com_banco_ruim_responde_vazio_com_motivo() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("history-s9.db"), b"isto nao e um banco de dados SQLite, so texto qualquer. ".repeat(4)).unwrap();
+        let addr = serve_history(dir.path(), Some(crate::history::History::open(dir.path(), Some(9)))).await;
+        let resp = get_history(addr, "?range=7d").await;
+        assert_eq!(resp.status(), 200);
+        let view: protocol::HistoryView = resp.json().await.unwrap();
+        assert_eq!(view.details.status, protocol::HistoryStatus::Unavailable);
+        assert!(view.details.last_error.is_some() && view.xp.is_empty() && view.drops.is_empty());
+    }
+
+    // Banco que abriu e depois sumiu do lugar: erro sem detalhe no corpo.
+    #[tokio::test]
+    async fn history_com_leitura_falhando_e_500_sem_detalhes() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open(dir.path(), Some(9));
+        assert!(history.close(std::time::Duration::from_secs(5)));
+        std::fs::remove_file(dir.path().join("history-s9.db")).unwrap();
+        let addr = serve_history(dir.path(), Some(history)).await;
+        let resp = get_history(addr, "?range=24h").await;
+        assert_eq!((resp.status().as_u16(), resp.text().await.unwrap()), (500, String::new()));
+    }
+
+    #[tokio::test]
+    async fn history_sem_historico_e_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = serve_history(dir.path(), None).await;
+        assert_eq!(get_history(addr, "?range=24h").await.status(), 503);
     }
 
     #[tokio::test]

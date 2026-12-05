@@ -53,6 +53,23 @@ pub struct Series {
     pub drops: Vec<DropRow>,
 }
 
+impl Series {
+    /// Sem nada para ler (banco que não abriu).
+    pub fn empty(params: &Params) -> Series {
+        Series {
+            from: params.now_ms as f64,
+            to: params.now_ms as f64,
+            bucket_ms: HOUR_MS as f64,
+            tz_offset_ms: f64::from(params.tz_minutes) * 60_000.0,
+            xp: vec![],
+            errors: vec![],
+            levels: vec![],
+            events: vec![],
+            drops: vec![],
+        }
+    }
+}
+
 // PERF: abre uma conexão por pedido (a aba pede a cada 60 s) e na season varre o arquivo inteiro;
 // se ficar lento, uma tabela de resumo por hora, escrita junto com `action`, resolve.
 pub fn read(path: &Path, params: &Params) -> Result<Series, StoreError> {
