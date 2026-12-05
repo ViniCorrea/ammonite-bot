@@ -44,3 +44,26 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+
+  # O app Tauri fica fora do workspace raiz (Cargo.lock próprio) e é o único alvo Windows.
+  windows-app:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ui/src-tauri
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 25
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      # O Tauri embute ui/dist, então a interface é construída antes.
+      - run: npm ci
+        working-directory: ui
+      - run: npm run build
+        working-directory: ui
+      - run: cargo build --locked
+        working-directory: ui/src-tauri
