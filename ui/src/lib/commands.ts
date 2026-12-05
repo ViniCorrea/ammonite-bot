@@ -23,6 +23,7 @@ export const WORKSPACE_SHORTCUT: Record<Workspace, string> = {
   activity: "3",
   health: "4",
   economy: "5",
+  history: "6",
   settings: ",",
 };
 

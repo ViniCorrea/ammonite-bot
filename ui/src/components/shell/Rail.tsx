@@ -1,4 +1,4 @@
-import { Activity, Coins, HeartPulse, LayoutGrid, ListOrdered, Settings, type LucideIcon } from "lucide-react";
+import { Activity, Coins, HeartPulse, History, LayoutGrid, ListOrdered, Settings, type LucideIcon } from "lucide-react";
 import { motion } from "motion/react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/i18n";
@@ -15,6 +15,7 @@ export const RAIL_ITEMS: Item[] = [
   { workspace: "activity", icon: Activity },
   { workspace: "health", icon: HeartPulse },
   { workspace: "economy", icon: Coins },
+  { workspace: "history", icon: History },
 ];
 export const SETTINGS_ITEM: Item = { workspace: "settings", icon: Settings };
 

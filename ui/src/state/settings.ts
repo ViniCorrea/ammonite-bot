@@ -4,7 +4,7 @@ import { create } from "zustand";
 import { loadProfiles, normalizeUrl, saveProfiles, type Profile } from "@/connection/profiles";
 import { DEFAULT_LANGUAGE, LANGUAGES, type Language } from "@/i18n/types";
 
-export type Workspace = "fleet" | "planner" | "activity" | "health" | "economy" | "settings";
+export type Workspace = "fleet" | "planner" | "activity" | "health" | "economy" | "history" | "settings";
 export type DetailTab = "overview" | "decisions";
 export type ReducedMotion = "system" | "on" | "off";
 
@@ -32,6 +32,7 @@ export const WORKSPACE_LABEL: Record<Workspace, string> = {
   activity: "Activity",
   health: "Health",
   economy: "Economy",
+  history: "History",
   settings: "Settings",
 };
 

@@ -2,6 +2,7 @@
 // Importado dinamicamente atrás de `import.meta.env.DEV`, então não entra no build.
 import { MotionGlobalConfig } from "motion/react";
 import { setDecisionsFetcher } from "@/connection/decisions";
+import { setHistoryFetcher } from "@/connection/history";
 import { PROTOCOL_VERSION } from "@/connection/version";
 import { takeSeen } from "@/lib/away";
 import { useAway } from "@/state/away";
@@ -9,7 +10,7 @@ import { useSettings, WORKSPACE_LABEL, type Workspace } from "@/state/settings";
 import { setCommandApiFactory } from "@/state/steering";
 import { useBot } from "@/state/store";
 import { createDemoCommandApi } from "./commands";
-import { demoDecisions, demoSnapshot } from "./fixtures";
+import { demoDecisions, demoHistory, demoSnapshot } from "./fixtures";
 import { startDemoScenes } from "./scenes";
 
 /**
@@ -68,6 +69,7 @@ export function startDemo(
   if (palette) useSettings.getState().setPaletteOpen(true);
   // Sem servidor: o histórico de decisões é inventado.
   setDecisionsFetcher(async () => demoDecisions(now));
+  setHistoryFetcher(async () => demoHistory(now));
   if (tab === "decisions") {
     useSettings.getState().openCharacter(snap.characters[0].name);
     useSettings.getState().setDetailTab("decisions");

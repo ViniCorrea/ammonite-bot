@@ -1,5 +1,5 @@
 import type { HistoryView } from "@/protocol/HistoryView";
-import { buckets, dropRows, errorStack, levelSteps, xpByCharacter } from "./history";
+import { buckets, dropRows, errorStack, levelSteps, niceCeil, xpByCharacter } from "./history";
 
 const H = 3_600_000;
 const view = (over: Partial<HistoryView> = {}): HistoryView => ({
@@ -72,6 +72,10 @@ it("level_steps_filter_the_skill_and_hold_the_last_level_until_the_end", () => {
     { character: "Bo", points: [{ t: 0, level: 2 }, { t: 2 * H, level: 3 }] },
   ]);
   expect(levelSteps(v, "fishing")).toEqual([]);
+});
+
+it("the_axis_ceiling_is_a_round_number", () => {
+  expect([0, 7, 1060, 2000, 2400, 6100].map(niceCeil)).toEqual([1, 8, 1500, 2000, 2500, 7500]);
 });
 
 it("drop_rows_carry_the_rate_and_sort_by_quantity", () => {

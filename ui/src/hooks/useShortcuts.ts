@@ -1,4 +1,4 @@
-// Atalhos globais: Ctrl/Cmd+K abre e fecha a paleta; 1–4 e "," trocam de tela.
+// Atalhos globais: Ctrl/Cmd+K abre e fecha a paleta; 1–6 e "," trocam de tela.
 import { useEffect } from "react";
 import { WORKSPACE_SHORTCUT } from "@/lib/commands";
 import { useSettings, type Workspace } from "@/state/settings";

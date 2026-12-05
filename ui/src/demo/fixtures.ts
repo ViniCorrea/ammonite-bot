@@ -1,3 +1,4 @@
+import type { HistoryView } from "@/protocol/HistoryView";
 import type { EconomyView } from "@/protocol/EconomyView";
 import { emptyEconomy } from "@/lib/economy";
 // Dados inventados e tipados, para os testes e para o modo demo (só em desenvolvimento).
@@ -502,6 +503,41 @@ export function demoSnapshot(now: number): Snapshot {
     },
     recent_events: recent,
   });
+}
+
+/** Histórico inventado da aba Histórico: 24 h de XP, erros, níveis e drops. */
+export function demoHistory(now: number): HistoryView {
+  const hour = 3_600_000;
+  const from = now - 24 * hour;
+  const starts = Array.from({ length: 24 }, (_, i) => Math.floor(now / hour) * hour - (23 - i) * hour);
+  const names = ["Ayla", "Brom", "Cleo", "Dara", "Edric"];
+  return {
+    from,
+    to: now,
+    bucket_ms: hour,
+    tz_offset_ms: 0,
+    details: { status: "ok", last_error: null, last_write_at: now, dropped: 0, size_bytes: 3_400_000 },
+    xp: starts.flatMap((t, h) => names.map((character, i) => ({ t, character, xp: ((h * (i + 3)) % 11) * 90 + i * 40 }))),
+    errors: starts.flatMap((t, h) =>
+      [499, 497, 500, 598, 478, 486].flatMap((code, i) => ((h + i) % (i + 3) === 0 ? [{ t, code, count: 1 + ((h + i) % 3) }] : [])),
+    ),
+    levels: names.flatMap((character, i) => [
+      { t: from, character, skill: "", level: 12 + i },
+      { t: starts[6 + i * 3], character, skill: "", level: 13 + i },
+      { t: from, character, skill: "mining", level: 8 + i },
+    ]),
+    events: [
+      { t: starts[9] + 120_000, character: "Edric", kind: "restart", detail: "panic: index out of bounds" },
+      { t: starts[17] + 60_000, character: "Ayla", kind: "breaker_trip", detail: "5 errors in a row (code 497)" },
+    ],
+    drops: [
+      { code: "copper_ore", kind: "gather", source: "copper_rocks", quantity: 412, actions: 398 },
+      { code: "feather", kind: "fight", source: "chicken", quantity: 61, actions: 240 },
+      { code: "raw_chicken", kind: "fight", source: "chicken", quantity: 28, actions: 240 },
+      { code: "cowhide", kind: "fight", source: "cow", quantity: 14, actions: 95 },
+      { code: "topaz_stone", kind: "gather", source: "copper_rocks", quantity: 3, actions: 398 },
+    ],
+  };
 }
 
 /** Histórico inventado da tela de Decisões: uma caça no meio de uma cadeia longa, no fim. */

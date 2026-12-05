@@ -24,6 +24,7 @@ import { CharacterDetail } from "@/workspaces/CharacterDetail";
 import { Fleet } from "@/workspaces/Fleet";
 import { Economy } from "@/workspaces/Economy";
 import { Health } from "@/workspaces/Health";
+import { History } from "@/workspaces/History";
 import { Planner } from "@/workspaces/Planner";
 import { Settings } from "@/workspaces/Settings";
 
@@ -152,6 +153,8 @@ function WorkspaceView({ workspace }: { workspace: Workspace }) {
       return <Health />;
     case "economy":
       return <Economy />;
+    case "history":
+      return <History />;
   }
 }
 

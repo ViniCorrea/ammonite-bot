@@ -34,6 +34,7 @@ it("lists_every_command_in_group_order_with_unique_ids", () => {
     ["goTo", "Go to Activity", "3"],
     ["goTo", "Go to Health", "4"],
     ["goTo", "Go to Economy", "5"],
+    ["goTo", "Go to History", "6"],
     ["goTo", "Go to Settings", ","],
     ["characters", "Show Ana", undefined],
     ["characters", "Show Bia", undefined],

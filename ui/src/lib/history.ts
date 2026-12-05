@@ -31,6 +31,13 @@ export function xpByCharacter(v: HistoryView): { character: string; total: numbe
     .sort(byName);
 }
 
+/** Teto "redondo" de um eixo, para as marcas não saírem quebradas. */
+export function niceCeil(value: number): number {
+  if (value <= 1) return 1;
+  const unit = 10 ** Math.floor(Math.log10(value));
+  return Math.ceil([1, 1.5, 2, 2.5, 5, 7.5, 10].map((m) => m * unit).find((n) => n >= value)!);
+}
+
 const codeKey = (code: number | null) => (code === null ? "?" : String(code));
 
 /** Erros por intervalo: os 4 códigos de maior total (em ordem numérica) e o resto em "other". */
