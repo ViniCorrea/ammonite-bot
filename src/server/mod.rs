@@ -78,7 +78,7 @@ impl ServerConfig {
         let addr: SocketAddr = addr.parse().map_err(|e| format!("endereço inválido {addr:?}: {e}"))?;
         let token = token.filter(|t| !t.is_empty());
         if !addr.ip().is_loopback() && token.is_none() {
-            return Err(format!("bind em {addr} não é loopback e exige ARTIFACTSMMO_UI_TOKEN"));
+            return Err(format!("bind em {addr} não é loopback e exige AMMONITE_UI_TOKEN"));
         }
         let extra_origins: Vec<String> =
             extra_origins.into_iter().map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect();
@@ -203,7 +203,7 @@ pub async fn start(
     if cfg.token.is_none() {
         tracing::warn!(
             event = "ui",
-            "ui: controle sem token — qualquer processo local comanda o bot; defina ARTIFACTSMMO_UI_TOKEN no .env"
+            "ui: controle sem token — qualquer processo local comanda o bot; defina AMMONITE_UI_TOKEN no .env"
         );
     }
     let app = router(t, &cfg, chrono::Utc::now().to_rfc3339(), control);
@@ -1037,7 +1037,7 @@ mod tests {
     async fn starting_without_a_token_warns_once() {
         crate::logging::capture::start();
         const WARNING: &str = "ui: controle sem token — qualquer processo local comanda o bot; \
-                               defina ARTIFACTSMMO_UI_TOKEN no .env";
+                               defina AMMONITE_UI_TOKEN no .env";
         let warnings = || crate::logging::capture::lines().iter().filter(|l| l.ends_with(WARNING)).count();
         crate::logging::capture::start();
         serve(fleet(), None).await;

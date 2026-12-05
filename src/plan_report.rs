@@ -17,7 +17,7 @@ use crate::world::market::Market;
 // PERF: leituras em sequência (poucas páginas, 1x por execução); join! pouparia ~1 s num comando
 // manual — não compensa disputar o limite de taxa do IP com o bot em execução.
 pub async fn run(client: &HttpGameClient, k: &Knowledge) -> Result<String, GameError> {
-    // Todos os personagens da conta: dispensa ARTIFACTSMMO_CHARACTERS.
+    // Todos os personagens da conta: dispensa AMMONITE_CHARACTERS.
     let chars: Vec<Character> = serde_json::from_value(client.get_raw_data("my/characters").await?)?;
     let Some(account) = chars.iter().map(|c| c.account.trim()).find(|a| !a.is_empty()) else {
         return Ok("plan: nenhum personagem (com conta) em GET /my/characters\n".to_string());

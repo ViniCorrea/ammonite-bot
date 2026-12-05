@@ -16,7 +16,7 @@ impl Default for CharacterProfile {
 }
 
 impl CharacterProfile {
-    // Lista explícita (ex.: ARTIFACTSMMO_TASK_TYPES): papel generalista (sem viés).
+    // Lista explícita (ex.: AMMONITE_TASK_TYPES): papel generalista (sem viés).
     pub fn new(task_kinds: Vec<TaskKind>) -> Self { CharacterProfile { task_kinds, role: Role::Generalist } }
 
     // "monsters" | "items,monsters" ... Vazio ou item inválido → Err com mensagem pronta p/ log.
@@ -42,7 +42,7 @@ impl CharacterProfile {
 pub enum Role { Fighter, Miner, Woodcutter, Crafter, Generalist }
 
 impl Role {
-    /// Nome do papel, o mesmo que `ARTIFACTSMMO_CHARACTERS` aceita.
+    /// Nome do papel, o mesmo que `AMMONITE_CHARACTERS` aceita.
     pub fn as_str(self) -> &'static str {
         match self {
             Role::Fighter => "fighter",
@@ -109,7 +109,7 @@ fn valid_name(n: &str) -> bool {
     (3..=12).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-// `ARTIFACTSMMO_CHARACTERS`: "Nome[:papel],Nome[:papel]..." (papel padrão: generalist).
+// `AMMONITE_CHARACTERS`: "Nome[:papel],Nome[:papel]..." (papel padrão: generalist).
 // 1–5 entradas, sem nomes repetidos (comparação exata). Err = mensagem pronta para o log de boot.
 pub fn parse_characters(csv: &str) -> Result<Vec<CharacterSpec>, String> {
     let mut out: Vec<CharacterSpec> = Vec::new();

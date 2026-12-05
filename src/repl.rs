@@ -777,7 +777,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // Personagem não existe (498: nome errado/apagado): 1 linha e para de vez — reiniciar 5× não
         // muda nada (review final, item 4).
         Err(crate::client::GameError::CharacterNotFound) => {
-            tracing::error!(event = "live", "live: personagem não existe na conta — parado de vez (confira ARTIFACTSMMO_CHARACTERS)");
+            tracing::error!(event = "live", "live: personagem não existe na conta — parado de vez (confira AMMONITE_CHARACTERS)");
             return LoopOutcome { end: crate::supervisor::RunEnd::NotFound, spent: 0 };
         }
         Err(e) => {

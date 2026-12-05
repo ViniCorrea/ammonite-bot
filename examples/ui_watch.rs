@@ -1,7 +1,7 @@
 //! Cliente de verificação da interface: conecta em `/api/ws` e imprime uma linha por mensagem.
 //!
 //! Uso: `cargo run --example ui_watch [segundos]` (padrão 60). Token em
-//! `ARTIFACTSMMO_UI_TOKEN` (ambiente ou `.env`), se o servidor exigir.
+//! `AMMONITE_UI_TOKEN` (ambiente ou `.env`), se o servidor exigir.
 
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => 60,
     };
     // A URL pode carregar o token: nunca a imprima.
-    let url = match std::env::var("ARTIFACTSMMO_UI_TOKEN") {
+    let url = match std::env::var("AMMONITE_UI_TOKEN") {
         Ok(token) if !token.is_empty() => format!("{URL}?token={}", encode(&token)),
         _ => URL.to_string(),
     };

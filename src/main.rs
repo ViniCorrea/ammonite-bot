@@ -28,6 +28,12 @@ async fn main() {
     // Antes de qualquer coisa que logue (e depois do .env, que pode trazer RUST_LOG).
     logging::init(Path::new(logging::LOG_DIR));
 
+    // `vars_os`: uma variável alheia fora de UTF-8 não pode derrubar o boot (`vars` entraria em pânico).
+    if let Some(e) = legacy_env_error(std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned())) {
+        tracing::error!(event = "boot", error = %e, "live: erro de boot — {e}");
+        std::process::exit(1);
+    }
+
     // Boot desatendido (`nohup cargo run -- live &`): qualquer falha aqui, antes
     // do primeiro tick do live_loop, precisa cair no log em logs/diario/ — é o único
     // lugar que o operador vai olhar ao voltar depois. Um `.expect()` cru
@@ -41,10 +47,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let token = match std::env::var("ARTIFACTSMMO_TOKEN") {
+    let token = match std::env::var("AMMONITE_TOKEN") {
         Ok(t) => t,
         Err(_) => {
-            tracing::error!(event = "boot", "live: erro de boot — variável de ambiente ARTIFACTSMMO_TOKEN não definida");
+            tracing::error!(event = "boot", "live: erro de boot — variável de ambiente AMMONITE_TOKEN não definida");
             std::process::exit(1);
         }
     };
@@ -58,11 +64,11 @@ async fn main() {
         }
         return;
     }
-    // Multi-personagem (slice 5): ARTIFACTSMMO_CHARACTERS="Nome:papel,..." tem precedência;
-    // sem ela, o ARTIFACTSMMO_CHARACTER único de sempre (papel generalist).
+    // Multi-personagem (slice 5): AMMONITE_CHARACTERS="Nome:papel,..." tem precedência;
+    // sem ela, o AMMONITE_CHARACTER único de sempre (papel generalist).
     let specs = match character_specs(
-        std::env::var("ARTIFACTSMMO_CHARACTERS").ok().as_deref(),
-        std::env::var("ARTIFACTSMMO_CHARACTER").ok().as_deref(),
+        std::env::var("AMMONITE_CHARACTERS").ok().as_deref(),
+        std::env::var("AMMONITE_CHARACTER").ok().as_deref(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -72,7 +78,7 @@ async fn main() {
     };
     let is_verify = args.get(1).map(String::as_str) == Some("verify");
     // `live` roda TODOS os personagens (estado de conta compartilhado e revisado — a trava
-    // provisória ARTIFACTSMMO_ALLOW_UNSAFE_MULTI saiu na review final da slice 5); REPL e verify
+    // provisória AMMONITE_ALLOW_UNSAFE_MULTI saiu na review final da slice 5); REPL e verify
     // avisam que usam só o primeiro.
     if !matches!(boot_mode, BootMode::Live { .. })
         && let Some(n) = ignored_extra_notice(&specs, if is_verify { "verify" } else { "REPL" })
@@ -82,11 +88,11 @@ async fn main() {
     // REPL e verify usam o PRIMEIRO (ou único) personagem.
     let character_name = specs[0].name.clone();
     // Especialidade do personagem: tipos de task aceitos (CSV, ordem = preferência). Só no modo
-    // de UM personagem (ARTIFACTSMMO_CHARACTER): definida → sobrepõe o perfil (comportamento de
+    // de UM personagem (AMMONITE_CHARACTER): definida → sobrepõe o perfil (comportamento de
     // sempre); inválida → erro de boot logado. No modo multi-personagem cada um usa o perfil do
     // SEU papel e a variável é ignorada (aviso de uma linha). Ver task_types_override.
-    let multi_mode = is_multi_mode(std::env::var("ARTIFACTSMMO_CHARACTERS").ok().as_deref());
-    let task_types = match task_types_override(multi_mode, std::env::var("ARTIFACTSMMO_TASK_TYPES").ok().as_deref()) {
+    let multi_mode = is_multi_mode(std::env::var("AMMONITE_CHARACTERS").ok().as_deref());
+    let task_types = match task_types_override(multi_mode, std::env::var("AMMONITE_TASK_TYPES").ok().as_deref()) {
         Ok((p, notice)) => {
             if let Some(n) = notice { tracing::info!(event = "boot", "{n}"); }
             p
@@ -134,7 +140,7 @@ async fn main() {
             // supervisor — um reinício continua o mesmo teto, e todos os personagens dividem o
             // mesmo estado (ver brain::account). Nasce ANTES do servidor, que o comanda; o
             // control.json é carregado com ou sem UI (uma pausa persistida vale sempre).
-            let ui_addr = ui_addr(&args, std::env::var("ARTIFACTSMMO_UI_ADDR").ok().as_deref());
+            let ui_addr = ui_addr(&args, std::env::var("AMMONITE_UI_ADDR").ok().as_deref());
             if let Err(e) = check_idle(&BootMode::Live { max_ticks, idle }, ui_addr.as_deref()) {
                 tracing::error!(event = "boot", error = %e, "live: erro de boot — {e}");
                 std::process::exit(1);
@@ -234,7 +240,7 @@ async fn main() {
     }
 }
 
-/// `--ui`, `--ui=IP:porta` ou ARTIFACTSMMO_UI_ADDR (flag vence). None = UI desligada. Só IP
+/// `--ui`, `--ui=IP:porta` ou AMMONITE_UI_ADDR (flag vence). None = UI desligada. Só IP
 /// literal: nome de host (`localhost:7878`) não é resolvido e desliga a UI no `start_ui`.
 fn ui_addr(args: &[String], env: Option<&str>) -> Option<String> {
     args.iter()
@@ -284,10 +290,10 @@ async fn start_ui(
     knowledge: &Arc<Knowledge>,
     control_path: &Path,
 ) -> Result<(AccountHandle, BotSwitch, Ui), String> {
-    let origins = std::env::var("ARTIFACTSMMO_UI_ORIGINS")
+    let origins = std::env::var("AMMONITE_UI_ORIGINS")
         .map(|csv| csv.split(',').map(str::to_string).collect())
         .unwrap_or_default();
-    let config = ServerConfig::new(addr, std::env::var("ARTIFACTSMMO_UI_TOKEN").ok(), origins)?;
+    let config = ServerConfig::new(addr, std::env::var("AMMONITE_UI_TOKEN").ok(), origins)?;
     let characters: Vec<(String, String)> = specs.iter().map(|s| (s.name.clone(), s.role.as_str().to_string())).collect();
     let telemetry = Telemetry::enabled(&characters);
     telemetry.set_scenery(knowledge.scenery());
@@ -382,24 +388,37 @@ fn rates_summary(v: &serde_json::Value) -> String {
     if s.chars().count() > 1000 { format!("{}…", s.chars().take(1000).collect::<String>()) } else { s }
 }
 
-// Lista de personagens do boot: ARTIFACTSMMO_CHARACTERS (CSV) tem precedência; senão o
-// ARTIFACTSMMO_CHARACTER único (generalist). Nenhuma das duas → erro pronto para o log.
+// Nomes de antes da troca de nome do projeto. Não há fallback: ignorar em silêncio um
+// `..._UI_TOKEN` antigo deixaria o controle sem token, e um `..._CHARACTERS` antigo trocaria a
+// frota. Por isso o boot recusa e cita os nomes (nunca os valores).
+// PERF: roda uma vez no boot; o Vec + sort não justificam nada melhor.
+fn legacy_env_error(keys: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut old: Vec<String> = keys.into_iter().filter(|k| k.starts_with("ARTIFACTSMMO_")).collect();
+    if old.is_empty() {
+        return None;
+    }
+    old.sort();
+    Some(format!("variáveis com o prefixo antigo: {} — renomeie para AMMONITE_* no .env", old.join(", ")))
+}
+
+// Lista de personagens do boot: AMMONITE_CHARACTERS (CSV) tem precedência; senão o
+// AMMONITE_CHARACTER único (generalist). Nenhuma das duas → erro pronto para o log.
 fn character_specs(multi: Option<&str>, single: Option<&str>) -> Result<Vec<CharacterSpec>, String> {
     match (multi, single) {
-        // Vazia/só espaços = não definida (cai no ARTIFACTSMMO_CHARACTER).
-        (Some(csv), _) if !csv.trim().is_empty() => parse_characters(csv).map_err(|e| format!("ARTIFACTSMMO_CHARACTERS inválido: {}", e)),
+        // Vazia/só espaços = não definida (cai no AMMONITE_CHARACTER).
+        (Some(csv), _) if !csv.trim().is_empty() => parse_characters(csv).map_err(|e| format!("AMMONITE_CHARACTERS inválido: {}", e)),
         (_, Some(name)) => Ok(vec![CharacterSpec { name: name.to_string(), role: Role::Generalist }]),
-        (_, None) => Err("variável de ambiente ARTIFACTSMMO_CHARACTERS ou ARTIFACTSMMO_CHARACTER não definida".to_string()),
+        (_, None) => Err("variável de ambiente AMMONITE_CHARACTERS ou AMMONITE_CHARACTER não definida".to_string()),
     }
 }
 
-// Modo multi-personagem = ARTIFACTSMMO_CHARACTERS definida e não vazia (mesma regra de
-// character_specs: vazia/só espaços cai no ARTIFACTSMMO_CHARACTER único).
+// Modo multi-personagem = AMMONITE_CHARACTERS definida e não vazia (mesma regra de
+// character_specs: vazia/só espaços cai no AMMONITE_CHARACTER único).
 fn is_multi_mode(multi: Option<&str>) -> bool {
     multi.is_some_and(|csv| !csv.trim().is_empty())
 }
 
-// ARTIFACTSMMO_TASK_TYPES → (perfil que sobrepõe o do papel, aviso a logar). Multi-personagem:
+// AMMONITE_TASK_TYPES → (perfil que sobrepõe o do papel, aviso a logar). Multi-personagem:
 // ignorada (cada personagem usa o perfil do papel) com um aviso — nem é validada, para um valor
 // antigo no .env não derrubar o boot. Um personagem: o comportamento de sempre (sobrepõe;
 // inválida → Err pronto para o log de boot).
@@ -407,11 +426,11 @@ fn task_types_override(multi_mode: bool, env: Option<&str>) -> Result<(Option<Ch
     match (multi_mode, env) {
         (_, None) => Ok((None, None)),
         (true, Some(_)) => Ok((None, Some(
-            "live: ARTIFACTSMMO_TASK_TYPES ignorada no modo multi-personagem — cada personagem usa os tipos de task do seu papel".to_string(),
+            "live: AMMONITE_TASK_TYPES ignorada no modo multi-personagem — cada personagem usa os tipos de task do seu papel".to_string(),
         ))),
         (false, Some(csv)) => CharacterProfile::from_csv(csv)
             .map(|p| (Some(p), None))
-            .map_err(|e| format!("ARTIFACTSMMO_TASK_TYPES inválido: {}", e)),
+            .map_err(|e| format!("AMMONITE_TASK_TYPES inválido: {}", e)),
     }
 }
 
@@ -443,7 +462,7 @@ const LIVE_USAGE: &str = "uso: live [ticks] [--ui | --ui=IP:porta] [--idle]";
 fn check_idle(mode: &BootMode, ui_addr: Option<&str>) -> Result<(), String> {
     match (mode, ui_addr) {
         (BootMode::Live { idle: true, .. }, None) => {
-            Err("--idle precisa da interface: use --ui (ou ARTIFACTSMMO_UI_ADDR)".to_string())
+            Err("--idle precisa da interface: use --ui (ou AMMONITE_UI_ADDR)".to_string())
         }
         _ => Ok(()),
     }
@@ -491,6 +510,15 @@ mod tests {
     use super::*;
 
     fn args(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn legacy_env_vars_are_a_boot_error_naming_them() {
+        let keys = ["PATH", "ARTIFACTSMMO_UI_TOKEN", "AMMONITE_TOKEN", "ARTIFACTSMMO_CHARACTERS"];
+        let e = legacy_env_error(keys.map(String::from)).expect("deve recusar");
+        assert!(e.contains("ARTIFACTSMMO_CHARACTERS, ARTIFACTSMMO_UI_TOKEN"), "{e}");
+        assert!(e.contains("AMMONITE_"), "{e}");
+        assert_eq!(legacy_env_error(["AMMONITE_TOKEN".to_string()]), None);
+    }
 
     #[test]
     fn a_refused_start_is_a_warning() {
@@ -591,14 +619,14 @@ mod tests {
             .post(format!("http://{}/api/control/resume", ui.addr))
             .json(&serde_json::json!({"character": "Aaa"}));
         // O ambiente do teste pode ter um token da UI definido.
-        if let Ok(token) = std::env::var("ARTIFACTSMMO_UI_TOKEN") {
+        if let Ok(token) = std::env::var("AMMONITE_UI_TOKEN") {
             req = req.bearer_auth(token);
         }
         assert_eq!(req.send().await.unwrap().status(), 200);
         assert!(!account.is_paused("Aaa").await);
         // E o Start HTTP chega no MESMO interruptor que `main` vai executar.
         let mut start = reqwest::Client::new().post(format!("http://{}/api/control/start", ui.addr));
-        if let Ok(token) = std::env::var("ARTIFACTSMMO_UI_TOKEN") {
+        if let Ok(token) = std::env::var("AMMONITE_UI_TOKEN") {
             start = start.bearer_auth(token);
         }
         assert_eq!(start.send().await.unwrap().status(), 200);
@@ -646,7 +674,7 @@ mod tests {
     #[test]
     fn missing_or_invalid_character_env_is_a_boot_error() {
         assert!(character_specs(None, None).is_err());
-        assert!(character_specs(Some("Aaa,Aaa"), Some("Solo")).unwrap_err().contains("ARTIFACTSMMO_CHARACTERS"));
+        assert!(character_specs(Some("Aaa,Aaa"), Some("Solo")).unwrap_err().contains("AMMONITE_CHARACTERS"));
     }
 
     #[test]
@@ -657,7 +685,7 @@ mod tests {
         let (p, notice) = task_types_override(true, Some("items")).unwrap();
         assert_eq!(p, None);
         let n = notice.expect("aviso de uma linha");
-        assert!(n.contains("ARTIFACTSMMO_TASK_TYPES") && n.contains("ignorad"), "{n}");
+        assert!(n.contains("AMMONITE_TASK_TYPES") && n.contains("ignorad"), "{n}");
         assert!(!n.contains('\n'));
         assert_eq!(task_types_override(true, Some("bogus")).unwrap().0, None);
         assert_eq!(task_types_override(true, None).unwrap(), (None, None));
@@ -665,7 +693,7 @@ mod tests {
         let (p, notice) = task_types_override(false, Some("items,monsters")).unwrap();
         assert_eq!(p.unwrap().task_kinds(), &[TaskKind::Items, TaskKind::Monsters]);
         assert_eq!(notice, None);
-        assert!(task_types_override(false, Some("bogus")).unwrap_err().contains("ARTIFACTSMMO_TASK_TYPES"));
+        assert!(task_types_override(false, Some("bogus")).unwrap_err().contains("AMMONITE_TASK_TYPES"));
         assert_eq!(task_types_override(false, None).unwrap(), (None, None));
     }
 

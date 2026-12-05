@@ -39,7 +39,7 @@ it("fail_messages_are_exact", () => {
   const url = "http://localhost:7878";
   expect(failMessage("unreachable", url)).toBe("Bot not reachable at http://localhost:7878. Is it running with --ui?");
   expect(failMessage("origin_refused", url)).toBe(
-    "The bot refused this page's address. Open the app at http://localhost:5173, or add this address to ARTIFACTSMMO_UI_ORIGINS.",
+    "The bot refused this page's address. Open the app at http://localhost:5173, or add this address to AMMONITE_UI_ORIGINS.",
   );
   expect(failMessage("unauthorized", url)).toBe("Wrong or missing token. Check the connection settings.");
   expect(failMessage("ws_refused", url)).toBe("The bot refused the live connection (too many open sessions?).");

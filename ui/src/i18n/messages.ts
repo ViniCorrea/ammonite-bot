@@ -173,7 +173,7 @@ const en = {
     fail: {
       unreachable: (url: string) => `Bot not reachable at ${url}. Is it running with --ui?`,
       origin_refused:
-        "The bot refused this page's address. Open the app at http://localhost:5173, or add this address to ARTIFACTSMMO_UI_ORIGINS.",
+        "The bot refused this page's address. Open the app at http://localhost:5173, or add this address to AMMONITE_UI_ORIGINS.",
       unauthorized: "Wrong or missing token. Check the connection settings.",
       ws_refused: "The bot refused the live connection (too many open sessions?).",
       lost: "Connection lost.",
@@ -929,7 +929,7 @@ const ptBR: Messages = {
     fail: {
       unreachable: (url) => `Bot inacessível em ${url}. Ele está rodando com --ui?`,
       origin_refused:
-        "O bot recusou o endereço desta página. Abra o app em http://localhost:5173 ou adicione este endereço a ARTIFACTSMMO_UI_ORIGINS.",
+        "O bot recusou o endereço desta página. Abra o app em http://localhost:5173 ou adicione este endereço a AMMONITE_UI_ORIGINS.",
       unauthorized: "Token incorreto ou ausente. Confira as configurações de conexão.",
       ws_refused: "O bot recusou a conexão ao vivo (muitas sessões abertas?).",
       lost: "Conexão perdida.",
