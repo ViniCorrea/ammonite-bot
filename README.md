@@ -71,7 +71,7 @@ src/
 │                     #   tasks, GE, NPC, usar, reciclar) + wait_for_cooldown
 ├── gear.rs           # 16 slots, Loadout, GearStats, condições de uso, gear_signature
 ├── repl.rs           # REPL interativo e o laço `live`
-├── live_log.rs       # log com timestamp (logs/live.log + stdout)
+├── logging/          # log com `tracing`: texto, JSON e feed da UI (ver "Logs")
 ├── verify.rs         # modo `verify`: checagem de contrato somente-leitura
 ├── plan_report.rs    # modo `plan`: relatório somente-leitura do planejador de conquistas
 ├── supervisor.rs     # uma task por personagem, reinício com backoff
@@ -292,7 +292,7 @@ cargo run -- live --ui=127.0.0.1:9000   # outro endereço (IP:porta, não nome d
 cargo run -- live 50 --ui               # 50 ticks com a UI (`--ui 50` também; `--ui 9000` é erro de boot)
 ```
 
-Argumento desconhecido depois de `live` é erro de boot (linha em `logs/live.log`), não é ignorado.
+Argumento desconhecido depois de `live` é erro de boot (linha em `logs/diario/atual.log`), não é ignorado.
 
 ### Aba Economia (tecla 5)
 
@@ -318,7 +318,7 @@ O serviço assume o projeto em `~/artifactsmmo` e sobe parado: o bot **nunca com
 
 ```bash
 systemctl --user status artifactsmmo-bot     # está no ar?
-journalctl --user -u artifactsmmo-bot -f     # saída do processo (o log de sempre segue em logs/live.log)
+journalctl --user -u artifactsmmo-bot -f     # saída do processo (a mesma de logs/diario/atual.log)
 systemctl --user restart artifactsmmo-bot    # depois de um `cargo build --release`
 ```
 
@@ -336,6 +336,30 @@ Variáveis de ambiente (opcionais):
 - `ARTIFACTSMMO_UI_ADDR` — liga a UI neste `IP:porta` sem a flag (a flag vence).
 - `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot` e `/api/decisions` (`Authorization: Bearer`) `/api/ws` (`?token=`) e `/api/control/*` (`Authorization: Bearer`); obrigatório fora de loopback. `/api/health` não exige. **Recomendado mesmo em loopback**: sem token, qualquer processo local ou página numa origem permitida consegue comandar o bot.
 - `ARTIFACTSMMO_UI_ORIGINS` — origens extras aceitas, separadas por vírgula (as do Vite e do Tauri locais já entram).
+
+### Logs
+
+O bot loga com `tracing` em `logs/diario/`, um arquivo por dia, guardando 14 dias:
+
+| Arquivo | Conteúdo |
+|---|---|
+| `live.AAAA-MM-DD.log` (`atual.log` aponta para o de hoje) | `[hora] [Personagem] mensagem`; `WARN`/`ERRO` marcados. Também vai para a saída padrão |
+| `events.AAAA-MM-DD.jsonl` (`atual.jsonl`) | um JSON por evento, com `level`, `event`, `character` e os campos do evento |
+
+```bash
+tail -F logs/diario/atual.log
+
+# ações que falharam hoje
+jq -c 'select(.event=="action" and .ok==false) | {character, action, error_code, error}' logs/diario/atual.jsonl
+
+# ações por personagem e quantas falharam
+jq -s 'map(select(.event=="action")) | group_by(.character)
+  | map({character: .[0].character, total: length, falhas: map(select(.ok|not)) | length})' logs/diario/atual.jsonl
+```
+
+- Cada ação gera um registro `event="action"`, só no JSON. `duration_ms` vai do envio ao resultado final e **inclui o cooldown** e os retries: não é a latência da API.
+- `RUST_LOG` ajusta o nível do bot (ex.: `RUST_LOG=warn`). As dependências nunca passam de `WARN`, para não registrar URLs com token.
+- O `logs/live.log` antigo não é mais escrito; pode ser guardado ou apagado.
 
 ### Controles do planejador
 

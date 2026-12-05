@@ -832,10 +832,11 @@ mod tests {
 
     #[tokio::test]
     async fn starting_without_a_token_warns_once() {
+        crate::logging::capture::start();
         const WARNING: &str = "ui: controle sem token — qualquer processo local comanda o bot; \
                                defina ARTIFACTSMMO_UI_TOKEN no .env";
-        let warnings = || crate::live_log::take_captured().iter().filter(|l| l.ends_with(WARNING)).count();
-        crate::live_log::take_captured();
+        let warnings = || crate::logging::capture::lines().iter().filter(|l| l.ends_with(WARNING)).count();
+        crate::logging::capture::start();
         serve(fleet(), None).await;
         assert_eq!(warnings(), 1);
         serve(fleet(), Some("s3cret")).await;

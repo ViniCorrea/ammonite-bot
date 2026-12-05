@@ -3606,6 +3606,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failing_goal_is_skipped_for_a_window_without_looping() {
+        crate::logging::capture::start();
         // A meta é lutar contra o chicken; a luta é PERDIDA (o simulador errou). O chicken sai da escolha
         // com este gear, a meta fica travada e é pulada por uma janela — 1 luta só, sem circuit-breaker.
         let k = gear_world_for_repl(false);
@@ -3631,7 +3632,7 @@ mod tests {
         let (g, now) = account.with(|a| (a.goals.get("hero").cloned(), a.account_tick())).await;
         let g = g.expect("o plano deu a meta");
         assert!(account.with(|a| a.goal_skipped("hero", &g, now)).await, "meta travada → pulada por uma janela");
-        let log = crate::live_log::take_captured();
+        let log = crate::logging::capture::lines();
         assert!(log.iter().any(|l| l.contains("travada")), "{log:#?}");
     }
 
@@ -3984,7 +3985,7 @@ mod tests {
         // gasto é lançado no livro da conta, o loop sai no limite do tick (sem o move/craft
         // seguintes), loga o resumo e devolve Finished (o supervisor não reinicia).
         use std::sync::atomic::{AtomicBool, Ordering};
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         let k = econ_world_for_repl();
         let hero = trader(1_000, 0, 0);
         let mock = MockGameClient::new(hero.clone());
@@ -4011,7 +4012,7 @@ mod tests {
         assert_eq!(n_calls(&calls, "move_character"), 1, "{calls:?}");
         assert_eq!(out.spent, 4, "a compra foi lançada no livro");
         assert_eq!(out.end, crate::supervisor::RunEnd::Finished);
-        let logs = crate::live_log::take_captured();
+        let logs = crate::logging::capture::lines();
         let summary: Vec<&String> = logs.iter().filter(|l| l.contains("live: parando") && l.contains("parada pedida")).collect();
         assert_eq!(summary.len(), 1, "{logs:?}");
         assert!(summary[0].contains("[hero]") && summary[0].contains("ge_buy=1"), "{}", summary[0]);
@@ -4360,19 +4361,19 @@ mod tests {
     // compartilhada: com 1 personagem, a conta compartilhada tem que dar exatamente o mesmo.
     // Regravar (só de propósito): ORACLE_RECORD=1 cargo test single_character_identical_to_slice4
     async fn slice4_trace() -> String {
-        // Tira o horário e a marca de nível: o oráculo prova o comportamento, não o formato.
+        crate::logging::capture::start();
+        // Tira a marca de nível: o oráculo prova o comportamento, não o formato.
         fn strip_ts(l: &str) -> String {
-            let r = l.split_once("] ").map_or(l, |(_, r)| r);
-            r.trim_start_matches("WARN ").trim_start_matches("ERRO ").to_string()
+            l.trim_start_matches("WARN ").trim_start_matches("ERRO ").to_string()
         }
         let mut out = String::new();
         let mut record = |label: &str, mock: &MockGameClient, spent: i32| {
             out.push_str(&format!("== {label}\nspent {spent}\n"));
             for c in mock.calls() { out.push_str(&format!("call {c}\n")); }
             for c in mock.data_calls() { out.push_str(&format!("data {c}\n")); }
-            for l in crate::live_log::take_captured() { out.push_str(&format!("log {}\n", strip_ts(&l))); }
+            for l in crate::logging::capture::lines() { out.push_str(&format!("log {}\n", strip_ts(&l))); }
         };
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         // 1) compra 2 barras no GE e fabrica a espada.
         {
             let k = econ_world_for_repl();
@@ -4615,12 +4616,11 @@ mod tests {
     }
 
     async fn sell_trace() -> String {
-        // Tira o horário e a marca de nível: o oráculo prova o comportamento, não o formato.
+        // Tira a marca de nível: o oráculo prova o comportamento, não o formato.
         fn strip_ts(l: &str) -> String {
-            let r = l.split_once("] ").map_or(l, |(_, r)| r);
-            r.trim_start_matches("WARN ").trim_start_matches("ERRO ").to_string()
+            l.trim_start_matches("WARN ").trim_start_matches("ERRO ").to_string()
         }
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         let k = sell_world();
         let mut hero = trader(1_000, 3, 0);
         // Mochila 42/60 (≥ 60%: venda ativa) e ash_wood 12 × 9 ≥ 100 (venda urgente): vende cedo.
@@ -4646,7 +4646,7 @@ mod tests {
         let mut out = format!("spent {spent}\n");
         for c in mock.calls() { out.push_str(&format!("call {c}\n")); }
         for c in mock.data_calls() { out.push_str(&format!("data {c}\n")); }
-        for l in crate::live_log::take_captured() { out.push_str(&format!("log {}\n", strip_ts(&l))); }
+        for l in crate::logging::capture::lines() { out.push_str(&format!("log {}\n", strip_ts(&l))); }
         out
     }
 
@@ -5069,7 +5069,7 @@ mod tests {
         use crate::telemetry::Telemetry;
         use protocol::CharacterRequest;
 
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         let k = board_world();
         let sim = crate::client::SimClient::new(k, vec![board_char("Smith", "iron_sword", 60, 1, 3)], vec![]);
         let t = Telemetry::enabled(&[("Smith".into(), "crafter".into())]);
@@ -5103,7 +5103,7 @@ mod tests {
         assert!(own.is_none(), "pedido próprio removido: {own:?}");
         let pin = account.with(|a| a.control_mut().pin_of("Smith").map(|(c, i)| (c.to_string(), i))).await;
         assert_eq!(pin, Some(("ach".to_string(), 0)), "pausar não derruba o pin");
-        let logs = crate::live_log::take_captured();
+        let logs = crate::logging::capture::lines();
         assert!(logs.iter().any(|l| l.contains("pausado")), "{logs:?}");
     }
 
@@ -5151,7 +5151,7 @@ mod tests {
         use crate::planner::rank::Goal;
         use crate::telemetry::Telemetry;
 
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         // Meta fixada: Kill "dragon" (monstro inexistente/invencível → goal_stuck == true).
         let k = board_world();
         let mut ch = board_char("Hero", "iron_sword", 60, 1, 1);
@@ -5181,7 +5181,7 @@ mod tests {
         );
         let stuck_val = t.snapshot().unwrap().characters[0].stuck.clone();
         assert!(stuck_val.is_some(), "CharacterView.stuck deve ser Some(...)");
-        let logs = crate::live_log::take_captured();
+        let logs = crate::logging::capture::lines();
         assert_eq!(
             logs.iter().filter(|l| l.contains("meta fixada") && l.contains("travada")).count(),
             1,

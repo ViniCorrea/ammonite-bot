@@ -43,6 +43,7 @@ Os documentos de design citados nos ADRs (`spec ...`, `design §...`) ficam em `
 | [0031](0031-limites-de-gasto.md) | Gasto de ouro sem supervisão, com limites duros num guarda único | Aceito | ✅ |
 | [0032](0032-resolvedor-de-cadeias-e-treino.md) | Cadeias profundas por um resolvedor sem estado, com treino de skill | Aceito | ✅ |
 | [0033](0033-limitador-de-taxa-do-processo.md) | Um limitador de taxa por processo, a 79% dos limites | Aceito | ✅ |
+| [0034](0034-logs-com-tracing.md) | Logs com `tracing`: texto para humanos e JSON para consulta | Aceito | ✅ |
 
 ## Status possíveis
 

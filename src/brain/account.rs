@@ -3541,7 +3541,7 @@ mod tests {
                 min_gold: 0, max_gold: 0, drops: vec![] }],
             vec![],
         );
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         h.replan_now(&blocked).await;
         assert_eq!(t.snapshot().unwrap().control.pins.len(), 1, "o pin nunca é largado");
         let s = stuck().expect("pin sem caminho marca travado");
@@ -3550,7 +3550,7 @@ mod tests {
         assert!(g.as_ref().is_none_or(|g| !g.pinned), "{g:?}");
         // Log 1x por mudança: replanejar de novo com o mesmo motivo não repete a linha.
         h.replan_now(&blocked).await;
-        let lines = crate::live_log::take_captured();
+        let lines = crate::logging::capture::lines();
         assert_eq!(lines.iter().filter(|l| l.contains("sem caminho no plano")).count(), 1, "{lines:?}");
 
         // O live_loop limpa só o que ELE marcou: o motivo do plano fica.

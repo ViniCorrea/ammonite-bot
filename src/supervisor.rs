@@ -680,7 +680,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn supervisor_stops_restarting_when_stop_flag_set() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         // Sempre Stopped (reiniciaria com backoff de 30 s). A parada chega aos 10 s, NO MEIO do
         // backoff: o supervisor não reinicia e retorna já (não espera os 30 s).
         let stop = Arc::new(AtomicBool::new(false));
@@ -699,7 +699,7 @@ mod tests {
         supervise_until(specs(&["Flaky", "Other"]), run_one, RestartPolicy::default(), |_: String| std::future::ready(()), stop.clone()).await;
         assert_eq!(*runs.lock().unwrap(), 2, "1 execução por personagem, nenhum reinício");
         assert!(t0.elapsed() <= Duration::from_secs(11), "acordou do backoff: {:?}", t0.elapsed());
-        let logs = crate::live_log::take_captured();
+        let logs = crate::logging::capture::lines();
         assert_eq!(logs.iter().filter(|l| l.contains("parada pedida")).count(), 2, "{logs:?}");
 
         // Flag já ligada quando a execução termina com Stopped: também não reinicia (nem dorme).
@@ -768,11 +768,11 @@ mod tests {
         let gave = Arc::new(Mutex::new(Vec::new()));
         let g = gave.clone();
         let hook = move |n: String| { let g = g.clone(); async move { g.lock().unwrap().push(n); } };
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         supervise_with_give_up(specs(&["Typo"]), run_one, RestartPolicy::default(), hook).await;
         assert_eq!(*runs.lock().unwrap(), 1, "sem reinícios");
         assert_eq!(*gave.lock().unwrap(), vec!["Typo".to_string()]);
-        let logs = crate::live_log::take_captured();
+        let logs = crate::logging::capture::lines();
         assert_eq!(logs.iter().filter(|l| l.contains("não existe")).count(), 1, "{logs:?}");
     }
 

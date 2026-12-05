@@ -43,3 +43,9 @@ pub fn start() {
 pub fn take() -> Vec<Record> {
     CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
+
+/// As mensagens desde a última leitura como sairiam no texto (sem horário): `WARN [Nome] msg`.
+/// Os registros de ação ficam de fora, como no arquivo.
+pub fn lines() -> Vec<String> {
+    take().iter().filter(|r| r.target != super::ACTION_TARGET).map(Record::line).collect()
+}

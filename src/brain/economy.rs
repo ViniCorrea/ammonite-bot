@@ -919,7 +919,7 @@ pub(crate) fn refresh_line(tick: usize, book: Option<usize>, own: usize, history
 mod tests {
     #[test]
     fn refresh_line_reports_orders_own_history_and_data_calls() {
-        // Verificação ao vivo: sem linha de refresh no live.log não dá para conferir a cadência
+        // Verificação ao vivo: sem linha de refresh no log não dá para conferir a cadência
         // nem o custo em chamadas de dados (limite 200/min por IP). Book de 645 ordens = 7 páginas.
         let l = super::refresh_line(40, Some(645), 1, 3, true);
         assert_eq!(l, "economia: mercado lido no tick 40 — book 645 ordens (7 pág.), 1 próprias, 3 históricos, itens de NPC 1 — ~12 leituras");
@@ -1788,7 +1788,7 @@ mod tests {
         let (mut a, _b) = pair(&handle).await;
         a.refresh(&mock, 0, &[]).await;
         assert!(a.market().unwrap().buy_offer("copper_bar", 1).is_some());
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         // Socket parado: a leitura "nunca" volta.
         mock.set_read_delay(std::time::Duration::from_secs(1_000_000));
         handle.with(|s| s.orders_due = true).await;
@@ -1798,12 +1798,12 @@ mod tests {
         assert!(took >= REFRESH_TIMEOUT && took < REFRESH_TIMEOUT + std::time::Duration::from_secs(1), "{took:?}");
         assert!(!handle.with(|s| s.refreshing()).await, "flag solta no timeout");
         assert!(a.market().unwrap().buy_offer("copper_bar", 1).is_some(), "snapshot anterior mantido");
-        let logs: Vec<String> = crate::live_log::take_captured().into_iter().filter(|l| l.contains("tempo esgotado")).collect();
+        let logs: Vec<String> = crate::logging::capture::lines().into_iter().filter(|l| l.contains("tempo esgotado")).collect();
         assert_eq!(logs.len(), 1, "{logs:?}");
         // Segundo timeout seguido: não loga de novo (mesma sequência de falhas).
         handle.with(|s| s.orders_due = true).await;
         a.refresh(&mock, 2, &[]).await;
-        assert_eq!(crate::live_log::take_captured().into_iter().filter(|l| l.contains("tempo esgotado")).count(), 0);
+        assert_eq!(crate::logging::capture::lines().into_iter().filter(|l| l.contains("tempo esgotado")).count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1840,7 +1840,7 @@ mod tests {
         let budget = std::sync::Arc::new(RateBudget::new());
         mock.set_limiter(budget.clone());
         let (mut a, _b) = pair(&handle).await;
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         budget.on_429_retry_after(Bucket::Data, Some(std::time::Duration::from_secs(60)));
         mock.set_read_delay(std::time::Duration::from_secs(20));
         let start = tokio::time::Instant::now();
@@ -1848,7 +1848,7 @@ mod tests {
         let took = start.elapsed();
         assert!(took > REFRESH_TIMEOUT, "o cenário precisa passar de 90 s no relógio: {took:?}");
         assert!(a.market().unwrap().buy_offer("copper_bar", 1).is_some(), "leitura aplicada");
-        let logs = crate::live_log::take_captured();
+        let logs = crate::logging::capture::lines();
         assert!(!logs.iter().any(|l| l.contains("tempo esgotado")), "{logs:?}");
         assert!(!handle.with(|s| s.refreshing()).await);
     }
@@ -1862,14 +1862,14 @@ mod tests {
         mock.set_limiter(budget.clone());
         budget.record_hourly_for_test(Bucket::Data, 1500); // sobram 80 de 1580 (< 10%)
         let (mut a, _b) = pair(&handle).await;
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         a.refresh(&mock, 0, &[]).await;
         assert_eq!(count(&mock, "get_ge_orders"), 0);
         assert!(a.market().is_none());
         a.refresh(&mock, 1, &[]).await;
         assert_eq!(count(&mock, "get_ge_orders"), 0);
         let skip = |l: Vec<String>| l.into_iter().filter(|x| x.contains("orçamento de dados")).count();
-        assert_eq!(skip(crate::live_log::take_captured()), 1, "loga 1x por episódio");
+        assert_eq!(skip(crate::logging::capture::lines()), 1, "loga 1x por episódio");
         // A janela de 1 h andou: volta a ler, e um novo aperto loga de novo.
         tokio::time::advance(std::time::Duration::from_secs(3601)).await;
         a.refresh(&mock, 2, &[]).await;
@@ -1879,7 +1879,7 @@ mod tests {
         handle.with(|s| s.orders_due = true).await;
         a.refresh(&mock, 3, &[]).await;
         assert_eq!(count(&mock, "get_ge_orders"), 1);
-        assert_eq!(skip(crate::live_log::take_captured()), 1);
+        assert_eq!(skip(crate::logging::capture::lines()), 1);
     }
 }
 

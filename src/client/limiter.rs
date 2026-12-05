@@ -437,7 +437,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn limiter_429_drains_bucket_and_pauses() {
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         let budget = RateBudget::new();
         budget.on_429(Bucket::Action);
         let t0 = Instant::now();
@@ -453,10 +453,10 @@ mod tests {
         // Log no máximo 1x por minuto por balde.
         budget.on_429(Bucket::Action);
         let n = |l: &[String]| l.iter().filter(|x| x.contains("limitador") && x.contains("429")).count();
-        assert_eq!(n(&crate::live_log::take_captured()), 1);
+        assert_eq!(n(&crate::logging::capture::lines()), 1);
         tokio::time::advance(Duration::from_secs(61)).await;
         budget.on_429(Bucket::Action);
-        assert_eq!(n(&crate::live_log::take_captured()), 1);
+        assert_eq!(n(&crate::logging::capture::lines()), 1);
         assert_eq!(budget.drained(Bucket::Action), 3);
     }
 
@@ -568,21 +568,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn usage_logged_every_ten_minutes_with_hourly_counts_and_longest_wait() {
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         let b = RateBudget::new();
         for _ in 0..3 { b.acquire_request(Bucket::Data).await; }
         b.on_429_retry_after(Bucket::Action, Some(Duration::from_secs(20)));
         b.acquire(Bucket::Action).await; // espera ~20 s
         let usage = |l: &[String]| l.iter().filter(|x| x.contains("limitador: última hora")).cloned().collect::<Vec<_>>();
-        assert!(usage(&crate::live_log::take_captured()).is_empty(), "antes de 10 min, nada");
+        assert!(usage(&crate::logging::capture::lines()).is_empty(), "antes de 10 min, nada");
         tokio::time::advance(Duration::from_secs(10 * 60)).await;
         b.acquire(Bucket::Data).await;
-        let lines = usage(&crate::live_log::take_captured());
+        let lines = usage(&crate::logging::capture::lines());
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("dados 4/1580") && lines[0].contains("ação 1/3950"), "{}", lines[0]);
         assert!(lines[0].contains("maior espera 20."), "{}", lines[0]);
         b.acquire(Bucket::Data).await;
-        assert!(usage(&crate::live_log::take_captured()).is_empty(), "1x a cada 10 min");
+        assert!(usage(&crate::logging::capture::lines()).is_empty(), "1x a cada 10 min");
     }
 
     #[tokio::test(start_paused = true)]

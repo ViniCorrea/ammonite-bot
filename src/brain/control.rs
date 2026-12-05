@@ -385,18 +385,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let missing = dir.path().join("nao_existe.json");
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         let c1 = Control::load_or_default(&missing);
         assert_eq!(c1, Control::default());
-        let logs = crate::live_log::take_captured();
+        let logs = crate::logging::capture::lines();
         assert!(!logs.is_empty(), "esperava log para arquivo ausente");
 
         let corrupt = dir.path().join("control.json");
         std::fs::write(&corrupt, b"{ invalid json !!!").unwrap();
-        crate::live_log::take_captured();
+        crate::logging::capture::start();
         let c2 = Control::load_or_default(&corrupt);
         assert_eq!(c2, Control::default());
-        let logs = crate::live_log::take_captured();
+        let logs = crate::logging::capture::lines();
         assert!(!logs.is_empty(), "esperava log para arquivo corrompido");
     }
 

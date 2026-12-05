@@ -156,6 +156,12 @@ struct LogFile(Option<Mutex<RollingFileAppender>>);
 
 impl LogFile {
     fn open(dir: &Path, prefix: &str, suffix: &str) -> Self {
+        // Caminho absoluto: o appender grava no link `atual.*` o caminho como o recebeu, e um
+        // relativo seria resolvido a partir da pasta do próprio link. Criar antes também evita o
+        // erro que a limpeza imprime na primeira execução. Se algo falhar, o `build` relata.
+        let dir = &std::fs::create_dir_all(dir)
+            .and_then(|()| dir.canonicalize())
+            .unwrap_or_else(|_| dir.to_path_buf());
         let built = Builder::new()
             .rotation(Rotation::DAILY)
             .filename_prefix(prefix)
@@ -417,6 +423,17 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("live.")).count();
         assert!(dated <= KEEP_FILES, "{dated}");
         assert!(text(&dir).contains("novo"));
+    }
+
+    // Em produção a pasta é relativa (`logs/diario`); os links têm de resolver mesmo assim.
+    #[test]
+    fn current_file_links_work_with_a_relative_dir() {
+        let dir = std::path::PathBuf::from(format!("target/test-logs-{}/diario", std::process::id()));
+        with_default(subscriber(&dir, None), || info!("relativo"));
+        let (t, j) = (text(&dir), json_lines(&dir));
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        assert!(t.contains("relativo"), "atual.log quebrado: {t:?}");
+        assert_eq!(j.len(), 1, "atual.jsonl quebrado");
     }
 
     #[test]

@@ -507,7 +507,7 @@ impl Telemetry {
     }
 }
 
-// Mesmo mecanismo do `live_log::with_character`: o par vive num `task_local`, então o código
+// O par vive num `task_local`, então o código
 // fundo da pilha emite telemetria sem recebê-la por parâmetro.
 tokio::task_local! {
     static CURRENT: (Telemetry, String);
