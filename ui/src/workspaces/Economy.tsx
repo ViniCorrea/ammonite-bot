@@ -3,10 +3,13 @@ import type { JSX } from "react";
 import { useNow } from "@/hooks/useNow";
 import { useI18n } from "@/i18n";
 import { useBot } from "@/state/store";
+import { ByItem } from "./economy/ByItem";
 import { Feed } from "./economy/Feed";
+import { GoldChart } from "./economy/GoldChart";
 import { Kpis } from "./economy/Kpis";
 import { Orders } from "./economy/Orders";
 import { shortTime } from "./economy/parts";
+import { Waiting } from "./economy/Waiting";
 
 export function Economy(): JSX.Element | null {
   const data = useBot((s) => s.data);
@@ -36,9 +39,14 @@ export function Economy(): JSX.Element | null {
           </p>
         )}
         <Kpis economy={economy} />
+        <GoldChart economy={economy} now={now} />
         <div className="grid items-start gap-4 min-[1100px]:grid-cols-[1.5fr_1fr]">
           <Orders orders={economy.orders} now={now} />
           <Feed trades={economy.trades} />
+        </div>
+        <div className="grid items-start gap-4 min-[1100px]:grid-cols-[1.5fr_1fr]">
+          <ByItem items={economy.items} />
+          <Waiting pending={economy.pending} merchants={economy.merchants} now={now} />
         </div>
       </div>
     </div>

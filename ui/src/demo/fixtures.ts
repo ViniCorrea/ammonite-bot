@@ -1,3 +1,4 @@
+import type { EconomyView } from "@/protocol/EconomyView";
 import { emptyEconomy } from "@/lib/economy";
 // Dados inventados e tipados, para os testes e para o modo demo (só em desenvolvimento).
 import type { CharacterView } from "@/protocol/CharacterView";
@@ -181,6 +182,73 @@ function history(name: string, cycle: Cycle, from: number, to: number, failures:
 }
 
 /** Conta inventada com um personagem em cada situação que a tela Fleet precisa mostrar. */
+/** Dados inventados da aba Economia, só para o modo demo e capturas de tela. */
+function demoEconomy(now: number): EconomyView {
+  const at = (hoursAgo: number) => new Date(now - hoursAgo * 3_600_000).toISOString();
+  // A série termina no total do cartão (banco 5.074 + personagens 441).
+  const wave = (i: number) => 3_200 + i * 18 + Math.sin(i * 0.21) * 220 + (i > 70 ? 600 : 0);
+  const gold = Array.from({ length: 120 }, (_, i) => {
+    const hoursAgo = (119 - i) * 1.4;
+    return { at: at(hoursAgo), total: Math.round(wave(i) - wave(119) + 5_515) };
+  });
+  const order = (id: string, code: string, quantity: number, price: number, rival: number | null, typical: number | null, hours: number) => ({
+    id,
+    code,
+    quantity,
+    price,
+    rival,
+    typical,
+    created_at: at(hours),
+    overpriced: typical !== null && price > 1.5 * typical,
+    undercut: rival !== null && rival < price,
+    wont_cancel: hours > 20,
+  });
+  return emptyEconomy({
+    as_of: at(0.05),
+    bank_gold: 5_074,
+    hand_gold: 441,
+    spent_today: 62,
+    daily_cap: 200,
+    bank_slots: 50,
+    bank_slots_used: 31,
+    next_expansion_cost: 3_500,
+    sold_7d: 862,
+    bought_7d: 523,
+    listed_asking: 7_190,
+    listed_typical: 3_360,
+    unpriced_orders: 2,
+    gold_day: gold.slice(-18),
+    gold_all: gold,
+    orders: [
+      order("o1", "emerald", 1, 2_497, 1_999, 900, 9),
+      order("o2", "sapphire", 1, 2_496, 2_495, null, 9),
+      order("o3", "topaz", 1, 1_350, 2_496, 900, 8),
+      order("o4", "iron_bar", 1, 269, 260, 261, 90),
+      order("o5", "apprentice_gloves", 1, 146, 60, null, 160),
+    ],
+    trades: [
+      { at: at(2), kind: "sold", code: "steel_bar", quantity: 2, price: 150, total: 300, character: "Vang_Miner", reason: { key: "surplus", item: null } },
+      { at: at(9), kind: "cancelled", code: "sap", quantity: 9, price: null, total: 0, character: "Vang_Smith", reason: { key: "undercut", item: null } },
+      { at: at(26), kind: "bought", code: "copper_bar", quantity: 4, price: 9, total: 36, character: "Vang_Smith", reason: { key: "gear_buy", item: "copper_helmet" } },
+      { at: at(26.1), kind: "withdrew", code: null, quantity: 0, price: null, total: 36, character: "Vang_Smith", reason: { key: "withdraw", item: "copper_bar" } },
+      { at: at(51), kind: "sold", code: "diamond_stone", quantity: 1, price: 461, total: 461, character: null, reason: null },
+      { at: at(75), kind: "npc_sold", code: "egg", quantity: 6, price: 2, total: 12, character: "Vang_Wood", reason: { key: "surplus", item: null } },
+      { at: at(100), kind: "bought", code: "feather_coat", quantity: 1, price: 13, total: 13, character: null, reason: null },
+    ],
+    items: [
+      { code: "diamond_stone", sold_qty: 1, sold_gold: 461, bought_qty: 0, bought_gold: 0 },
+      { code: "steel_bar", sold_qty: 2, sold_gold: 300, bought_qty: 0, bought_gold: 0 },
+      { code: "copper_bar", sold_qty: 0, sold_gold: 0, bought_qty: 14, bought_gold: 126 },
+      { code: "ash_plank", sold_qty: 5, sold_gold: 95, bought_qty: 0, bought_gold: 0 },
+    ],
+    pending: [
+      { id: "p1", source: "achievement", description: "Achievement reward", gold: 0, items: [{ code: "golden_egg", quantity: 2 }] },
+      { id: "p2", source: "achievement", description: "Achievement reward", gold: 0, items: [{ code: "apple", quantity: 10 }] },
+    ],
+    merchants: [{ code: "herbal_merchant", expires_at: at(-0.4) }],
+  });
+}
+
 export function demoSnapshot(now: number): Snapshot {
   const minute = 60_000;
   const start = now - 60 * minute;
@@ -320,6 +388,7 @@ export function demoSnapshot(now: number): Snapshot {
   });
 
   return snapshot({
+    economy: demoEconomy(now),
     bot: { state: "running", since: new Date(start).toISOString(), ended: null },
     seq: recent.length * 3 + 1,
     account: {

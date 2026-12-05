@@ -2,7 +2,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { snapshot } from "@/demo/fixtures";
-import { emptyEconomy } from "@/lib/economy";
+import { emptyEconomy, goldMarkers, goldSeries } from "@/lib/economy";
 import type { EconomyView } from "@/protocol/EconomyView";
 import type { OrderView } from "@/protocol/OrderView";
 import type { TradeView } from "@/protocol/TradeView";
@@ -11,6 +11,7 @@ import { useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { resetStores } from "@/test/stores";
 import { Economy } from "./Economy";
+import { ByItem } from "./economy/ByItem";
 
 const NOW = Date.parse("2026-12-05T12:00:00.000Z");
 
@@ -160,3 +161,71 @@ it("speaks_portuguese", () => {
   expect(screen.getByRole("group", { name: "Ouro total" })).toBeInTheDocument();
   expect(screen.getByRole("list", { name: "Negócios" })).toBeInTheDocument();
 });
+
+const point = (at: string, total: number) => ({ at, total });
+
+it("the_range_picks_its_series", () => {
+  const e = filled({
+    gold_day: [point("2026-12-05T11:00:00Z", 3)],
+    gold_all: [point("2026-11-01T00:00:00Z", 1), point("2026-12-01T00:00:00Z", 2), point("2026-12-05T11:00:00Z", 3)],
+  });
+  expect(goldSeries(e, "day", NOW).map((p) => p.total)).toEqual([3]);
+  expect(goldSeries(e, "week", NOW).map((p) => p.total)).toEqual([2, 3]);
+  expect(goldSeries(e, "all", NOW).map((p) => p.total)).toEqual([1, 2, 3]);
+});
+
+it("only_sales_and_buys_inside_the_series_become_markers_on_the_line", () => {
+  const series = goldSeries(filled({ gold_all: [point("2026-12-05T08:00:00Z", 100), point("2026-12-05T10:30:00Z", 200)] }), "all", NOW);
+  const markers = goldMarkers(
+    [
+      trade({ at: "2026-12-05T11:00:00Z" }),
+      trade({ at: "2026-12-05T09:00:00Z", kind: "bought" }),
+      trade({ at: "2026-12-05T07:00:00Z" }),
+      trade({ at: "2026-12-05T09:30:00Z", kind: "cancelled" }),
+    ],
+    series,
+  );
+  expect(markers.map((m) => [m.side, m.total])).toEqual([["in", 200], ["out", 100]]);
+});
+
+it("the_chart_says_recording_starts_now_and_switches_range", async () => {
+  const user = userEvent.setup();
+  seed(filled());
+  expect(screen.getByText("Recording starts now. The line appears after a few market readings.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "7 days" })).toHaveAttribute("aria-pressed", "true");
+  await user.click(screen.getByRole("button", { name: "24 hours" }));
+  expect(screen.getByRole("button", { name: "24 hours" })).toHaveAttribute("aria-pressed", "true");
+});
+
+it("totals_by_item_show_in_out_and_average_price", () => {
+  seed(filled({ items: [{ code: "copper_bar", sold_qty: 4, sold_gold: 100, bought_qty: 0, bought_gold: 0 }] }));
+  const row = within(screen.getByRole("table", { name: "By item" })).getByRole("row", { name: /Copper bar/ });
+  expect(row).toHaveTextContent("100");
+  expect(row).toHaveTextContent("25");
+  expect(within(row).getAllByText("—").length).toBeGreaterThan(0);
+});
+
+it("lists_rewards_and_merchants_here_now_and_hides_expired_ones", () => {
+  seed(
+    filled({
+      pending: [{ id: "p1", source: "achievement", description: "Reward", gold: 0, items: [{ code: "golden_egg", quantity: 2 }] }],
+      merchants: [
+        { code: "herbal_merchant", expires_at: "2026-12-05T12:30:00Z" },
+        { code: "gemstone_merchant", expires_at: "2026-12-05T11:00:00Z" },
+      ],
+    }),
+  );
+  expect(screen.getByText(/2× Golden egg/)).toBeInTheDocument();
+  expect(screen.getByText("Herbal merchant")).toBeInTheDocument();
+  expect(screen.getByText(/30m left/)).toBeInTheDocument();
+  expect(screen.queryByText("Gemstone merchant")).not.toBeInTheDocument();
+});
+
+it("an_empty_item_cell_is_not_painted_as_money", () => {
+  render(<ByItem items={[{ code: "egg", sold_qty: 0, sold_gold: 0, bought_qty: 1, bought_gold: 5 }]} />);
+  const cells = screen.getAllByRole("cell");
+  expect(cells[2]).toHaveTextContent("—");
+  expect(cells[2]).not.toHaveClass("text-status-good");
+  expect(cells[5]).toHaveClass("text-status-warning");
+});
+
