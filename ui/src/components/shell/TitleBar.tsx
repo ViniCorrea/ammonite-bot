@@ -39,7 +39,7 @@ export function TitleBar() {
       )}
     >
       <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
-        <img src={logo} alt="" className="size-[18px]" />
+        <img src={logo} alt="" draggable={false} className="size-[18px]" />
         <Wordmark />
         <span aria-hidden className="text-white/15">
           /

@@ -78,7 +78,7 @@ async fn main() {
     };
     let is_verify = args.get(1).map(String::as_str) == Some("verify");
     // `live` roda TODOS os personagens (estado de conta compartilhado e revisado — a trava
-    // provisória AMMONITE_ALLOW_UNSAFE_MULTI saiu na review final da slice 5); REPL e verify
+    // provisória ARTIFACTSMMO_ALLOW_UNSAFE_MULTI saiu na review final da slice 5); REPL e verify
     // avisam que usam só o primeiro.
     if !matches!(boot_mode, BootMode::Live { .. })
         && let Some(n) = ignored_extra_notice(&specs, if is_verify { "verify" } else { "REPL" })

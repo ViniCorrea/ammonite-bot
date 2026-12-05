@@ -197,7 +197,7 @@ Formato (até 5 personagens; papel sem distinção de maiúsculas; sem papel = `
 AMMONITE_CHARACTERS=Vangorime:fighter,Vang_Miner:miner,Vang_Wood:woodcutter,Vang_Smith:crafter,Vang_Blade:fighter
 ```
 
-No `live`, cada personagem roda com `CharacterProfile::for_role(papel)` sob o supervisor; REPL e `verify` usam só o primeiro. Não há mais trava para vários personagens (a antiga `AMMONITE_ALLOW_UNSAFE_MULTI` saiu): o estado de conta é compartilhado (teto/reserva de ouro, banco, ordens, quadro de pedidos).
+No `live`, cada personagem roda com `CharacterProfile::for_role(papel)` sob o supervisor; REPL e `verify` usam só o primeiro. Não há mais trava para vários personagens (a antiga `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI` saiu): o estado de conta é compartilhado (teto/reserva de ouro, banco, ordens, quadro de pedidos).
 
 Para os 5 personagens, compile em modo release — o modo debug do resolvedor/estimador por tick pesa com 5 laços e o limitador de taxa:
 

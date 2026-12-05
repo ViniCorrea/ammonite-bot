@@ -41,6 +41,11 @@ it("shows_the_app_name", () => {
   expect(screen.getByRole("img", { name: "AMMOnite" })).toBeInTheDocument();
 });
 
+it("title_bar_logo_cannot_be_dragged_as_an_image", () => {
+  const { container } = renderApp();
+  expect(container.querySelector("header img")).toHaveAttribute("draggable", "false");
+});
+
 it("strict_mode_leaves_exactly_one_socket_open", () => {
   renderApp();
   expect(FakeSocket.open()).toHaveLength(1);
