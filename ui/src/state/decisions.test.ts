@@ -81,10 +81,11 @@ it("a_new_snapshot_clears_the_histories", () => {
   expect(store().data?.decisions).toEqual({});
 });
 
-it("a_selection_that_left_the_history_goes_to_the_oldest_kept", () => {
+it("an_inspected_decision_that_left_the_history_stays_on_screen", () => {
   const list = [decision(5), decision(6), decision(7)];
   expect(selectDecision(list, null)?.id).toBe(7);
-  expect(selectDecision(list, 6)?.id).toBe(6);
-  expect(selectDecision(list, 2)?.id).toBe(5);
+  // Ainda no histórico: vale a cópia atual (com o resultado).
+  expect(selectDecision(list, decision(6, { label: "velha" }))?.label).toBe("passo 6");
+  expect(selectDecision(list, decision(2))?.id).toBe(2);
   expect(selectDecision([], null)).toBeNull();
 });

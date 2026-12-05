@@ -16,6 +16,8 @@ struct Focus<'a> {
     item: Option<&'a str>,
     resource: Option<&'a str>,
     monster: Option<&'a str>,
+    /// O que a ação está comprando (vence a origem normal do ingrediente).
+    buy: Option<&'a str>,
 }
 
 fn names(list: &[(String, i32)]) -> String {
@@ -70,7 +72,7 @@ fn focus(c: &Candidate) -> Focus<'_> {
         Candidate::GearCraft { code, .. } | Candidate::TaskCraft { code, .. } => f.item = Some(code),
         Candidate::GearGather { code, .. } | Candidate::TaskGather { code, .. } => f.resource = Some(code),
         Candidate::GearHunt { item, .. } => f.item = Some(item),
-        Candidate::BuyItem { item, .. } => f.item = Some(item),
+        Candidate::BuyItem { item, .. } => f.buy = Some(item),
         Candidate::Train { action, .. } | Candidate::RoleTrain { step: RoleTrainStep::Act(action), .. } => match action {
             TrainAction::Craft { item, .. } => f.item = Some(item),
             TrainAction::Gather { resource, .. } => f.resource = Some(resource),
@@ -82,7 +84,8 @@ fn focus(c: &Candidate) -> Focus<'_> {
         },
         Candidate::Achieve { step } => match step {
             AchieveStep::Gather { resource, .. } => f.resource = Some(resource),
-            AchieveStep::Craft { item, .. } | AchieveStep::Buy { item, .. } => f.item = Some(item),
+            AchieveStep::Craft { item, .. } => f.item = Some(item),
+            AchieveStep::Buy { item, .. } => f.buy = Some(item),
             AchieveStep::Fight { monster, .. } => f.monster = Some(monster),
             _ => {}
         },
@@ -110,7 +113,8 @@ impl Walk<'_, '_> {
 
     // Os ingredientes de `crafts` receitas de `item`, em pré-ordem. Conta o estoque como ele é
     // (um ingrediente usado em dois ramos aparece nos dois): é um desenho, não o resolvedor.
-    // PERF: uma passada pela árvore de receitas (≤ ~20 nós); só com a telemetria ligada.
+    // PERF: uma passada pela árvore de receitas (dezenas de nós no pior caso, cada um varre os
+    // recursos); só com a telemetria ligada.
     fn ingredients(&mut self, item: &str, need: i32, depth: u32) {
         let k = self.s.knowledge;
         let Some(recipe) = k.recipe(item) else { return };
@@ -125,34 +129,51 @@ impl Walk<'_, '_> {
             let resource = k.resources().filter(|r| r.drops.iter().any(|d| d.code == ing.code))
                 .map(|r| r.code.as_str()).min();
             let hunt = self.hunts.get(&ing.code).map(|h| h.monster.as_str());
+            // O recurso que a ação usa vence o primeiro em ordem alfabética (gemas saem de vários).
+            let worked = self.focus.resource.filter(|f| {
+                k.resources().any(|r| r.code == *f && r.drops.iter().any(|d| d.code == ing.code))
+            });
+            let resource = worked.or(resource);
+            let buying = self.focus.buy == Some(ing.code.as_str());
             let (kind, label) = match (craftable, resource, hunt) {
+                _ if buying => ("buy", ing.code.clone()),
                 (true, _, _) => ("item", ing.code.clone()),
                 (false, Some(r), _) => ("gather", format!("{} ({r})", ing.code)),
                 (false, None, Some(m)) => ("hunt", format!("{} ({m})", ing.code)),
                 (false, None, None) => ("missing", ing.code.clone()),
             };
-            let active = self.focus.item == Some(ing.code.as_str())
-                || (kind == "gather" && self.focus.resource.is_some()
-                    && k.resources().any(|r| Some(r.code.as_str()) == self.focus.resource && r.drops.iter().any(|d| d.code == ing.code)))
+            let active = buying
+                || self.focus.item == Some(ing.code.as_str())
+                || (kind == "gather" && worked.is_some())
                 || (kind == "hunt" && self.focus.monster.is_some() && self.focus.monster == hunt);
             self.out.push(ChainNode { have: Some(have), need: Some(want), active, ..node(depth, kind, label) });
-            if craftable && have < want {
+            if craftable && !buying && have < want {
                 self.ingredients(&ing.code, want - have, depth + 1);
             }
         }
     }
 
+    // Conquista de craft/reciclagem: conta CRAFTS, então o produto em estoque não é progresso —
+    // o nó mostra só quanto falta.
+    fn goal_crafts(&mut self, depth: u32, item: &str, remaining: i32) {
+        let active = self.focus.item == Some(item) || self.focus.buy == Some(item);
+        self.out.push(ChainNode { need: Some(remaining), active, ..node(depth, "item", item) });
+        self.ingredients(item, remaining, depth + 1);
+    }
+
     // Um item-objetivo e a cadeia dele.
     fn goal_item(&mut self, depth: u32, kind: &str, item: &str, qty: i32) {
         let have = self.owned(item);
-        let active = self.focus.item == Some(item);
+        let active = self.focus.item == Some(item) || self.focus.buy == Some(item);
         self.out.push(ChainNode { have: Some(have), need: Some(qty), active, ..node(depth, kind, item) });
         self.ingredients(item, (qty - have).max(1), depth + 1);
     }
 }
 
-/// A cadeia que a ação escolhida serve, de cima para baixo. Vazia quando ela não serve objetivo
-/// nenhum (descansar, depositar, vender...).
+/// A cadeia que a ação escolhida serve, de cima para baixo. Vazia quando não há cadeia a desenhar
+/// (descansar, depositar, vender...).
+// PERF: refaz a tabela de caça e a meta de gear (simulações) que `decide` já calculou, mesmo para
+// ações sem cadeia; passar o cache do tick evitaria. Irrelevante sob o cooldown.
 pub fn chain(s: &WorldState, chosen: &Candidate) -> Vec<ChainNode> {
     let mut walk = Walk { s, hunts: hunts_for(s), focus: focus(chosen), out: Vec::new() };
     match chosen {
@@ -168,8 +189,8 @@ pub fn chain(s: &WorldState, chosen: &Candidate) -> Vec<ChainNode> {
             }
         }
         Candidate::TaskGather { .. } | Candidate::TaskCraft { .. } | Candidate::TradeTask { .. }
-        | Candidate::CompleteTask { .. } | Candidate::CancelTask { .. } => task(&mut walk),
-        Candidate::Fight { code, .. } if s.task.is_some_and(|t| t.code == code && !t.is_done()) => task(&mut walk),
+        | Candidate::CompleteTask { .. } | Candidate::CancelTask { .. } => task(&mut walk, 0),
+        Candidate::Fight { code, .. } if s.task.is_some_and(|t| t.code == code && !t.is_done()) => task(&mut walk, 0),
         Candidate::RoleTrain { skill, .. } => walk.out.push(ChainNode { active: true, ..node(0, "role", skill.clone()) }),
         Candidate::FulfillRequest { item, qty, .. } => walk.goal_item(0, "request", item, *qty),
         _ => {}
@@ -177,10 +198,10 @@ pub fn chain(s: &WorldState, chosen: &Candidate) -> Vec<ChainNode> {
     walk.out
 }
 
-fn task(walk: &mut Walk) {
+fn task(walk: &mut Walk, depth: u32) {
     let Some(t) = walk.s.task else { return };
-    walk.out.push(ChainNode { have: Some(t.progress), need: Some(t.total), active: true, ..node(0, "task", t.code) });
-    walk.ingredients(t.code, (t.total - t.progress).max(0), 1);
+    walk.out.push(ChainNode { have: Some(t.progress), need: Some(t.total), active: true, ..node(depth, "task", t.code) });
+    walk.ingredients(t.code, (t.total - t.progress).max(0), depth + 1);
 }
 
 fn achievement(walk: &mut Walk, step: &AchieveStep) {
@@ -203,20 +224,22 @@ fn achievement(walk: &mut Walk, step: &AchieveStep) {
             walk.goal_item(2, "gear", &gear.item, 1);
         } else if let AchieveStep::Train { skill, .. } = step {
             walk.out.push(ChainNode { active: true, ..node(2, "train", skill.clone()) });
+        } else if let AchieveStep::Fight { monster, .. } = step {
+            // Pré-requisito de nível (ou skill) servido por luta: mostra qual.
+            walk.out.push(ChainNode { active: true, ..node(2, "fight", monster.clone()) });
         }
         return;
     }
     match &goal.kind {
-        WorkKind::Craft { item } | WorkKind::Use { item } | WorkKind::Recycle { item } => {
-            walk.goal_item(1, "item", item, gv.remaining.max(1))
-        }
+        WorkKind::Craft { item } | WorkKind::Recycle { item } => walk.goal_crafts(1, item, gv.remaining.max(1)),
+        WorkKind::Use { item } => walk.goal_item(1, "item", item, gv.remaining.max(1)),
         WorkKind::Kill { monster } | WorkKind::Drop { monster, .. } => {
             walk.out.push(ChainNode { active: true, ..node(1, "fight", monster.clone()) })
         }
         WorkKind::Gather { resource, .. } => walk.out.push(ChainNode { active: true, ..node(1, "gather", resource.clone()) }),
         WorkKind::NpcBuy { item, .. } => walk.out.push(ChainNode { active: true, ..node(1, "buy", item.clone()) }),
         WorkKind::NpcSell { item, .. } => walk.out.push(ChainNode { active: true, ..node(1, "sell", item.clone()) }),
-        WorkKind::Tasks => task(walk),
+        WorkKind::Tasks => task(walk, 1),
         WorkKind::LevelUp | WorkKind::Done | WorkKind::Unblock => {}
     }
 }

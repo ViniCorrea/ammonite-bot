@@ -787,6 +787,32 @@ mod tests {
         assert!(c[1..].iter().all(|n| n.rate.is_none()));
     }
 
+    // A conquista conta CRAFTS: o estoque do produto não pode parecer progresso.
+    #[test]
+    fn chain_of_a_craft_goal_ignores_the_product_in_stock() {
+        use crate::brain::trace::chain;
+        let mut s = sword_state(Some(goal(WorkKind::Craft { item: "copper_bar".into() }, None)));
+        s.bank_all = leak(vec![ItemStack { code: "copper_bar".into(), quantity: 50 }]);
+        let c = chain(&s, &Candidate::Achieve { step: achieve_of(&s).unwrap() });
+        assert_eq!((c[1].kind.as_str(), c[1].have, c[1].need), ("item", None, Some(10)), "{c:?}");
+        assert_eq!((c[2].kind.as_str(), c[2].need.unwrap() > 0, c[2].active), ("gather", true, true), "{c:?}");
+    }
+
+    #[test]
+    fn chain_nests_a_task_under_its_achievement_and_shows_the_level_fight() {
+        use crate::brain::trace::chain;
+        let mut s = sword_state(Some(goal(WorkKind::Tasks, None)));
+        s.task = Some(crate::models::ActiveTask { code: "wolf", kind: None, progress: 1, total: 5 });
+        let step = AchieveStep::Fight { monster: "wolf".into(), tile: (4, 0) };
+        let c = chain(&s, &Candidate::Achieve { step: step.clone() });
+        assert_eq!(c.iter().map(|n| (n.depth, n.kind.as_str())).collect::<Vec<_>>(), vec![(0, "achievement"), (1, "task")]);
+
+        let lvl = goal(WorkKind::Unblock, Some(Prereq::LevelCharacter { name: "hero".into(), level: 5 }));
+        let c = chain(&sword_state(Some(lvl)), &Candidate::Achieve { step });
+        let got: Vec<_> = c.iter().map(|n| (n.depth, n.kind.as_str(), n.label.as_str(), n.active)).collect();
+        assert_eq!(got[1..], [(1, "prereq_level", "5", false), (2, "fight", "wolf", true)]);
+    }
+
     #[test]
     fn a_gear_prerequisite_nothing_can_reach_is_stuck() {
         let mut s = stick_hero(pool(&[("wooden_stick", Source::Worn)]), &[]);

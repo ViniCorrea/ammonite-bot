@@ -21,8 +21,11 @@ export function mergeDecisions(live: DecisionView[], fetched: DecisionView[]): D
   return [...byId.values()].sort((a, b) => a.id - b.id).slice(-DECISION_CAP);
 }
 
-/** `null` segue a mais nova; uma escolhida que saiu do histórico vira a mais antiga que restou. */
-export function selectDecision(list: DecisionView[], selected: number | null): DecisionView | null {
-  if (selected === null) return list[list.length - 1] ?? null;
-  return list.find((d) => d.id === selected) ?? list[0] ?? null;
+/**
+ * `null` segue a mais nova. Uma inspecionada que saiu do histórico continua na tela (a cópia
+ * guardada): inspecionar nunca pula sozinho.
+ */
+export function selectDecision(list: DecisionView[], held: DecisionView | null): DecisionView | null {
+  if (held === null) return list[list.length - 1] ?? null;
+  return list.find((d) => d.id === held.id) ?? held;
 }

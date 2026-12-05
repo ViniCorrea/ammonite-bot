@@ -26,8 +26,8 @@ export function DecisionsView({ name }: { name: string }) {
   const list = useBot((s) => s.data?.decisions[name]) ?? NONE;
   const [loading, setLoading] = useState<"loading" | "done" | "failed">("loading");
   const [attempt, setAttempt] = useState(0);
-  const [selected, setSelected] = useState<number | null>(null);
-  const shown = selectDecision(list, selected);
+  const [held, setHeld] = useState<DecisionView | null>(null);
+  const shown = selectDecision(list, held);
 
   useEffect(() => {
     let cancelled = false;
@@ -52,9 +52,9 @@ export function DecisionsView({ name }: { name: string }) {
   const at = shown ? list.findIndex((d) => d.id === shown.id) : -1;
   const step = (by: -1 | 1) => {
     // Em "ao vivo" não há para onde avançar; avançar até a última não religa o "ao vivo".
-    if (by === 1 && selected === null) return;
+    if (by === 1 && held === null) return;
     const next = list[at + by];
-    if (next) setSelected(next.id);
+    if (next) setHeld(next);
   };
 
   useEffect(() => {
@@ -96,12 +96,12 @@ export function DecisionsView({ name }: { name: string }) {
         <HistoryStrip
           list={list}
           shown={shown}
-          following={selected === null}
-          onSelect={setSelected}
+          following={held === null}
+          onSelect={(id) => setHeld(list.find((d) => d.id === id) ?? null)}
           onStep={step}
-          onLive={() => setSelected(null)}
+          onLive={() => setHeld(null)}
         />
-        <Summary d={shown} />
+        <Summary d={shown} dropped={at === -1} />
         {loading === "failed" && (
           <p role="status" className="flex items-center gap-2 text-[12px] text-status-warning">
             {t.decisions.failed}
@@ -122,7 +122,7 @@ export function DecisionsView({ name }: { name: string }) {
                 <ChainTree nodes={shown.chain} />
               ) : (
                 <p className="text-muted-foreground">
-                  {shown.source === "contest" ? t.decisions.noGoal : t.decisions.noContest}
+                  {shown.source === "proof" ? t.decisions.noContest : t.decisions.noGoal}
                 </p>
               )}
             </Panel>
@@ -142,7 +142,7 @@ export function DecisionsView({ name }: { name: string }) {
   );
 }
 
-function Summary({ d }: { d: DecisionView }) {
+function Summary({ d, dropped }: { d: DecisionView; dropped: boolean }) {
   const { lang, t } = useI18n();
   const pct = (a: number, b: number) => (b > 0 ? `${Math.round((a / b) * 100)}%` : "—");
   const time = Date.parse(d.at);
@@ -159,6 +159,7 @@ function Summary({ d }: { d: DecisionView }) {
           {d.outcome.message}
         </span>
       )}
+      {dropped && <span className="text-muted-foreground">({t.decisions.dropped})</span>}
       <span className="ml-auto tabular-nums text-muted-foreground">
         {t.detail.hp} {pct(d.hp, d.max_hp)} · {t.decisions.bag} {pct(d.bag_used, d.bag_max)} · {t.detail.position(d.x, d.y)}
       </span>

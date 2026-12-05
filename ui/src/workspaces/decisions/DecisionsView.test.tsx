@@ -105,7 +105,7 @@ it("renders_chain_and_contest_with_the_winner", async () => {
 
 it("an_action_serving_no_goal_says_so", async () => {
   await open([decision(1)]);
-  await waitFor(() => expect(within(chain()).getByText("This action serves no goal.")).toBeInTheDocument());
+  await waitFor(() => expect(within(chain()).getByText("No goal chain for this action.")).toBeInTheDocument());
 });
 
 it("arrows_and_click_inspect_older_and_live_returns", async () => {
@@ -136,6 +136,42 @@ it("live_follows_new_decisions_but_inspection_stays", async () => {
   expect(shown()).toHaveTextContent("Rest");
   made(3, decision(5, { label: "Fight" }));
   expect(shown()).toHaveTextContent("Rest");
+});
+
+it("an_inspected_entry_does_not_move_when_it_leaves_the_history", async () => {
+  const user = userEvent.setup();
+  await open(Array.from({ length: 100 }, (_, i) => decision(i + 1, { label: i === 0 ? "Fight" : "Rest" })));
+  await waitFor(() => expect(shown()).toHaveTextContent("Rest"));
+  const strip = screen.getByRole("group", { name: "Decision history" });
+  await user.click(within(strip).getAllByRole("button")[0]);
+  made(2, decision(101));
+  made(3, decision(102));
+  expect(shown()).toHaveTextContent("Fight");
+  expect(shown()).toHaveTextContent("no longer in the history");
+  expect(within(strip).getAllByRole("button")[0]).toHaveAttribute("tabindex", "0");
+  await user.keyboard("{ArrowRight}");
+  expect(shown()).toHaveTextContent("Rest");
+  expect(shown()).not.toHaveTextContent("no longer in the history");
+});
+
+it("a_wait_after_a_contest_shows_what_was_scored", async () => {
+  await open([
+    decision(1, {
+      source: "wait",
+      label: "spend_refused",
+      options: [{ kind: "BuyItem", target: "3× feather", score: 0.59, chosen: true }],
+      chain: [node(0, "gear", "iron_sword", { have: 0, need: 1 })],
+      outcome: { ok: false, message: null },
+    }),
+  ]);
+  await waitFor(() => expect(within(contest()).getByRole("listitem")).toHaveTextContent("3× feather"));
+  expect(within(chain()).getByRole("listitem")).toHaveTextContent("iron_sword");
+  expect(contest()).not.toHaveTextContent("No contest");
+});
+
+it("a_craft_goal_shows_how_many_are_left", async () => {
+  await open([decision(1, { chain: [node(0, "item", "copper_bar", { need: 10 })] })]);
+  await waitFor(() => expect(within(chain()).getByRole("listitem")).toHaveTextContent("×10"));
 });
 
 it("wait_and_proof_entries_show_a_label_without_contest", async () => {

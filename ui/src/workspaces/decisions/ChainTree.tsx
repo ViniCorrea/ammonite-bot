@@ -29,6 +29,7 @@ export function ChainTree({ nodes }: { nodes: ChainNode[] }) {
               {n.have}/{n.need}
             </span>
           )}
+          {n.have === null && n.need !== null && <span className="shrink-0 tabular-nums text-muted-foreground">×{n.need}</span>}
           {n.rate !== null && <span className="shrink-0 tabular-nums text-muted-foreground">{t.decisions.rate(rate(n.rate))}</span>}
           {n.active && (
             <span className="flex shrink-0 items-center gap-0.5 text-primary">

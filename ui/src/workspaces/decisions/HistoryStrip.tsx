@@ -44,7 +44,7 @@ export function HistoryStrip({ list, shown, following, onSelect, onStep, onLive 
         <ChevronLeft />
       </Button>
       <div ref={strip} role="group" aria-label={t.decisions.historyAria} className="flex h-7 min-w-0 flex-1 items-end gap-px">
-        {list.map((d) => {
+        {list.map((d, i) => {
           const current = d.id === shown.id;
           const result = d.outcome === null ? t.decisions.running : d.outcome.ok ? t.detail.ok : t.detail.failed;
           const name = `${clockTime(Date.parse(d.at))} · ${decisionLabel(d, t, (l) => translateBot(l, lang))} · ${result}`;
@@ -55,7 +55,8 @@ export function HistoryStrip({ list, shown, following, onSelect, onStep, onLive 
               aria-label={name}
               title={name}
               aria-current={current ? "true" : undefined}
-              tabIndex={current ? 0 : -1}
+              // A inspecionada pode ter saído do histórico: aí o Tab entra pela mais antiga.
+              tabIndex={current || (i === 0 && !list.some((x) => x.id === shown.id)) ? 0 : -1}
               onClick={() => onSelect(d.id)}
               className="flex h-full max-w-3 min-w-0 flex-1 items-end rounded-[2px] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring"
             >

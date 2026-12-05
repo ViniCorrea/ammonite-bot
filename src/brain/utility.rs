@@ -1694,7 +1694,7 @@ pub struct Traced {
 }
 
 /// Como `decide` (mesma lista, mesma escolha), guardando os scores usados.
-// PERF: um Vec de ~15 candidatos e um clone da vencedora; só com a telemetria ligada.
+// PERF: um Vec de ~15 candidatos e um clone de cada um para a escolha; só com a telemetria ligada.
 pub fn decide_traced(s: &WorldState) -> Traced {
     let cache = TickCache::new(s);
     let mut scored: Vec<(f64, Candidate)> =
@@ -2595,6 +2595,16 @@ mod tests {
         ]);
         // Rest não serve meta nenhuma.
         assert!(chain(&s, &Candidate::Rest).is_empty());
+    }
+
+    #[test]
+    fn chain_marks_a_purchase_as_a_purchase() {
+        use crate::brain::trace::chain;
+        let k = hunting_world();
+        let s = acquire_state(&k, &[], stick_pool(), (0, 0));
+        let offer = BuyOffer { source: crate::world::market::OfferSource::Npc { npc: "x".into(), tile: (0, 0) }, unit_price: 1, tile: (0, 0) };
+        let c = chain(&s, &Candidate::BuyItem { item: "feather".into(), qty: 3, offer });
+        assert_eq!((c[1].kind.as_str(), c[1].label.as_str(), c[1].active), ("buy", "feather", true), "{c:?}");
     }
 
     #[test]

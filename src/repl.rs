@@ -1,5 +1,5 @@
 use crate::client::{ActionClient, DataClient};
-use protocol::{DecisionOutcome, DecisionSource, DecisionView};
+use protocol::{ChainNode, DecisionOutcome, DecisionSource, DecisionView, OptionView};
 use crate::world::knowledge::Knowledge;
 
 // Um enum é um "tipo soma": um valor que é EXATAMENTE UMA das variantes abaixo.
@@ -536,7 +536,8 @@ fn decision_of(c: &crate::models::Character, tick: usize, source: DecisionSource
         label,
         hp: c.hp,
         max_hp: c.max_hp,
-        bag_used: c.inventory.iter().map(|x| x.quantity).sum(),
+        // A mesma conta do Deposit: com os 20 slots ocupados a mochila está cheia.
+        bag_used: c.room_count() as i32,
         bag_max: c.inventory_max_items,
         x: c.x,
         y: c.y,
@@ -545,12 +546,25 @@ fn decision_of(c: &crate::models::Character, tick: usize, source: DecisionSource
 }
 
 // Um tick que não manda ação nenhuma ainda aparece no histórico, com o motivo (chave fixa que a
-// UI traduz).
-fn record_wait(telemetry: &crate::telemetry::Telemetry, name: &str, c: &crate::models::Character, tick: usize, reason: &str) {
+// UI traduz) e o que foi pontuado: a espera vem depois da disputa.
+#[allow(clippy::too_many_arguments)]
+fn record_wait(
+    telemetry: &crate::telemetry::Telemetry,
+    name: &str,
+    c: &crate::models::Character,
+    tick: usize,
+    reason: &str,
+    mut options: Vec<OptionView>,
+    chain: Vec<ChainNode>,
+) {
     if !telemetry.is_enabled() {
         return;
     }
-    let mut view = decision_of(c, tick, DecisionSource::Wait, reason.to_string());
+    // Nada foi executado: a vencedora (se houve) continua marcada; sem vencedora, nenhuma.
+    if reason == "idle" {
+        options.iter_mut().for_each(|o| o.chosen = false);
+    }
+    let mut view = DecisionView { options, chain, ..decision_of(c, tick, DecisionSource::Wait, reason.to_string()) };
     view.outcome = Some(DecisionOutcome { ok: false, message: None });
     telemetry.decision(name, view);
 }
@@ -1216,7 +1230,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             (crate::brain::utility::decide(&state), Vec::new())
         };
         let Some(candidate) = chosen else {
-            record_wait(&telemetry, name, &character, tick + 1, "idle");
+            record_wait(&telemetry, name, &character, tick + 1, "idle", options, Vec::new());
             idle_attempts += 1;
             if idle_attempts >= IDLE_MAX_RETRIES {
                 log_summary(&StopReason::IdleExhausted, tick, &counts, &character, &economy.summary(clock()).await);
@@ -1240,7 +1254,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         {
             if !account.with(|a| a.requests.claim(tid, name, acct_now)).await {
                 crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) já pego por outro produtor", tick + 1, tid, item));
-                record_wait(&telemetry, name, &character, tick + 1, "claim_taken");
+                record_wait(&telemetry, name, &character, tick + 1, "claim_taken", options, Vec::new());
                 // Sem ação no servidor: pausa de no-op (o próximo tick já não vê o pedido como Open).
                 sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                 continue;
@@ -1274,7 +1288,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         if deposit_suppressed_until.is_some_and(|t| tick < t)
             && matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. })
         {
-            record_wait(&telemetry, name, &character, tick + 1, "deposit_suppressed");
+            record_wait(&telemetry, name, &character, tick + 1, "deposit_suppressed", options, chain);
             tick += 1;
             sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
             continue;
@@ -1291,7 +1305,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 tick + 1, candidate, step, crate::brain::economy::MARKET_SKIP_WINDOW
             ));
             economy.on_reserve_refused(&step, tick);
-            record_wait(&telemetry, name, &character, tick + 1, "spend_refused");
+            record_wait(&telemetry, name, &character, tick + 1, "spend_refused", options, chain);
             continue;
         }
         // UI: o tick é o mesmo `[n]` das linhas de log (tick + 1).
@@ -2384,6 +2398,16 @@ mod tests {
         assert_eq!(list.iter().map(|d| d.label.clone()).collect::<Vec<_>>(), started);
     }
 
+    #[test]
+    fn the_recorded_bag_is_as_full_as_the_bot_considers_it() {
+        let inventory: Vec<crate::models::InventorySlot> = (0..20)
+            .map(|i| crate::models::InventorySlot { slot: i, code: format!("c{i}"), quantity: 2 })
+            .collect();
+        let c = Character { inventory, ..character_full_hp(0, 0) };
+        // 20 códigos distintos = slots cheios: o Deposit vê 100%, a tela também.
+        assert_eq!(super::decision_of(&c, 1, protocol::DecisionSource::Contest, String::new()).bag_used, 100);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failed_step_records_the_error() {
         let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
@@ -2405,7 +2429,9 @@ mod tests {
         live_loop_shared(&mock, "hero", &world(), &crate::brain::profile::CharacterProfile::default(), None, &account).await;
         let list = t.decisions("hero").unwrap();
         let first = &list[0];
-        assert_eq!((first.source, first.label.as_str(), first.options.len(), first.chain.len()), (DecisionSource::Wait, "idle", 0, 0));
+        assert_eq!((first.source, first.label.as_str(), first.chain.len()), (DecisionSource::Wait, "idle", 0));
+        // A espera vem da disputa: o que foi pontuado (tudo zero) é a resposta a "por que parado?".
+        assert!(!first.options.is_empty() && first.options.iter().all(|o| !o.chosen && o.score <= 0.0), "{:?}", first.options);
         assert_eq!(first.outcome.as_ref().map(|o| o.ok), Some(false));
     }
 
