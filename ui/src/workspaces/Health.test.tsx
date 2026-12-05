@@ -91,7 +91,7 @@ it("renders_uptime_versions_supervisor_table_and_trips", () => {
       {
         kind: "StepFinished",
         character: "Brom",
-        step: { tick: 10, kind: "fight", label: "Fight", decision: "Fight" },
+        step: { tick: 10, kind: "fight", label: "Fight", decision: "Fight", item: null, flow: null },
         ok: false,
         error_code: 499,
         message: "cooldown active",
@@ -247,7 +247,7 @@ it("includes_fresh_errors_at_exact_minute_boundary_and_sorts_invalid_trip_timest
     {
       kind: "StepFinished",
       character: "Ayla",
-      step: { tick: 1, kind: "fight", label: "Fight", decision: "Fight" },
+      step: { tick: 1, kind: "fight", label: "Fight", decision: "Fight", item: null, flow: null },
       ok: false,
       error_code: 503,
       message: "service unavailable",

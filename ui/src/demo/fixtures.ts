@@ -31,6 +31,9 @@ export function character(over: Partial<CharacterView> = {}): CharacterView {
     goal: null,
     step: null,
     stuck: null,
+    skin: "",
+    layer: "overworld",
+    tile: null,
     ...over,
   };
 }
@@ -124,6 +127,8 @@ const stepInfo = (tick: number, kind: StepKind, label: string, decision: string)
   kind,
   label,
   decision,
+  item: null,
+  flow: null,
 });
 
 type Cycle = [StepKind, string, string, number][];

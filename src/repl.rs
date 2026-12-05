@@ -468,6 +468,9 @@ pub async fn live_loop_shared<C: ActionClient + DataClient>(
     live_loop_with_clock_shared(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account).await.end
 }
 
+// PERF: o corpo do loop é uma máquina de estados enorme; passado por valor pelas camadas de
+// escopo, o debug o copia na pilha a cada uma e estoura os 2 MB de uma thread. `Box::pin` o põe
+// no heap uma vez por execução (uma alocação por partida; nada no caminho quente).
 // Versão de `main` (slice 5, Task 5): como `live_loop_shared`, com a flag de parada cooperativa
 // do processo. Ligada → o loop sai no PRÓXIMO limite de tick (o passo em curso, inclusive uma
 // compra/venda, completa e é lançado no livro), loga o resumo e devolve Finished.
@@ -476,7 +479,7 @@ pub async fn live_loop_until<C: ActionClient + DataClient>(
     max_ticks: Option<usize>, account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
 ) -> crate::supervisor::RunEnd {
     crate::telemetry::scope(account.telemetry().clone(), name,
-        crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account, stop))).await.end
+        crate::live_log::with_character(name, Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account, stop)))).await.end
 }
 
 // Flag que nunca liga: REPL e testes antigos (sem parada externa).
@@ -490,7 +493,7 @@ pub(crate) async fn live_loop_with_clock_stop<C: ActionClient + DataClient>(
     account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
 ) -> LoopOutcome {
     crate::telemetry::scope(account.telemetry().clone(), name,
-        crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, stop))).await
+        crate::live_log::with_character(name, Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, stop)))).await
 }
 
 // Resultado do loop: como terminou + o gasto do dia ao sair (observabilidade dos testes; o
@@ -519,7 +522,7 @@ pub(crate) async fn live_loop_with_clock_shared<C: ActionClient + DataClient>(
     account: &crate::brain::account::AccountHandle,
 ) -> LoopOutcome {
     crate::telemetry::scope(account.telemetry().clone(), name,
-        crate::live_log::with_character(name, live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, &NEVER_STOP))).await
+        crate::live_log::with_character(name, Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, &NEVER_STOP)))).await
 }
 
 const STUCK_NO_STEP: &str = "sem passo possível";

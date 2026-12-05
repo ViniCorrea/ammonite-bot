@@ -508,7 +508,7 @@ mod tests {
     }
 
     fn step() -> StepInfo {
-        StepInfo { tick: 1, kind: StepKind::Fight, label: "lutar".into(), decision: "d".into() }
+        StepInfo { tick: 1, kind: StepKind::Fight, label: "lutar".into(), decision: "d".into(), item: None, flow: None }
     }
 
     fn cooldown() -> CooldownView {

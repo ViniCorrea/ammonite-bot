@@ -69,7 +69,7 @@ it("empty_history_shows_the_placeholder", () => {
 });
 
 function failing(now: number, message: string): Snapshot {
-  const step = { tick: 4, kind: "gather" as const, label: "Gather <b>ore</b>", decision: "d" };
+  const step = { tick: 4, kind: "gather" as const, label: "Gather <b>ore</b>", decision: "d", item: null, flow: null };
   const events: Event[] = [
     { seq: 1, at: iso(now - 90_000), payload: { kind: "StepStarted", character: "Ayla", step } },
     {
@@ -101,7 +101,7 @@ it("focus_on_a_block_shows_its_details_as_plain_text", async () => {
 
 it("now_freezes_when_the_data_goes_stale", async () => {
   const now = Date.now();
-  const step = { tick: 1, kind: "fight" as const, label: "Fight", decision: "d" };
+  const step = { tick: 1, kind: "fight" as const, label: "Fight", decision: "d", item: null, flow: null };
   load(
     snapshot({
       characters: [character({ name: "Ayla" })],
@@ -117,8 +117,8 @@ it("now_freezes_when_the_data_goes_stale", async () => {
   expect(screen.getByText(/^frozen at /)).toBeInTheDocument();
 });
 
-type Step = { tick: number; kind: "fight" | "gather" | "craft"; label: string; decision: string };
-const step = (tick: number, kind: Step["kind"], label: string): Step => ({ tick, kind, label, decision: "d" });
+type Step = { tick: number; kind: "fight" | "gather" | "craft"; label: string; decision: string; item: null; flow: null };
+const step = (tick: number, kind: Step["kind"], label: string): Step => ({ tick, kind, label, decision: "d", item: null, flow: null });
 function pair(seq: number, name: string, s: Step, from: number, to: number, message: string | null = null): Event[] {
   return [
     { seq, at: iso(from), payload: { kind: "StepStarted", character: name, step: s } },

@@ -62,7 +62,7 @@ it("a_rate_without_estimate_is_never_shown_as_a_number", () => {
   expect(whySentences(why({ sharers: 2 }), "en")[1]).toBe("Shared with 1 other character.");
 });
 
-const step = { tick: 1, kind: "fight" as const, label: "Fight", decision: "Fight" };
+const step = { tick: 1, kind: "fight" as const, label: "Fight", decision: "Fight", item: null, flow: null };
 
 it("next_steps_states_current_step_and_remaining_work", () => {
   const c = character({ goal, step });

@@ -47,7 +47,7 @@ it("clock_offset_follows_hello_and_live_events", () => {
 
 it("snapshot_history_is_pruned_on_bot_time", () => {
   bot().onHello({ ...hello, server_time: "2026-11-29T14:00:00Z" }, NOW);
-  const step = { tick: 1, kind: "rest" as const, label: "Rest", decision: "Rest" };
+  const step = { tick: 1, kind: "rest" as const, label: "Rest", decision: "Rest", item: null, flow: null };
   const old = event(1, { kind: "StepStarted", character: "Ayla", step }, "2026-11-29T12:00:00Z");
   bot().onSnapshot(snapshot({ recent_events: [old] }), NOW);
   expect(bot().data?.activity).toEqual([]);

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use protocol::{
-    CharacterView, EquipView, GoalDecision, GoalSource, GoalView, GoalWhy, ObjectiveView,
+    BankFlow, CharacterView, EquipView, GoalDecision, GoalSource, GoalView, GoalWhy, ObjectiveView,
     PlannerView, RankedView, RunnerUp, SkillView, StepInfo, StepKind,
 };
 
@@ -59,25 +59,60 @@ pub(crate) fn character_view(c: &Character) -> CharacterView {
             .filter(|slot| !loadout.get(**slot).is_empty())
             .map(|slot| EquipView { slot: slot.api_name().to_string(), code: loadout.get(*slot).to_string() })
             .collect(),
+        // PERF: duas Strings por vista; o mesmo custo desprezível das de cima.
+        skin: c.skin.clone(),
+        layer: if c.layer.is_empty() { "overworld".to_string() } else { c.layer.clone() },
         ..Default::default()
     }
 }
 
 pub(crate) fn step_info(tick: usize, candidate: &Candidate, step: &Step) -> StepInfo {
     let (kind, label) = step_kind_label(step);
-    StepInfo { tick: saturate(tick), kind, label, decision: decision_name(candidate).to_string() }
+    let (item, flow) = step_scene(step);
+    StepInfo { tick: saturate(tick), kind, label, decision: decision_name(candidate).to_string(), item, flow }
 }
 
 // Passo da luta de prova: não vem de um `Candidate` da L1.
 pub(crate) fn proof_step_info(tick: usize, what: &str, step: &Step) -> StepInfo {
     let (kind, label) = step_kind_label(step);
-    StepInfo { tick: saturate(tick), kind, label, decision: what.to_string() }
+    let (item, flow) = step_scene(step);
+    StepInfo { tick: saturate(tick), kind, label, decision: what.to_string(), item, flow }
 }
 
 // "6× copper_ore, 2× egg".
 // PERF: uma String por item e outra no `join`; `write!` num buffer único alocaria uma vez só.
 fn item_list(items: &[(String, i32)]) -> String {
     items.iter().map(|(code, qty)| format!("{qty}× {code}")).collect::<Vec<_>>().join(", ")
+}
+
+// O que a cena do cartão precisa além do tipo: o item e o sentido no banco.
+// Sem braço `_`, pelo mesmo motivo de `step_kind_label`.
+// PERF: clona um código por passo; `&str` exigiria tempo de vida no protocolo.
+fn step_scene(step: &Step) -> (Option<String>, Option<BankFlow>) {
+    match step {
+        Step::Craft { code }
+        | Step::Equip { code, .. }
+        | Step::Use { code, .. }
+        | Step::Recycle { code, .. }
+        | Step::TradeTask { code, .. }
+        | Step::NpcBuy { code, .. }
+        | Step::NpcSell { code, .. }
+        | Step::GeCreateSell { code, .. } => (Some(code.clone()), None),
+        Step::Withdraw { items } => (items.first().map(|(c, _)| c.clone()), Some(BankFlow::Withdraw)),
+        Step::WithdrawGold { .. } => (None, Some(BankFlow::Withdraw)),
+        // `keep` é o que FICA na mochila: não é o item depositado.
+        Step::Deposit | Step::DepositExcept { .. } => (None, Some(BankFlow::Deposit)),
+        Step::Move { .. }
+        | Step::Gather
+        | Step::Rest
+        | Step::Fight
+        | Step::Unequip { .. }
+        | Step::AcceptTask
+        | Step::CancelTask
+        | Step::CompleteTask
+        | Step::GeBuy { .. }
+        | Step::GeCancel { .. } => (None, None),
+    }
 }
 
 // Sem braço `_`: um Step novo obriga a decidir tipo e frase aqui.
@@ -405,9 +440,41 @@ mod tests {
     }
 
     #[test]
+    fn step_info_carries_item_and_bank_flow() {
+        let of = |s: Step| { let i = step_info(1, &Candidate::Rest, &s); (i.item, i.flow) };
+        let some = |c: &str| Some(c.to_string());
+        let (dep, wit) = (Some(BankFlow::Deposit), Some(BankFlow::Withdraw));
+        assert_eq!(of(Step::Craft { code: "copper_bar".into() }), (some("copper_bar"), None));
+        assert_eq!(of(Step::Withdraw { items: vec![("copper_ore".into(), 6), ("egg".into(), 1)] }), (some("copper_ore"), wit));
+        assert_eq!(of(Step::WithdrawGold { quantity: 5 }), (None, wit));
+        assert_eq!(of(Step::Deposit), (None, dep));
+        assert_eq!(of(Step::DepositExcept { keep: vec![("egg".into(), 1)] }), (None, dep));
+        assert_eq!(of(Step::Equip { code: "copper_dagger".into(), slot: "weapon".into(), quantity: 1 }), (some("copper_dagger"), None));
+        assert_eq!(of(Step::Use { code: "apple".into(), quantity: 2 }), (some("apple"), None));
+        assert_eq!(of(Step::Recycle { code: "copper_dagger".into(), quantity: 1 }), (some("copper_dagger"), None));
+        assert_eq!(of(Step::TradeTask { code: "egg".into(), quantity: 1 }), (some("egg"), None));
+        assert_eq!(of(Step::NpcBuy { code: "egg".into(), quantity: 1 }), (some("egg"), None));
+        assert_eq!(of(Step::NpcSell { code: "egg".into(), quantity: 1 }), (some("egg"), None));
+        assert_eq!(of(Step::GeCreateSell { code: "egg".into(), quantity: 1, price: 2 }), (some("egg"), None));
+        assert_eq!(of(Step::GeBuy { id: "x".into(), quantity: 1 }), (None, None));
+        assert_eq!(of(Step::Unequip { slot: "weapon".into(), quantity: 1 }), (None, None));
+        assert_eq!(of(Step::Fight), (None, None));
+        let proof = proof_step_info(1, "prova", &Step::Craft { code: "copper_bar".into() });
+        assert_eq!(proof.item, some("copper_bar"));
+    }
+
+    #[test]
+    fn character_view_carries_skin_and_layer() {
+        let c = Character { skin: "men1".into(), layer: "underground".into(), ..Default::default() };
+        let v = character_view(&c);
+        assert_eq!((v.skin.as_str(), v.layer.as_str(), v.tile), ("men1", "underground", None));
+        assert_eq!(character_view(&Character::default()).layer, "overworld");
+    }
+
+    #[test]
     fn step_info_maps_kind_label_and_decision() {
         let s = step_info(9, &Candidate::Deposit, &Step::Move { x: 4, y: 1 });
-        assert_eq!(s, StepInfo { tick: 9, kind: StepKind::Move, label: "Move to (4, 1)".into(), decision: "Deposit".into() });
+        assert_eq!(s, StepInfo { tick: 9, kind: StepKind::Move, label: "Move to (4, 1)".into(), decision: "Deposit".into(), item: None, flow: None });
 
         let s = step_info(1, &Candidate::Rest, &Step::Craft { code: "copper_bar".into() });
         assert_eq!((s.kind, s.label.as_str(), s.decision.as_str()), (StepKind::Craft, "Craft copper_bar", "Rest"));

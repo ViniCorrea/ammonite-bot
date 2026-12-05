@@ -11,7 +11,7 @@ import { useBot } from "@/state/store";
 import { useToasts } from "@/state/toasts";
 import { resetStores } from "@/test/stores";
 
-const step = { tick: 1, kind: "fight" as const, label: "Fight", decision: "Fight" };
+const step = { tick: 1, kind: "fight" as const, label: "Fight", decision: "Fight", item: null, flow: null };
 
 function data(): Snapshot {
   const at = new Date().toISOString();

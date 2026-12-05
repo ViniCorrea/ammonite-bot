@@ -13,6 +13,8 @@ const stepInfo = (over: Partial<StepInfo> = {}): StepInfo => ({
   kind: "fight",
   label: "Fight",
   decision: "Fight",
+  item: null,
+  flow: null,
   ...over,
 });
 
@@ -58,9 +60,9 @@ beforeEach(() => {
 
 it("renders_steps_logs_and_achievements_in_feed", () => {
   seed([
-    stepFinished(1, "Ayla", { step: { kind: "fight", label: "Fight", decision: "Fight" }, ok: true }),
+    stepFinished(1, "Ayla", { step: { kind: "fight", label: "Fight", decision: "Fight", item: null, flow: null }, ok: true }),
     stepFinished(2, "Brom", {
-      step: { kind: "gather", label: "Gather", decision: "Gather" },
+      step: { kind: "gather", label: "Gather", decision: "Gather", item: null, flow: null },
       ok: false,
       error_code: 497,
       message: "inventory full",
@@ -207,7 +209,7 @@ it("virtualizes_large_feed_without_rendering_all_rows", () => {
 
 it("renders_pt_br_copy_cleanly", () => {
   seed([
-    stepFinished(1, "Ayla", { step: { kind: "fight", label: "Level up", decision: "Fight" }, ok: false }),
+    stepFinished(1, "Ayla", { step: { kind: "fight", label: "Level up", decision: "Fight", item: null, flow: null }, ok: false }),
     logLine(2, null, "plano atualizado"),
     achievement(3, "first_blood", 1),
   ]);
@@ -233,13 +235,13 @@ it("renders_pt_br_copy_cleanly", () => {
 it("omits_empty_message_without_trailing_separator_on_failed_steps", () => {
   seed([
     stepFinished(1, "Brom", {
-      step: { kind: "gather", label: "Gather", decision: "Gather" },
+      step: { kind: "gather", label: "Gather", decision: "Gather", item: null, flow: null },
       ok: false,
       error_code: 497,
       message: "",
     }),
     stepFinished(2, "Ayla", {
-      step: { kind: "fight", label: "Fight", decision: "Fight" },
+      step: { kind: "fight", label: "Fight", decision: "Fight", item: null, flow: null },
       ok: false,
       error_code: null,
       message: "",

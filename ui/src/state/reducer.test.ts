@@ -6,7 +6,7 @@ import { useBot } from "./store";
 const NOW = Date.parse("2026-11-29T12:00:00Z");
 const clock = { local: NOW, bot: NOW };
 const iso = (offsetMs: number) => new Date(NOW + offsetMs).toISOString();
-const step: StepInfo = { tick: 7, kind: "fight", label: "Fight", decision: "Fight" };
+const step: StepInfo = { tick: 7, kind: "fight", label: "Fight", decision: "Fight", item: null, flow: null };
 const cooldown = { expires_at: iso(30_000), total_seconds: 30, reason: "fight" };
 const base = () => fromSnapshot(snapshot({ seq: 10, characters: [character({ name: "Ayla" })] }), clock);
 

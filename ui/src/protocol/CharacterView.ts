@@ -5,9 +5,22 @@ import type { GoalView } from "./GoalView";
 import type { SkillView } from "./SkillView";
 import type { StepInfo } from "./StepInfo";
 import type { SupervisorView } from "./SupervisorView";
+import type { TileView } from "./TileView";
 
 export type CharacterView = { name: string, role: string, loaded: boolean, level: number, hp: number, max_hp: number, x: number, y: number, gold: number, inventory_used: number, inventory_max: number, skills: Array<SkillView>, equipment: Array<EquipView>, cooldown: CooldownView | null, supervisor: SupervisorView, goal: GoalView | null, step: StepInfo | null, 
 /**
  * Motivo quando o personagem está travado sem progresso; `None` normal.
  */
-stuck: string | null, };
+stuck: string | null, 
+/**
+ * Aparência (código do desenho no jogo); vazio até o personagem carregar.
+ */
+skin: string, 
+/**
+ * Camada do mapa onde está (`overworld`, `underground`...).
+ */
+layer: string, 
+/**
+ * Tile onde está; `None` sem desenho conhecido.
+ */
+tile: TileView | null, };

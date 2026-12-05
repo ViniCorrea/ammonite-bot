@@ -14,7 +14,7 @@ function started(name: string, tick: number, t: number, kind: StepKind = "fight"
   return {
     seq: ++seq,
     at: at(t),
-    payload: { kind: "StepStarted", character: name, step: { tick, kind, label, decision: "d" } },
+    payload: { kind: "StepStarted", character: name, step: { tick, kind, label, decision: "d", item: null, flow: null } },
   };
 }
 function finished(
@@ -31,7 +31,7 @@ function finished(
     payload: {
       kind: "StepFinished",
       character: name,
-      step: { tick, kind, label: "Fight", decision: "d" },
+      step: { tick, kind, label: "Fight", decision: "d", item: null, flow: null },
       ok,
       error_code: ok ? null : 497,
       message,

@@ -109,7 +109,7 @@ it("fleet_snapshot_with_portuguese_step_translates_card_and_timeline", () => {
       character({
         name: "Brom",
         role: "crafter",
-        step: { tick: 1, kind: "craft", label: "Craft copper_bar", decision: "Craft" },
+        step: { tick: 1, kind: "craft", label: "Craft copper_bar", decision: "Craft", item: null, flow: null },
       }),
     ],
   });

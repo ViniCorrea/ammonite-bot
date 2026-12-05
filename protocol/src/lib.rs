@@ -15,7 +15,7 @@ use ts_rs::TS;
 // volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
 
 /// Versão do protocolo anunciada no `Hello`.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Mensagem do bot para a UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -231,6 +231,25 @@ pub struct CharacterView {
     pub step: Option<StepInfo>,
     /// Motivo quando o personagem está travado sem progresso; `None` normal.
     pub stuck: Option<String>,
+    /// Aparência (código do desenho no jogo); vazio até o personagem carregar.
+    pub skin: String,
+    /// Camada do mapa onde está (`overworld`, `underground`...).
+    pub layer: String,
+    /// Tile onde está; `None` sem desenho conhecido.
+    pub tile: Option<TileView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TileView {
+    pub skin: String,
+    pub content: Option<TileContentView>,
+}
+
+/// O que há no tile: `kind` é o tipo da API (`monster`, `resource`, `bank`...).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TileContentView {
+    pub kind: String,
+    pub code: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -291,6 +310,17 @@ pub struct StepInfo {
     pub kind: StepKind,
     pub label: String,
     pub decision: String,
+    /// Item envolvido no passo (o primeiro, se for uma lista).
+    pub item: Option<String>,
+    /// Sentido de um passo de banco; `None` nos demais.
+    pub flow: Option<BankFlow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BankFlow {
+    Deposit,
+    Withdraw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

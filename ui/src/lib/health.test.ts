@@ -7,7 +7,7 @@ import { errorSeries, latencySeries, rateSeries, tripsByCharacter } from "./heal
 const BASE = Date.parse("2026-11-29T12:00:00.000Z");
 const iso = (ms: number) => new Date(ms).toISOString();
 
-const STEP: StepInfo = { tick: 1, kind: "fight", label: "Fight", decision: "Fight" };
+const STEP: StepInfo = { tick: 1, kind: "fight", label: "Fight", decision: "Fight", item: null, flow: null };
 
 function stepEvent(
   seq: number,

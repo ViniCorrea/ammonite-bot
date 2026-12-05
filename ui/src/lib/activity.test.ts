@@ -16,6 +16,8 @@ const step = (over: Partial<StepInfo> = {}): StepInfo => ({
   kind: "gather",
   label: "Gather",
   decision: "Gather",
+  item: null,
+  flow: null,
   ...over,
 });
 
@@ -99,13 +101,13 @@ it("filterFeed_filters_by_character_system_kind_and_errors_only", () => {
 
 it("filterFeed_matches_accent_insensitive_search_across_pt_br_and_en", () => {
   const miningStep = stepFinished(1, "Cleo", {
-    step: { kind: "gather", label: "Mineração", decision: "Gather copper_ore" },
+    step: { kind: "gather", label: "Mineração", decision: "Gather copper_ore", item: null, flow: null },
   });
   const levelStep = stepFinished(2, "Ayla", {
-    step: { kind: "fight", label: "Level up", decision: "Fight" },
+    step: { kind: "fight", label: "Level up", decision: "Fight", item: null, flow: null },
   });
   const craftStep = stepFinished(3, "Brom", {
-    step: { kind: "craft", label: "Craft copper_bar", decision: "Train" },
+    step: { kind: "craft", label: "Craft copper_bar", decision: "Train", item: null, flow: null },
   });
   const panicLog = logEvent(4, "Ayla", "worker entrou em pânico no tick 9");
   const code499 = stepFinished(5, "Edric", {

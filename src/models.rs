@@ -17,6 +17,9 @@ pub struct Character {
     pub max_hp: i32,
     pub x: i32,
     pub y: i32,
+    // Aparência e camada do mapa: só a UI usa (cena do cartão). serde(default) → "".
+    #[serde(default)] pub skin: String,
+    #[serde(default)] pub layer: String,
     #[serde(default)]
     pub gold: i32,
     // #[serde(default)]: a API sempre manda estes, mas o default deixa o struct
