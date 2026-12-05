@@ -30,6 +30,7 @@ pub(crate) struct MockGameClient {
     equips: Mutex<VecDeque<Result<EquipData, GameError>>>,
     withdraws: Mutex<VecDeque<Result<WithdrawData, GameError>>>,
     crafts: Mutex<VecDeque<Result<CraftData, GameError>>>,
+    recycles: Mutex<VecDeque<Result<RecycleData, GameError>>>,
     bank_items: Mutex<Vec<ItemStack>>,
     // Códigos que o banco recusa com 462 (banco cheio: código NOVO sem slot livre).
     bank_full_codes: Mutex<Vec<String>>,
@@ -101,6 +102,7 @@ impl MockGameClient {
             equips: Mutex::new(VecDeque::new()),
             withdraws: Mutex::new(VecDeque::new()),
             crafts: Mutex::new(VecDeque::new()),
+            recycles: Mutex::new(VecDeque::new()),
             bank_items: Mutex::new(Vec::new()),
             bank_full_codes: Mutex::new(Vec::new()),
             ge_book: Mutex::new(Vec::new()),
@@ -254,6 +256,11 @@ impl MockGameClient {
         self.crafts.lock().unwrap().push_back(r);
     }
 
+    // Fila opcional de reciclagem. Sem fila: sucesso sem itens.
+    pub(crate) fn push_recycle(&self, r: Result<RecycleData, GameError>) {
+        self.recycles.lock().unwrap().push_back(r);
+    }
+
     pub(crate) fn set_bank_full_codes(&self, codes: &[&str]) {
         *self.bank_full_codes.lock().unwrap() = codes.iter().map(|c| c.to_string()).collect();
     }
@@ -388,6 +395,9 @@ impl ActionClient for MockGameClient {
 
     async fn recycle(&self, name: &str, _code: &str, _quantity: i32) -> Result<RecycleData, GameError> {
         self.calls.lock().unwrap().push(format!("recycle({name})"));
+        if let Some(r) = self.recycles.lock().unwrap().pop_front() {
+            return r;
+        }
         Ok(RecycleData {
             cooldown: past_cooldown("recycling"),
             character: self.character.lock().unwrap().clone(),

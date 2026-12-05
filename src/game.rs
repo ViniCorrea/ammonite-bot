@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown, FightData, CraftData, WithdrawData, RecycleData, ItemStack,
+use crate::{client::{ActionClient, GameError}, models::{Character, Cooldown, GatherData, FightData, CraftData, WithdrawData, RecycleData, ItemStack,
     GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, UseData}, world::models::GeOrder};
 use tokio::time::Instant;
 
@@ -91,13 +91,13 @@ pub async fn move_to<C: ActionClient>(client: &C, name: &str, x: i32, y: i32) ->
     Ok(move_data.character)
 }
 
-pub async fn gather<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {
+pub async fn gather<C: ActionClient>(client: &C, name: &str) -> Result<GatherData, GameError> {
     let sent = Instant::now();
     let gather_data = client.gather(name).await?;
     let rtt = sent.elapsed();
     publish_character(&gather_data.character);
     wait_for_cooldown(&gather_data.cooldown, rtt).await;
-    Ok(gather_data.character)
+    Ok(gather_data)
 }
 
 pub async fn rest<C: ActionClient>(client: &C, name: &str) -> Result<Character, GameError> {

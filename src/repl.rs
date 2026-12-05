@@ -2013,7 +2013,7 @@ pub async fn run<C: ActionClient + DataClient>(client: &C, character_name: &str,
                 }
             }
             Ok(Command::Gather) => {
-                match crate::game::gather(client, character_name).await {
+                match crate::game::gather(client, character_name).await.map(|d| d.character) {
                     Ok(character) => println!("Gathered resources: {:?}", character),
                     Err(e) => eprintln!("Error gathering: {}", e),
                 }

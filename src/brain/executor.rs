@@ -1,7 +1,7 @@
 use crate::brain::step::Step;
 use crate::client::{ActionClient, GameError};
 use crate::game;
-use crate::models::Character;
+use crate::models::{Character, ItemStack};
 
 // Traduz UM Step no chamado real correspondente. Reusa game::move_to/gather, que
 // já fazem a chamada HTTP E esperam o cooldown (game::wait_for_cooldown) — logo o
@@ -36,6 +36,31 @@ pub(crate) struct StepOutcome {
     // Houve ação com cooldown no servidor? false: varredura de depósito vazia, Move já no destino
     // (490). O live_loop não deixa um tick sem ação girar sem pausa.
     pub acted: bool,
+    // O que a resposta disse que este personagem ganhou (para o histórico; não decide nada).
+    #[allow(dead_code)] // lido pelo histórico (Tarefa 4)
+    pub gain: Gain,
+}
+
+// XP, ouro e itens de luta, coleta, craft e reciclagem; vazio nos demais passos.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Gain {
+    pub xp: Option<i32>,
+    pub gold: Option<i32>,
+    pub items: Vec<ItemStack>,
+}
+
+// A parte deste personagem no relato da luta (solo: a única).
+// PERF: clona os drops porque o `FightResult` segue inteiro no `StepOutcome`; é 1 Vec curto por luta.
+fn fight_gain(fight: &crate::models::FightResult, name: &str) -> Gain {
+    let mine = match fight.characters.as_slice() {
+        [only] => Some(only),
+        many => many.iter().find(|c| c.character_name.eq_ignore_ascii_case(name)),
+    };
+    mine.map_or_else(Gain::default, |c| Gain { xp: Some(c.xp), gold: Some(c.gold), items: c.drops.clone() })
+}
+
+fn gained(character: Character, gain: Gain) -> StepOutcome {
+    StepOutcome { gain, ..StepOutcome::from(character) }
 }
 
 // Resumo de uma transação de mercado, tirado da RESPOSTA da API (não do plano): é o valor real
@@ -49,7 +74,7 @@ pub(crate) struct Trade {
 }
 
 impl From<Character> for StepOutcome {
-    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, fight: None, trade: None, bank_gold: None, bank_full: Vec::new(), acted: true } }
+    fn from(character: Character) -> Self { StepOutcome { character, fight_won: None, fight: None, trade: None, bank_gold: None, bank_full: Vec::new(), acted: true, gain: Gain::default() } }
 }
 
 pub(crate) async fn execute_step_outcome<C: ActionClient>(
@@ -59,12 +84,17 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
 ) -> Result<StepOutcome, GameError> {
     let character = match step {
         Step::Move { x, y } => game::move_to(client, name, *x, *y).await,
-        Step::Gather => game::gather(client, name).await,
+        // PERF: os itens são movidos da resposta, sem clone (vale para craft e reciclagem).
+        Step::Gather => {
+            let d = game::gather(client, name).await?;
+            let details = d.extra.details;
+            return Ok(gained(d.character, Gain { xp: Some(details.xp), gold: None, items: details.items }));
+        }
         Step::Rest => game::rest(client, name).await,
         Step::Deposit | Step::DepositExcept { .. } => {
             let keep: &[(String, i32)] = match step { Step::DepositExcept { keep } => keep, _ => &[] };
             let (character, bank_full, deposited) = game::deposit_keeping_report(client, name, keep).await?;
-            return Ok(StepOutcome { character, fight_won: None, fight: None, trade: None, bank_gold: None, bank_full, acted: deposited > 0 });
+            return Ok(StepOutcome { character, fight_won: None, fight: None, trade: None, bank_gold: None, bank_full, acted: deposited > 0, gain: Gain::default() });
         }
         Step::Fight => {
             // game::fight espera o cooldown e devolve FightData (multi-personagem).
@@ -75,7 +105,8 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
             let won = data.fight.result == "win";
             let character = data.characters.into_iter().find(|c| c.name == name)
                 .ok_or_else(|| GameError::CharacterMissingFromFight { name: name.to_string() })?;
-            return Ok(StepOutcome { character, fight_won: Some(won), fight: Some(data.fight), trade: None, bank_gold: None, bank_full: Vec::new(), acted: true });
+            let gain = fight_gain(&data.fight, name);
+            return Ok(StepOutcome { character, fight_won: Some(won), fight: Some(data.fight), trade: None, bank_gold: None, bank_full: Vec::new(), acted: true, gain });
         }
         // Mercado: devolve o personagem E a transação (PERF: move os campos da resposta, sem clone).
         Step::GeBuy { id, quantity } => {
@@ -100,14 +131,18 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         }
         Step::WithdrawGold { quantity } => {
             let d = game::withdraw_gold(client, name, *quantity).await?;
-            return Ok(StepOutcome { character: d.character, fight_won: None, fight: None, trade: None, bank_gold: Some(d.extra.bank.quantity), bank_full: Vec::new(), acted: true });
+            return Ok(StepOutcome { character: d.character, fight_won: None, fight: None, trade: None, bank_gold: Some(d.extra.bank.quantity), bank_full: Vec::new(), acted: true, gain: Gain::default() });
         }
         Step::NpcSell { code, quantity } => {
             let d = game::npc_sell(client, name, code, *quantity).await?;
             let t = d.extra.transaction;
             return Ok(market_outcome(d.character, t.code, t.quantity, t.total_price, None));
         }
-        Step::Craft { code } => game::craft(client, name, code, 1).await.map(|d| d.character),
+        Step::Craft { code } => {
+            let d = game::craft(client, name, code, 1).await?;
+            let details = d.extra.details;
+            return Ok(gained(d.character, Gain { xp: Some(details.xp), gold: None, items: details.items }));
+        }
         Step::Withdraw { items } => game::withdraw_many(client, name, items).await,
         Step::Equip { code, slot, quantity } => game::equip(client, name, code, slot, *quantity).await,
         Step::Unequip { slot, quantity } => game::unequip(client, name, slot, *quantity).await,
@@ -116,13 +151,17 @@ pub(crate) async fn execute_step_outcome<C: ActionClient>(
         Step::TradeTask { code, quantity } => game::task_trade(client, name, code, *quantity).await,
         Step::CancelTask => game::task_cancel(client, name).await,
         Step::Use { code, quantity } => game::use_item(client, name, code, *quantity).await.map(|d| d.character),
-        Step::Recycle { code, quantity } => game::recycle(client, name, code, *quantity).await.map(|d| d.character),
+        Step::Recycle { code, quantity } => {
+            let d = game::recycle(client, name, code, *quantity).await?;
+            let details = d.extra.details;
+            return Ok(gained(d.character, Gain { xp: None, gold: Some(details.gold), items: details.items }));
+        }
     }?;
     Ok(character.into())
 }
 
 fn market_outcome(character: Character, code: String, quantity: i32, total_price: i32, order_id: Option<String>) -> StepOutcome {
-    StepOutcome { character, fight_won: None, fight: None, trade: Some(Trade { code, quantity, total_price, order_id }), bank_gold: None, bank_full: Vec::new(), acted: true }
+    StepOutcome { character, fight_won: None, fight: None, trade: Some(Trade { code, quantity, total_price, order_id }), bank_gold: None, bank_full: Vec::new(), acted: true, gain: Gain::default() }
 }
 
 // Quantas vezes retentamos um erro transitório antes de desistir, e quanto
@@ -758,5 +797,76 @@ mod tests {
         execute_step(&mock, "hero", &Step::Withdraw { items }).await.unwrap();
 
         assert_eq!(mock.calls(), vec!["withdraw(hero)".to_string()]);
+    }
+
+    fn stack(code: &str, quantity: i32) -> crate::models::ItemStack {
+        crate::models::ItemStack { code: code.into(), quantity }
+    }
+
+    fn done() -> crate::models::Cooldown {
+        crate::models::Cooldown { total_seconds: 0, remaining_seconds: 0, expiration: "2000-01-01T00:00:00Z".into(), reason: "test".into() }
+    }
+
+    async fn gain_of(mock: &MockGameClient, step: Step) -> Gain {
+        execute_step_outcome(mock, "hero", &step).await.unwrap().gain
+    }
+
+    #[tokio::test]
+    async fn coleta_devolve_xp_e_itens() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        let mut data = gather_ok();
+        data.extra.details = crate::models::SkillInfo { xp: 8, items: vec![stack("copper_ore", 1)] };
+        mock.push_gather(Ok(data));
+        assert_eq!(gain_of(&mock, Step::Gather).await, Gain { xp: Some(8), gold: None, items: vec![stack("copper_ore", 1)] });
+    }
+
+    #[tokio::test]
+    async fn craft_devolve_xp_e_itens() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_craft(Ok(crate::models::CraftData {
+            cooldown: done(), character: character_at(0, 0),
+            extra: crate::models::SkillPayload { details: crate::models::SkillInfo { xp: 20, items: vec![stack("copper_bar", 1)] } },
+        }));
+        let gain = gain_of(&mock, Step::Craft { code: "copper_bar".into() }).await;
+        assert_eq!(gain, Gain { xp: Some(20), gold: None, items: vec![stack("copper_bar", 1)] });
+    }
+
+    #[tokio::test]
+    async fn reciclagem_devolve_ouro_e_itens_sem_xp() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_recycle(Ok(crate::models::RecycleData {
+            cooldown: done(), character: character_at(0, 0),
+            extra: crate::models::RecyclePayload {
+                details: crate::models::RecyclingItems { items: vec![stack("copper_ore", 3)], enhanced: false, gold: 7 },
+            },
+        }));
+        let gain = gain_of(&mock, Step::Recycle { code: "copper_dagger".into(), quantity: 1 }).await;
+        assert_eq!(gain, Gain { xp: None, gold: Some(7), items: vec![stack("copper_ore", 3)] });
+    }
+
+    #[tokio::test]
+    async fn luta_devolve_so_a_parte_deste_personagem() {
+        let mut me = character_at(0, 0);
+        me.name = "hero".into();
+        let mock = MockGameClient::new(me.clone());
+        let part = |name: &str, xp, gold, drops| crate::models::FightCharResult {
+            character_name: name.into(), xp, gold, drops, final_hp: 10,
+        };
+        mock.push_fight(Ok(crate::models::FightData {
+            cooldown: done(),
+            fight: crate::models::FightResult {
+                result: "win".into(), turns: 3, opponent: "chicken".into(), logs: vec![],
+                characters: vec![part("outro", 99, 50, vec![stack("egg", 9)]), part("Hero", 12, 3, vec![stack("feather", 2)])],
+            },
+            characters: vec![me],
+        }));
+        assert_eq!(gain_of(&mock, Step::Fight).await, Gain { xp: Some(12), gold: Some(3), items: vec![stack("feather", 2)] });
+    }
+
+    #[tokio::test]
+    async fn move_nao_tem_ganho() {
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Ok(move_ok(1, 1)));
+        assert_eq!(gain_of(&mock, Step::Move { x: 1, y: 1 }).await, Gain::default());
     }
 }
