@@ -555,6 +555,8 @@ type TrainCache = BTreeMap<String, Option<TrainPlan>>;
 // `market`: com Some, o resolvedor pode trocar nós da cadeia por compra (esforço menor e, se a
 // compra cobre o nó com lacuna de skill, sem o treino dela). A escolha continua independente
 // da posição: o esforço de compra é 1 ação + ouro/GOLD_PER_ACTION, sem deslocamento.
+// Agrupar os argumentos num struct seria uma refatoração à parte.
+#[allow(clippy::too_many_arguments)]
 fn chain_effort_cached(k: &Knowledge, skills: &Skills, xp: &SkillXp, owned: &Owned, item: &str, market: Option<&MarketCtx>, cache: &mut TrainCache, hunts: &HuntTable) -> Option<ChainEffort> {
     let res = resolve_hunting(k, skills, owned, item, 1, market, hunts);
     if !res.effort.is_finite() || matches!(res.next, Need::Unresolvable) { return None; }

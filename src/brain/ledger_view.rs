@@ -197,9 +197,9 @@ pub fn build_view(records: &[Record], r: &Readings, account: &str, now: DateTime
 // PERF: busca linear nos motivos por negócio (O(n·m), centenas de cada); um índice por
 // order_id resolveria se crescer.
 fn match_reason<'a>(reasons: &[&'a ReasonRec], t: &TradeRec, sold: bool) -> Option<&'a ReasonRec> {
-    let same_order = reasons.iter().copied().filter(|x| x.order_id.as_deref() == Some(t.order_id.as_str()));
+    let mut same_order = reasons.iter().copied().filter(|x| x.order_id.as_deref() == Some(t.order_id.as_str()));
     if sold {
-        return same_order.filter(|x| x.reason == Reason::Surplus).last();
+        return same_order.rfind(|x| x.reason == Reason::Surplus);
     }
     let at = parse(&t.at)?;
     same_order

@@ -469,10 +469,9 @@ pub(crate) fn item_task_candidates(s: &WorldState) -> Vec<Candidate> {
     let mut out = Vec::new();
     let need = (t.total - t.progress).max(0);
     let have = qty_in(s.inventory, t.code);
-    if have > 0 && (have >= need || fullness(s) >= TRADE_FULLNESS) {
-        if let Some(tile) = master {
-            out.push(Candidate::TradeTask { code: t.code.to_string(), quantity: have.min(need), tile });
-        }
+    if have > 0 && (have >= need || fullness(s) >= TRADE_FULLNESS)
+        && let Some(tile) = master {
+        out.push(Candidate::TradeTask { code: t.code.to_string(), quantity: have.min(need), tile });
     }
     if have < need {
         match k.recipe(t.code) {
@@ -481,10 +480,9 @@ pub(crate) fn item_task_candidates(s: &WorldState) -> Vec<Candidate> {
                     if let Some(tile) = nearest_tile(k.workshop_tiles(&r.skill), s.pos) {
                         out.push(Candidate::TaskCraft { code: t.code.to_string(), tile });
                     }
-                } else if let Some(missing) = r.items.iter().find(|i| qty_in(s.inventory, &i.code) < i.quantity) {
-                    if let Some((code, tile)) = k.raw_source(&missing.code, &s.skills, s.pos) {
-                        out.push(Candidate::TaskGather { code, tile });
-                    }
+                } else if let Some(missing) = r.items.iter().find(|i| qty_in(s.inventory, &i.code) < i.quantity)
+                    && let Some((code, tile)) = k.raw_source(&missing.code, &s.skills, s.pos) {
+                    out.push(Candidate::TaskGather { code, tile });
                 }
             }
             None => {

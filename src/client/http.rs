@@ -103,10 +103,9 @@ impl HttpGameClient {
         let status = resp.status();
         let url = resp.url().to_string();
         let bytes = resp.bytes().await?;
-        if let Some(path) = &self.capture_path {
-            if url.contains("/action/") {
-                crate::client::capture::record(path, &url, status.as_u16(), &bytes);
-            }
+        if let Some(path) = &self.capture_path
+            && url.contains("/action/") {
+            crate::client::capture::record(path, &url, status.as_u16(), &bytes);
         }
         parse_body(status, &bytes)
     }

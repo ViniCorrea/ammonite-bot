@@ -819,12 +819,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             end = crate::supervisor::RunEnd::Paused;
             break;
         }
-        if let Some(max) = max_ticks {
-            if tick >= max {
-                log_summary(&StopReason::MaxTicks(max), tick, &counts, &character, &economy.summary(clock()).await);
-                end = crate::supervisor::RunEnd::Finished;
-                break;
-            }
+        if let Some(max) = max_ticks
+            && tick >= max {
+            log_summary(&StopReason::MaxTicks(max), tick, &counts, &character, &economy.summary(clock()).await);
+            end = crate::supervisor::RunEnd::Finished;
+            break;
         }
         // Luta de prova: passa na frente da L1 enquanto couber a este personagem. Fixado ou
         // pausado pelo operador não é desviado.
@@ -860,7 +859,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             } else {
                 crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await
             };
-            report_step(&telemetry, name, decision, &result);
+            report_step(telemetry, name, decision, &result);
             match result {
                 Ok(outcome) => {
                     if let Some(fight) = &outcome.fight {
@@ -1240,7 +1239,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             (crate::brain::utility::decide(&state), Vec::new())
         };
         let Some(candidate) = chosen else {
-            record_wait(&telemetry, name, &character, tick + 1, "idle", options, Vec::new());
+            record_wait(telemetry, name, &character, tick + 1, "idle", options, Vec::new());
             idle_attempts += 1;
             if idle_attempts >= IDLE_MAX_RETRIES {
                 log_summary(&StopReason::IdleExhausted, tick, &counts, &character, &economy.summary(clock()).await);
@@ -1264,7 +1263,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         {
             if !account.with(|a| a.requests.claim(tid, name, acct_now)).await {
                 crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) já pego por outro produtor", tick + 1, tid, item));
-                record_wait(&telemetry, name, &character, tick + 1, "claim_taken", options, Vec::new());
+                record_wait(telemetry, name, &character, tick + 1, "claim_taken", options, Vec::new());
                 // Sem ação no servidor: pausa de no-op (o próximo tick já não vê o pedido como Open).
                 sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                 continue;
@@ -1298,7 +1297,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         if deposit_suppressed_until.is_some_and(|t| tick < t)
             && matches!(step, crate::brain::step::Step::Deposit | crate::brain::step::Step::DepositExcept { .. })
         {
-            record_wait(&telemetry, name, &character, tick + 1, "deposit_suppressed", options, chain);
+            record_wait(telemetry, name, &character, tick + 1, "deposit_suppressed", options, chain);
             tick += 1;
             sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
             continue;
@@ -1315,7 +1314,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 tick + 1, candidate, step, crate::brain::economy::MARKET_SKIP_WINDOW
             ));
             economy.on_reserve_refused(&step, tick);
-            record_wait(&telemetry, name, &character, tick + 1, "spend_refused", options, chain);
+            record_wait(telemetry, name, &character, tick + 1, "spend_refused", options, chain);
             continue;
         }
         // UI: o tick é o mesmo `[n]` das linhas de log (tick + 1).
@@ -1328,7 +1327,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         }
         let result = crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await;
         // Um só ponto antes do `match`: cobre todo braço de sucesso e de falha.
-        report_step(&telemetry, name, decision, &result);
+        report_step(telemetry, name, decision, &result);
         match result {
             Ok(outcome) => {
                 // Luta com efeito de combate: confere o relato contra o simulador (`character`

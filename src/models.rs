@@ -342,7 +342,7 @@ impl Character {
         let worn = crate::gear::Slot::ALL.iter()
             .map(|s| l.get(*s))
             .filter(|c| !c.is_empty())
-            .filter_map(|c| k_items(c))
+            .filter_map(k_items)
             .fold(crate::gear::GearStats::default(), |acc, it| acc + it.gear_stats());
         (self.gear_totals() - worn).clamped_min0()
     }

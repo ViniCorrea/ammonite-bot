@@ -378,14 +378,13 @@ impl Knowledge {
     // Como `fight_target`, mas ignora monstros para os quais `banned(code)` é true (lutas
     // perdidas com o equipamento atual: o simulador errou, não repetir).
     pub fn fight_target_excluding(&self, me: &CombatStats, task_monster: Option<&str>, pos: (i32, i32), banned: &dyn Fn(&str) -> bool) -> Option<(String, (i32, i32))> {
-        if let Some(code) = task_monster.filter(|c| !banned(c)) {
-            if let Some(mob) = self.monsters.get(code) {
-                // `&&` curto-circuita: o Monte Carlo só roda se o valor esperado já passou.
-                if ev_safe(me, mob) && fight_accepted(self, me, mob) {
-                    let tile = self.monster_tiles(code).iter().copied()
-                        .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64);
-                    if let Some(tile) = tile { return Some((code.to_string(), tile)); }
-                }
+        if let Some(code) = task_monster.filter(|c| !banned(c))
+            && let Some(mob) = self.monsters.get(code) {
+            // `&&` curto-circuita: o Monte Carlo só roda se o valor esperado já passou.
+            if ev_safe(me, mob) && fight_accepted(self, me, mob) {
+                let tile = self.monster_tiles(code).iter().copied()
+                    .min_by_key(|&(x, y)| (x - pos.0).unsigned_abs() as i64 + (y - pos.1).unsigned_abs() as i64);
+                if let Some(tile) = tile { return Some((code.to_string(), tile)); }
             }
         }
         self.best_fightable_excluding(me, pos, banned)

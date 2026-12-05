@@ -670,6 +670,9 @@ pub(crate) const BANK_SNAPSHOT_TICKS: usize = 20;
 /// Ticks da CONTA entre leituras do progresso das conquistas (e entre re-ordenações do plano).
 pub const PLAN_REFRESH_TICKS: usize = 50;
 
+// PERF: o `Err` grande é o `CommandResult` (leva o `ControlState`) e só aparece em comandos
+// manuais, raros; um `Box` pouparia cópias na pilha ao custo de complicar cada chamada.
+#[allow(clippy::result_large_err)]
 impl AccountHandle {
     /// Telemetria desligada.
     pub fn new() -> AccountHandle { AccountHandle::default() }
@@ -1321,6 +1324,9 @@ impl AccountHandle {
     }
 }
 
+// PERF: o `Err` grande é o `CommandResult` (leva o `ControlState`) e só aparece em comandos
+// manuais, raros; um `Box` pouparia cópias na pilha ao custo de complicar cada chamada.
+#[allow(clippy::result_large_err)]
 impl AccountState {
     /// Tick da conta para o tick `char_tick` do personagem `who` (ver cabeçalho). Tick menor que
     /// o último visto = reinício: o personagem volta a contar a partir do tick da conta atual.
