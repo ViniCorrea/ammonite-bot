@@ -149,6 +149,8 @@ pub struct ChainNode {
     pub need: Option<i32>,
     /// O nó em que a ação escolhida trabalha.
     pub active: bool,
+    /// Pontos por hora da conquista (só no nó dela).
+    pub rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

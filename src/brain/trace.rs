@@ -188,14 +188,14 @@ fn achievement(walk: &mut Walk, step: &AchieveStep) {
     let Some(gv) = s.achievement else { return };
     let goal = gv.goal;
     let kind = if gv.pinned { "pinned" } else { "achievement" };
-    walk.out.push(node(0, kind, goal.achievement.clone()));
+    walk.out.push(ChainNode { rate: Some(goal.value), ..node(0, kind, goal.achievement.clone()) });
     if let Some(p) = &goal.prerequisite {
-        let label = match p {
-            Prereq::LevelCharacter { level, .. } => format!("level {level}"),
-            Prereq::TrainSkill { skill, level, .. } => format!("{skill} {level}"),
-            Prereq::GetGear { monster, .. } => format!("gear vs {monster}"),
+        let (kind, label) = match p {
+            Prereq::LevelCharacter { level, .. } => ("prereq_level", level.to_string()),
+            Prereq::TrainSkill { skill, level, .. } => ("prereq_skill", format!("{skill} {level}")),
+            Prereq::GetGear { monster, .. } => ("prereq_gear", monster.clone()),
         };
-        walk.out.push(node(1, "prerequisite", label));
+        walk.out.push(node(1, kind, label));
         if let Prereq::GetGear { monster, .. } = p
             && let Some(gear) = achievement_gear_goal(s, monster, &walk.hunts)
         {

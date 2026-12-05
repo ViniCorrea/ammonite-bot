@@ -7,4 +7,8 @@ export type ChainNode = { depth: number, kind: string, label: string, have: numb
 /**
  * O nó em que a ação escolhida trabalha.
  */
-active: boolean, };
+active: boolean, 
+/**
+ * Pontos por hora da conquista (só no nó dela).
+ */
+rate: number | null, };

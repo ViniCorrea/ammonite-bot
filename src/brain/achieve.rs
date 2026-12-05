@@ -778,10 +778,13 @@ mod tests {
         let got: Vec<_> = c.iter().map(|n| (n.depth, n.kind.as_str(), n.label.as_str(), n.active)).collect();
         assert_eq!(got, vec![
             (0, "achievement", "a1", false),
-            (1, "prerequisite", "gear vs wolf", false),
+            (1, "prereq_gear", "wolf", false),
             (2, "gear", "iron_blade", false),
             (3, "gather", "copper_ore (copper_rocks)", true),
         ]);
+        // A conquista leva o valor (pontos/hora) com que foi escolhida; os outros nós não.
+        assert_eq!(c[0].rate, Some(s.achievement.unwrap().goal.value));
+        assert!(c[1..].iter().all(|n| n.rate.is_none()));
     }
 
     #[test]
