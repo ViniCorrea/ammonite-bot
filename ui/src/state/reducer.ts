@@ -94,6 +94,8 @@ function change(d: BotData, e: Event, clock: Clock): BotData {
     case "StepFinished":
     case "AchievementEarned":
     case "Log":
+    case "DecisionMade":
+    case "DecisionFinished":
       return d;
   }
 }

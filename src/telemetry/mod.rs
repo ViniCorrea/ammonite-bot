@@ -10,7 +10,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use protocol::{
-    AccountView, BotView, CharacterView, CircuitBreakerTrip, ControlState, CooldownView, ErrorCount, Event,
+    AccountView, BotView, DecisionOutcome, DecisionView, CharacterView, CircuitBreakerTrip, ControlState, CooldownView, ErrorCount, Event,
     EventPayload, GoalView, HealthSample, HealthView, PlannerView, RateView, RunState, Snapshot,
     StepInfo, SupervisorView,
 };
@@ -28,6 +28,8 @@ pub const HEALTH_HISTORY_LEN: usize = 120;
 pub const HEALTH_SAMPLE_EVERY: chrono::Duration = chrono::Duration::seconds(30);
 /// Quantos disparos do circuit-breaker ficam guardados em `HealthView.circuit_breaker_trips`.
 pub const CIRCUIT_BREAKER_HISTORY_LEN: usize = 100;
+/// Quantas decisões ficam guardadas por personagem (só em memória).
+pub const DECISION_HISTORY_LEN: usize = 100;
 
 /// Handle barato de clonar; `Default` é a telemetria desligada (todo método vira no-op).
 #[derive(Debug, Clone, Default)]
@@ -51,6 +53,10 @@ struct State {
     last_health_sample: Option<chrono::DateTime<chrono::Utc>>,
     control: ControlState,
     bot: BotView,
+    // Histórico de decisões por personagem (fora do snapshot: a UI pede quando abre a tela).
+    // PERF: ≤ 5 × 100 entradas de ~2 KB; um Start novo não apaga.
+    decisions: HashMap<String, VecDeque<DecisionView>>,
+    next_decision: u64,
     // Duas fontes de `CharacterView.stuck`: o live_loop (passo da meta fixada falhando) e o
     // planejador (pin sem caminho no plano). Separadas para um não apagar o motivo do outro; a
     // vista mostra a do loop na frente (é a mais recente e concreta) e cai na do plano.
@@ -76,7 +82,9 @@ fn is_activity(payload: &EventPayload) -> bool {
         | EventPayload::PlanUpdated { .. }
         | EventPayload::HealthUpdated { .. }
         | EventPayload::ControlChanged { .. }
-        | EventPayload::BotChanged { .. } => false,
+        | EventPayload::BotChanged { .. }
+        | EventPayload::DecisionMade { .. }
+        | EventPayload::DecisionFinished { .. } => false,
     }
 }
 
@@ -188,6 +196,8 @@ impl Telemetry {
             last_health_sample: None,
             control: ControlState::default(),
             bot: BotView::default(),
+            decisions: HashMap::new(),
+            next_decision: 0,
             loop_stuck: HashMap::new(),
             planner_stuck: HashMap::new(),
             ring: VecDeque::new(),
@@ -427,6 +437,39 @@ impl Telemetry {
         }
     }
 
+    /// Guarda uma decisão (o id e a hora são postos aqui) e avisa a UI. Devolve o id.
+    // PERF: um clone para o evento; sai no máximo 1x por tick de personagem (dezenas de segundos).
+    pub fn decision(&self, character: &str, mut decision: DecisionView) -> f64 {
+        let Some(mut state) = self.lock() else { return 0.0 };
+        state.next_decision += 1;
+        decision.id = state.next_decision as f64;
+        decision.at = chrono::Utc::now().to_rfc3339();
+        let id = decision.id;
+        let list = state.decisions.entry(character.to_string()).or_default();
+        if list.len() == DECISION_HISTORY_LEN {
+            list.pop_front();
+        }
+        list.push_back(decision.clone());
+        state.emit(EventPayload::DecisionMade { character: character.to_string(), decision: Box::new(decision) });
+        id
+    }
+
+    pub fn decision_finished(&self, character: &str, id: f64, outcome: DecisionOutcome) {
+        let Some(mut state) = self.lock() else { return };
+        let Some(entry) = state.decisions.get_mut(character).and_then(|l| l.iter_mut().rev().find(|d| d.id == id)) else {
+            return;
+        };
+        entry.outcome = Some(outcome.clone());
+        state.emit(EventPayload::DecisionFinished { character: character.to_string(), id, outcome });
+    }
+
+    /// Histórico de um personagem, do mais antigo ao mais novo; `None` se ele não existe (ou a
+    /// telemetria está desligada).
+    pub fn decisions(&self, character: &str) -> Option<Vec<DecisionView>> {
+        let state = self.lock()?;
+        state.knows(character).then(|| state.decisions.get(character).map_or_else(Vec::new, |l| l.iter().cloned().collect()))
+    }
+
     pub fn control_changed(&self, control: ControlState) {
         let Some(mut state) = self.lock() else { return };
         if state.control == control {
@@ -506,6 +549,43 @@ mod tests {
         // Um motivo antigo não pode voltar quando só a outra fonte muda.
         t.character_stuck("B", None);
         assert_eq!(t.snapshot().unwrap().characters[1].stuck, None);
+    }
+
+    fn decision(label: &str) -> DecisionView {
+        DecisionView { label: label.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn decision_ring_keeps_the_last_100_per_character_and_ids_grow() {
+        let t = fleet();
+        let ids: Vec<f64> = (0..DECISION_HISTORY_LEN + 3).map(|i| t.decision("A", decision(&i.to_string()))).collect();
+        assert!(ids.windows(2).all(|w| w[1] > w[0]));
+        t.decision("B", decision("b"));
+        let a = t.decisions("A").unwrap();
+        assert_eq!((a.len(), a[0].label.as_str(), a.last().unwrap().id), (DECISION_HISTORY_LEN, "3", *ids.last().unwrap()));
+        assert!(!a[0].at.is_empty());
+        assert_eq!(t.decisions("B").unwrap().len(), 1);
+        assert_eq!(t.decisions("ninguem"), None);
+        assert_eq!(Telemetry::disabled().decisions("A"), None);
+    }
+
+    #[test]
+    fn finishing_updates_that_entry_and_both_events_are_not_activity() {
+        let t = fleet();
+        let (_, mut rx) = t.subscribe().unwrap();
+        let id = t.decision("A", decision("x"));
+        t.decision("A", decision("y"));
+        let outcome = DecisionOutcome { ok: false, message: Some("497".into()) };
+        t.decision_finished("A", id, outcome.clone());
+        let a = t.decisions("A").unwrap();
+        assert_eq!((a[0].outcome.as_ref(), a[1].outcome.as_ref()), (Some(&outcome), None));
+        assert!(matches!(rx.try_recv().unwrap().payload, EventPayload::DecisionMade { ref character, .. } if character == "A"));
+        rx.try_recv().unwrap();
+        assert_eq!(rx.try_recv().unwrap().payload, EventPayload::DecisionFinished { character: "A".into(), id, outcome });
+        assert!(t.snapshot().unwrap().recent_events.is_empty(), "estado, não atividade");
+        // Um Start novo não apaga o histórico.
+        t.new_run();
+        assert_eq!(t.decisions("A").unwrap().len(), 2);
     }
 
     #[test]

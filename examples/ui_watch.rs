@@ -76,6 +76,8 @@ fn line(msg: &ServerMessage) -> String {
                 EventPayload::HealthUpdated { .. } => ("HealthUpdated", None),
                 EventPayload::ControlChanged { .. } => ("ControlChanged", None),
                 EventPayload::BotChanged { .. } => ("BotChanged", None),
+                EventPayload::DecisionMade { character, .. } => ("DecisionMade", Some(character.as_str())),
+                EventPayload::DecisionFinished { character, .. } => ("DecisionFinished", Some(character.as_str())),
                 EventPayload::StepStarted { character, .. } => ("StepStarted", Some(character.as_str())),
                 EventPayload::StepFinished { character, .. } => ("StepFinished", Some(character.as_str())),
                 EventPayload::Log { character, .. } => ("Log", character.as_deref()),

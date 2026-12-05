@@ -3,6 +3,8 @@ import type { AccountView } from "./AccountView";
 import type { BotView } from "./BotView";
 import type { CharacterView } from "./CharacterView";
 import type { ControlState } from "./ControlState";
+import type { DecisionOutcome } from "./DecisionOutcome";
+import type { DecisionView } from "./DecisionView";
 import type { HealthView } from "./HealthView";
 import type { PlannerView } from "./PlannerView";
 import type { StepInfo } from "./StepInfo";
@@ -11,4 +13,4 @@ export type EventPayload = { "kind": "CharacterUpdated", character: CharacterVie
 /**
  * `None` também em erro sem código da API.
  */
-error_code: number | null, message: string | null, } | { "kind": "Log", character: string | null, line: string, } | { "kind": "AchievementEarned", code: string, points: number, };
+error_code: number | null, message: string | null, } | { "kind": "Log", character: string | null, line: string, } | { "kind": "AchievementEarned", code: string, points: number, } | { "kind": "DecisionMade", character: string, decision: DecisionView, } | { "kind": "DecisionFinished", character: string, id: number, outcome: DecisionOutcome, };

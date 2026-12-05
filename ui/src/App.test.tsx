@@ -138,7 +138,7 @@ it("an_incompatible_bot_blocks_the_app", () => {
   act(() => socket().receive(hello(1)));
   expect(
     screen.getByText(
-      "The bot speaks protocol v1, this app speaks v5. Restart the bot with the current build, or reload this page.",
+      "The bot speaks protocol v1, this app speaks v6. Restart the bot with the current build, or reload this page.",
     ),
   ).toBeInTheDocument();
 });

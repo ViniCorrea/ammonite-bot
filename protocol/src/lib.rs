@@ -15,7 +15,7 @@ use ts_rs::TS;
 // volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
 
 /// Versão do protocolo anunciada no `Hello`.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Mensagem do bot para a UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -109,6 +109,71 @@ pub enum EventPayload {
         code: String,
         points: u32,
     },
+    DecisionMade {
+        character: String,
+        decision: Box<DecisionView>,
+    },
+    DecisionFinished {
+        character: String,
+        id: f64,
+        outcome: DecisionOutcome,
+    },
+}
+
+/// De onde veio a ação: a disputa de scores da L1, a luta de prova ou uma espera forçada.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionSource {
+    #[default]
+    Contest,
+    Proof,
+    Wait,
+}
+
+/// Uma opção que a L1 pontuou. `kind` é o nome estável do candidato (a UI traduz).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct OptionView {
+    pub kind: String,
+    pub target: String,
+    pub score: f64,
+    pub chosen: bool,
+}
+
+/// Um nó da cadeia (pré-ordem; `depth` dá a indentação). `kind` é estável (a UI traduz).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct ChainNode {
+    pub depth: u32,
+    pub kind: String,
+    pub label: String,
+    pub have: Option<i32>,
+    pub need: Option<i32>,
+    /// O nó em que a ação escolhida trabalha.
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DecisionOutcome {
+    pub ok: bool,
+    pub message: Option<String>,
+}
+
+/// O que um personagem decidiu num tick, como foi pontuado na hora.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct DecisionView {
+    pub id: f64,
+    pub tick: u32,
+    pub at: String,
+    pub label: String,
+    pub source: DecisionSource,
+    pub options: Vec<OptionView>,
+    pub chain: Vec<ChainNode>,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub bag_used: i32,
+    pub bag_max: i32,
+    pub x: i32,
+    pub y: i32,
+    pub outcome: Option<DecisionOutcome>,
 }
 
 /// Estado da frota como um todo (o processo do bot pode estar no ar sem jogar).

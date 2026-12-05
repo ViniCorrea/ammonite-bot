@@ -169,6 +169,7 @@ pub fn router(t: Telemetry, cfg: &ServerConfig, started_at: String, control: Opt
     Router::new()
         .route("/api/health", get(health))
         .route("/api/snapshot", get(snapshot))
+        .route("/api/decisions", get(decisions))
         .route("/api/ws", get(ws))
         .merge(control_routes)
         .layer(cors)
@@ -376,6 +377,25 @@ async fn stop_bot(State(state): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
+struct DecisionsQuery {
+    character: String,
+}
+
+/// Histórico de decisões de um personagem. Mesma autenticação do snapshot.
+async fn decisions(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<DecisionsQuery>) -> Response {
+    if !authorized(&state, bearer(&headers)) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !state.telemetry.is_enabled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match state.clone_gate.run(|| state.telemetry.decisions(&q.character)).await {
+        Some(list) => Json(list).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
 struct WsQuery {
     token: Option<String>,
 }
@@ -551,6 +571,23 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body, serde_json::json!({"ok": true, "protocol_version": PROTOCOL_VERSION}));
+    }
+
+    #[tokio::test]
+    async fn decisions_route_needs_the_token_and_knows_the_character() {
+        let t = fleet();
+        t.decision("A", protocol::DecisionView { label: "lutar".into(), ..Default::default() });
+        let addr = serve(t, Some("s3cret")).await;
+        let http = reqwest::Client::new();
+        let url = |who: &str| format!("http://{addr}/api/decisions?character={who}");
+        assert_eq!(http.get(url("A")).send().await.unwrap().status(), 401);
+        let resp = http.get(url("A")).bearer_auth("s3cret").send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let list: Vec<protocol::DecisionView> = resp.json().await.unwrap();
+        assert_eq!(list.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), vec!["lutar"]);
+        assert_eq!(http.get(url("Z")).bearer_auth("s3cret").send().await.unwrap().status(), 404);
+        let off = serve(Telemetry::disabled(), None).await;
+        assert_eq!(http.get(format!("http://{off}/api/decisions?character=A")).send().await.unwrap().status(), 503);
     }
 
     #[tokio::test]
