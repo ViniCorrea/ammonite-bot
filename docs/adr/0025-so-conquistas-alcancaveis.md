@@ -14,6 +14,13 @@
 1. **Uma conquista com algum objetivo sem preço** só recebe o que serve para tudo: nivelar personagem e treinar skill. Nada de coleta, compra, luta, tarefa ou busca de gear para ela. Uma fixação manual do operador continua valendo.
 2. **Compra e venda em NPC só têm preço em ouro.** Oferta só em outra moeda vira `Unsupported`.
 
+## Alternativas consideradas
+
+(Reconstruídas do contexto deste ADR; não houve spec.)
+
+- **Continuar distribuindo a parte com preço:** era o comportamento anterior, e prendeu um personagem numa meta que ele não conseguia avançar.
+- **Pagar trocas com itens:** o bot ainda não sabe; essas ofertas ficam sem preço.
+
 ## Consequências
 
 - O progresso adiantado se perde como opção: se o bloqueio sumir, a parte começa do zero, com o mesmo custo de antes.

@@ -19,6 +19,10 @@ O Executor (L0) é a camada que **realmente faz a chamada** e espera o cooldown.
 
 Constantes nomeadas (`MAX_RETRIES`, `BACKOFF`) para achar/ajustar fácil.
 
+## Atualização: passos não idempotentes
+
+Um erro de **rede** pode chegar depois de o servidor já ter executado a ação (a resposta se perdeu). Repetir compraria, venderia ou consumiria de novo. Por isso `retryable` (`brain/executor.rs`) trata à parte os passos de mercado (compra, venda, cancelamento de ordem), o saque de ouro, o uso de consumível e a reciclagem: eles **só** são repetidos quando o servidor rejeitou antes de processar (`429` ou `499`), nunca após erro de rede. Os demais passos seguem `is_transient`.
+
 ## Alternativas consideradas
 
 - **Fail-fast (não retentar nada)** — rejeitada: um `499` por corrida de relógio ou um blip de TCP mataria o loop `live`/`auto` sem motivo. Esses erros *somem* ao repetir.

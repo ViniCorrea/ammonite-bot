@@ -1,6 +1,6 @@
 # ADR-0009: Coordenação multi-personagem por atores + canais
 
-- **Status:** Aceito
+- **Status:** Substituído por [ADR-0029](0029-multi-personagem-estado-compartilhado.md)
 - **Data:** 2026-07-24
 - **Relacionado:** design §9.2, §9.3 (Decisão A4.2/A4.3); ADR-0008 (execução), ADR-0010 (banco)
 - **Implementação:** ⚠️ Divergiu. A coordenação existe, mas sem atores nem canais `mpsc`: os personagens dividem um `AccountState` atrás de um `tokio::sync::Mutex` (`brain/account.rs`, com closure síncrona para o lock nunca atravessar `.await`), o planejador de conquistas (`planner/`) distribui metas e há um quadro de pedidos (`brain/requests.rs`).

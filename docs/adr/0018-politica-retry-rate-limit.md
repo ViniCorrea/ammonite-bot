@@ -7,7 +7,7 @@
 
 ## Contexto
 
-A API do ArtifactsMMO aplica rate limit por token: sob rajada de chamadas, alguma requisição HTTP recebe `429`. Isso é distinto do `499` (cooldown de personagem) e dos erros fatais de jogo (inventário cheio, recurso inexistente): `429` é o transporte sendo rejeitado *antes* de qualquer processamento de jogo — não tem relação com o estado do personagem, só com a taxa de chamadas.
+A API do ArtifactsMMO aplica rate limit por IP nestas chamadas (ver ADR-0033, que limita o ritmo antes de chegar ao 429): sob rajada de chamadas, alguma requisição HTTP recebe `429`. Isso é distinto do `499` (cooldown de personagem) e dos erros fatais de jogo (inventário cheio, recurso inexistente): `429` é o transporte sendo rejeitado *antes* de qualquer processamento de jogo — não tem relação com o estado do personagem, só com a taxa de chamadas.
 
 O Executor (L0) já tem sua própria política de retry (ADR-0016), que classifica `GameError` decodificado em transitório × fatal e retenta os transitórios. Mas aquele retry acontece **depois** da resposta já ter sido decodificada em `GameError` — ou seja, depois de pelo menos uma viagem completa de rede + parse. Faz sentido amortecer 429 **antes** disso, na camada crua de HTTP: absorver rajadas curtas de rate limit sem nem chegar a gerar um `GameError` para o Executor ver.
 

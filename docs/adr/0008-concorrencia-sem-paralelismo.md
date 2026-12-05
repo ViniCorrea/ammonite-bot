@@ -1,6 +1,6 @@
 # ADR-0008: Concorrência sem paralelismo — task async por personagem, runtime single-thread
 
-- **Status:** Aceito
+- **Status:** Substituído por [ADR-0028](0028-runtime-multi-thread.md) (o runtime; a task por personagem continua valendo)
 - **Data:** 2026-07-24
 - **Relacionado:** design §9.1 (Decisão A4.1); ADR-0004 (I/O-bound), ADR-0006 (async isolado), ADR-0009 (coordenação)
 - **Implementação:** ⚠️ Divergiu em parte. Há uma task tokio por personagem (`supervisor.rs`), mas o runtime continua o multi-thread padrão (`#[tokio::main]`), não o `current_thread` decidido aqui.

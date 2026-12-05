@@ -16,6 +16,11 @@ A cada tick a L1 pontua todas as opções, escolhe a maior e joga os scores fora
 3. **Histórico só em memória**: 100 decisões por personagem, mantido entre Stop e Start, perdido ao reiniciar o serviço.
 4. **Fora do snapshot.** A interface pede por HTTP ao abrir a tela; as novas chegam por evento (`DecisionMade`, `DecisionFinished`). Protocolo 6.
 
+## Alternativas consideradas
+
+- **Só a decisão ao vivo:** menor, mas uma decisão estranha some no instante seguinte.
+- **Desenhar a partir do log:** o log nunca registra as opções que perderam.
+
 ## Consequências
 
 - Os scores são quase todos degraus fixos de prioridade; a tela explica cada tipo em texto. Mudar a ordem dos scores exige rever os textos (`ui/src/i18n/messages.ts`, `decisions.kind`).

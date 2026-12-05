@@ -22,6 +22,11 @@ Conquistas travadas por "falta gear" ficavam sem preço e sem passo: nunca saía
 6. **Margem de vida das lutas: 30% → 15%** (decisão do operador), em todas as lutas. A vitória em 95% continua exigida.
 7. Gear de conquista pode custar até o teto de treino do planejador (12 h); o comum continua em 150 ações.
 
+## Alternativas consideradas
+
+- **Um segundo planejador de gear:** rejeitada; o sistema existente foi reusado.
+- **Manter a margem de 30%:** mesmo caçando, nenhum dos monstros medidos passava (venciam com 23–28% de vida).
+
 ## Consequências e limites medidos
 
 - Antes da caça: 10 de 57 peças obteníveis (lutador nível 18). Com caça e margem 15%: `highway_patrol` (9,3 h) e `tanners_exchange` (11,3 h) ganham preço; `wolf` (carnivore, king_of_the_forest) e `skeleton` continuam sem.

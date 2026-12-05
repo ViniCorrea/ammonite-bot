@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §4; ADR-0001 (híbrido), ADR-0009 (coordenação)
-- **Implementação:** ✅ L0, L2-plan, L1, L3a e L3b entregues. A L3b não segue o desenho de atores do ADR-0009.
+- **Implementação:** ✅ L0, L2-plan, L1, L3a e L3b entregues. A L3b não segue o desenho de atores do ADR-0009 (ver ADR-0029).
 
 ## Contexto
 

@@ -35,7 +35,7 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **L2 — Planner (GOAP)** | A\* do zero: deriva um `Vec<Step>` a partir de um objetivo | `src/brain/planner.rs`, `plan_state.rs`, `action.rs` | ✅ Feito |
 | **L1 — Utility** | Pontua candidatos e escolhe *o que querer* por argmax | `src/brain/utility.rs` | ✅ Feito |
 | **L3a — Multi-personagem** | Uma task tokio por personagem, dividindo banco, ouro, ordens e limite de taxa | `src/supervisor.rs`, `src/brain/account.rs` | ✅ Feito |
-| **L3b — Coordenação** | Planejador de conquistas distribui metas; quadro de pedidos liga quem precisa a quem produz | `src/planner/`, `src/brain/achieve.rs`, `src/brain/requests.rs` | ✅ Feito (por estado compartilhado, não por atores como previa o [ADR-0009](docs/adr/0009-coordenacao-atores-canais.md)) |
+| **L3b — Coordenação** | Planejador de conquistas distribui metas; quadro de pedidos liga quem precisa a quem produz | `src/planner/`, `src/brain/achieve.rs`, `src/brain/requests.rs` | ✅ Feito (por estado compartilhado, não por atores; ver [ADR-0029](docs/adr/0029-multi-personagem-estado-compartilhado.md)) |
 
 ### Eixo 2 — Cobertura de mecânicas do jogo
 
@@ -401,6 +401,8 @@ As decisões de design estão registradas em [`docs/adr/`](docs/adr/) (formato N
 - [ADR-0019](docs/adr/0019-estimador-de-combate.md) — estimador de combate (`estimate_fight`) e seleção por gate de vitória (`best_fightable`).
 - [ADR-0021](docs/adr/0021-bot-como-servico-ocioso.md) — o bot como serviço que sobe parado; Start/Stop pela interface.
 - [ADR-0025](docs/adr/0025-so-conquistas-alcancaveis.md) — só trabalhar em conquistas alcançáveis.
+- [ADR-0029](docs/adr/0029-multi-personagem-estado-compartilhado.md) — como os 5 personagens dividem a conta.
+- [ADR-0030](docs/adr/0030-planejador-de-conquistas.md) — conquistas como objetivo do bot.
 
 Índice completo: [`docs/adr/README.md`](docs/adr/README.md).
 

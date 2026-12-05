@@ -15,6 +15,14 @@ O lutador passava 35% do tempo descansando (~70 s por descanso). Usar um consum�
 2. **`FoodRestock`:** só o papel `Fighter`, ferido, com menos de um HP cheio na mochila, saca um lote do banco (até 30% do inventário). O depósito e a venda preservam esse lote.
 3. **Cozimento pelo quadro de pedidos:** com menos de 10 HPs cheios de comida pronta (mochila + banco), o lutador pede a comida mais forte que algum produtor consegue cozinhar com os crus do banco. Nenhum mecanismo novo de produção.
 
+## Alternativas consideradas
+
+(Reconstruídas do texto deste ADR; não houve spec.)
+
+- **Continuar só descansando:** o lutador passava 35% do tempo nisso.
+- **Um candidato próprio para comer:** desnecessário; comer vira o passo do `Rest`, com o mesmo score.
+- **Um mecanismo novo para produzir comida:** o quadro de pedidos já faz isso.
+
 ## Consequências
 
 - Personagens fora do papel `Fighter` comem o que já carregam, mas não buscam nem pedem comida; no modo de um personagem (`Generalist`) não há restoque.

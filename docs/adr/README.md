@@ -17,8 +17,8 @@ Os documentos de design citados nos ADRs (`spec ...`, `design §...`) ficam em `
 | [0005](0005-estado-de-planejamento-struct-copy.md) | Estado de planejamento como struct `Copy` tipado | Aceito | ✅ |
 | [0006](0006-acoes-como-trait-objects.md) | Ações GOAP como trait objects; planejamento síncrono, execução async | Aceito | ✅ |
 | [0007](0007-planejador-astar-do-zero.md) | Planejador A\* do zero, busca pra frente | Aceito | ✅ |
-| [0008](0008-concorrencia-sem-paralelismo.md) | Concorrência sem paralelismo: task async por personagem, runtime single-thread | Aceito | ⚠️ |
-| [0009](0009-coordenacao-atores-canais.md) | Coordenação multi-personagem por atores + canais | Aceito | ⚠️ |
+| [0008](0008-concorrencia-sem-paralelismo.md) | Concorrência sem paralelismo: task async por personagem, runtime single-thread | Substituído por ADR-0028 | ⚠️ |
+| [0009](0009-coordenacao-atores-canais.md) | Coordenação multi-personagem por atores + canais | Substituído por ADR-0029 | ⚠️ |
 | [0010](0010-banco-sem-lock-servidor-autoritativo.md) | Banco compartilhado sem lock client-side (servidor autoritativo) | Aceito | 🟡 |
 | [0011](0011-dataclient-actionclient-separados.md) | Separar `DataClient` e `ActionClient` | Aceito | ✅ |
 | [0012](0012-dado-estatico-vs-dinamico.md) | Dado estático cacheado vs estado dinâmico relido (persistência em disco, sem DB) | Aceito | 🟡 |
@@ -29,7 +29,7 @@ Os documentos de design citados nos ADRs (`spec ...`, `design §...`) ficam em `
 | [0017](0017-estrategia-testes-dois-niveis.md) | Estratégia de testes em dois níveis (mocks de trait + `wiremock`) | Aceito | ✅ |
 | [0018](0018-politica-retry-rate-limit.md) | Política de retry para rate limit (429) na camada de transporte HTTP | Aceito | ✅ |
 | [0019](0019-estimador-de-combate.md) | Estimador de combate (`estimate_fight`) e seleção por gate de vitória (`best_fightable`) | Aceito | ✅ |
-| [0020](0020-bot-como-servidor-ui.md) | Bot como servidor da interface: crate `protocol`, snapshot + eventos por WebSocket, frontend pronto para web | Aceito | 🟡 |
+| [0020](0020-bot-como-servidor-ui.md) | Bot como servidor da interface: crate `protocol`, snapshot + eventos por WebSocket, frontend pronto para web | Aceito | ✅ |
 | [0021](0021-bot-como-servico-ocioso.md) | O bot é um serviço que sobe parado; Start/Stop pela interface | Aceito | ✅ |
 | [0022](0022-efeitos-de-combate-com-autoconferencia.md) | Efeitos de combate (barreira, veneno) que o bot prova sozinho com uma luta real | Aceito | 🟡 |
 | [0023](0023-gear-no-planejador.md) | O planejador precifica e busca o gear que vence um monstro | Aceito | 🟡 |
@@ -37,6 +37,12 @@ Os documentos de design citados nos ADRs (`spec ...`, `design §...`) ficam em `
 | [0025](0025-so-conquistas-alcancaveis.md) | Conquista com parte impossível não recebe trabalho direto; trocas só em ouro | Aceito | ✅ |
 | [0026](0026-comida-no-lugar-do-descanso.md) | Comer no lugar de descansar; o banco abastece e um produtor cozinha | Aceito | ✅ |
 | [0027](0027-registro-de-economia.md) | Registro de economia em arquivo, um por season, separado das decisões | Aceito | ✅ |
+| [0028](0028-runtime-multi-thread.md) | O runtime continua multi-thread | Aceito | ✅ |
+| [0029](0029-multi-personagem-estado-compartilhado.md) | Multi-personagem por estado de conta compartilhado, papéis e quadro de pedidos | Aceito | ✅ |
+| [0030](0030-planejador-de-conquistas.md) | O objetivo do bot são conquistas, ranqueadas por pontos por hora | Aceito | ✅ |
+| [0031](0031-limites-de-gasto.md) | Gasto de ouro sem supervisão, com limites duros num guarda único | Aceito | ✅ |
+| [0032](0032-resolvedor-de-cadeias-e-treino.md) | Cadeias profundas por um resolvedor sem estado, com treino de skill | Aceito | ✅ |
+| [0033](0033-limitador-de-taxa-do-processo.md) | Um limitador de taxa por processo, a 79% dos limites | Aceito | ✅ |
 
 ## Status possíveis
 
