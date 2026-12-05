@@ -1,6 +1,7 @@
 // Histórico do que o bot fez, para gráficos e perguntas futuras (ADR-0035). Só escrita aqui:
 // nada do que é gravado volta a influenciar uma decisão.
 
+pub mod query;
 pub mod store;
 mod writer;
 
