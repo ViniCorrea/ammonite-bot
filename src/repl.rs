@@ -598,6 +598,83 @@ fn log_action<T>(tick: usize, step: &crate::brain::step::Step, started: tokio::t
     }
 }
 
+// O alvo do passo para o histórico. Luta e coleta: o monstro/recurso desenhado no tile do
+// personagem ANTES do envio (uma derrota o teleporta). Craft e reciclagem: o item.
+fn history_target(knowledge: &Knowledge, before: &crate::models::Character, step: &crate::brain::step::Step) -> Option<String> {
+    use crate::brain::step::Step;
+    let kind = match step {
+        Step::Fight => "monster",
+        Step::Gather => "resource",
+        Step::Craft { code } | Step::Recycle { code, .. } => return Some(code.clone()),
+        _ => return None,
+    };
+    // PERF: `tile` devolve cópia (skin + conteúdo); 1 por luta/coleta, só com o histórico ativo.
+    let content = knowledge.scenery().tile(&before.layer, before.x, before.y)?.content?;
+    (content.kind == kind).then_some(content.code)
+}
+
+// Uma ação e, no sucesso, os níveis que ela deixou. Passo sem ação no servidor não entra.
+fn record_step(
+    history: &crate::history::History,
+    name: &str,
+    step: &crate::brain::step::Step,
+    target: Option<String>,
+    started: tokio::time::Instant,
+    result: &Result<crate::brain::executor::StepOutcome, crate::client::GameError>,
+) {
+    // PERF: sem histórico ativo, nada é montado.
+    if !history.enabled() || result.as_ref().is_ok_and(|o| !o.acted) {
+        return;
+    }
+    let at_ms = chrono::Utc::now().timestamp_millis();
+    let outcome = result.as_ref().ok();
+    let gain = outcome.map(|o| &o.gain);
+    history.record(crate::history::Record::Action(crate::history::ActionRecord {
+        at_ms,
+        character: name.to_string(),
+        kind: crate::brain::step::action_name(step),
+        target,
+        ok: result.is_ok(),
+        error_code: result.as_ref().err().and_then(crate::telemetry::convert::error_code),
+        xp: gain.and_then(|g| g.xp),
+        gold: gain.and_then(|g| g.gold),
+        duration_ms: started.elapsed().as_millis() as u64,
+        // PERF: clona os itens porque o `outcome` segue vivo no laço.
+        items: gain.map(|g| g.items.clone()).unwrap_or_default(),
+    }));
+    if let Some(o) = outcome {
+        record_levels(history, name, &o.character);
+    }
+}
+
+fn record_levels(history: &crate::history::History, name: &str, character: &crate::models::Character) {
+    if history.enabled() {
+        history.record(crate::history::Record::Levels {
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            character: name.to_string(),
+            levels: crate::history::Levels::of(character),
+        });
+    }
+}
+
+// Passo concluído: o ÚNICO lugar que repassa o resultado ao log, à telemetria e ao histórico.
+#[allow(clippy::too_many_arguments)]
+fn step_done(
+    tick: usize,
+    name: &str,
+    step: &crate::brain::step::Step,
+    started: tokio::time::Instant,
+    result: &Result<crate::brain::executor::StepOutcome, crate::client::GameError>,
+    telemetry: &crate::telemetry::Telemetry,
+    decision: Option<f64>,
+    history: &crate::history::History,
+    target: Option<String>,
+) {
+    log_action(tick, step, started, result);
+    report_step(telemetry, name, decision, result);
+    record_step(history, name, step, target, started, result);
+}
+
 fn report_step<T>(telemetry: &crate::telemetry::Telemetry, name: &str, decision: Option<f64>, result: &Result<T, crate::client::GameError>) {
     if !telemetry.is_enabled() {
         return;
@@ -709,6 +786,8 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             return LoopOutcome { end: crate::supervisor::RunEnd::Stopped, spent: 0 };
         }
     };
+    let history = account.history();
+    record_levels(&history, name, &character);
     // Economia (slice 4): snapshot do mercado, ordens próprias, gasto do dia, skip-list de
     // mercado. Desligada sem conta conhecida (não daria para excluir as ordens próprias) ou sem
     // tile de GE/NPC no mapa — aí a L1 é exatamente a da slice 3 (market None). A parte de CONTA
@@ -878,6 +957,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             }
             // A tentativa é contada ANTES do envio: se o processo cair no meio, não se repete. E a
             // luta não passa pelo executor que retenta — um erro de rede viraria 2ª luta.
+            let target = history.enabled().then(|| history_target(knowledge, &character, &step)).flatten();
             let started = tokio::time::Instant::now();
             let result = if fighting {
                 knowledge.effects().mark_attempted(plan.effect);
@@ -885,8 +965,7 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             } else {
                 crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await
             };
-            log_action(tick + 1, &step, started, &result);
-            report_step(telemetry, name, decision, &result);
+            step_done(tick + 1, name, &step, started, &result, telemetry, decision, &history, target);
             match result {
                 Ok(outcome) => {
                     if let Some(fight) = &outcome.fight {
@@ -1352,11 +1431,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
             decision = Some(telemetry.decision(name, DecisionView { options, chain, ..view }));
             telemetry.step_started(name, info);
         }
+        let target = history.enabled().then(|| history_target(knowledge, &character, &step)).flatten();
         let started = tokio::time::Instant::now();
         let result = crate::brain::executor::execute_step_resilient_outcome(client, name, &step).await;
-        log_action(tick + 1, &step, started, &result);
         // Um só ponto antes do `match`: cobre todo braço de sucesso e de falha.
-        report_step(telemetry, name, decision, &result);
+        step_done(tick + 1, name, &step, started, &result, telemetry, decision, &history, target);
         match result {
             Ok(outcome) => {
                 // Luta com efeito de combate: confere o relato contra o simulador (`character`
@@ -1839,6 +1918,12 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 );
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     crate::telemetry::current(|t, n| t.circuit_breaker_trip(n, &e.to_string()));
+                    history.record(crate::history::Record::Event {
+                        at_ms: chrono::Utc::now().timestamp_millis(),
+                        character: name.to_string(),
+                        kind: crate::history::EventKind::BreakerTrip,
+                        detail: e.to_string(),
+                    });
                     log_summary(
                         &StopReason::CircuitBreaker { last_error: e.to_string() },
                         tick, &counts, &character, &economy.summary(clock()).await,
@@ -2350,6 +2435,114 @@ mod tests {
         }
     }
 
+    // ---------------- Histórico: o que o laço grava ----------------
+
+    fn history_account(dir: &std::path::Path) -> (crate::brain::account::AccountHandle, crate::history::History) {
+        let history = crate::history::History::open(dir, Some(9));
+        let account = crate::brain::account::AccountHandle::new();
+        account.install_history(history.clone());
+        (account, history)
+    }
+
+    // Como `world()`, com `skin`: o alvo do histórico vem da cena, que ignora tile sem desenho.
+    fn drawn(x: i32, y: i32, kind: &str, code: &str) -> MapTile {
+        MapTile { x, y, skin: "s".into(), interactions: MapInteractions { content: Some(MapContent { type_: kind.into(), code: code.into() }) }, ..Default::default() }
+    }
+
+    fn drawn_world() -> Knowledge {
+        Knowledge::build(
+            vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1, drops: vec![] }],
+            vec![drawn(2, 0, "resource", "copper_rocks"), drawn(5, 5, "bank", "bank")],
+            vec![], vec![],
+        )
+    }
+
+    // Cada linha da consulta como texto (uma coluna só).
+    fn db(dir: &std::path::Path, sql: &str) -> Vec<String> {
+        let conn = rusqlite::Connection::open(dir.join("history-s9.db")).unwrap();
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    const ACTIONS: &str = "SELECT character || '|' || kind || '|' || IFNULL(target, '-') || '|' || ok || '|' || IFNULL(xp, '-') || '|' || IFNULL(gold, '-') || '|' || IFNULL(error_code, '-') FROM action ORDER BY id";
+    const ITEMS: &str = "SELECT code || 'x' || quantity FROM item ORDER BY rowid";
+    const EVENTS: &str = "SELECT character || '|' || kind FROM event ORDER BY rowid";
+    const CLOSE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn historico_grava_move_e_coleta() {
+        let dir = tempfile::tempdir().unwrap();
+        let (account, history) = history_account(dir.path());
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Ok(move_ok(2, 0)));
+        let mut data = gather_ok();
+        data.extra.details = crate::models::SkillInfo { xp: 8, items: vec![crate::models::ItemStack { code: "copper_ore".into(), quantity: 1 }] };
+        // O personagem devolvido segue no tile, para o alvo ser o do estado ANTERIOR ao passo.
+        mock.push_gather(Ok(data));
+        live_loop_shared(&mock, "hero", &drawn_world(), &crate::brain::profile::CharacterProfile::default(), Some(2), &account).await;
+        assert!(history.close(CLOSE));
+        assert_eq!(db(dir.path(), ACTIONS), ["hero|move|-|1|-|-|-", "hero|gather|copper_rocks|1|8|-|-"]);
+        assert_eq!(db(dir.path(), ITEMS), ["copper_orex1"]);
+        assert_eq!(db(dir.path(), "SELECT CAST(COUNT(*) AS TEXT) FROM level"), ["9"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historico_grava_luta_com_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (account, history) = history_account(dir.path());
+        let k = Knowledge::build(vec![], vec![drawn(3, 0, "monster", "chicken")], vec![gear_chicken()], vec![]);
+        let mut hero = stick_character(&[]);
+        hero.x = 3;
+        let mock = MockGameClient::new(hero.clone());
+        mock.push_fight(Ok(crate::models::FightData {
+            cooldown: expired("fight"),
+            fight: crate::models::FightResult { result: "win".into(), turns: 2, opponent: "chicken".into(), logs: vec![],
+                characters: vec![crate::models::FightCharResult { character_name: "hero".into(), xp: 12, gold: 3,
+                    drops: vec![crate::models::ItemStack { code: "feather".into(), quantity: 2 }], final_hp: 100 }] },
+            characters: vec![hero],
+        }));
+        live_loop_shared(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), Some(1), &account).await;
+        assert!(history.close(CLOSE));
+        assert_eq!(db(dir.path(), ACTIONS), ["hero|fight|chicken|1|12|3|-"], "{:?}", mock.calls());
+        assert_eq!(db(dir.path(), ITEMS), ["featherx2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historico_grava_erro_uma_vez_e_o_disparo_do_breaker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (account, history) = history_account(dir.path());
+        let mock = MockGameClient::new(character_full_hp(2, 0));
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            mock.push_gather(Err(GameError::CharacterNotFound));
+        }
+        live_loop_shared(&mock, "hero", &drawn_world(), &crate::brain::profile::CharacterProfile::default(), None, &account).await;
+        assert!(history.close(CLOSE));
+        assert_eq!(db(dir.path(), ACTIONS), vec!["hero|gather|copper_rocks|0|-|-|498"; MAX_CONSECUTIVE_FAILURES as usize]);
+        assert_eq!(db(dir.path(), EVENTS), ["hero|breaker_trip"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historico_ignora_passo_sem_acao() {
+        let dir = tempfile::tempdir().unwrap();
+        let (account, history) = history_account(dir.path());
+        let mock = MockGameClient::new(character_at(0, 0));
+        mock.push_move(Err(GameError::AlreadyAtDestination));
+        live_loop_shared(&mock, "hero", &drawn_world(), &crate::brain::profile::CharacterProfile::default(), Some(1), &account).await;
+        assert!(history.close(CLOSE));
+        assert!(mock.calls().iter().any(|c| c.starts_with("move")), "{:?}", mock.calls());
+        assert!(db(dir.path(), ACTIONS).is_empty());
+    }
+
+    #[tokio::test]
+    async fn historico_quebrado_nao_muda_o_laco() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("history-s9.db"), b"isto nao e um banco de dados SQLite, so texto qualquer. ".repeat(4)).unwrap();
+        let (account, history) = history_account(dir.path());
+        assert_eq!(history.status(), Some(crate::history::Status::Unavailable));
+        let without = two_tick_run(&crate::brain::account::AccountHandle::new()).await;
+        assert_eq!(two_tick_run(&account).await, without);
+    }
+
     #[tokio::test]
     async fn live_loop_stops_after_max_ticks() {
         // Personagem saudável, inventário vazio, nível suficiente pra coletar:
@@ -2753,16 +2946,20 @@ mod tests {
 
     // Mundo de gear para o live_loop: chicken em (3,0) (30 HP, 5 earth), banco opcional em (5,5),
     // graveto (4) e adaga (6) sem receita (fora do CRAFT_TARGET, nada de leitura de déficit).
+    fn gear_chicken() -> crate::world::models::Monster {
+        crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
+            code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
+            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
+            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
+        }
+    }
+
     fn gear_world_for_repl(with_bank: bool) -> Knowledge {
         let weapon = |code: &str, attack: i32| crate::world::models::Item { conditions: vec![],
             effects: vec![crate::world::models::Effect { code: "attack_earth".into(), value: attack }],
             code: code.into(), name: code.into(), level: 1, type_: "weapon".into(), subtype: String::new(), craft: None,
         };
-        let chicken = crate::world::models::Monster { critical_strike: 0, initiative: 0, effects: vec![],
-            code: "chicken".into(), name: "chicken".into(), level: 1, hp: 30,
-            attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
-            res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
-        };
+        let chicken = gear_chicken();
         let mut tiles = vec![MapTile { x: 3, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "chicken".into() }) }, ..Default::default() }];
         if with_bank {
             tiles.push(MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".into(), code: "bank".into() }) }, ..Default::default() });

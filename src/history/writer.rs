@@ -79,6 +79,12 @@ struct Shared {
 #[derive(Clone, Default)]
 pub struct History(Option<Arc<Shared>>);
 
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("History").field(&self.status()).finish()
+    }
+}
+
 // Sem a season (versão do servidor ilegível no boot): continua no arquivo da maior já gravada.
 fn latest_season(dir: &Path) -> Option<i64> {
     std::fs::read_dir(dir).ok()?.filter_map(|e| {

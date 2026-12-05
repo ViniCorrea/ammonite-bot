@@ -248,6 +248,7 @@ where
     let telemetry = account.telemetry().clone();
     supervisor::supervise_fleet_controlled(
         specs, run_one, policy, forget, stop.clone(), report, telemetry.clone(), is_paused, account.pause_notify(), on_pause,
+        account.history(),
     )
     .await;
 

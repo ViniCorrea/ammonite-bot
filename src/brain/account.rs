@@ -661,6 +661,9 @@ pub struct AccountHandle {
     // Aba Economia (registro + últimas leituras). `None` = não carregado (testes, comandos
     // avulsos): nenhuma leitura extra acontece. Mutex std: nunca atravessa `.await`.
     economy: Arc<std::sync::Mutex<Option<crate::brain::ledger_store::EconomyStore>>>,
+    // Histórico em SQLite, instalado depois do boot (a season vem do servidor). Fora do estado:
+    // sobrevive a `reset_for_new_run`.
+    history: Arc<std::sync::OnceLock<crate::history::History>>,
 }
 
 /// Linha produzida sob o lock da conta, logada depois de soltá-lo: nível, id do evento e texto.
@@ -694,7 +697,19 @@ impl AccountHandle {
             control_notify: Arc::default(),
             control_io: Arc::default(),
             economy: Arc::default(),
+            history: Arc::default(),
         }
+    }
+
+    /// Só a primeira instalação vale.
+    pub fn install_history(&self, history: crate::history::History) {
+        let _ = self.history.set(history);
+    }
+
+    /// Desligado se nada foi instalado.
+    // PERF: clonar é um incremento de contador atômico.
+    pub fn history(&self) -> crate::history::History {
+        self.history.get().cloned().unwrap_or_default()
     }
 
     pub fn telemetry(&self) -> &Telemetry { &self.telemetry }

@@ -37,7 +37,6 @@ pub(crate) struct StepOutcome {
     // (490). O live_loop não deixa um tick sem ação girar sem pausa.
     pub acted: bool,
     // O que a resposta disse que este personagem ganhou (para o histórico; não decide nada).
-    #[allow(dead_code)] // lido pelo histórico (Tarefa 4)
     pub gain: Gain,
 }
 

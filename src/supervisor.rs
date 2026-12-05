@@ -2,6 +2,7 @@
 // exponencial para fins anormais (pânico ou circuit-breaker) e desistência após um teto de
 // reinícios por hora. Genérico sobre `run_one` para ser testável com closures e tempo pausado.
 use crate::brain::profile::CharacterSpec;
+use crate::history::{EventKind, History, Record};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,6 +148,7 @@ where
         |_: String| std::future::ready(false),
         Arc::new(tokio::sync::Notify::new()),
         |_: String| std::future::ready(()),
+        History::default(),
     )
     .await
 }
@@ -154,7 +156,7 @@ where
 /// Como `supervise_fleet_observed`, com controle cooperativo de pausa (`is_paused` + `pause_notify`):
 /// personagem pausado aguarda sem iniciar `run_one` nem consumir reinícios, e pausa durante um
 /// sono (`Idle`/`Failure`/`RestartCap`) transita imediatamente para `CharState::Paused`.
-/// `on_pause(name)` roda ao entrar na espera pausada.
+/// `on_pause(name)` roda ao entrar na espera pausada. Cada reinício após falha vai ao `history`.
 #[allow(clippy::too_many_arguments)]
 pub async fn supervise_fleet_controlled<F, Fut, G, GFut, R, RFut, P, PFut, H, HFut>(
     specs: Vec<CharacterSpec>,
@@ -167,6 +169,7 @@ pub async fn supervise_fleet_controlled<F, Fut, G, GFut, R, RFut, P, PFut, H, HF
     is_paused: P,
     pause_notify: Arc<tokio::sync::Notify>,
     on_pause: H,
+    history: History,
 )
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + Clone + 'static,
@@ -201,6 +204,7 @@ where
             is_paused.clone(),
             pause_notify.clone(),
             on_pause.clone(),
+            history.clone(),
         ))))
         .collect();
     for (name, h) in handles {
@@ -386,6 +390,7 @@ async fn supervise_one<F, Fut, G, GFut, P, PFut, H, HFut>(
     is_paused: P,
     pause_notify: Arc<tokio::sync::Notify>,
     on_pause: H,
+    history: History,
 )
 where
     F: Fn(CharacterSpec) -> Fut + Send + Sync + 'static,
@@ -403,6 +408,8 @@ where
     // PERF: Vec pequeno (≤ teto/h, 5) com `retain` por fim anormal — mais simples que um VecDeque.
     let mut restarts: Vec<tokio::time::Instant> = Vec::new();
     let status = Status { fleet: &fleet, telemetry: &telemetry, name: name.clone() };
+    // Motivo da falha ainda não seguida de uma nova execução.
+    let mut restarting: Option<String> = None;
     loop {
         if stop.load(Ordering::SeqCst) {
             tracing::info!(event = "supervisor", character = %name, "supervisor: parada pedida — não inicia");
@@ -424,6 +431,15 @@ where
             continue;
         }
         status.set(CharState::Running, &restarts, None, None);
+        // Só aqui o reinício acontece de fato (parada no backoff não conta; idle e pausa não são falha).
+        if let Some(why) = restarting.take() {
+            history.record(Record::Event {
+                at_ms: chrono::Utc::now().timestamp_millis(),
+                character: name.clone(),
+                kind: EventKind::Restart,
+                detail: why,
+            });
+        }
         let end = tokio::spawn(run_one(spec.clone())).await;
         let why = match end {
             Ok(RunEnd::Finished) => {
@@ -475,6 +491,7 @@ where
             status.set(CharState::Finished, &restarts, None, None);
             return;
         }
+        restarting = Some(why.clone());
         let now = tokio::time::Instant::now();
         restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
         if restarts.len() as u32 >= policy.max_restarts_per_hour {
@@ -541,6 +558,44 @@ mod tests {
 
     fn count(log: &Mutex<Vec<String>>, name: &str) -> usize {
         log.lock().unwrap().iter().filter(|n| *n == name).count()
+    }
+
+    // Uma execução que termina de um jeito e depois normal; devolve os eventos gravados.
+    async fn events_after(first: fn() -> RunEnd) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open(dir.path(), Some(9));
+        let runs = Arc::new(Mutex::new(0u32));
+        let run_one = move |_: CharacterSpec| {
+            let runs = runs.clone();
+            async move {
+                let n = { let mut g = runs.lock().unwrap(); *g += 1; *g };
+                if n == 1 { first() } else { RunEnd::Finished }
+            }
+        };
+        supervise_fleet_controlled(
+            specs(&["Hero"]),
+            run_one,
+            RestartPolicy::default(),
+            |_: String| std::future::ready(()),
+            Arc::new(AtomicBool::new(false)),
+            |_| std::future::ready(()),
+            Telemetry::disabled(),
+            |_: String| std::future::ready(false),
+            Arc::new(tokio::sync::Notify::new()),
+            |_: String| std::future::ready(()),
+            history.clone(),
+        )
+        .await;
+        assert!(history.close(Duration::from_secs(5)));
+        let conn = rusqlite::Connection::open(dir.path().join("history-s9.db")).unwrap();
+        let mut stmt = conn.prepare("SELECT character || '|' || kind || '|' || detail FROM event").unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reinicio_vira_evento() {
+        assert_eq!(events_after(|| RunEnd::Stopped).await, ["Hero|restart|parou (circuit-breaker / erro)"]);
+        assert!(events_after(|| RunEnd::Idle).await.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -925,6 +980,7 @@ mod tests {
             is_paused,
             notify.clone(),
             |_: String| std::future::ready(()),
+            History::default(),
         ));
 
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -992,6 +1048,7 @@ mod tests {
                 let r = rel.clone();
                 async move { r.lock().unwrap().push(who) }
             },
+            History::default(),
         ));
 
         tokio::time::sleep(Duration::from_secs(600)).await;
@@ -1050,6 +1107,7 @@ mod tests {
                     let r = rel.clone();
                     async move { r.lock().unwrap().push(who) }
                 },
+                History::default(),
             ));
 
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1102,6 +1160,7 @@ mod tests {
             |_: String| std::future::ready(true),
             notify,
             |_: String| std::future::ready(()),
+            History::default(),
         ));
 
         tokio::time::sleep(Duration::from_secs(2)).await;
