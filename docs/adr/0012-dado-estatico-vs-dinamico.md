@@ -1,6 +1,6 @@
 # ADR-0012: Dado estático cacheado vs estado dinâmico relido (persistência em disco, sem DB)
 
-- **Status:** Aceito
+- **Status:** Aceito; o "sem banco de dados" foi substituído pelo ADR-0035 (histórico em SQLite)
 - **Data:** 2026-07-24
 - **Relacionado:** design §5, §10 (Tier B-5, B-7); ADR-0010 (servidor autoritativo), ADR-0011 (clients)
 - **Implementação:** 🟡 Parcial — `resources`, `maps`, `monsters` e `items` são cacheados em disco (`world/loader.rs` + `world/cache.rs`), invalidados pela versão do servidor; se a consulta de versão falhar no boot, o cache existente é usado. Estado do personagem sempre re-buscado. **Falta:** o **overlay dinâmico** como crença-com-`expiration` (o mercado é relido periodicamente e os eventos só alimentam a aba Economia).

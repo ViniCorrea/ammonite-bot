@@ -21,7 +21,7 @@ Os documentos de design citados nos ADRs (`spec ...`, `design §...`) ficam em `
 | [0009](0009-coordenacao-atores-canais.md) | Coordenação multi-personagem por atores + canais | Substituído por ADR-0029 | ⚠️ |
 | [0010](0010-banco-sem-lock-servidor-autoritativo.md) | Banco compartilhado sem lock client-side (servidor autoritativo) | Aceito | 🟡 |
 | [0011](0011-dataclient-actionclient-separados.md) | Separar `DataClient` e `ActionClient` | Aceito | ✅ |
-| [0012](0012-dado-estatico-vs-dinamico.md) | Dado estático cacheado vs estado dinâmico relido (persistência em disco, sem DB) | Aceito | 🟡 |
+| [0012](0012-dado-estatico-vs-dinamico.md) | Dado estático cacheado vs estado dinâmico relido (persistência em disco, sem DB) | Aceito (em parte substituído por ADR-0035) | 🟡 |
 | [0013](0013-entrega-incremental-camadas.md) | Entrega incremental em camadas L0→L3 | Aceito | ✅ |
 | [0014](0014-scoring-utility-l1.md) | Modelo de scoring da Utility (L1): rampas + argmax | Aceito | ✅ |
 | [0015](0015-step-ir-executavel-lowering.md) | `Step` como IR executável e *lowering* `Action → Step` | Aceito | ✅ |
@@ -36,7 +36,7 @@ Os documentos de design citados nos ADRs (`spec ...`, `design §...`) ficam em `
 | [0024](0024-historico-de-decisoes.md) | O bot guarda o que pontuou e a interface desenha a decisão | Aceito | ✅ |
 | [0025](0025-so-conquistas-alcancaveis.md) | Conquista com parte impossível não recebe trabalho direto; trocas só em ouro | Aceito | ✅ |
 | [0026](0026-comida-no-lugar-do-descanso.md) | Comer no lugar de descansar; o banco abastece e um produtor cozinha | Aceito | ✅ |
-| [0027](0027-registro-de-economia.md) | Registro de economia em arquivo, um por season, separado das decisões | Aceito | ✅ |
+| [0027](0027-registro-de-economia.md) | Registro de economia em arquivo, um por season, separado das decisões | Aceito (em parte substituído por ADR-0035) | ✅ |
 | [0028](0028-runtime-multi-thread.md) | O runtime continua multi-thread | Aceito | ✅ |
 | [0029](0029-multi-personagem-estado-compartilhado.md) | Multi-personagem por estado de conta compartilhado, papéis e quadro de pedidos | Aceito | ✅ |
 | [0030](0030-planejador-de-conquistas.md) | O objetivo do bot são conquistas, ranqueadas por pontos por hora | Aceito | ✅ |
@@ -44,6 +44,7 @@ Os documentos de design citados nos ADRs (`spec ...`, `design §...`) ficam em `
 | [0032](0032-resolvedor-de-cadeias-e-treino.md) | Cadeias profundas por um resolvedor sem estado, com treino de skill | Aceito | ✅ |
 | [0033](0033-limitador-de-taxa-do-processo.md) | Um limitador de taxa por processo, a 79% dos limites | Aceito | ✅ |
 | [0034](0034-logs-com-tracing.md) | Logs com `tracing`: texto para humanos e JSON para consulta | Aceito | ✅ |
+| [0035](0035-historico-em-sqlite.md) | Histórico em SQLite, uma linha por ação, gravado por uma thread própria | Aceito | 🟡 |
 
 ## Status possíveis
 

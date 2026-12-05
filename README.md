@@ -72,6 +72,7 @@ src/
 ├── gear.rs           # 16 slots, Loadout, GearStats, condições de uso, gear_signature
 ├── repl.rs           # REPL interativo e o laço `live`
 ├── logging/          # log com `tracing`: texto, JSON e feed da UI (ver "Logs")
+├── history/          # histórico em SQLite: esquema e thread de gravação (ver "Histórico")
 ├── verify.rs         # modo `verify`: checagem de contrato somente-leitura
 ├── plan_report.rs    # modo `plan`: relatório somente-leitura do planejador de conquistas
 ├── supervisor.rs     # uma task por personagem, reinício com backoff
@@ -387,6 +388,30 @@ Fixações, pausas e pulos de 1 h são gravados em `control.json` (ignorado pelo
 A versão atual do protocolo é a **8** (`PROTOCOL_VERSION` em `protocol/src/lib.rs`): bot e interface precisam usar a mesma.
 
 O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a frota em tempo real (indicadores, cartões com cooldown e linha do tempo da última hora), em português brasileiro por padrão com troca para inglês. Veja [`ui/README.md`](ui/README.md) para rodar localmente, usar o modo demo, testar e regenerar os tipos do protocolo.
+
+---
+
+## Histórico
+
+No `live` (com ou sem `--ui`) o bot grava cada ação em SQLite, em `history-s{n}.db` no diretório de onde roda, um arquivo por season (ignorado pelo git; [ADR-0035](docs/adr/0035-historico-em-sqlite.md)). Gravar nunca atrasa o jogo, e um banco que não abre não impede o bot de jogar.
+
+| Tabela | Conteúdo |
+|---|---|
+| `action` | uma linha por ação: `at_ms`, `character`, `kind`, `target`, `ok`, `error_code`, `xp`, `gold`, `duration_ms` |
+| `item` | itens recebidos pela ação (`action_id`, `code`, `quantity`) |
+| `level` | cada mudança de nível; `skill` vazio = nível do personagem |
+| `event` | `restart` e `breaker_trip`, com o motivo em `detail` |
+
+`GET /api/health` traz o campo `history`: `ok`, `degraded` (uma gravação falhou ou algo foi descartado) ou `unavailable` (o banco não abriu). Ainda não há tela; dá para consultar o arquivo, por exemplo a taxa de drop do frango:
+
+```bash
+sqlite3 -readonly history-s9.db "
+  SELECT i.code, SUM(i.quantity) AS total,
+         ROUND(1.0 * SUM(i.quantity) / (SELECT COUNT(*) FROM action
+           WHERE kind='fight' AND target='chicken' AND ok=1), 3) AS por_luta
+  FROM action a JOIN item i ON i.action_id = a.id
+  WHERE a.kind='fight' AND a.target='chicken' GROUP BY i.code"
+```
 
 ---
 

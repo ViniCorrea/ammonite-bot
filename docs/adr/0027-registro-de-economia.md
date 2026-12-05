@@ -1,6 +1,6 @@
 # ADR-0027: Registro de economia em arquivo, um por season, separado das decisões
 
-- **Status:** Aceito
+- **Status:** Aceito; o "sem banco de dados" foi substituído pelo ADR-0035 (o registro de economia continua em arquivo)
 - **Data:** 2026-12-05
 - **Relacionado:** ADR-0012 (persistência em disco, sem DB), ADR-0020 (bot como servidor da UI)
 - **Implementação:** ✅ Implementado: `brain::ledger`, `brain::ledger_view`, `brain::ledger_store`. 🟡 Ainda não observado no jogo real.
