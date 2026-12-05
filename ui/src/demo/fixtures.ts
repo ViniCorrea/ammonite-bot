@@ -79,6 +79,20 @@ export function event(seq: number, payload: EventPayload, at = "2026-11-29T12:00
   return { seq, at, payload };
 }
 
+const tileOf = (skin: string, kind?: string, code?: string) => ({
+  skin,
+  content: kind && code ? { kind, code } : null,
+});
+
+/** Tiles de verdade do jogo, usados pelas cenas do modo demo. */
+export const demoTiles = {
+  chicken: tileOf("forest_chicken1", "monster", "chicken"),
+  ash: tileOf("forest_ashtree2", "resource", "ash_tree"),
+  copper: tileOf("forest_copperore1", "resource", "copper_rocks"),
+  bank: tileOf("forest_bank1", "bank", "bank"),
+  forest: tileOf("forest_3"),
+};
+
 const iso = (ms: number) => new Date(ms).toISOString();
 
 function goal(over: Partial<GoalView>): GoalView {
@@ -319,6 +333,8 @@ export function demoSnapshot(now: number): Snapshot {
     characters: [
       character({
         name: "Ayla",
+        skin: "men1",
+        tile: demoTiles.chicken,
         role: "fighter",
         level: 18,
         hp: 310,
@@ -330,6 +346,8 @@ export function demoSnapshot(now: number): Snapshot {
       }),
       character({
         name: "Brom",
+        skin: "men2",
+        tile: demoTiles.forest,
         role: "crafter",
         level: 14,
         gold: 215,
@@ -347,6 +365,8 @@ export function demoSnapshot(now: number): Snapshot {
       }),
       character({
         name: "Cleo",
+        skin: "women1",
+        tile: demoTiles.copper,
         role: "miner",
         level: 16,
         gold: 1_320,
@@ -362,8 +382,8 @@ export function demoSnapshot(now: number): Snapshot {
         }),
         step: cleo.step,
       }),
-      character({ name: "Dara", role: "gatherer", level: 9, supervisor: sleeping("idle", 0, 9) }),
-      character({ name: "Edric", role: "generalist", level: 11, hp: 35, supervisor: sleeping("failure", 3, 2) }),
+      character({ name: "Dara", role: "gatherer", level: 9, supervisor: sleeping("idle", 0, 9), skin: "women2", tile: demoTiles.forest }),
+      character({ name: "Edric", role: "generalist", level: 11, hp: 35, supervisor: sleeping("failure", 3, 2), skin: "men3", tile: demoTiles.bank }),
     ],
     planner: {
       // Só o necessário para a Fleet saber que já existe um plano; a tela Planner vem depois.

@@ -8,6 +8,7 @@ import { setCommandApiFactory } from "@/state/steering";
 import { useBot } from "@/state/store";
 import { createDemoCommandApi } from "./commands";
 import { demoDecisions, demoSnapshot } from "./fixtures";
+import { startDemoScenes } from "./scenes";
 
 /**
  * `still`: sem animação (capturas de tela). `state`: "stale", "offline" ou "incompatible" para ver os avisos de
@@ -64,5 +65,8 @@ export function startDemo(
   if (still) {
     useSettings.setState({ reducedMotion: "on" });
     MotionGlobalConfig.skipAnimations = true;
+  } else if (state === null && botState === null) {
+    // Só na demo "ao vivo": os avisos de conexão e de bot parado ficam como estão.
+    startDemoScenes();
   }
 }

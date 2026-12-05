@@ -30,10 +30,11 @@ ssh -L 7878:localhost:7878 vm
 
 Depois use o perfil `http://localhost:7878` (ou cadastre outro perfil em **Ajustes → Conexões**). Se o bot exigir `ARTIFACTSMMO_UI_TOKEN`, preencha o campo **Token** no perfil.
 
-Bot e interface precisam falar a mesma versão do protocolo (atualmente **5**); versões diferentes mostram a tela de incompatibilidade.
+Bot e interface precisam falar a mesma versão do protocolo (atualmente **7**); versões diferentes mostram a tela de incompatibilidade.
 
 ## Telas e controles
 
+- **Cenas nos cartões** (Frota): cada cartão mostra, animado, o que o personagem está fazendo. As figuras vêm de `artifactsmmo.com/images`; sem elas aparece o ícone da atividade. O ajuste de movimento reduzido deixa a cena parada. Para ver todas sem o bot: `npm run dev` e `http://localhost:5173/?demo`.
 - **Iniciar / Parar** (título, em qualquer tela, ou `Ctrl+K`): mostra Parado, Iniciando, Rodando ou Parando. Parar pede confirmação e termina o passo em curso de cada personagem. Com o bot parado os controles de direção ficam desligados. Sem conexão não há Start: confira se o WSL está aberto.
 - **Planejador** (tecla `2`): ranking de conquistas com busca e filtros (todas, ativas, bloqueadas, fixadas) à esquerda; à direita, o inspetor com objetivos, fixações e pulos ativos. Permite fixar e pular (1 h ou até reiniciar o bot) por personagem, desafixar, remover pulos e **replanejar**.
 - **Atividade** (tecla `3`): feed virtualizado ao vivo com passos, logs e conquistas, com busca, filtro por personagem (ou sistema), tipo de evento (todos, passos, logs, conquistas), opção **Somente erros** e rolagem automática que pausa ao explorar o histórico.
