@@ -1385,6 +1385,13 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                     sleep_loop_wait(std::time::Duration::from_secs(NOOP_TICK_SECS), name, account, stop).await;
                 }
                 let c = outcome.character;
+                if outcome.acted {
+                    let bought = crate::brain::utility::buy_of(&candidate).map(|(item, _, _)| item);
+                    let goal = matches!(candidate, crate::brain::utility::Candidate::BuyItem { .. })
+                        .then(|| prev_goal.as_deref())
+                        .flatten();
+                    economy.record_trade(&step, outcome.trade.as_ref(), goal, bought, clock());
+                }
                 log_market_success(&mut economy, &step, outcome.trade.as_ref(), planned_cost, gold_before, &c, tick, clock()).await;
                 if let (crate::brain::step::Step::WithdrawGold { quantity }, Some(bank)) = (&step, outcome.bank_gold) {
                     economy.set_bank_gold_from_response(bank).await;
@@ -4117,6 +4124,42 @@ mod tests {
         assert_eq!(spent, 4);
         assert_eq!(n_calls(&mock.data_calls(), "get_ge_orders"), 2);
         assert_eq!(n_calls(&mock.calls(), "move_character(1,1)"), 1, "com as barras na mão, vai fabricar");
+    }
+
+    // O laço registra o motivo da compra que decidiu; uma compra que falha não registra nada.
+    #[tokio::test(start_paused = true)]
+    async fn bought_item_records_its_reason_and_a_failed_buy_records_nothing() {
+        for lost in [false, true] {
+            let k = econ_world_for_repl();
+            let mock = MockGameClient::new(trader(1_000, 5, 1));
+            bar_book(&mock);
+            if lost {
+                // Mesmo roteiro de `failed_buy_charges_observed_gold_drop_to_ledger`: depois da
+                // falha o personagem (já com as barras) vai fabricar.
+                mock.push_ge_buy_lost(crate::client::network_error());
+                let mut with_bars = Character { gold: 996, ..trader(1_000, 5, 1) };
+                with_bars.inventory = vec![crate::models::InventorySlot { slot: 0, code: "copper_bar".into(), quantity: 2 }];
+                mock.push_move(Ok(moved(&with_bars, 1, 1)));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::brain::account::AccountHandle::new();
+            account.load_economy(dir.path(), Some(9), &["hero".to_string()]);
+            live_loop_with_clock_shared(&mock, "hero", &k, &prof(), Some(1), &fixed_clock, &account).await;
+            let mut store = account.economy_store();
+            let reasons: Vec<crate::brain::ledger::ReasonRec> = store.as_mut().unwrap().ledger_mut().records().iter()
+                .filter_map(|r| match r {
+                    crate::brain::ledger::Record::Reason(x) => Some(x.clone()),
+                    _ => None,
+                })
+                .collect();
+            if lost {
+                assert!(reasons.is_empty(), "{reasons:?}");
+            } else {
+                assert_eq!(reasons.len(), 1, "{reasons:?}");
+                assert_eq!((reasons[0].code.as_str(), reasons[0].character.as_str()), ("copper_bar", "hero"));
+                assert!(matches!(reasons[0].reason, crate::brain::ledger::Reason::GearBuy { .. }), "{reasons:?}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

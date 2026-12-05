@@ -23,7 +23,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
+use crate::brain::ledger::{NpcRec, Reason, ReasonRec};
 use crate::brain::ledger_store::{Extras, Observed};
+use crate::brain::ledger_view::stamp;
 use crate::brain::account::{AccountHandle, AccountState, RefreshClaim, SpendToken};
 use crate::brain::executor::Trade;
 use crate::brain::step::Step;
@@ -622,6 +624,54 @@ impl Economy {
         }
     }
 
+    /// Motivo de um negócio feito pelo bot (aba Economia). Chamado ANTES de `on_success`, que
+    /// tira a ordem cancelada das próprias. `goal` = meta de gear do tick; `buying` = item cuja
+    /// compra o saque de ouro paga. Sem a aba carregada, não faz nada.
+    pub(crate) fn record_trade(&self, step: &Step, trade: Option<&Trade>, goal: Option<&str>,
+        buying: Option<&str>, at: DateTime<Utc>)
+    {
+        let mut guard = self.account.economy_store();
+        let Some(store) = guard.as_mut() else { return };
+        let at = stamp(at);
+        let bought = || goal.map_or(Reason::Purchase, |g| Reason::GearBuy { goal: g.to_string() });
+        let qty = trade.map_or(0, |t| t.quantity);
+        let total = trade.map_or(0, |t| t.total_price);
+        let code_of = |fallback: &str| trade.map_or_else(|| fallback.to_string(), |t| t.code.clone());
+        // (order_id, código, quantidade, ouro, motivo)
+        let (order_id, code, quantity, gold, reason) = match step {
+            Step::GeBuy { id, quantity } => (Some(id.clone()), code_of(buying.unwrap_or("")), *quantity, total, bought()),
+            Step::GeCreateSell { code, quantity, price } => (
+                trade.and_then(|t| t.order_id.clone()), code.clone(), *quantity, price.saturating_mul(*quantity), Reason::Surplus,
+            ),
+            Step::GeCancel { id } => {
+                let order = self.local.own_orders.iter().find(|o| &o.id == id);
+                let undercut = order.zip(self.market()).is_some_and(|(o, m)| m.cheapest_listing(&o.code).is_some_and(|p| p < o.price));
+                (
+                    Some(id.clone()),
+                    order.map_or_else(|| code_of(""), |o| o.code.clone()),
+                    order.map_or(qty, |o| o.quantity),
+                    0,
+                    if undercut { Reason::Undercut } else { Reason::Old },
+                )
+            }
+            Step::NpcBuy { code, quantity } | Step::NpcSell { code, quantity } => {
+                let buy = matches!(step, Step::NpcBuy { .. });
+                store.ledger_mut().add_npc(NpcRec { at: at.clone(), character: self.name.clone(), code: code.clone(),
+                    quantity: *quantity, total, buy });
+                (None, code.clone(), *quantity, total, if buy { bought() } else { Reason::Surplus })
+            }
+            Step::WithdrawGold { quantity } => {
+                let code = buying.unwrap_or("").to_string();
+                (None, code.clone(), 0, *quantity, Reason::Withdraw { code })
+            }
+            _ => return,
+        };
+        store.ledger_mut().add_reason(ReasonRec { at, character: self.name.clone(), order_id, code, quantity, gold, reason });
+        let view = store.view(Utc::now());
+        drop(guard);
+        self.account.telemetry().economy(view);
+    }
+
     /// Ordem de venda própria a cancelar agora (selling::stale_order), fora as que já falharam.
     pub(crate) fn stale_order(&self, tick: usize) -> Option<String> {
         let l = &self.local;
@@ -1144,6 +1194,45 @@ mod tests {
         e.refresh(&mock, MARKET_REFRESH_TICKS, &[]).await;
         let v = view_of(&handle);
         assert_eq!((v.hand_gold, v.gold_all.len()), (Some(14), 1));
+    }
+
+    #[tokio::test]
+    async fn each_market_step_records_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, mut e) = tab(dir.path(), &["a"]).await;
+        let mock = mock_with_book();
+        // A nossa a 1 está abaixo das concorrentes (3); a de feather não tem concorrente.
+        mock.set_my_ge_orders(vec![order("cheap", ACC, "copper_bar", 5, 1), order("dear", ACC, "copper_bar", 5, 9)]);
+        e.refresh(&mock, 0, &[]).await;
+        let at = utc(2026, 12, 5, 12, 0);
+        let t = |code: &str, id: Option<&str>| Trade { code: code.into(), quantity: 2, total_price: 8, order_id: id.map(str::to_string) };
+        let buy = Step::GeBuy { id: "o1".into(), quantity: 2 };
+        e.record_trade(&buy, Some(&t("copper_bar", None)), Some("copper_helmet"), Some("copper_bar"), at);
+        e.record_trade(&buy, Some(&t("copper_bar", None)), None, Some("copper_bar"), at);
+        e.record_trade(&Step::GeCreateSell { code: "sap".into(), quantity: 2, price: 4 }, Some(&t("sap", Some("n1"))), None, None, at);
+        e.record_trade(&Step::GeCancel { id: "dear".into() }, None, None, None, at);
+        e.record_trade(&Step::GeCancel { id: "cheap".into() }, None, None, None, at);
+        e.record_trade(&Step::NpcSell { code: "egg".into(), quantity: 2 }, Some(&t("egg", None)), None, None, at);
+        e.record_trade(&Step::WithdrawGold { quantity: 50 }, None, None, Some("helmet"), at);
+        e.record_trade(&Step::Rest, None, None, None, at);
+        let mut guard = handle.economy_store();
+        let records = guard.as_mut().unwrap().ledger_mut().records().to_vec();
+        drop(guard);
+        let reasons: Vec<(Option<String>, Reason)> = records.iter().filter_map(|r| match r {
+            crate::brain::ledger::Record::Reason(x) => Some((x.order_id.clone(), x.reason.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(reasons, vec![
+            (Some("o1".into()), Reason::GearBuy { goal: "copper_helmet".into() }),
+            (Some("o1".into()), Reason::Purchase),
+            (Some("n1".into()), Reason::Surplus),
+            (Some("dear".into()), Reason::Undercut),
+            (Some("cheap".into()), Reason::Old),
+            (None, Reason::Surplus),
+            (None, Reason::Withdraw { code: "helmet".into() }),
+        ]);
+        assert_eq!(records.iter().filter(|r| matches!(r, crate::brain::ledger::Record::Npc(_))).count(), 1);
+        assert!(view_of(&handle).trades.iter().any(|x| x.kind == protocol::TradeKind::Withdrew));
     }
 
     #[tokio::test]
