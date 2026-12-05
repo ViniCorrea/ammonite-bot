@@ -18,11 +18,12 @@ import { humanize, integer, readable } from "@/lib/format";
 import { clockTime } from "@/lib/status";
 import { nextSteps, whySentences } from "@/lib/why";
 import type { CharacterView } from "@/protocol/CharacterView";
-import { useSettings } from "@/state/settings";
+import { useSettings, type DetailTab } from "@/state/settings";
 import { useSteering } from "@/state/steering";
 import { useBot } from "@/state/store";
 import { useCanSteer } from "@/lib/botState";
 import { useSteeringHint } from "@/hooks/useSteeringHint";
+import { DecisionsView } from "./decisions/DecisionsView";
 
 const ACTIVITY_SHOWN = 50;
 /** Onde as setas e o Esc já têm dono. */
@@ -64,6 +65,8 @@ export function CharacterDetail({ name }: { name: string }) {
   // PERF: busca linear a cada evento; o redutor preserva o objeto dos personagens que não mudaram.
   const c = useBot((s) => s.data?.characters.find((c) => c.name === name));
   const { t } = useI18n();
+  const tab = useSettings((s) => s.detailTab);
+  const snapshotGen = useBot((s) => s.snapshotGen);
   const root = useRef<HTMLElement>(null);
   useDetailKeys(name);
   // O cartão que tinha o foco saiu da tela: o foco vem para cá em vez de se perder no body.
@@ -92,8 +95,13 @@ export function CharacterDetail({ name }: { name: string }) {
     >
       {/* `key`: o estado dos botões (recusa) não passa de um personagem para outro. */}
       <Header key={c.name} c={c} />
+      <Tabs tab={tab} />
       <div className="min-h-0 flex-1">
-        {/* `key` reinicia a rolagem dos painéis ao trocar de personagem. */}
+        {tab === "decisions" ? (
+          // Um snapshot novo (reconexão, outro perfil) descarta o histórico e pede de novo.
+          <DecisionsView key={`${c.name}:${snapshotGen}`} name={c.name} />
+        ) : (
+        /* `key` reinicia a rolagem dos painéis ao trocar de personagem. */
         <SplitPane
           key={c.name}
           id="detail"
@@ -113,8 +121,35 @@ export function CharacterDetail({ name }: { name: string }) {
             </div>
           }
         />
+        )}
       </div>
     </section>
+  );
+}
+
+// Dois botões de alternância (não um tablist): as setas desta tela já trocam de personagem e de
+// decisão.
+function Tabs({ tab }: { tab: DetailTab }) {
+  const { t } = useI18n();
+  const setDetailTab = useSettings((s) => s.setDetailTab);
+  const names: [DetailTab, string][] = [
+    ["overview", t.decisions.tabOverview],
+    ["decisions", t.decisions.tabDecisions],
+  ];
+  return (
+    <div role="group" aria-label={t.decisions.tabsAria} className="flex gap-1 border-b border-border px-4 py-1.5">
+      {names.map(([id, label]) => (
+        <Button
+          key={id}
+          size="sm"
+          variant={tab === id ? "default" : "ghost"}
+          aria-pressed={tab === id}
+          onClick={() => setDetailTab(id)}
+        >
+          {label}
+        </Button>
+      ))}
+    </div>
   );
 }
 

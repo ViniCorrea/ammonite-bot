@@ -11,9 +11,9 @@ export default defineConfig({
   // O bot só aceita origens na porta 5173; strictPort falha em vez de trocar de porta.
   // PERF: separa `recharts` (e dependências d3/victory) no chunk "charts" para manter o bundle
   // principal bem abaixo de `chunkSizeWarningLimit`. O restante continua junto porque a UI roda
-  // localmente; o limite de 800 kB ainda avisa se o bundle principal der um salto inesperado.
+  // localmente; o limite de 850 kB (a tela de Decisões passou de 800) ainda avisa se o bundle principal der um salto inesperado.
   build: {
-    chunkSizeWarningLimit: 800,
+    chunkSizeWarningLimit: 850,
     rolldownOptions: {
       output: {
         codeSplitting: {

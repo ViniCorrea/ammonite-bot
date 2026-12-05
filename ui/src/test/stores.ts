@@ -26,6 +26,7 @@ export function resetStores() {
     focusRequest: 0,
     paletteOpen: false,
     detailCharacter: null,
+    detailTab: "overview",
     splitSizes: {},
   });
 }

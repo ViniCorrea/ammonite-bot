@@ -20,3 +20,12 @@ export async function fetchDecisions(profile: Profile, character: string, fetchI
   if (!Array.isArray(body)) throw new Error("resposta estranha");
   return body as DecisionView[];
 }
+
+type Fetcher = (profile: Profile, character: string) => Promise<DecisionView[]>;
+let override: Fetcher | null = null;
+
+/** O modo demo e os testes trocam a origem do histórico; `null` volta ao HTTP. */
+export const setDecisionsFetcher = (fetcher: Fetcher | null) => {
+  override = fetcher;
+};
+export const decisionsFetcher = (): Fetcher => override ?? fetchDecisions;

@@ -8,7 +8,7 @@ const params = new URLSearchParams(window.location.search);
 const demo = import.meta.env.DEV && params.has("demo");
 if (import.meta.env.DEV && demo) {
   const { startDemo } = await import("./demo/boot");
-  startDemo(params.has("still"), params.get("conn"), params.get("ws"), params.has("palette"), params.get("bot"));
+  startDemo(params.has("still"), params.get("conn"), params.get("ws"), params.has("palette"), params.get("bot"), params.get("tab"));
 }
 
 // PERF: bundle único, sem divisão de código; é servido da própria máquina, então lazy loading

@@ -5,6 +5,7 @@ import { loadProfiles, normalizeUrl, saveProfiles, type Profile } from "@/connec
 import { DEFAULT_LANGUAGE, LANGUAGES, type Language } from "@/i18n/types";
 
 export type Workspace = "fleet" | "planner" | "activity" | "health" | "settings";
+export type DetailTab = "overview" | "decisions";
 export type ReducedMotion = "system" | "on" | "off";
 
 export type NotificationPrefs = {
@@ -49,7 +50,10 @@ export type SettingsStore = {
   detailCharacter: string | null;
   /** Largura (%) de cada painel redimensionável, por id. Persistida. */
   splitSizes: Record<string, number>;
+  /** Aba da tela de detalhe; vale por sessão. */
+  detailTab: DetailTab;
   openCharacter(name: string | null): void;
+  setDetailTab(tab: DetailTab): void;
   setSplitSize(id: string, pct: number): void;
   saveProfile(p: Profile): void;
   removeProfile(id: string): void;
@@ -167,8 +171,10 @@ export function createSettings(storage: KeyValue) {
       focusRequest: 0,
       paletteOpen: false,
       detailCharacter: null,
+    detailTab: "overview",
       splitSizes: prefs.splitSizes,
       // Abrir um detalhe leva junto para a Frota, onde ele aparece.
+      setDetailTab: (detailTab) => set({ detailTab }),
       openCharacter: (detailCharacter) => set(detailCharacter === null ? { detailCharacter } : { detailCharacter, workspace: "fleet" }),
       setSplitSize(id, pct) {
         if (!Number.isFinite(pct)) return;

@@ -1,5 +1,6 @@
 // Dados inventados e tipados, para os testes e para o modo demo (só em desenvolvimento).
 import type { CharacterView } from "@/protocol/CharacterView";
+import type { DecisionView } from "@/protocol/DecisionView";
 import type { Event } from "@/protocol/Event";
 import type { EventPayload } from "@/protocol/EventPayload";
 import type { GoalView } from "@/protocol/GoalView";
@@ -402,5 +403,68 @@ export function demoSnapshot(now: number): Snapshot {
       circuit_breaker_total: 1,
     },
     recent_events: recent,
+  });
+}
+
+/** Histórico inventado da tela de Decisões: uma caça no meio de uma cadeia longa, no fim. */
+export function demoDecisions(now: number): DecisionView[] {
+  const node = (depth: number, kind: string, label: string, have: number | null = null, need: number | null = null, active = false) => ({
+    depth,
+    kind,
+    label,
+    have,
+    need,
+    active,
+    rate: kind === "achievement" ? 0.09 : null,
+  });
+  const option = (kind: string, target: string, score: number, chosen = false) => ({ kind, target, score, chosen });
+  const chain = [
+    node(0, "achievement", "highway_patrol"),
+    node(1, "prereq_gear", "highwayman"),
+    node(2, "gear", "iron_sword", 0, 1),
+    node(3, "item", "iron_bar", 2, 6),
+    node(4, "gather", "iron_ore (iron_rocks)", 10, 40),
+    node(3, "item", "hard_leather", 0, 2),
+    node(4, "hunt", "cowhide (cow)", 1, 4, true),
+    node(4, "buy", "jasper_crystal", 0, 1),
+    node(3, "hunt", "feather (chicken)", 2, 2),
+  ];
+  const options = [
+    option("GearHunt", "cowhide (cow)", 0.5898, true),
+    option("Achieve", "highwayman", 0.585),
+    option("Fight", "cow", 0.58),
+    option("AcceptTask", "", 0.57),
+    option("EquipLoadout", "cow", 0.52),
+    option("SellSurplus", "", 0.51),
+    option("RoleTrain", "mining", 0.508),
+    option("FulfillRequest", "6× copper_bar", 0.509),
+    option("Gather", "copper_rocks", 0.5),
+    option("Fight", "chicken", 0.5),
+    option("Rest", "", 0.31),
+    option("CancelStaleOrder", "", 0.44),
+    option("Craft", "copper_dagger", 0.3),
+    option("Withdraw", "4× ash_plank", 0.2),
+    option("Deposit", "", 0),
+  ];
+  return Array.from({ length: 100 }, (_, i) => {
+    const last = i === 99;
+    const wait = !last && i % 23 === 7;
+    const failed = i % 31 === 11;
+    return {
+      id: i + 1,
+      tick: i + 1,
+      at: new Date(now - (99 - i) * 25_000).toISOString(),
+      label: wait ? "claim_taken" : "Kill cow",
+      source: wait ? ("wait" as const) : ("contest" as const),
+      options: wait ? [] : options,
+      chain: wait ? [] : chain,
+      hp: 148,
+      max_hp: 200,
+      bag_used: 40,
+      bag_max: 100,
+      x: 0,
+      y: 1,
+      outcome: last ? null : { ok: !failed && !wait, message: failed ? "Character is already at destination" : null },
+    };
   });
 }
