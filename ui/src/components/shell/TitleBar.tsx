@@ -1,3 +1,4 @@
+import logo from "@/assets/logo-small.svg";
 import { ChevronsUpDown, Copy, Minus, Search, Settings2, Square, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
@@ -19,6 +20,7 @@ import { activeProfile, useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
 import { ConnDot, Kbd } from "./bits";
 import { BotSwitch } from "./BotSwitch";
+import { Wordmark } from "./Wordmark";
 
 /** Barra de título. `data-tauri-drag-region` deixa arrastar a janela quando houver Tauri. */
 export function TitleBar() {
@@ -37,10 +39,8 @@ export function TitleBar() {
       )}
     >
       <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
-        <span aria-hidden className="text-[11px] text-primary">
-          ◆
-        </span>
-        <span className="font-semibold tracking-[-0.01em] text-foreground">AMMOnite</span>
+        <img src={logo} alt="" className="size-[18px]" />
+        <Wordmark />
         <span aria-hidden className="text-white/15">
           /
         </span>
