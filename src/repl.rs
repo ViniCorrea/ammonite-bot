@@ -1,3 +1,4 @@
+use tracing::Instrument;
 use crate::client::{ActionClient, DataClient};
 use protocol::{ChainNode, DecisionOutcome, DecisionSource, DecisionView, OptionView};
 use crate::world::knowledge::Knowledge;
@@ -425,7 +426,7 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
 //
 // Multi-personagem (slice 5): devolve COMO terminou (RunEnd) para o supervisor decidir se
 // reinicia, e todo log do loop (inclusive economia/executor) sai prefixado com `[nome]` via o
-// escopo de `live_log::with_character`.
+// span de `logging::character_span`.
 // REPL (e testes): conta nova, só deste personagem, nesta execução.
 // Orçamento do treino de papel (slice 5), 1x por tick: a entrada de cada chave role-train:<skill>
 // fica presa ao alvo do INÍCIO (`starts`: chave, skill, alvo); alcançado, a entrada é esquecida e
@@ -479,7 +480,7 @@ pub async fn live_loop_until<C: ActionClient + DataClient>(
     max_ticks: Option<usize>, account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
 ) -> crate::supervisor::RunEnd {
     crate::telemetry::scope(account.telemetry().clone(), name,
-        crate::live_log::with_character(name, Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account, stop)))).await.end
+        Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, &chrono::Utc::now, account, stop)).instrument(crate::logging::character_span(name))).await.end
 }
 
 // Flag que nunca liga: REPL e testes antigos (sem parada externa).
@@ -493,7 +494,7 @@ pub(crate) async fn live_loop_with_clock_stop<C: ActionClient + DataClient>(
     account: &crate::brain::account::AccountHandle, stop: &std::sync::atomic::AtomicBool,
 ) -> LoopOutcome {
     crate::telemetry::scope(account.telemetry().clone(), name,
-        crate::live_log::with_character(name, Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, stop)))).await
+        Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, stop)).instrument(crate::logging::character_span(name))).await
 }
 
 // Resultado do loop: como terminou + o gasto do dia ao sair (observabilidade dos testes; o
@@ -522,7 +523,7 @@ pub(crate) async fn live_loop_with_clock_shared<C: ActionClient + DataClient>(
     account: &crate::brain::account::AccountHandle,
 ) -> LoopOutcome {
     crate::telemetry::scope(account.telemetry().clone(), name,
-        crate::live_log::with_character(name, Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, &NEVER_STOP)))).await
+        Box::pin(live_loop_body(client, name, knowledge, profile, max_ticks, clock, account, &NEVER_STOP)).instrument(crate::logging::character_span(name))).await
 }
 
 const STUCK_NO_STEP: &str = "sem passo possível";

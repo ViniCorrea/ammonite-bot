@@ -242,6 +242,9 @@ fn env_filter(rust_log: Option<&str>) -> EnvFilter {
 
 /// O span do personagem. `error_span!` para não sumir quando RUST_LOG sobe o nível.
 pub fn character_span(name: &str) -> tracing::Span {
+    // Um span criado antes do subscriber de captura nasce desligado e perderia o nome.
+    #[cfg(test)]
+    capture::install();
     tracing::error_span!("character", name = %name)
 }
 

@@ -4,6 +4,7 @@ use artifactsmmo_bot::brain::control::CONTROL_PATH;
 use artifactsmmo_bot::client::{Bucket, HttpGameClient, RateBudget};
 use artifactsmmo_bot::fleet::{self, BotSwitch};
 use artifactsmmo_bot::live_log;
+use artifactsmmo_bot::logging;
 use artifactsmmo_bot::repl;
 use artifactsmmo_bot::server::{self, ServerConfig};
 use artifactsmmo_bot::telemetry::Telemetry;
@@ -24,9 +25,11 @@ const RATE_SAMPLE_EVERY: Duration = Duration::from_secs(5);
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
+    // Antes de qualquer coisa que logue (e depois do .env, que pode trazer RUST_LOG).
+    logging::init(Path::new(logging::LOG_DIR));
 
     // Boot desatendido (`nohup cargo run -- live &`): qualquer falha aqui, antes
-    // do primeiro tick do live_loop, precisa cair em logs/live.log — é o único
+    // do primeiro tick do live_loop, precisa cair no log em logs/diario/ — é o único
     // lugar que o operador vai olhar ao voltar depois. Um `.expect()` cru
     // panicaria pro stderr, que pode nem estar redirecionado. Mesmo espírito do
     // tratamento de erro já usado no início do `live_loop` (ver src/repl.rs).
@@ -152,7 +155,7 @@ async fn main() {
             // Tasks da UI, abortadas quando o processo termina.
             let ui_tasks = ui.map(|ui| {
                 let sink = ui.telemetry.clone();
-                live_log::set_sink(move |character, line| sink.log(character, line));
+                logging::set_ui_sink(move |character, line| sink.log(character, line));
                 let sampler = tokio::spawn(sample_rates(ui.telemetry, budget.clone()));
                 live_log::log_line(&format!("ui: ouvindo em {}", ui.addr));
                 [ui.server, sampler]
@@ -473,27 +476,6 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
 
-    // Os testes do binário linkam a lib SEM `cfg(test)`: o log iria para o logs/live.log real
-    // (o que o operador lê com o bot rodando). Todo teste que pode logar chama isto antes: o
-    // arquivo vai para um diretório temporário do processo de teste.
-    fn quiet_logs() -> std::path::PathBuf {
-        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap().keep());
-        let path = dir.join("live.log");
-        live_log::set_log_file(path.clone());
-        path
-    }
-
-    #[test]
-    fn bin_tests_log_to_a_temp_file_not_the_real_log() {
-        let path = quiet_logs();
-        let mark = format!("MARCA-BIN-{}", std::process::id());
-        live_log::log_line(&mark);
-        assert!(std::fs::read_to_string(&path).unwrap().contains(&mark));
-        let real = std::fs::read_to_string("logs/live.log").unwrap_or_default();
-        assert!(!real.contains(&mark), "não pode escrever no log real");
-    }
-
     #[test]
     fn ui_is_off_without_flag_or_env() {
         assert_eq!(ui_addr(&args(&["prog", "live"]), None), None);
@@ -564,7 +546,6 @@ mod tests {
 
     #[tokio::test]
     async fn boot_loads_control_with_or_without_ui_and_wires_the_server_to_the_account() {
-        quiet_logs();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.json");
         std::fs::write(&path, r#"{"paused":["Aaa"]}"#).unwrap();
