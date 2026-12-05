@@ -11,7 +11,7 @@ use crate::world::models::{Resource, MapTile, Monster, Item};
 // usaríamos BufReader/BufWriter para fazer streaming e não materializar tudo.
 // Bump quando o FORMATO do que cacheamos ganha campos (ex.: Item.effects): caches de
 // schema anterior viram miss e são re-buscados, em vez de servir dados incompletos.
-pub const CACHE_SCHEMA: u32 = 3;
+pub const CACHE_SCHEMA: u32 = 4;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CachedWorld {
@@ -54,7 +54,7 @@ mod tests {
             schema: CACHE_SCHEMA,
             version: "v1".to_string(),
             resources: vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1, drops: vec![] }],
-            maps: vec![MapTile { x: 2, y: 0, interactions: MapInteractions { content: None } }],
+            maps: vec![MapTile { x: 2, y: 0, interactions: MapInteractions { content: None }, ..Default::default() }],
             monsters: vec![],
             items: vec![],
         }

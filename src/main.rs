@@ -271,6 +271,7 @@ async fn start_ui(
     let config = ServerConfig::new(addr, std::env::var("ARTIFACTSMMO_UI_TOKEN").ok(), origins)?;
     let characters: Vec<(String, String)> = specs.iter().map(|s| (s.name.clone(), s.role.as_str().to_string())).collect();
     let telemetry = Telemetry::enabled(&characters);
+    telemetry.set_scenery(knowledge.scenery());
     let account = boot_account(telemetry.clone(), control_path).await;
     let switch = BotSwitch::new(telemetry.clone());
     let control = Some((account.clone(), knowledge.clone(), switch.clone()));

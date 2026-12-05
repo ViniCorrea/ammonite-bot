@@ -5,6 +5,7 @@
 
 pub(crate) mod convert;
 
+use crate::world::scenery::Scenery;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -45,6 +46,7 @@ struct Inner {
 
 #[derive(Debug)]
 struct State {
+    scenery: Arc<Scenery>,
     seq: u64,
     account: AccountView,
     characters: Vec<CharacterView>,
@@ -188,6 +190,7 @@ impl Telemetry {
         // O receptor inicial é descartado: cada cliente cria o seu em `subscribe`.
         let (tx, _) = broadcast::channel(BUS_CAPACITY);
         let state = State {
+            scenery: Arc::default(),
             seq: 0,
             account: AccountView::default(),
             characters,
@@ -226,10 +229,18 @@ impl Telemetry {
         self.lock().map(|s| s.snapshot())
     }
 
+    /// Desenho dos tiles, de onde sai o `tile` de cada personagem publicado.
+    pub fn set_scenery(&self, scenery: Arc<Scenery>) {
+        if let Some(mut state) = self.lock() {
+            state.scenery = scenery;
+        }
+    }
+
     /// Atualiza o que vem do jogo; cooldown, supervisor, goal, step, stuck e role são de outros
     /// produtores e ficam como estavam.
-    pub fn character(&self, view: CharacterView) {
+    pub fn character(&self, mut view: CharacterView) {
         let Some(mut state) = self.lock() else { return };
+        view.tile = state.scenery.tile(&view.layer, view.x, view.y);
         let name = view.name.clone();
         state.update_character(&name, |c| {
             *c = CharacterView {
@@ -505,6 +516,18 @@ mod tests {
 
     fn fleet() -> Telemetry {
         Telemetry::enabled(&[("A".into(), "fighter".into()), ("B".into(), "miner".into())])
+    }
+
+    #[test]
+    fn character_gets_the_tile_where_it_stands() {
+        use crate::world::models::{MapInteractions, MapTile};
+        let t = Telemetry::enabled(&[("A".into(), "fighter".into())]);
+        t.set_scenery(Arc::new(crate::world::scenery::Scenery::build(&[MapTile {
+            x: 1, y: 2, skin: "forest_1".into(), layer: "overworld".into(),
+            interactions: MapInteractions { content: None },
+        }])));
+        t.character(CharacterView { name: "A".into(), layer: "overworld".into(), x: 1, y: 2, ..Default::default() });
+        assert_eq!(t.snapshot().unwrap().characters[0].tile.as_ref().unwrap().skin, "forest_1");
     }
 
     fn step() -> StepInfo {

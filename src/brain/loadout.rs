@@ -1072,7 +1072,7 @@ mod tests {
         let mut tm = m.clone();
         tm.code = "wolf".into();
         use crate::world::models::{MapContent, MapInteractions, MapTile};
-        let tile = MapTile { x: 1, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "wolf".into() }) } };
+        let tile = MapTile { x: 1, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "wolf".into() }) }, ..Default::default() };
         let kw = Knowledge::build(vec![], vec![tile], vec![tm], vec![
             gear("sword", "weapon", &[("attack_earth", 20)]),
             gear("boots", "boots", &[("res_earth", 5)]),
@@ -1162,7 +1162,7 @@ mod tests {
     // Mundo com tiles: chicken (nv 1) perto e wolf (nv 5) longe, ambos 5 earth.
     fn target_world(items: Vec<Item>) -> Knowledge {
         use crate::world::models::{MapContent, MapInteractions, MapTile};
-        let tile = |x, y, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: c.into() }) } };
+        let tile = |x, y, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: c.into() }) }, ..Default::default() };
         let mut chicken = mob(30, 5, [0; 4]);
         chicken.code = "chicken".into();
         let mut wolf = mob(100, 5, [0; 4]);
@@ -1196,7 +1196,7 @@ mod tests {
     #[test]
     fn potential_target_applies_monte_carlo_and_effects_gates() {
         use crate::world::models::{MapContent, MapInteractions, MapTile};
-        let tile = |x, y, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: c.into() }) } };
+        let tile = |x, y, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: c.into() }) }, ..Default::default() };
         // brute (nv 5): EV diz vitória segura com o machado (40 fogo, 50% crit → 50 esperado),
         // mas sem crítico são 3 golpes e ele mata em 2 (50/golpe em 100 HP): P ≈ 0.75.
         let mut brute = mob(100, 0, [0; 4]);
@@ -1244,7 +1244,7 @@ mod tests {
         use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile, Resource};
         let mut drops = vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }];
         drops.extend(extra);
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let mut chicken = mob(30, 5, [0; 4]);
         chicken.code = "chicken".into();
         let mut wolf = mob(100, 5, [0; 4]);
@@ -1327,7 +1327,7 @@ mod tests {
         // Sozinha, nenhuma peça vence; a espada fraca e a armadura juntas vencem.
         let mut hard = mob(100, 14, [0; 4]);
         hard.code = "hard".into();
-        let tile = |x, y, t: &str, c: &str| crate::world::models::MapTile { x, y, interactions: crate::world::models::MapInteractions { content: Some(crate::world::models::MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| crate::world::models::MapTile { x, y, interactions: crate::world::models::MapInteractions { content: Some(crate::world::models::MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let rocks = crate::world::models::Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
             drops: vec![crate::world::models::DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] };
         let k = Knowledge::build(vec![rocks], vec![tile(2, 0, "resource", "copper_rocks"), tile(4, 0, "workshop", "weaponcrafting"), tile(1, 0, "monster", "hard")],
@@ -1343,7 +1343,7 @@ mod tests {
     // chicken (fraco) dropa pena; wolf só cai com a espada de penas. `rate` = 1 em N.
     fn hunt_world(rate: i32, chicken_placed: bool) -> Knowledge {
         use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile};
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let mut chicken = mob(30, 5, [0; 4]);
         chicken.code = "chicken".into();
         chicken.drops = vec![DropRate { code: "feather".into(), rate, min_quantity: 1, max_quantity: 1 }];
@@ -1413,7 +1413,7 @@ mod tests {
     #[test]
     fn two_pieces_that_only_win_together_are_planned() {
         use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile, Resource};
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let mut hard = mob(100, 20, [0; 4]);
         hard.code = "hard".into();
         let rocks = Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
@@ -1535,7 +1535,7 @@ mod tests {
     // A espada de terra destrava só o wolf; a de fogo, só a spider. Mesmo custo.
     fn twin_world() -> Knowledge {
         use crate::world::models::{MapContent, MapInteractions, MapTile, Resource};
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let mut chicken = mob(30, 5, [0; 4]);
         chicken.code = "chicken".into();
         let mut wolf = mob(100, 5, [80, 0, 0, 0]);
@@ -1618,7 +1618,7 @@ mod tests {
     // treinável, ferro (mining 5) e a adaga de treino (weaponcrafting 1, pior que o graveto).
     fn deep_world(mut items: Vec<Item>) -> Knowledge {
         use crate::world::models::{MapContent, MapInteractions, MapTile, Resource};
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let mut chicken = mob(30, 5, [0; 4]);
         chicken.code = "chicken".into();
         let mut wolf = mob(100, 5, [0; 4]);

@@ -112,7 +112,7 @@ pub(crate) mod tests {
             attack_water: 0, attack_air: 0, res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, critical_strike: 0,
             initiative: 0, effects: vec![Effect { code: "poison".into(), value: 2 }], min_gold: 0, max_gold: 0, drops: vec![],
         };
-        let tile = MapTile { x: 3, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "spider".into() }) } };
+        let tile = MapTile { x: 3, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "spider".into() }) }, ..Default::default() };
         let item = |code: &str, effect: &str, value: i32| -> Item {
             serde_json::from_value(serde_json::json!({
                 "code": code, "name": code, "level": 1, "type": "utility", "subtype": "potion",

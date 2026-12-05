@@ -853,7 +853,7 @@ mod tests {
         let tile = |x, y, t: &str, c: &str| MapTile {
             x,
             y,
-            interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) },
+            interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default()
         };
         let knowledge = Knowledge::build(
             vec![Resource {

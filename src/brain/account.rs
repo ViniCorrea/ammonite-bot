@@ -2873,7 +2873,7 @@ mod tests {
 
     fn plan_world() -> crate::world::knowledge::Knowledge {
         use crate::world::models::{DropRate, MapContent, MapInteractions, MapTile, Monster, Resource};
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         crate::world::knowledge::Knowledge::build(
             vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
                 drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],
@@ -3315,7 +3315,7 @@ mod tests {
         use protocol::{CharacterRequest, PinRequest, UnpinRequest};
 
         let tile = |x, y, t: &str, c: &str| MapTile {
-            x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) },
+            x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default()
         };
         let mon = |code: &str, level: i32, hp: i32, atk: i32| Monster {
             critical_strike: 0, initiative: 0, effects: vec![], code: code.into(), name: code.into(), level, hp,
@@ -3494,7 +3494,7 @@ mod tests {
         assert_eq!(stuck(), None);
 
         // O mundo muda: o recurso de copper some do mapa → "ores" vira bloqueio duro para "a".
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let blocked = Knowledge::build(
             vec![],
             vec![tile(3, 0, "monster", "chicken"), tile(5, 5, "bank", "bank")],

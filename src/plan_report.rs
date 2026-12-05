@@ -110,7 +110,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn world() -> Knowledge {
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         Knowledge::build(
             vec![Resource { code: "copper_rocks".into(), skill: "mining".into(), level: 1,
                 drops: vec![DropRate { code: "copper_ore".into(), rate: 1, min_quantity: 1, max_quantity: 1 }] }],

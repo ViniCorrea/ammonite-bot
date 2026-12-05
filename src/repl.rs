@@ -2283,8 +2283,8 @@ mod tests {
         Knowledge::build(
             vec![Resource { code: "copper_rocks".to_string(), skill: "mining".to_string(), level: 1, drops: vec![] }],
             vec![
-                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } },
-                MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) } },
+                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) }, ..Default::default() },
+                MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) }, ..Default::default() },
             ],
             vec![],
             vec![],
@@ -2641,8 +2641,8 @@ mod tests {
         Knowledge::build(
             vec![],
             vec![
-                MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) } },
-                MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "workshop".to_string(), code: "weaponcrafting".to_string() }) } },
+                MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }) }, ..Default::default() },
+                MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "workshop".to_string(), code: "weaponcrafting".to_string() }) }, ..Default::default() },
             ],
             vec![],
             vec![item],
@@ -2674,9 +2674,9 @@ mod tests {
             attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
             res_fire: 0, res_earth: 0, res_water: 0, res_air: 0, min_gold: 0, max_gold: 0, drops: vec![],
         };
-        let mut tiles = vec![MapTile { x: 3, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "chicken".into() }) } }];
+        let mut tiles = vec![MapTile { x: 3, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "monster".into(), code: "chicken".into() }) }, ..Default::default() }];
         if with_bank {
-            tiles.push(MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".into(), code: "bank".into() }) } });
+            tiles.push(MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".into(), code: "bank".into() }) }, ..Default::default() });
         }
         Knowledge::build(vec![], tiles, vec![chicken], vec![weapon("wooden_stick", 4), weapon("iron_dagger", 6)])
     }
@@ -2787,7 +2787,7 @@ mod tests {
     // de cobre (10 copper_ore, weaponcrafting 1, workshop em (1,1)). Sem banco.
     fn acquire_world_for_repl() -> Knowledge {
         use crate::world::models::{CraftInfo, DropRate, Effect, Item, Monster, RecipeItem, Resource};
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let mon = |code: &str, level: i32, hp: i32| Monster { critical_strike: 0, initiative: 0, effects: vec![],
             code: code.into(), name: code.into(), level, hp,
             attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
@@ -2836,7 +2836,7 @@ mod tests {
     // deep_world_for_repl + tiles extras (GE / NPC da economia).
     fn deep_world_for_repl_with(extra: Vec<MapTile>) -> Knowledge {
         use crate::world::models::{CraftInfo, DropRate, Effect, Item, Monster, RecipeItem, Resource};
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let mon = |code: &str, level: i32, hp: i32| Monster { critical_strike: 0, initiative: 0, effects: vec![],
             code: code.into(), name: code.into(), level, hp,
             attack_fire: 0, attack_earth: 5, attack_water: 0, attack_air: 0,
@@ -2887,7 +2887,7 @@ mod tests {
     // (nenhum gear craftável); chicken (3,0) vencível com o graveto; copper_rocks (2,0).
     fn role_world_for_repl() -> Knowledge {
         use crate::world::models::{CraftInfo, DropRate, Effect, Item, Monster, RecipeItem, Resource};
-        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let tile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let item = |code: &str, type_: &str, attack: i32, craft: Option<CraftInfo>| Item { conditions: vec![],
             effects: if attack > 0 { vec![Effect { code: "attack_earth".into(), value: attack }] } else { vec![] },
             code: code.into(), name: code.into(), level: 1, type_: type_.into(), subtype: String::new(), craft };
@@ -3208,13 +3208,13 @@ mod tests {
             vec![
                 MapTile { x: 0, y: 0, interactions: MapInteractions {
                     content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }),
-                } },
+                }, ..Default::default() },
                 MapTile { x: 1, y: 0, interactions: MapInteractions {
                     content: Some(MapContent { type_: "workshop".to_string(), code: "mining".to_string() }),
-                } },
+                }, ..Default::default() },
                 MapTile { x: 2, y: 0, interactions: MapInteractions {
                     content: Some(MapContent { type_: "workshop".to_string(), code: "weaponcrafting".to_string() }),
-                } },
+                }, ..Default::default() },
             ],
             vec![],
             vec![bar, dagger],
@@ -3699,7 +3699,7 @@ mod tests {
     // Mundo profundo (espada = 2 barras, weaponcrafting 3) + GE (5,1) + NPC "merchant" (2,3). O
     // herói (conta "mock-account", 1000 de ouro, mining 1 / weaponcrafting 3) persegue a espada.
     fn mtile(x: i32, y: i32, t: &str, c: &str) -> MapTile {
-        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } }
+        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() }
     }
     fn econ_world_for_repl() -> Knowledge {
         deep_world_for_repl_with(vec![mtile(5, 1, "grand_exchange", "grand_exchange"), mtile(2, 3, "npc", "merchant")])
@@ -4356,7 +4356,7 @@ mod tests {
     async fn five_characters_share_one_bank_read_per_period() {
         // 5 personagens lutando em passo com banco no mapa (gear importa): o banco inteiro é lido
         // nos ticks 0, 20, 40 DA CONTA — 3 leituras somando os 5, não 15.
-        let mtile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } };
+        let mtile = |x, y, t: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() };
         let base = fight_market_world();
         let k = Knowledge::build(vec![], vec![mtile(3, 0, "monster", "chicken"), mtile(5, 1, "grand_exchange", "grand_exchange"),
             mtile(2, 3, "npc", "merchant"), mtile(6, 6, "bank", "bank")],

@@ -425,7 +425,7 @@ mod tests {
     }
     fn tile(x: i32, y: i32, type_: &str, code: &str) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
-            content: Some(MapContent { type_: type_.to_string(), code: code.to_string() }) } }
+            content: Some(MapContent { type_: type_.to_string(), code: code.to_string() }) }, ..Default::default() }
     }
     fn raw(code: &str) -> Item {
         Item { code: code.to_string(), name: code.to_string(), level: 1, type_: "resource".to_string(),

@@ -92,7 +92,7 @@ mod tests {
             items: ings.iter().map(|(c, q)| RecipeItem { code: c.to_string(), quantity: *q }).collect() })
     }
     fn tile(x: i32, y: i32, t: &str, c: &str) -> MapTile {
-        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) } }
+        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: t.into(), code: c.into() }) }, ..Default::default() }
     }
     // ore (cru) → bar (mining 1, 3 ore) → sword (weaponcrafting 5, 2 bar); ring (jewelrycrafting 9);
     // gem: cru de um recurso de mining 30 (lacuna de coleta); epic: 400 ore (esforço alto).

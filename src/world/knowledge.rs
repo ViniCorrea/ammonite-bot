@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use crate::world::scenery::Scenery;
 use crate::world::models::{Resource, MapTile, Monster, Item, CraftInfo};
 use crate::world::combat::estimate_fight;
 use crate::models::{CombatStats, Skills, TaskKind};
@@ -65,6 +67,8 @@ pub struct Knowledge {
     // depender da ordem do mapa. Vêm do mesmo `maps` do cache — sem mudança de schema.
     ge_tile: Option<(i32, i32)>,
     npc_tiles: HashMap<String, (i32, i32)>,
+    // Desenho dos tiles, para a UI (compartilhado com a telemetria).
+    scenery: Arc<Scenery>,
     // O que já se sabe sobre os efeitos de combate (mutável por dentro).
     effects: EffectBook,
 }
@@ -107,6 +111,7 @@ impl Knowledge {
         let mut bank_tiles: Vec<(i32, i32)> = Vec::new();
         let mut ge_tile: Option<(i32, i32)> = None;
         let mut npc_tiles: HashMap<String, (i32, i32)> = HashMap::new();
+        let scenery = Arc::new(Scenery::build(&maps));
         for tile in maps {
             if let Some(content) = &tile.interactions.content {
                 match content.type_.as_str() {
@@ -155,7 +160,11 @@ impl Knowledge {
             }
         }
 
-        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles, task_master_tiles, ge_tile, npc_tiles, effects: EffectBook::default() }
+        Knowledge { resources, resource_tiles, resource_by_drop, bank_tiles, monster_tiles, monsters, items, workshop_tiles, task_master_tiles, ge_tile, npc_tiles, scenery, effects: EffectBook::default() }
+    }
+
+    pub fn scenery(&self) -> Arc<Scenery> {
+        Arc::clone(&self.scenery)
     }
 
     // Tile do Grand Exchange, se o mapa conhecido tiver um.
@@ -438,7 +447,7 @@ mod tests {
     fn tile(x: i32, y: i32, code: Option<&str>) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: code.map(|c| MapContent { type_: "resource".to_string(), code: c.to_string() }),
-        } }
+        }, ..Default::default() }
     }
 
     #[test]
@@ -477,7 +486,7 @@ mod tests {
     fn bank_tile(x: i32, y: i32) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: Some(MapContent { type_: "bank".to_string(), code: "bank".to_string() }),
-        } }
+        }, ..Default::default() }
     }
     fn res_lvl(code: &str, level: i32) -> Resource {
         Resource { code: code.to_string(), skill: "mining".to_string(), level, drops: vec![] }
@@ -501,9 +510,9 @@ mod tests {
         let k = Knowledge::build(
             vec![res_lvl("iron_rocks", 1), res_lvl("coal_rocks", 5), res_lvl("mithril_rocks", 20)],
             vec![
-                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "iron_rocks".to_string() }) } },
-                MapTile { x: 9, y: 9, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "coal_rocks".to_string() }) } },
-                MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) } },
+                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "iron_rocks".to_string() }) }, ..Default::default() },
+                MapTile { x: 9, y: 9, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "coal_rocks".to_string() }) }, ..Default::default() },
+                MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) }, ..Default::default() },
             ],
             vec![],
             vec![],
@@ -519,8 +528,8 @@ mod tests {
         let k = Knowledge::build(
             vec![res_lvl("copper_rocks", 1), res_lvl("ash_tree", 1)],
             vec![
-                MapTile { x: 6, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) } },
-                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "ash_tree".to_string() }) } },
+                MapTile { x: 6, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "copper_rocks".to_string() }) }, ..Default::default() },
+                MapTile { x: 2, y: 0, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "ash_tree".to_string() }) }, ..Default::default() },
             ],
             vec![],
             vec![],
@@ -534,7 +543,7 @@ mod tests {
     fn best_gatherable_none_when_nothing_within_level() {
         let k = Knowledge::build(
             vec![res_lvl("mithril_rocks", 20)],
-            vec![MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) } }],
+            vec![MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "resource".to_string(), code: "mithril_rocks".to_string() }) }, ..Default::default() }],
             vec![],
             vec![],
         );
@@ -552,7 +561,7 @@ mod tests {
     fn monster_tile(x: i32, y: i32, code: &str) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: Some(MapContent { type_: "monster".to_string(), code: code.to_string() }),
-        } }
+        }, ..Default::default() }
     }
 
     #[test]
@@ -642,7 +651,7 @@ mod tests {
         Knowledge::build(
             vec![node("copper_rocks", "mining", 1, "copper_ore"), node("iron_rocks", "mining", 10, "iron_ore"), node("sunflower_field", "alchemy", 1, "sunflower")],
             vec![tile(2, 0, Some("copper_rocks")), tile(5, 5, Some("iron_rocks")), tile(1, 1, Some("sunflower_field")),
-                 MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "workshop".into(), code: "mining".into() }) } }],
+                 MapTile { x: 7, y: 7, interactions: MapInteractions { content: Some(MapContent { type_: "workshop".into(), code: "mining".into() }) }, ..Default::default() }],
             vec![],
             vec![recipe_item("copper_bar", "mining", 1, &[("copper_ore", 10)]),
                  recipe_item("iron_bar", "mining", 10, &[("iron_ore", 10)]),
@@ -682,7 +691,7 @@ mod tests {
     fn master_tile(x: i32, y: i32, code: &str) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: Some(MapContent { type_: "tasks_master".to_string(), code: code.to_string() }),
-        } }
+        }, ..Default::default() }
     }
 
     #[test]
@@ -827,7 +836,7 @@ mod tests {
     fn workshop_tiles_returns_matching_coords() {
         let workshop_tile = MapTile { x: 6, y: 6, interactions: MapInteractions {
             content: Some(MapContent { type_: "workshop".to_string(), code: "weaponcrafting".to_string() }),
-        } };
+        }, ..Default::default() };
         let k = Knowledge::build(vec![], vec![workshop_tile], vec![], vec![]);
         assert_eq!(k.workshop_tiles("weaponcrafting"), &[(6, 6)]);
         assert_eq!(k.workshop_tiles("nope"), &[] as &[(i32, i32)]);
@@ -928,7 +937,7 @@ mod tests {
 
     #[test]
     fn indexes_grand_exchange_and_npc_tiles() {
-        let t = |x, y, ty: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: ty.into(), code: c.into() }) } };
+        let t = |x, y, ty: &str, c: &str| MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: ty.into(), code: c.into() }) }, ..Default::default() };
         let k = Knowledge::build(vec![], vec![
             t(5, 1, "grand_exchange", "grand_exchange"), t(9, 9, "grand_exchange", "grand_exchange"),
             t(3, 3, "npc", "tailor"), t(-1, 0, "npc", "tailor"), t(6, 5, "npc", "sorceress"),

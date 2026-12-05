@@ -385,7 +385,7 @@ mod tests {
     fn rtile(x: i32, y: i32, code: &str) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: Some(MapContent { type_: "resource".to_string(), code: code.to_string() }),
-        } }
+        }, ..Default::default() }
     }
     fn res_with_drop(code: &str, drop_code: &str) -> Resource {
         Resource { code: code.to_string(), skill: "mining".to_string(), level: 1,
@@ -436,7 +436,7 @@ mod tests {
     fn mtile(x: i32, y: i32, code: &str) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: Some(MapContent { type_: "monster".to_string(), code: code.to_string() }),
-        } }
+        }, ..Default::default() }
     }
 
     #[test]
@@ -473,7 +473,7 @@ mod tests {
     fn workshop_tile_c(x: i32, y: i32, skill: &str) -> MapTile {
         MapTile { x, y, interactions: MapInteractions {
             content: Some(MapContent { type_: "workshop".to_string(), code: skill.to_string() }),
-        } }
+        }, ..Default::default() }
     }
 
     fn item_no_craft(code: &str) -> Item {

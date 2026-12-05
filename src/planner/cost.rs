@@ -1192,7 +1192,7 @@ mod tests {
             effects: effects.iter().map(|(c, v)| Effect { code: (*c).into(), value: *v }).collect(), conditions: vec![] }
     }
     fn tile(x: i32, y: i32, type_: &str, code: &str) -> MapTile {
-        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: type_.into(), code: code.into() }) } }
+        MapTile { x, y, interactions: MapInteractions { content: Some(MapContent { type_: type_.into(), code: code.into() }) }, ..Default::default() }
     }
 
     fn world() -> Knowledge {

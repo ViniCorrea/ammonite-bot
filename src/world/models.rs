@@ -21,22 +21,25 @@ pub struct Resource {
 
 // Um tile do mapa (GET /maps): "onde". O conteúdo relevante (recurso/monstro/
 // banco...) NÃO fica no topo do tile — a API o aninha em `interactions.content`
-// (shape verificado AO VIVO). Campos extras do tile (map_id, name, skin, layer,
-// access, transition) são ignorados pelo serde por padrão.
+// (shape verificado AO VIVO). Campos extras do tile (map_id, name, access,
+// transition) são ignorados pelo serde por padrão.
 //
-// NOTA de escopo: existe um campo `layer` (overworld/underground) — o mesmo
-// (x,y) pode existir em camadas diferentes. Esta fatia ignora `layer` de
-// propósito; ver a "Nota final" do plano (§ fora de escopo).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// NOTA de escopo: o mesmo (x,y) pode existir em camadas diferentes (`layer`).
+// As DECISÕES do bot ignoram a camada de propósito; só a cena da UI
+// (world::scenery) usa `layer` e `skin`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MapTile {
     pub x: i32,
     pub y: i32,
+    // Desenho do tile e camada. serde(default) → "".
+    #[serde(default)] pub skin: String,
+    #[serde(default)] pub layer: String,
     pub interactions: MapInteractions,
 }
 
 // A "caixa" de interações do tile. Nesta fatia só nos importa `content`
 // (o que há PARA interagir no tile); `transition` e outros são ignorados.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MapInteractions {
     pub content: Option<MapContent>,
 }
@@ -327,9 +330,10 @@ mod tests {
     fn deserializes_map_tile_with_resource_content() {
         // Shape REAL da API (verificado ao vivo): content aninhado em `interactions`,
         // + campos extras (map_id, name, layer, transition) que serde ignora.
-        let json = r#"{ "map_id": 26, "name": "Mine", "x": 3, "y": -5, "layer": "underground",
+        let json = r#"{ "map_id": 26, "name": "Mine", "x": 3, "y": -5, "layer": "underground", "skin": "mine_1",
             "interactions": { "content": { "type": "resource", "code": "gold_rocks" }, "transition": null } }"#;
         let t: MapTile = serde_json::from_str(json).unwrap();
+        assert_eq!((t.skin.as_str(), t.layer.as_str()), ("mine_1", "underground"));
         assert_eq!((t.x, t.y), (3, -5));
         let c = t.interactions.content.unwrap();
         assert_eq!(c.type_, "resource");
