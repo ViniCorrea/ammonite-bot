@@ -92,6 +92,14 @@ export const tauriAdapter: PlatformAdapter = {
       // Falha silenciosa: notificação nunca deve interromper o fluxo principal.
     }
   },
+  async setTrayStatus(text: string): Promise<void> {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("set_tray_status", { text });
+    } catch {
+      // A dica é cosmética: um app antigo sem o comando segue funcionando.
+    }
+  },
   async isAutostartEnabled(): Promise<boolean> {
     try {
       const { isEnabled } = await import("@tauri-apps/plugin-autostart");

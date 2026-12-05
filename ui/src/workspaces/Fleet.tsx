@@ -10,6 +10,8 @@ import type { BotEndReason } from "@/protocol/BotEndReason";
 import { runSteeringCommand, useSteering } from "@/state/steering";
 import { useSettings } from "@/state/settings";
 import { useBot } from "@/state/store";
+import { AttentionPanel } from "./fleet/AttentionPanel";
+import { AwayPanel } from "./fleet/AwayPanel";
 import { CharacterCard } from "./fleet/CharacterCard";
 import { KpiTiles } from "./fleet/KpiTiles";
 import { TimelinePanel } from "./fleet/TimelinePanel";
@@ -88,6 +90,8 @@ export function Fleet() {
     <div className="h-full overflow-y-auto">
       <div className="flex min-h-full flex-col gap-6 px-6 pt-5 pb-6">
         {data.bot.state === "stopped" && <StoppedBanner ended={data.bot.ended} />}
+        <AttentionPanel />
+        <AwayPanel />
         <KpiTiles data={data} />
 
         <section aria-labelledby="fleet-characters" className="flex flex-col gap-3">

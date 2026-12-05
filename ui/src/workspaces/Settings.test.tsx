@@ -104,6 +104,7 @@ function desktopAdapter(over: Partial<PlatformAdapter> = {}): PlatformAdapter {
     notify: async () => {},
     isAutostartEnabled: async () => false,
     setAutostartEnabled: async () => {},
+    setTrayStatus: async () => {},
     ...over,
   };
 }

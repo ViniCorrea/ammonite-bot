@@ -110,10 +110,20 @@ it("filters_by_search_ignoring_accents_and_by_status", async () => {
   expect(screen.getByText("No objectives match")).toBeInTheDocument();
 });
 
+it("the_top_achievement_is_open_before_any_click_and_follows_the_filter", async () => {
+  const user = userEvent.setup();
+  mount();
+  expect(within(inspector()).getByRole("heading", { name: "Chicken slayer" })).toBeInTheDocument();
+  expect(row(/Chicken slayer/)).toHaveAttribute("aria-selected", "true");
+  await user.type(screen.getByRole("searchbox"), "copper");
+  expect(within(inspector()).getByRole("heading", { name: "Copper collector" })).toBeInTheDocument();
+});
+
 it("selection_and_arrows_drive_the_inspector", async () => {
   const user = userEvent.setup();
   mount();
-  expect(inspector()).toHaveTextContent("Select an achievement");
+  // Nada escolhido ainda: o inspetor já abre na primeira do ranking.
+  expect(inspector()).toHaveTextContent("Chicken slayer");
   await user.click(row(/Chicken slayer/));
   for (const text of ["2 points", "0.50", "Kill chicken", "10 / 100", "Can be done by", "Ayla"]) {
     expect(inspector()).toHaveTextContent(text);

@@ -34,6 +34,9 @@ Bot e interface precisam falar a mesma versão do protocolo (atualmente **8**); 
 
 ## Telas e controles
 
+- **Precisa de atenção** (Frota): lista única de personagens desistidos, não encontrados, em reinício, terminados, travados (só metas fixadas) ou com 3+ reinícios na hora. Clicar abre o personagem; some quando não há nada.
+- **Enquanto você esteve fora** (Frota): depois de 15 min ou mais sem a janela em foco, resume pontos, conquistas, ouro, vendas, níveis e disparos do circuit-breaker desde a última vez, até **Dispensar**. A memória fica neste navegador/app, por conexão.
+- **HP, mochila e ouro** aparecem em cada cartão.
 - **Cenas nos cartões** (Frota): cada cartão mostra, animado, o que o personagem está fazendo. As figuras vêm de `artifactsmmo.com/images`; sem elas aparece o ícone da atividade. O ajuste de movimento reduzido deixa a cena parada. Para ver todas sem o bot: `npm run dev` e `http://localhost:5173/?demo`.
 - **Iniciar / Parar** (título, em qualquer tela, ou `Ctrl+K`): mostra Parado, Iniciando, Rodando ou Parando. Parar pede confirmação e termina o passo em curso de cada personagem. Com o bot parado os controles de direção ficam desligados. Sem conexão não há Start: confira se o WSL está aberto.
 - **Planejador** (tecla `2`): ranking de conquistas com busca e filtros (todas, ativas, bloqueadas, fixadas) à esquerda; à direita, o inspetor com objetivos, fixações e pulos ativos. Permite fixar e pular (1 h ou até reiniciar o bot) por personagem, desafixar, remover pulos e **replanejar**.
@@ -50,7 +53,7 @@ Os controles ficam desligados sem conexão ao vivo. Avisos de sucesso oferecem *
 
 ## Desktop no Windows (Tauri v2)
 
-O empacotamento desktop (`ui/src-tauri/`) usa Tauri v2 e habilita barra de título sem moldura nativa com controles de janela, ícone na bandeja do sistema (clique esquerdo ou *Abrir Artifacts Control* restaura a janela; *Sair* encerra o app), notificações nativas e a chave **Iniciar com o sistema** em **Ajustes**. O pacote Tauri fica fora do workspace Rust da raiz (`exclude = ["ui/src-tauri"]`), então `cargo test` no WSL não compila crates desktop.
+O empacotamento desktop (`ui/src-tauri/`) usa Tauri v2 e habilita barra de título sem moldura nativa com controles de janela, ícone na bandeja do sistema (a dica mostra quantos estão rodando, reiniciando ou precisando de atenção; clique esquerdo ou *Abrir Artifacts Control* restaura a janela; *Sair* encerra o app), notificações nativas e a chave **Iniciar com o sistema** em **Ajustes**. O pacote Tauri fica fora do workspace Rust da raiz (`exclude = ["ui/src-tauri"]`), então `cargo test` no WSL não compila crates desktop.
 
 ### 1. Pré-requisitos únicos no Windows
 

@@ -123,6 +123,15 @@ it("renders_header_goal_why_next_stuck_equipment_skills_and_activity", () => {
   expect(items[1]).toHaveTextContent("ok");
 });
 
+// Equipamento e habilidades não podem ficar embaixo de dezenas de linhas de atividade.
+it("gear_and_skills_come_before_the_activity_list", () => {
+  mount();
+  const before = (a: string, b: string) =>
+    expect(section(a).compareDocumentPosition(section(b)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  before("Equipment", "Recent activity");
+  before("Skills", "Recent activity");
+});
+
 it("an_unloaded_character_shows_dashes_not_zeros", () => {
   mount("Brom");
   expect(detail()).not.toHaveTextContent(/NaN|undefined|0 \/ 0|\(0, 0\)/);

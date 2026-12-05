@@ -18,6 +18,20 @@ fn restaurar_janela_principal(app: &AppHandle) {
 }
 
 /// Ponto de entrada da aplicação Tauri (compartilhado pelo binário desktop).
+const BANDEJA: &str = "principal";
+
+/// Dica do ícone na bandeja: o resumo da frota que a interface calcula.
+#[tauri::command]
+fn set_tray_status(app: tauri::AppHandle, text: String) -> Result<(), String> {
+    if let Some(bandeja) = app.tray_by_id(BANDEJA) {
+        // PERF: `Some(&text)` empresta a `String`; o Tauri só copia ao falar com o sistema.
+        bandeja
+            .set_tooltip(Some(&text))
+            .map_err(|erro| erro.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -26,6 +40,7 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             None,
         ))
+        .invoke_handler(tauri::generate_handler![set_tray_status])
         .setup(|app| {
             let abrir = MenuItem::with_id(
                 app,
@@ -37,7 +52,7 @@ pub fn run() {
             let sair = MenuItem::with_id(app, "sair", "Sair", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&abrir, &sair])?;
 
-            let mut bandeja = TrayIconBuilder::new()
+            let mut bandeja = TrayIconBuilder::with_id(BANDEJA)
                 .tooltip("Artifacts Control")
                 .menu(&menu)
                 .show_menu_on_left_click(false)

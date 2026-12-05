@@ -60,6 +60,7 @@ function fakePlatform(notify: (title: string, body: string) => void): PlatformAd
     },
     isAutostartEnabled: async () => false,
     setAutostartEnabled: async () => {},
+    setTrayStatus: async () => {},
   };
 }
 
