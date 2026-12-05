@@ -77,7 +77,7 @@ npm install
 npm run tauri dev
 ```
 
-Para gerar os instaladores de produção (**NSIS** `.exe` e **MSI** `.msi`):
+Para gerar o instalador de produção (**NSIS** `.exe`):
 
 ```powershell
 cd ui

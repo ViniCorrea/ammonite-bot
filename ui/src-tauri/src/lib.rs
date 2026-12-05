@@ -1,6 +1,6 @@
 //! Casca desktop Tauri v2 para o AMMOnite.
 //!
-//! Registra os plugins de notificação do sistema e inicialização automática com o SO
+//! Registra os plugins de notificação, inicialização automática com o SO e atualização do app,
 //! e configura o ícone na bandeja do sistema com restauração rápida da janela principal.
 
 use tauri::menu::{Menu, MenuItem};
@@ -36,6 +36,7 @@ fn set_tray_status(app: tauri::AppHandle, text: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
