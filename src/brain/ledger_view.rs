@@ -48,14 +48,17 @@ fn parse(at: &str) -> Option<DateTime<Utc>> {
 pub fn build_view(records: &[Record], r: &Readings, account: &str, now: DateTime<Utc>) -> EconomyView {
     let mut golds: Vec<&GoldRec> = Vec::new();
     let mut trades: Vec<&TradeRec> = Vec::new();
-    let mut reasons: Vec<&ReasonRec> = Vec::new();
+    // Em passada própria: o motivo de um negócio com NPC é gravado logo DEPOIS dele.
+    let reasons: Vec<&ReasonRec> = records.iter()
+        .filter_map(|r| match r { Record::Reason(x) => Some(x), _ => None })
+        .collect();
     let mut feed: Vec<TradeView> = Vec::new();
-    // PERF: uma passada por todos os registros a cada publicação (≤ 1x a cada ~20 ticks).
+    // PERF: duas passadas por todos os registros a cada publicação (≤ 1x a cada ~20 ticks).
     for rec in records {
         match rec {
             Record::Gold(g) => golds.push(g),
             Record::Trade(t) => trades.push(t),
-            Record::Reason(x) => reasons.push(x),
+            Record::Reason(_) => {}
             Record::Npc(n) => feed.push(TradeView {
                 at: n.at.clone(),
                 kind: if n.buy { TradeKind::NpcBought } else { TradeKind::NpcSold },
@@ -90,7 +93,10 @@ pub fn build_view(records: &[Record], r: &Readings, account: &str, now: DateTime
         });
     }
 
-    let week_ago = now - Duration::days(7);
+    // "7 dias" e "24 horas" contam a partir da hora do DADO: com o bot parado há dias, contar do
+    // relógio zeraria as vendas.
+    let anchor = r.as_of.as_deref().and_then(parse).unwrap_or(now);
+    let week_ago = anchor - Duration::days(7);
     let (mut sold_7d, mut bought_7d) = (0i32, 0i32);
     let mut items: HashMap<&str, ItemTotals> = HashMap::new();
     for t in &trades {
@@ -158,7 +164,7 @@ pub fn build_view(records: &[Record], r: &Readings, account: &str, now: DateTime
     }).collect();
 
     let point = |g: &GoldRec| GoldPoint { at: g.at.clone(), total: g.bank.saturating_add(g.hand) };
-    let day_ago = now - Duration::hours(24);
+    let day_ago = anchor - Duration::hours(24);
     let day: Vec<GoldPoint> = golds.iter().filter(|g| parse(&g.at).is_some_and(|at| at >= day_ago)).map(|g| point(g)).collect();
     let all: Vec<GoldPoint> = golds.iter().map(|g| point(g)).collect();
 
@@ -326,6 +332,28 @@ mod tests {
         assert_eq!(v.trades.iter().map(|t| t.kind).collect::<Vec<_>>(),
             vec![TradeKind::Withdrew, TradeKind::Cancelled, TradeKind::NpcSold]);
         assert_eq!(v.trades[0].code, None);
+    }
+
+    #[test]
+    fn a_shop_trade_shows_the_reason_recorded_right_after_it() {
+        let at = "2026-12-04T00:00:00Z";
+        let v = view(&[
+            Record::Npc(NpcRec { at: at.into(), character: "a".into(), code: "egg".into(), quantity: 3, total: 6, buy: false }),
+            Record::Reason(ReasonRec { at: at.into(), character: "a".into(), order_id: None,
+                code: "egg".into(), quantity: 3, gold: 6, reason: Reason::Surplus }),
+        ], &Readings::default());
+        assert_eq!(v.trades[0].reason, Some(ReasonView { key: ReasonKey::Surplus, item: None }));
+    }
+
+    #[test]
+    fn recent_windows_count_back_from_the_data_time_not_from_the_clock() {
+        // Bot parado há duas semanas: a tela mostra o dado como era, não zeros.
+        let r = Readings { as_of: Some("2026-11-21T00:00:00Z".into()), ..Readings::default() };
+        let v = view(&[
+            trade("o1", "me", "sap", 2, 10, "2026-11-20T00:00:00Z"),
+            Record::Gold(GoldRec { at: "2026-11-20T12:00:00Z".into(), bank: 5, hand: 1 }),
+        ], &r);
+        assert_eq!((v.sold_7d, v.gold_day.len()), (20, 1));
     }
 
     #[test]

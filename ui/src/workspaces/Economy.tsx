@@ -2,6 +2,7 @@
 import type { JSX } from "react";
 import { useNow } from "@/hooks/useNow";
 import { useI18n } from "@/i18n";
+import { cn } from "@/lib/utils";
 import { useBot } from "@/state/store";
 import { ByItem } from "./economy/ByItem";
 import { Feed } from "./economy/Feed";
@@ -10,6 +11,9 @@ import { Kpis } from "./economy/Kpis";
 import { Orders } from "./economy/Orders";
 import { shortTime } from "./economy/parts";
 import { Waiting } from "./economy/Waiting";
+
+// O mercado é relido a cada ~20 ticks da conta; passado disto o dado é velho mesmo rodando.
+const STALE_MS = 30 * 60_000;
 
 export function Economy(): JSX.Element | null {
   const data = useBot((s) => s.data);
@@ -30,16 +34,29 @@ export function Economy(): JSX.Element | null {
     );
   }
 
+  const running = data.bot.state === "running";
+  const asOf = economy.as_of;
+  const old = running && asOf !== null && now - Date.parse(asOf) > STALE_MS;
+  // Parado, o gráfico corta o período a partir da hora do dado (como os totais do bot).
+  const chartNow = !running && asOf !== null ? Date.parse(asOf) : now;
+
   return (
     <div className="h-full overflow-y-auto">
       <div className="mx-auto flex max-w-[1440px] flex-col gap-4 p-4">
-        {data.bot.state !== "running" && economy.as_of !== null && (
-          <p role="status" className="rounded-lg border border-border bg-card px-3 py-2 text-[12.5px] text-muted-foreground">
-            {t.economy.asOf(shortTime(economy.as_of, lang))}
+        {asOf !== null && (
+          <p
+            role="status"
+            className={cn(
+              "text-[12.5px]",
+              old ? "text-status-warning" : "text-muted-foreground",
+              (!running || old) && "rounded-lg border border-border bg-card px-3 py-2",
+            )}
+          >
+            {(!running ? t.economy.asOf : old ? t.economy.staleSince : t.economy.updatedAt)(shortTime(asOf, lang))}
           </p>
         )}
         <Kpis economy={economy} />
-        <GoldChart economy={economy} now={now} />
+        <GoldChart economy={economy} now={chartNow} />
         <div className="grid items-start gap-4 min-[1100px]:grid-cols-[1.5fr_1fr]">
           <Orders orders={economy.orders} now={now} />
           <Feed trades={economy.trades} />

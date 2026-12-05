@@ -155,6 +155,18 @@ it("a_stopped_bot_marks_the_data_with_its_time", () => {
   expect(screen.getByRole("status")).toHaveTextContent(/Data as of/);
 });
 
+it("a_running_bot_says_when_the_data_was_read", () => {
+  seed(filled());
+  expect(screen.getByRole("status")).toHaveTextContent(/Updated /);
+  expect(screen.getByRole("status")).not.toHaveClass("text-status-warning");
+});
+
+it("a_running_bot_warns_when_the_data_is_old", () => {
+  seed(filled({ as_of: "2026-12-05T10:00:00Z" }));
+  expect(screen.getByRole("status")).toHaveTextContent(/Market not read since/);
+  expect(screen.getByRole("status")).toHaveClass("text-status-warning");
+});
+
 it("speaks_portuguese", () => {
   useSettings.setState({ language: "pt-BR" });
   seed(filled());
@@ -229,3 +241,9 @@ it("an_empty_item_cell_is_not_painted_as_money", () => {
   expect(cells[5]).toHaveClass("text-status-warning");
 });
 
+
+it("a_stopped_bot_draws_the_week_before_its_data_not_before_today", () => {
+  const gold_all = [point("2026-11-19T00:00:00Z", 1), point("2026-11-20T00:00:00Z", 2)];
+  seed(filled({ as_of: "2026-11-21T00:00:00Z", gold_all }), { bot: { state: "stopped", since: "2026-11-21T00:00:00Z", ended: null } });
+  expect(screen.queryByText("Recording starts now. The line appears after a few market readings.")).not.toBeInTheDocument();
+});

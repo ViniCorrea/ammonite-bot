@@ -194,6 +194,8 @@ impl Ledger {
 
     pub fn add_npc(&mut self, r: NpcRec) { self.push(Record::Npc(r)); }
 
+    pub fn clear_hands(&mut self) { self.hand.clear(); }
+
     pub fn note_hand(&mut self, who: &str, gold: i32) { self.hand.insert(who.to_string(), gold); }
 
     /// Ouro na mão somado, só quando TODOS os personagens já informaram.

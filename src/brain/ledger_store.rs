@@ -108,6 +108,8 @@ impl EconomyStore {
         if let Some(bank) = o.bank {
             r.bank = Some(bank);
         }
+        // Só o saldo confiável DESTA rodada entra no gráfico; o salvo serve só aos cartões.
+        let sampled_bank = o.bank_gold;
         r.bank_gold = o.bank_gold.or(r.bank_gold);
         r.orders = o.own_orders;
         r.rivals = o.rivals;
@@ -148,13 +150,15 @@ impl EconomyStore {
         if let Some(trades) = x.trades {
             self.ledger.add_history(&trades);
         }
+        // `hands` traz quem já informou nesta rodada: o ouro de uma rodada anterior não vale.
+        self.ledger.clear_hands();
         for (who, gold) in o.hands {
             self.ledger.note_hand(&who, gold);
         }
         if let Some(hand) = self.ledger.hand_total() {
             r.hand_gold = Some(hand);
         }
-        if let Some(bank) = r.bank_gold {
+        if let Some(bank) = sampled_bank {
             self.ledger.sample_gold(bank, now);
         }
         self.save();
@@ -172,5 +176,43 @@ impl EconomyStore {
             self.write_failed = true;
             crate::live_log::log_line(&format!("economia: não consegui gravar as últimas leituras: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(bank: Option<i32>, hands: &[(&str, i32)]) -> Observed {
+        Observed {
+            book_read: true,
+            bank_gold: bank,
+            hands: hands.iter().map(|(n, g)| (n.to_string(), *g)).collect(),
+            ..Observed::default()
+        }
+    }
+
+    #[test]
+    fn an_untrusted_bank_balance_makes_no_gold_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let roster = vec!["a".to_string()];
+        let mut s = EconomyStore::load(dir.path(), Some(8), &roster, Utc::now());
+        s.apply(seen(Some(100), &[("a", 5)]), Extras::default(), Utc::now());
+        // Reinício: o saldo salvo existe, mas esta rodada não leu o banco.
+        let mut s = EconomyStore::load(dir.path(), Some(8), &roster, Utc::now());
+        let v = s.apply(seen(None, &[("a", 50)]), Extras::default(), Utc::now());
+        assert_eq!(v.gold_all.iter().map(|p| p.total).collect::<Vec<_>>(), vec![105]);
+        assert_eq!((v.bank_gold, v.hand_gold), (Some(100), Some(50)), "os cartões seguem com o último dado");
+    }
+
+    #[test]
+    fn hand_gold_from_an_earlier_run_makes_no_gold_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let roster = vec!["a".to_string(), "b".to_string()];
+        let mut s = EconomyStore::load(dir.path(), Some(8), &roster, Utc::now());
+        s.apply(seen(Some(100), &[("a", 5), ("b", 7)]), Extras::default(), Utc::now());
+        // Stop + Start: só "a" informou nesta rodada; o ouro antigo de "b" não vale.
+        let v = s.apply(seen(Some(200), &[("a", 5)]), Extras::default(), Utc::now());
+        assert_eq!(v.gold_all.iter().map(|p| p.total).collect::<Vec<_>>(), vec![112]);
     }
 }
