@@ -361,9 +361,7 @@ pub fn estimate_objective_cached(
             // (no nível do monstro pode faltar gear), mas não mais "1 nível destrava tudo".
             let prerequisite_seconds = match &prerequisite {
                 Some(Prereq::TrainSkill { .. }) => prerequisite_seconds,
-                // NotAfford com nível = moedas de task presas atrás de uma task invencível (npc_buy).
-                Some(Prereq::LevelCharacter { name, level })
-                    if matches!(reason, BlockReason::MonsterTooStrong | BlockReason::NotAfford) =>
+                Some(Prereq::LevelCharacter { name, level }) if reason == BlockReason::MonsterTooStrong =>
                 {
                     let to = cx.locked_monster_level(chars, name, &obj.type_, target).map_or(*level, |m| m.max(*level));
                     cx.prereq_seconds(chars, &Prereq::LevelCharacter { name: name.clone(), level: to })
@@ -372,7 +370,7 @@ pub fn estimate_objective_cached(
             };
             // Piso do trabalho travado só faz sentido com o destravamento precificado.
             let locked_seconds = prerequisite_seconds
-                .map(|_| cx.locked_floor(chars, &obj.type_, target, n) * rates.multiplier(&obj.type_))
+                .map(|_| cx.locked_floor(&obj.type_, target, n) * rates.multiplier(&obj.type_))
                 .filter(|s| s.is_finite());
             Estimate::Blocked { reason, prerequisite, prerequisite_seconds, locked_seconds }
         }
@@ -698,19 +696,13 @@ impl Cx<'_> {
     }
 
     // Nível do monstro que trava um objetivo de luta (o que monster_blk viu): o alvo do kill; no
-    // drop, a fonte de MENOR nível (a mesma de `drop`); em task/npc_buy (moedas de task), o monstro
-    // da task ATUAL de `owner` (preso nela sem moeda para cancelar). Senão None (preço = o do passo).
+    // drop, a fonte de MENOR nível (a mesma de `drop`); em task, o monstro da task ATUAL de `owner`
+    // (preso nela sem moeda para cancelar). Senão None (preço = o do passo).
     fn locked_monster_level(&self, chars: &[CharView], owner: &str, type_: &str, target: Option<&str>) -> Option<i32> {
         match (type_, target) {
             ("combat_kill", Some(t)) => self.k.monster(t).map(|m| m.level),
             ("combat_drop", Some(t)) => self.drop_sources(t).iter().map(|(m, _)| m.level).min(),
             ("task", _) => self.task_monster_level(chars, owner),
-            // Moeda de task → o monstro da task atual; moeda-item → a fonte de drop de MENOR nível dela.
-            ("npc_buy", Some(t)) => match self.npc_offer(t)?.currency.as_str() {
-                "gold" => None,
-                "tasks_coin" => self.task_monster_level(chars, owner),
-                cur => self.drop_sources(cur).iter().map(|(m, _)| m.level).min(),
-            },
             _ => None,
         }
     }
@@ -720,23 +712,13 @@ impl Cx<'_> {
         self.k.monster(c.monster_task.as_deref()?).map(|m| m.level)
     }
 
-    // Oferta de compra de `item` (NPC com buy_price > 0 e tile conhecido, a mais barata; empate → NPC).
+    // Oferta de compra de `item` em OURO (NPC com buy_price > 0 e tile conhecido, a mais barata;
+    // empate → NPC). A L1 só compra e vende por ouro (world::market); outra moeda não é trabalho.
     fn npc_offer(&self, item: &str) -> Option<&NpcItem> {
         self.npc_items.iter()
-            .filter(|o| o.code == item && o.buy_price.is_some_and(|p| p > 0) && self.k.npc_tiles().contains_key(&o.npc))
+            .filter(|o| o.code == item && o.currency == "gold" && o.buy_price.is_some_and(|p| p > 0)
+                && self.k.npc_tiles().contains_key(&o.npc))
             .min_by(|a, b| a.buy_price.cmp(&b.buy_price).then_with(|| a.npc.cmp(&b.npc)))
-    }
-
-    // Piso por UNIDADE de um item obtido (moeda-item travada): drop → kills por unidade (fonte mais
-    // generosa) × locked_kill; coleta → coletas por unidade × per_gather; senão 1 ação curta.
-    fn unit_floor(&self, item: &str) -> f64 {
-        if let Some(kpu) = self.drop_sources(item).iter().map(|(_, kpu)| *kpu).min_by(f64::total_cmp) {
-            return kpu * locked_kill_seconds();
-        }
-        match self.lowest_source(item) {
-            Some((r, gpu)) => gpu * per_gather(r.level),
-            None => S.trade,
-        }
     }
 
     // PISO (segundos) do trabalho de `n` unidades travadas atrás de um pré-requisito (review final,
@@ -749,12 +731,10 @@ impl Cx<'_> {
     //   gathering    n × coletas por unidade (recurso de menor nível) × per_gather(nível dele)
     //   crafting     ⌈n / rendimento⌉ × (1 craft + 1 coleta de nível 1 por unidade de insumo)
     //   use/recycle  n × 3 s (uma ação por unidade); npc_sell ⌈n / lote⌉ × 3 s
-    //   npc_buy      ⌈n / lote⌉ × 3 s + as moedas que faltam ao personagem que mais tem: tasks_coin
-    //                → faltam / TASK_COINS_PER_TASK × TASK_KILLS × locked_kill; moeda-item → faltam ×
-    //                unit_floor (kills/coletas por moeda); ouro → nada (o v1 não fabrica ouro)
+    //   npc_buy      ⌈n / lote⌉ × 3 s (só ouro, e o v1 não fabrica ouro)
     //   combat_level 0 (o trabalho travado É o próprio nível, já no preço)
     // Fonte desconhecida → 1 ação do tipo por unidade (ainda um piso).
-    fn locked_floor(&self, chars: &[CharView], type_: &str, target: Option<&str>, n: f64) -> f64 {
+    fn locked_floor(&self, type_: &str, target: Option<&str>, n: f64) -> f64 {
         let kill = locked_kill_seconds();
         match (type_, target) {
             ("combat_kill", _) => n * kill,
@@ -776,17 +756,6 @@ impl Cx<'_> {
             },
             ("use", _) => n * S.use_item,
             ("recycling", _) => n * S.recycle,
-            ("npc_buy", Some(t)) => {
-                let trade = (n / NPC_TRADE_BATCH).ceil() * S.trade;
-                let Some(o) = self.npc_offer(t) else { return trade };
-                let owned = chars.iter().map(|c| c.owned(&o.currency)).fold(0.0, f64::max);
-                let missing = (o.buy_price.unwrap_or(0) as f64 * n - owned).max(0.0);
-                match o.currency.as_str() {
-                    "gold" => trade,
-                    "tasks_coin" => trade + (missing / TASK_COINS_PER_TASK).ceil() * TASK_KILLS * kill,
-                    cur => trade + missing * self.unit_floor(cur),
-                }
-            }
             ("npc_buy", _) | ("npc_sell", _) => (n / NPC_TRADE_BATCH).ceil() * S.trade,
             ("combat_level", _) => 0.0,
             _ => n * S.use_item,
@@ -966,36 +935,33 @@ impl Cx<'_> {
     }
 
     // ---- npc_buy ----
-    // Oferta = NPC com buy_price > 0 e tile conhecido, mais barata (empate → NPC). Custo total =
-    // preço × restantes na moeda do NPC:
-    // - "gold": o personagem precisa ter o ouro (ouro do banco não conta no v1) → senão NotAfford;
-    // - "tasks_coin": moedas possuídas; as que faltam vêm de tasks (TASK_COINS_PER_TASK cada);
-    // - outra moeda (item, ex.: cowhide): possuídas + obtenção (acquire) do que falta; moeda
-    //   inobtenível → NotAfford (com o pré-requisito da obtenção, se houver).
-    // segundos = obter a moeda + 1 move + ⌈restantes / NPC_TRADE_BATCH⌉ compras.
+    // Oferta = NPC com buy_price > 0 em ouro e tile conhecido, mais barata (empate → NPC). O
+    // personagem precisa ter o ouro (ouro do banco não conta no v1) → senão NotAfford. Só em outra
+    // moeda (item ou tasks_coin) → Unsupported: a L1 não paga com itens.
+    // segundos = 1 move + ⌈restantes / NPC_TRADE_BATCH⌉ compras.
     fn npc_buy(&self, chars: &[CharView], item: &str, n: f64) -> Estimate {
-        let Some(offer) = self.npc_offer(item) else { return blocked(BlockReason::NoSource, None) };
+        let Some(offer) = self.npc_offer(item) else {
+            return blocked(self.no_gold_trade(item, |o| o.buy_price), None);
+        };
         let cost = offer.buy_price.unwrap_or(0) as f64 * n;
         let trade = avg_move() + (n / NPC_TRADE_BATCH).ceil() * S.trade;
         let kind = WorkKind::NpcBuy { item: item.to_string(), npc: offer.npc.clone() };
-        let not_afford = |b: Blk| Blk { reason: BlockReason::NotAfford, ..b };
         let results = chars.iter().map(|c| {
-            let r = match offer.currency.as_str() {
-                "gold" if c.gold as f64 >= cost => Ok(0.0),
-                "gold" => Err(Blk { reason: BlockReason::NotAfford, prereq: None, hint: -(c.gold as f64), price: None }),
-                "tasks_coin" => {
-                    let missing = (cost - c.owned("tasks_coin")).max(0.0);
-                    if missing == 0.0 { Ok(0.0) } else {
-                        self.task_cost(c).map(|(fixed, per)| fixed + (missing / TASK_COINS_PER_TASK).ceil() * per)
-                            .map_err(not_afford)
-                    }
-                }
-                cur => self.acquire(c, cur, (cost - c.owned(cur)).max(0.0), 0).map_err(not_afford)
-                    .and_then(|a| self.training(c, &a.gaps).map(|t| t + a.work)),
+            let r = if c.gold as f64 >= cost {
+                Ok(Plan { seconds: trade, trained: false, kind: kind.clone() })
+            } else {
+                Err(Blk { reason: BlockReason::NotAfford, prereq: None, hint: -(c.gold as f64), price: None })
             };
-            (c.name.as_str(), r.map(|s| Plan { seconds: s + trade, trained: false, kind: kind.clone() }))
+            (c.name.as_str(), r)
         }).collect();
         combine(results, false)
+    }
+
+    // Por que não há troca em ouro: ninguém negocia o item (NoSource) ou só em outra moeda.
+    fn no_gold_trade(&self, item: &str, price: impl Fn(&NpcItem) -> Option<i32>) -> BlockReason {
+        let traded = self.npc_items.iter()
+            .any(|o| o.code == item && price(o).is_some_and(|p| p > 0) && self.k.npc_tiles().contains_key(&o.npc));
+        if traded { BlockReason::Unsupported } else { BlockReason::NoSource }
     }
 
     // ---- npc_sell ----
@@ -1003,9 +969,10 @@ impl Cx<'_> {
     // obter o que falta do item (restantes − possuídas, via acquire) + treino + 1 move + vendas.
     fn npc_sell(&self, chars: &[CharView], item: &str, n: f64) -> Estimate {
         let offer = self.npc_items.iter()
-            .filter(|o| o.code == item && o.sell_price.is_some_and(|p| p > 0) && self.k.npc_tiles().contains_key(&o.npc))
+            .filter(|o| o.code == item && o.currency == "gold" && o.sell_price.is_some_and(|p| p > 0)
+                && self.k.npc_tiles().contains_key(&o.npc))
             .min_by(|a, b| b.sell_price.cmp(&a.sell_price).then_with(|| a.npc.cmp(&b.npc)));
-        let Some(offer) = offer else { return blocked(BlockReason::NoSource, None) };
+        let Some(offer) = offer else { return blocked(self.no_gold_trade(item, |o| o.sell_price), None) };
         let trade = avg_move() + (n / NPC_TRADE_BATCH).ceil() * S.trade;
         let kind = WorkKind::NpcSell { item: item.to_string(), npc: offer.npc.clone() };
         let results = chars.iter().map(|c| {
@@ -1718,14 +1685,6 @@ mod tests {
         assert!(price.zip(one).is_some_and(|(p, o)| p > 3.0 * o), "{price:?} vs +1 nível {one:?}");
         let Estimate::Blocked { locked_seconds, .. } = e else { unreachable!() };
         assert!(locked_seconds.is_some_and(|l| l >= 2.0 * TASK_KILLS * 17.0), "{locked_seconds:?}");
-        // Compra em tasks_coin travada pela mesma task: o piso inclui as tasks das moedas que faltam
-        // (5 × 6 moedas = 30 → 10 tasks), não só as 3 s da troca.
-        let npcs = [npc("feather", "tailor", "tasks_coin", Some(6), None)];
-        let e = estimate_objective(&k, None, &npcs, &stuck_view, &obj("npc_buy", Some("feather"), 5), 5, &RateTable::default());
-        let Estimate::Blocked { reason, locked_seconds, prerequisite_seconds, .. } = e else { panic!("{e:?}") };
-        assert_eq!(reason, BlockReason::NotAfford);
-        assert!(prerequisite_seconds.zip(one).is_some_and(|(p, o)| p > 3.0 * o), "{prerequisite_seconds:?}");
-        assert!(locked_seconds.is_some_and(|l| l >= 10.0 * TASK_KILLS * 17.0), "{locked_seconds:?}");
     }
 
     // ---- NPC ----
@@ -1734,8 +1693,9 @@ mod tests {
         NpcItem { code: code.into(), npc: npc.into(), currency: currency.into(), buy_price: buy, sell_price: sell }
     }
 
+    // O bot só compra e vende por ouro: oferta em outra moeda não é trabalho que ele saiba fazer.
     #[test]
-    fn npc_buy_needs_gold_or_currency() {
+    fn npc_trades_are_only_priced_in_gold() {
         let k = world();
         let o = obj("npc_buy", Some("hard_leather"), 25);
         let r = RateTable::default();
@@ -1747,26 +1707,17 @@ mod tests {
         assert_eq!(kind, WorkKind::NpcBuy { item: "hard_leather".into(), npc: "tailor".into() });
         assert_eq!(ex, vec!["Vang".to_string()]);
         assert!(s > 0.0 && s < 120.0);
-        // Moeda-item sem fonte → não dá para pagar.
-        let barter = [npc("hard_leather", "tailor", "cowhide", Some(3), None)];
-        assert_eq!(blocked(&estimate_objective(&k, None, &barter, &poor, &o, 5, &r)).0, BlockReason::NotAfford);
-        // Moeda-item obtenível (raw_chicken, drop de chicken): o custo de obtê-la entra.
-        let chicken_pay = [npc("hard_leather", "tailor", "raw_chicken", Some(3), None)];
-        let (s, _, _) = work(&estimate_objective(&k, None, &chicken_pay, &poor, &o, 5, &r));
-        assert!(s > 15.0 * 2.0 * 17.0, "15 raw_chicken × 2 kills: {s}");
+        // Ao vivo: couro no alfaiate custa cowhide, mesmo que a moeda seja fácil de obter.
+        for currency in ["raw_chicken", "tasks_coin"] {
+            let barter = [npc("hard_leather", "tailor", currency, Some(3), None)];
+            let e = estimate_objective(&k, None, &barter, &rich, &o, 5, &r);
+            assert_eq!(blocked(&e), (BlockReason::Unsupported, None), "{currency}");
+        }
+        let sale = [npc("golden_egg", "nomadic_merchant", "tasks_coin", None, Some(9))];
+        let e = estimate_objective(&k, None, &sale, &rich, &obj("npc_sell", Some("golden_egg"), 5), 1, &r);
+        assert_eq!(blocked(&e), (BlockReason::Unsupported, None));
         // Sem NPC que venda → sem fonte.
         assert_eq!(blocked(&estimate_objective(&k, None, &[], &rich, &o, 5, &r)).0, BlockReason::NoSource);
-        // Review final, I2 (shape real: sandwhisper_bag custa 230 moedas que só monstros 45+ dropam):
-        // moeda-item travada atrás de um monstro forte → preço até o nível da fonte da moeda (dragon,
-        // 30) e piso = moedas × kills por moeda × locked_kill — não "+1 nível e 3 s de troca".
-        let bone_pay = [npc("hard_leather", "tailor", "dragon_bone", Some(10), None)];
-        let e = estimate_objective(&k, None, &bone_pay, &poor, &obj("npc_buy", Some("hard_leather"), 1), 1, &r);
-        let Estimate::Blocked { reason, prerequisite, prerequisite_seconds, locked_seconds } = e else { panic!("{e:?}") };
-        assert_eq!((reason, prerequisite), (BlockReason::NotAfford, Some(Prereq::LevelCharacter { name: "Vang".into(), level: 6 })));
-        let cx = Cx { k: &k, market: None, npc_items: &[], cache: &TrainCache::default() };
-        let one = cx.prereq_seconds(&poor, &Prereq::LevelCharacter { name: "Vang".into(), level: 6 }).unwrap();
-        assert!(prerequisite_seconds.is_some_and(|p| p > 3.0 * one), "{prerequisite_seconds:?} vs +1 nível {one}");
-        assert!(locked_seconds.is_some_and(|l| l >= 10.0 * 17.0), "{locked_seconds:?}");
     }
 
     #[test]

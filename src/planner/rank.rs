@@ -15,8 +15,10 @@
 //   antigo: p × (UNBLOCK_WORK_FACTOR − 1) × min(1, restantes / LOCKED_TYPICAL_UNITS).
 // - Se ALGUM objetivo bloqueado não tem preço, a conquista é "bloqueada de vez": segundos = ∞,
 //   pontos/hora = 0, vai para o fim. Mas `priced_points_per_hour` (pontos/hora sobre a parte com
-//   preço MAIS TRAINING_BOUND_SECONDS por objetivo sem preço) é guardado e `assign` ainda oferece os grinds/pré-requisitos com preço dela a
-//   HARD_PARTIAL_FACTOR (0,5×): o trabalho conta para os pontos quando o resto destravar.
+//   preço MAIS TRAINING_BOUND_SECONDS por objetivo sem preço) é guardado e `assign` dela só
+//   oferece, a HARD_PARTIAL_FACTOR (0,5×), o que serve para tudo: nivelar e treinar skill. Coletar,
+//   comprar, lutar ou buscar gear para metade de uma conquista que não se conclui não dá ponto e
+//   gasta material que faz falta (decisão do operador, 2026-12-05).
 // - Crédito de trabalho compartilhado (o mesmo (tipo, alvo) em várias conquistas conta 1x: a
 //   moagem avança todas): valor(a) = P(a) + Σ_{b ≠ a} P(b) × min(1, coberto(a→b) / S(b)), onde, para
 //   cada objetivo Work `o` de `a` com chave k e cada objetivo Work `o'` de `b` com a mesma chave,
@@ -365,6 +367,10 @@ fn prereq_options(ranked: &[Ranked]) -> Vec<(PrereqKey, Opt)> {
         let mut mine: BTreeMap<PrereqKey, Member> = BTreeMap::new();
         for o in &r.objectives {
             let Estimate::Blocked { prerequisite: Some(p), prerequisite_seconds: Some(s), .. } = &o.estimate else { continue };
+            // Gear contra um monstro é coleta para esta conquista; nível e skill servem para tudo.
+            if r.hard_blocked() && matches!(p, Prereq::GetGear { .. }) {
+                continue;
+            }
             let guess = locked_work(&o.estimate, *s, o.remaining);
             let m = mine.entry(PrereqKey::of(p)).or_insert(Member {
                 code: &r.code, objective: o.index, prereq: p, seconds: *s, guess: 0.0,
@@ -426,7 +432,9 @@ fn options_for(ranked: &[Ranked], prereqs: &[(PrereqKey, Opt)], who: &str) -> Ve
         }
         for o in &r.objectives {
             if let Estimate::Work { executors, kind, .. } = &o.estimate
-                && *kind != WorkKind::Done && executors.iter().any(|e| e == who) {
+                && *kind != WorkKind::Done && executors.iter().any(|e| e == who)
+                // Bloqueada de vez: trabalho direto só se ele próprio for nivelar.
+                && (!r.hard_blocked() || *kind == WorkKind::LevelUp) {
                 v.push(Opt { code: r.code.clone(), objective: o.index, kind: kind.clone(), prerequisite: None,
                     value, slot: Slot::of(kind, &r.code, o.index) });
             }
@@ -1030,8 +1038,10 @@ mod tests {
         assert!((by(&r, "many").seconds - 2000.0).abs() < 1e-9);
     }
 
+    // Decisão do operador (2026-12-05): conquista com uma parte impossível não recebe trabalho
+    // direto (coleta, compra, luta): o ponto não vem e o material gasto faz falta.
     #[test]
-    fn hard_blocked_achievement_still_exposes_its_priced_grind_at_half_value() {
+    fn a_hard_blocked_achievement_gets_no_direct_work() {
         let a = ach("mixed", 4, vec![obj("combat_kill", Some("chicken"), 10), obj("favor", None, 10)]);
         let r = run(&[a], &[], &table(&[
             ("mixed", 0, work(3600.0, &["Ana"], kill("chicken"))),
@@ -1043,10 +1053,31 @@ mod tests {
         // O objetivo sem preço entra no tempo como o teto de treino (12 h).
         let rate = 4.0 * 3600.0 / (3600.0 + 12.0 * 3600.0);
         assert!((r[0].priced_points_per_hour - rate).abs() < 1e-9, "{}", r[0].priced_points_per_hour);
-        let m = assign(&r, &names(&["Ana"]), &HashMap::new(), 0);
-        assert_eq!(m["Ana"].achievement, "mixed");
-        assert_eq!(m["Ana"].objective, 0);
-        assert!((m["Ana"].value - rate / 2.0).abs() < 1e-9, "{}", m["Ana"].value);
+        assert!(assign(&r, &names(&["Ana"]), &HashMap::new(), 0).is_empty());
+    }
+
+    // Nível e treino de skill servem para tudo; gear contra um monstro não.
+    #[test]
+    fn a_hard_blocked_achievement_still_levels_and_trains_but_does_not_collect_gear() {
+        let train = Prereq::TrainSkill { name: "Ana".into(), skill: "mining".into(), level: 5 };
+        let gear = Prereq::GetGear { name: "Ana".into(), monster: "wolf".into() };
+        for (p, allowed) in [(lvl("Ana", 5), true), (train, true), (gear, false)] {
+            let a = ach("mixed", 4, vec![obj("combat_kill", Some("wolf"), 10), obj("favor", None, 10)]);
+            let r = run(&[a], &[], &table(&[
+                ("mixed", 0, blk(BlockReason::MonsterTooStrong, Some(p.clone()), Some(600.0))),
+                ("mixed", 1, blk(BlockReason::Unsupported, None, None)),
+            ]));
+            assert!(r[0].hard_blocked());
+            let m = assign(&r, &names(&["Ana"]), &HashMap::new(), 0);
+            assert_eq!(m.get("Ana").and_then(|g| g.prerequisite.clone()), allowed.then_some(p));
+        }
+        // O próprio objetivo de nível é nivelar: continua.
+        let a = ach("mixed", 4, vec![obj("combat_level", None, 20), obj("favor", None, 10)]);
+        let r = run(&[a], &[], &table(&[
+            ("mixed", 0, work(3600.0, &["Ana"], WorkKind::LevelUp)),
+            ("mixed", 1, blk(BlockReason::Unsupported, None, None)),
+        ]));
+        assert_eq!(assign(&r, &names(&["Ana"]), &HashMap::new(), 0)["Ana"].kind, WorkKind::LevelUp);
     }
 
     // Ao vivo (2026-12-04): comprar couro (33 s) de uma conquista que não pode ser concluída

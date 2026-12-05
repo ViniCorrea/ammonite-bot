@@ -34,6 +34,7 @@ Documento de arquitetura que originou estas decisões: [`../superpowers/specs/20
 | [0022](0022-efeitos-de-combate-com-autoconferencia.md) | Efeitos de combate (barreira, veneno) que o bot prova sozinho com uma luta real | Aceito | 🟡 |
 | [0023](0023-gear-no-planejador.md) | O planejador precifica e busca o gear que vence um monstro | Aceito | 🟡 |
 | [0024](0024-historico-de-decisoes.md) | O bot guarda o que pontuou e a interface desenha a decisão | Aceito | ✅ |
+| [0025](0025-so-conquistas-alcancaveis.md) | Conquista com parte impossível não recebe trabalho direto; trocas só em ouro | Aceito | ✅ |
 
 ## Status possíveis
 
