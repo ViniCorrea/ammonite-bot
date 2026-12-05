@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import type { Scene } from "@/lib/scene";
 import { SceneStrip } from "./SceneStrip";
 
@@ -59,4 +59,17 @@ it("without a character the strip is empty but keeps its height", () => {
   render(<SceneStrip scene={{ ...base, character: null }} kind={null} still={false} moveMs={0} />);
   expect(root().querySelector("img")).toBeNull();
   expect(root()).toHaveClass("scene");
+});
+
+it.each([
+  ["the network comes back", () => window.dispatchEvent(new Event("online"))],
+  ["a minute passes", () => vi.advanceTimersByTime(60_000)],
+])("a failed picture is tried again when %s", (_, retry) => {
+  vi.useFakeTimers();
+  render(<SceneStrip scene={base} kind="fight" still={false} moveMs={0} />);
+  fireEvent.error(q("character")!);
+  expect(q("character")).toBeNull();
+  act(() => void retry());
+  expect(q("character")).not.toBeNull();
+  vi.useRealTimers();
 });

@@ -1,12 +1,14 @@
 // Faixa animada do cartão: desenha um `Scene`. Todo o movimento é CSS; o React só redesenha quando a
 // cena muda.
-import { useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import type { Scene } from "@/lib/scene";
 import { STEP_COLOR, STEP_ICON } from "@/lib/stepIcons";
 import { cn } from "@/lib/utils";
 import type { StepKind } from "@/protocol/StepKind";
 import { CharacterSprite } from "./CharacterSprite";
 import "./scene.css";
+
+const RETRY_MS = 60_000;
 
 type Props = { scene: Scene; kind: StepKind | null; still: boolean; /** Duração da caminhada. */ moveMs: number };
 
@@ -15,6 +17,17 @@ export function SceneStrip({ scene, kind, still, moveMs }: Props) {
   // PERF: um Set novo por falha de carga; só acontece quando algo quebra.
   const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
   const fail = (url: string) => () => setFailed((s) => new Set(s).add(url));
+  // Uma queda de rede não pode esconder o personagem até recarregar a tela.
+  useEffect(() => {
+    if (failed.size === 0) return;
+    const retry = () => setFailed(new Set());
+    const timer = setTimeout(retry, RETRY_MS);
+    window.addEventListener("online", retry);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("online", retry);
+    };
+  }, [failed]);
   const sprites = [scene.character, scene.target, scene.tool, scene.item === "coin" ? null : scene.item];
   const broken = sprites.some((url) => url !== null && failed.has(url));
   const Icon = STEP_ICON[kind ?? "other"];

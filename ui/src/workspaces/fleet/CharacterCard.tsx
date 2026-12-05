@@ -7,6 +7,7 @@ import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { CooldownRing } from "@/components/viz/CooldownRing";
 import { ProgressBar } from "@/components/viz/ProgressBar";
 import { useCountdownRunning } from "@/hooks/useCountdownRunning";
+import { useHeldScene } from "@/hooks/useHeldScene";
 import { useNow } from "@/hooks/useNow";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { translateBot, translateRole, useI18n } from "@/i18n";
@@ -220,11 +221,13 @@ function Scenery({ c, anchor, frozen }: { c: CharacterView; anchor: CooldownAnch
   const active = useCountdownRunning(anchor, awaiting);
   const still = useReducedMotionPref();
   const moveMs = useRemainingAtArrival(anchor);
-  const scene = sceneFor({ c, frozen, active, stepTile });
-  const idle = scene.pose === "frozen" || scene.pose === "waiting";
+  const now = sceneFor({ c, frozen, active, stepTile });
+  const idle = now.pose === "frozen" || now.pose === "waiting";
+  // Cena e tipo seguram juntos, para o ícone de reserva não trocar antes da figura.
+  const { scene, kind } = useHeldScene({ scene: now, kind: idle ? null : (c.step?.kind ?? null) });
   return (
     <div className="mt-2.5">
-      <SceneStrip scene={scene} kind={idle ? null : (c.step?.kind ?? null)} still={still} moveMs={moveMs} />
+      <SceneStrip scene={scene} kind={kind} still={still} moveMs={moveMs} />
     </div>
   );
 }

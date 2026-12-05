@@ -21,3 +21,17 @@ it("is off for an expired, missing or awaited countdown", () => {
   expect(renderHook(() => useCountdownRunning(undefined, false)).result.current).toBe(false);
   expect(renderHook(() => useCountdownRunning(ahead, true)).result.current).toBe(false);
 });
+
+it("re-arms when the timer fires before the wall clock reaches the end", () => {
+  let now = 1_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const a = { expiresAt: "a", endsAt: 6_000, totalMs: 5_000 };
+  const { result } = renderHook(() => useCountdownRunning(a, false));
+  now = 5_999;
+  act(() => vi.advanceTimersByTime(5_000));
+  expect(result.current).toBe(true);
+  now = 6_001;
+  act(() => vi.advanceTimersByTime(5));
+  expect(result.current).toBe(false);
+  clock.mockRestore();
+});
