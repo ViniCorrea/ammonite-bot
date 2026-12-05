@@ -1181,9 +1181,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
         // bloqueado (o quadro deduplica; teto/cooldown recusam e a meta cai no treino de sempre).
         // Meta trocou → pedidos Open da meta anterior saem (Claimed/Ready ficam: expiram sozinhos).
         let wanted = crate::brain::utility::requested_item(&state, goal.as_ref());
+        let food = crate::brain::utility::food_request(&state);
         if goal_item != prev_goal {
-            let keep = wanted.as_ref().map(|(i, _)| i.clone());
-            let gone = account.with(|a| a.requests.cancel_open_except(name, keep.as_deref())).await;
+            // O pedido de comida não depende da meta de gear: fica.
+            let keep: Vec<&str> = wanted.iter().chain(&food).map(|(i, _)| i.as_str()).collect();
+            let gone = account.with(|a| a.requests.cancel_open_except(name, &keep)).await;
             for r in gone { crate::live_log::log_line(&format!("[{}] quadro: pedido {} ({}) cancelado — a meta mudou", tick + 1, r.id, r.item)); }
         }
         if let Some((item, qty)) = &wanted && board.mine_for(item).is_none() {
@@ -1192,6 +1194,11 @@ async fn live_loop_body<C: ActionClient + DataClient>(
                 Some(id) => crate::live_log::log_line(&format!("[{}] quadro: pedido {} postado — {}× {} (falta a skill de craft; um produtor da conta faz)", tick + 1, id, qty, item)),
                 None => crate::live_log::log_line(&format!("[{}] quadro: pedido de {} recusado (teto/cooldown) — volta ao treino por {} ticks", tick + 1, item, crate::brain::account::REPOST_COOLDOWN_TICKS)),
             }
+        }
+        if let Some((item, qty)) = &food && board.mine_for(item).is_none()
+            && let Some(id) = account.with(|a| a.requests.post_for(item, *qty, name, true, acct_now)).await
+        {
+            crate::live_log::log_line(&format!("[{}] quadro: pedido {} postado — {}× {} (comida acabando; um produtor cozinha)", tick + 1, id, qty, item));
         }
         // Produtor com claim de execução anterior (reinício): orçamento novo pelo esforço de agora.
         if let Some(r) = &board.claim && tentative.is_none() {

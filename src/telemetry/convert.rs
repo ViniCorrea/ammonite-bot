@@ -158,6 +158,7 @@ pub(crate) fn decision_name(candidate: &Candidate) -> &'static str {
     match candidate {
         Candidate::Gather { .. } => "Gather",
         Candidate::Rest => "Rest",
+        Candidate::FoodRestock { .. } => "FoodRestock",
         Candidate::Deposit => "Deposit",
         Candidate::Fight { .. } => "Fight",
         Candidate::Craft { .. } => "Craft",

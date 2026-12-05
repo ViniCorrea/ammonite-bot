@@ -1,6 +1,8 @@
 use crate::brain::step::Step;
 use crate::brain::training::{best_training, best_training_hunting, TrainAction, TrainPlan};
 use crate::brain::profile::CharacterProfile;
+use crate::brain::food;
+use crate::brain::profile::Role;
 use crate::brain::loadout::{best_gear_goal, best_loadout, hunt_table, plan_swap, potential_target_excluding, GearCtx, GearGoal, GearPool, LoadoutPlan, PotentialTarget};
 use crate::gear::{GearStats, Loadout, Slot};
 use crate::models::{ActiveTask, CombatStats, InventorySlot, ItemStack, Skills, TaskKind, TASKS_COIN};
@@ -142,6 +144,10 @@ pub enum Candidate {
     // ---- Conquistas (slice 6, Task 4) ----
     // Passo a serviço da meta de conquista do personagem (brain::achieve). Score ACHIEVEMENT_SCORE.
     Achieve { step: crate::brain::achieve::AchieveStep },
+    // ---- Comida ----
+    // Lutador ferido e sem comida: sacar um lote do banco (brain::food::restock). Comer em si não é
+    // candidato: é o passo do Rest quando há comida na mochila.
+    FoodRestock { items: Vec<(String, i32)> },
 }
 
 // Passo do atendimento de um pedido (mesma tradução do gear: GearGather/GearCraft/GearWithdraw/
@@ -192,6 +198,7 @@ impl Candidate {
     fn tiebreak_priority(&self) -> u8 {
         match self {
             Candidate::Rest => 5,
+            Candidate::FoodRestock { .. } => 3,
             Candidate::Deposit => 4,
             Candidate::CompleteTask { .. } => 4,
             Candidate::EquipLoadout { .. } => 4,
@@ -222,6 +229,9 @@ impl Candidate {
 
 pub const GATHER_SCORE: f64 = 0.5;
 pub const REST_HP: f64 = 0.35;
+// Buscar comida: acima da meta de conquista (mesmo fixada, 0.62) e da preempção de gear, abaixo do
+// EquipLoadout (0.65): a viagem é rara (um lote dura muitas lutas) e economiza ~70 s por descanso.
+pub const FOOD_RESTOCK_SCORE: f64 = 0.63;
 pub const DEPOSIT_FULL: f64 = 0.80;
 pub const FIGHT_SCORE: f64 = 0.5;      // baseline, análogo a GATHER_SCORE (knob de tuning)
 // Gate de segurança: nunca INICIAMOS luta abaixo desta fração de HP. Acima da margem
@@ -841,6 +851,10 @@ fn economy_candidates(s: &WorldState, goal: Option<&GearGoal>, role: Option<&Rol
     if let Some(r) = my_claim(s) { keep.extend(chain_per_craft(k, &r.item).into_keys()); }
     // Meta de conquista (slice 6): insumos e o item a usar/reciclar/vender nunca vão à venda comum.
     keep.extend(crate::brain::achieve::achieve_keep(s).into_keys());
+    // Comida do lutador nunca vai à venda.
+    if s.profile.role() == Role::Fighter {
+        keep.extend(food::keep(k, s.inventory, s.level, &s.skills, s.inv_max).into_iter().map(|(c, _)| c));
+    }
     // PERF: clona o pool (≤ dezenas de entradas) só com produto de treino a descartar.
     let pool_for_sale = junk.map(|p| GearPool { items: s.gear_pool.items.iter().filter(|(c, _, _)| c != p).cloned().collect() });
     let pool = pool_for_sale.as_ref().unwrap_or(s.gear_pool);
@@ -1210,11 +1224,19 @@ pub(crate) fn needed_codes(k: &Knowledge, goal_item: Option<&str>, item_task: Op
 // tentar de novo dentro da janela) — o resto segue a política de sempre.
 fn deposit_step(s: &WorldState) -> Step {
     let step = deposit_step_inner(s);
-    if s.bank_full_codes.is_empty() { return step; }
+    // O lutador fica com a comida (senão o depósito desfaz o saque e ele volta a descansar).
+    let food = if s.profile.role() == Role::Fighter {
+        food::keep(s.knowledge, s.inventory, s.level, &s.skills, s.inv_max)
+    } else { Vec::new() };
+    if s.bank_full_codes.is_empty() && food.is_empty() { return step; }
     let mut keep: std::collections::BTreeMap<String, i32> = match step {
         Step::DepositExcept { keep } => keep.into_iter().collect(),
         _ => Default::default(),
     };
+    for (code, q) in food {
+        let e = keep.entry(code).or_default();
+        *e = (*e).max(q);
+    }
     for x in s.inventory.iter().filter(|x| x.quantity > 0 && s.bank_full_codes.contains(&x.code)) {
         let e = keep.entry(x.code.clone()).or_default();
         *e = (*e).max(qty_in(s.inventory, &x.code));
@@ -1435,8 +1457,44 @@ fn candidates_with<'s>(s: &'s WorldState, cache: &TickCache) -> impl Iterator<It
     let full = s.inv_max > 0 && s.inv_count >= s.inv_max;
     rest.into_iter().chain(deposit).chain(gather).chain(fight).chain(craft).chain(withdraw)
         .chain(accepts).chain(complete).chain(equip).chain(item_task_candidates(s)).chain(gear)
-        .chain(economy).chain(role_gather).chain(role_train).chain(fulfill).chain(achieve).chain(cancel_unbeatable)
+        .chain(food_restock(s)).chain(economy).chain(role_gather).chain(role_train).chain(fulfill).chain(achieve).chain(cancel_unbeatable)
         .filter(move |c| !(full && needs_room(c)))
+}
+
+// Comer em vez de descansar: o que a task, o pedido que atendo ou a meta de conquista precisam
+// não é comida.
+// PERF: achieve_keep resolve a cadeia da meta; só no tick em que descansaria (cold path).
+fn meal_step(s: &WorldState) -> Option<Step> {
+    let keep = crate::brain::achieve::achieve_keep(s);
+    let reserved = |code: &str| s.task.is_some_and(|t| t.code == code)
+        || my_claim(s).is_some_and(|r| r.item == code)
+        || keep.contains_key(code);
+    food::meal(s.knowledge, s.inventory, s.level, &s.skills, s.hp, s.max_hp, reserved)
+        .map(|(code, quantity)| Step::Use { code, quantity })
+}
+
+// Só o lutador, e só ferido (quem está com HP cheio não está lutando: não carrega comida à toa).
+fn food_restock(s: &WorldState) -> Option<Candidate> {
+    if s.profile.role() != Role::Fighter || s.hp >= s.max_hp { return None; }
+    s.knowledge.nearest_bank(s.pos)?;
+    food::restock(s.knowledge, s.inventory, s.bank_all, s.level, &s.skills, s.max_hp, s.inv_count, s.inv_max)
+        .map(|items| Candidate::FoodRestock { items })
+}
+
+/// Pedido de cozimento que o lutador deve ter no quadro neste tick (item, qty): estoque de comida
+/// pronta baixo e algum produtor capaz de cozinhar com os crus do banco. Um pedido de comida já
+/// ativo é mantido (não troca de item conforme o banco muda).
+pub fn food_request(s: &WorldState) -> Option<(String, i32)> {
+    let b = s.board?;
+    if s.profile.role() != Role::Fighter { return None; }
+    if let Some(r) = b.mine.iter().find(|r| food::heal(s.knowledge, &r.item, s.level, &s.skills).is_some()) {
+        return Some((r.item.clone(), r.qty));
+    }
+    food::cook_request(s.knowledge, s.inventory, s.bank_all, s.level, &s.skills, s.max_hp, |item, qty| {
+        !b.cooldown.iter().any(|c| c == item) && b.producers.iter()
+            .filter(|(n, _)| !b.skipped.iter().any(|(i, p)| i == item && p == n))
+            .any(|(_, sk)| producer_effort(s.knowledge, sk, s.bank_all, item, qty, FULFILL_MAX_EFFORT_ACTIONS).is_some())
+    })
 }
 
 pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
@@ -1444,7 +1502,12 @@ pub fn next_step(c: &Candidate, s: &WorldState) -> Step {
         Candidate::Gather { tile, .. } => {
             if s.pos == *tile { Step::Gather } else { Step::Move { x: tile.0, y: tile.1 } }
         }
-        Candidate::Rest => Step::Rest,
+        Candidate::Rest => meal_step(s).unwrap_or(Step::Rest),
+        Candidate::FoodRestock { items } => {
+            let bank = s.knowledge.nearest_bank(s.pos)
+                .expect("next_step(FoodRestock) sem banco: food_restock não deveria ter emitido");
+            if s.pos == bank { Step::Withdraw { items: items.clone() } } else { Step::Move { x: bank.0, y: bank.1 } }
+        }
         Candidate::Deposit => {
             // Só chega aqui se candidates() viu um banco → nearest_bank é Some.
             // expect documenta a invariante: se quebrar, é bug de chamada (não input),
@@ -1627,6 +1690,7 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
             if active_task_monster(s) == Some(code.as_str()) { TASK_FIGHT_SCORE } else { FIGHT_SCORE }
         }
         Candidate::Craft { .. } => CRAFT_SCORE,
+        Candidate::FoodRestock { .. } => FOOD_RESTOCK_SCORE,
         Candidate::Withdraw { .. } => WITHDRAW_SCORE,
         Candidate::AcceptTask { kind, .. } => accept_task_score(*kind, s),
         Candidate::CompleteTask { .. } => COMPLETE_TASK_SCORE,
@@ -1804,6 +1868,83 @@ mod tests {
             stats: CombatStats::default(), knowledge: k, inventory, bank_items, bank_all: &[], task: None, profile: prof(), loadout: no_gear(), gear_pool: no_pool(), base: GearStats::default(), skip_equip: &[], skip_gear: &[], lost_fights: &[], skill_xp: Default::default(), skills: Default::default(),
             market: None, gold: 0, spent_today: 0, own_orders: &[], stale_order: None, recently_bought: &[], buy_blocked: &[], hand_gold: 0, bought_cost: &[], role_junk: &[], board: None, bank_full_codes: &[], achievement: None, task_cancel_ok: false,
         }
+    }
+
+    // ---------------- Comida: comer no lugar de descansar, restoque e cozimento ----------------
+    fn food_world() -> Knowledge {
+        let apple = crate::world::models::Item { code: "apple".into(), name: "Apple".into(), level: 1,
+            type_: "consumable".into(), subtype: "food".into(), craft: None,
+            effects: vec![crate::world::models::Effect { code: "heal".into(), value: 50 }], conditions: vec![] };
+        Knowledge::build(vec![], vec![MapTile { x: 5, y: 5, interactions: MapInteractions { content: Some(MapContent { type_: "bank".into(), code: "bank".into() }) }, ..Default::default() }],
+            vec![], vec![apple])
+    }
+    fn fighter() -> &'static CharacterProfile {
+        static P: std::sync::OnceLock<CharacterProfile> = std::sync::OnceLock::new();
+        P.get_or_init(|| CharacterProfile::for_role(crate::brain::profile::Role::Fighter))
+    }
+
+    #[test]
+    fn rest_eats_carried_food_instead() {
+        let k = food_world();
+        let apples = inv(&[("apple", 10)]);
+        let mut s = state(&k, 20, 10, (0, 0));
+        assert_eq!(next_step(&Candidate::Rest, &s), Step::Rest, "sem comida: descansa");
+        s.inventory = &apples;
+        assert_eq!(next_step(&Candidate::Rest, &s), Step::Use { code: "apple".into(), quantity: 2 });
+        // O item da task é para entregar, não para comer.
+        s.task = Some(ActiveTask { kind: Some(TaskKind::Items), code: "apple", progress: 0, total: 10 });
+        assert_eq!(next_step(&Candidate::Rest, &s), Step::Rest);
+    }
+
+    #[test]
+    fn hurt_fighter_without_food_fetches_it_from_the_bank() {
+        let k = food_world();
+        let bank = vec![ItemStack { code: "apple".into(), quantity: 400 }];
+        let mut s = state(&k, 60, 0, (0, 0));
+        s.profile = fighter();
+        s.bank_all = &bank;
+        let c = Candidate::FoodRestock { items: vec![("apple".into(), 30)] };
+        assert_eq!(decide(&s), Some(c.clone()));
+        assert_eq!(next_step(&c, &s), Step::Move { x: 5, y: 5 });
+        s.pos = (5, 5);
+        assert_eq!(next_step(&c, &s), Step::Withdraw { items: vec![("apple".into(), 30)] });
+        s.hp = 100;
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::FoodRestock { .. })), "HP cheio: não está lutando");
+        s.hp = 60;
+        s.profile = prof();
+        assert!(!candidates(&s).any(|c| matches!(c, Candidate::FoodRestock { .. })), "só o lutador");
+    }
+
+    #[test]
+    fn fighter_deposit_keeps_its_food() {
+        let k = food_world();
+        let bag = inv(&[("apple", 20), ("feather", 60)]);
+        let mut s = state(&k, 100, 80, (5, 5));
+        s.inventory = &bag;
+        assert_eq!(next_step(&Candidate::Deposit, &s), Step::Deposit);
+        s.profile = fighter();
+        assert_eq!(next_step(&Candidate::Deposit, &s), Step::DepositExcept { keep: vec![("apple".into(), 20)] });
+    }
+
+    #[test]
+    fn fighter_asks_a_producer_to_cook_when_food_runs_low() {
+        let cooked = crate::world::models::Item { code: "cooked_chicken".into(), name: "c".into(), level: 1,
+            type_: "consumable".into(), subtype: "food".into(),
+            craft: Some(crate::world::models::CraftInfo { skill: "cooking".into(), level: 1, quantity: 1,
+                items: vec![crate::world::models::RecipeItem { code: "raw_chicken".into(), quantity: 1 }] }),
+            effects: vec![crate::world::models::Effect { code: "heal".into(), value: 80 }], conditions: vec![] };
+        let k = Knowledge::build(vec![], vec![MapTile { x: 1, y: 1, interactions: MapInteractions { content: Some(MapContent { type_: "workshop".into(), code: "cooking".into() }) }, ..Default::default() }],
+            vec![], vec![cooked]);
+        let raws = vec![ItemStack { code: "raw_chicken".into(), quantity: 200 }];
+        let board = BoardView { producers: vec![("cook".into(), Skills { cooking: 1, ..Default::default() })], ..Default::default() };
+        let mut s = state(&k, 100, 0, (0, 0));
+        s.profile = fighter();
+        s.bank_all = &raws;
+        assert_eq!(food_request(&s), None, "sem quadro");
+        s.board = Some(&board);
+        assert_eq!(food_request(&s), Some(("cooked_chicken".into(), 50)));
+        s.profile = prof();
+        assert_eq!(food_request(&s), None, "só o lutador pede");
     }
 
     #[test]

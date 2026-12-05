@@ -46,7 +46,7 @@ fn target(c: &Candidate) -> String {
             AchieveStep::Use { item, qty } | AchieveStep::Recycle { item, qty, .. } | AchieveStep::Sell { item, qty, .. }
             | AchieveStep::Buy { item, qty, .. } => format!("{qty}× {item}"),
         },
-        Candidate::Rest | Candidate::Deposit | Candidate::AcceptTask { .. } | Candidate::CompleteTask { .. }
+        Candidate::Rest | Candidate::FoodRestock { .. } | Candidate::Deposit | Candidate::AcceptTask { .. } | Candidate::CompleteTask { .. }
         | Candidate::CancelTask { .. } | Candidate::GearStage { .. } | Candidate::SellSurplus { .. }
         | Candidate::CancelStaleOrder { .. } => String::new(),
     }

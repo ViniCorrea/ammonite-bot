@@ -331,11 +331,11 @@ impl RequestBoard {
     /// Remove o pedido (o solicitante sacou tudo, ou não o quer mais).
     pub fn complete(&mut self, id: RequestId) { self.requests.retain(|r| r.id != id); }
 
-    /// Cancela os pedidos OPEN de `requester` cujo item não é `keep` (a meta mudou). Claimed/Ready
+    /// Cancela os pedidos OPEN de `requester` cujo item não está em `keep` (a meta mudou). Claimed/Ready
     /// ficam (não desperdiça o trabalho de um produtor; o Ready expira sozinho).
-    pub fn cancel_open_except(&mut self, requester: &str, keep: Option<&str>) -> Vec<Request> {
+    pub fn cancel_open_except(&mut self, requester: &str, keep: &[&str]) -> Vec<Request> {
         let (gone, stay): (Vec<Request>, Vec<Request>) = std::mem::take(&mut self.requests).into_iter()
-            .partition(|r| r.requester == requester && r.is_open() && Some(r.item.as_str()) != keep);
+            .partition(|r| r.requester == requester && r.is_open() && !keep.contains(&r.item.as_str()));
         self.requests = stay;
         gone
     }
@@ -2547,11 +2547,11 @@ mod tests {
         let d = b.post("d", 1, "f", 0).unwrap();
         b.claim(c, "smith", 0);
         b.mark_ready(d, 0);
-        let gone = b.cancel_open_except("f", Some("zzz"));
+        let gone = b.cancel_open_except("f", &["zzz"]);
         assert_eq!(gone.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a]);
         assert!(b.get(c).is_some() && b.get(d).is_some());
         let e = b.post("e", 1, "f", 0).unwrap();
-        assert!(b.cancel_open_except("f", Some("e")).is_empty(), "o item ainda desejado fica");
+        assert!(b.cancel_open_except("f", &["e"]).is_empty(), "o item ainda desejado fica");
         assert!(b.get(e).is_some());
     }
 

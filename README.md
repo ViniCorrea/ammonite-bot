@@ -209,6 +209,10 @@ O supervisor nunca desiste de vez de um personagem: depois de 5 reinícios numa 
 
 Uma conquista travada por falta de equipamento ganha preço quando o bot sabe obter peças que vencem o monstro; o personagem designado as busca e veste. Materiais que só caem de monstros são caçados (só os que o personagem vence), e as lutas exigem 95% de vitória e 15% de vida ao fim ([ADR-0023](docs/adr/0023-gear-no-planejador.md)).
 
+### Comida
+
+Descansar custa ~70 s a um lutador; usar um consumível custa 3 s. Quando a escolha é `Rest` e há comida na mochila, o personagem come. O `Fighter` ferido saca um lote do banco (`FoodRestock`) e, com o estoque baixo, pede no quadro que um produtor cozinhe os crus do banco. Ver [ADR-0026](docs/adr/0026-comida-no-lugar-do-descanso.md).
+
 ### Efeitos de combate
 
 O simulador modela `barrier` e `poison` (do monstro) e `antipoison` (poção equipada). Cada um começa **não provado**: o monstro continua recusado até o bot conferir a regra numa luta real, que ele faz sozinho quando algum personagem passa na régua normal de combate ([ADR-0022](docs/adr/0022-efeitos-de-combate-com-autoconferencia.md)).
