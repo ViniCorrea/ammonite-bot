@@ -84,9 +84,14 @@ pub trait ActionClient {
     // Detalhes do banco da CONTA (GET /my/bank): o ouro do banco. Estado volátil autenticado,
     // como get_bank_items (ADR-0011).
     async fn get_bank_details(&self) -> Result<BankDetails, GameError>;
+    // Aba Economia (só exibição): negócios da conta nos últimos 7 dias, itens a resgatar e
+    // nº de itens distintos no banco.
+    async fn get_my_ge_history(&self) -> Result<Vec<GeHistoryEntry>, GameError>;
+    async fn get_pending_items(&self) -> Result<Vec<PendingItem>, GameError>;
+    async fn get_bank_slots_used(&self) -> Result<u32, GameError>;
 }
 
-use crate::world::models::{Resource, MapTile, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem, Achievement, AccountAchievement};
+use crate::world::models::{ActiveEvent, PendingItem, Resource, MapTile, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem, Achievement, AccountAchievement};
 
 // GETs do mundo (dados estáticos). Segregado de ActionClient (ADR-0011): o
 // carregador de conhecimento/planejador depende só disto. Mesmo padrão de
@@ -113,6 +118,7 @@ pub trait DataClient {
     async fn get_ge_history(&self, code: &str) -> Result<Vec<GeHistoryEntry>, GameError>;
     // Todos os itens que os NPCs mercadores vendem/compram, com preço (nullable) e moeda.
     async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError>;
+    async fn get_active_events(&self) -> Result<Vec<ActiveEvent>, GameError>;
     // ---- Conquistas (slice 6): catálogo e progresso da conta, GETs públicos, paginados. ----
     async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError>;
     // O progresso é volátil (muda a cada ação): nunca vai para o cache de disco do mundo.

@@ -409,7 +409,7 @@ pub struct Empty {}
 // API são estruturalmente idênticas). Unificado aqui por DRY.
 // PERF: `code` aloca uma String na desserialização — cold path (1 por item por
 // resposta de ação), amortiza a ~zero (ADR-0004).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStack {
     pub code: String,
     pub quantity: i32,

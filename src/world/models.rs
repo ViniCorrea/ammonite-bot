@@ -236,6 +236,27 @@ pub struct GeHistoryEntry {
     pub sold_at: String,
 }
 
+// Item a resgatar (PendingItemSchema) — GET /my/pending_items.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingItem {
+    pub id: String,
+    pub source: String,
+    pub description: String,
+    pub gold: i32,
+    pub items: Vec<crate::models::ItemStack>,
+    pub claimed_at: Option<String>,
+}
+
+// Evento ativo (ActiveEventSchema) — GET /events/active. Mercador temporário = evento com o
+// código de um NPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActiveEvent {
+    pub code: String,
+    pub expiration: String,
+}
+
 // Item negociado por um NPC mercador (NPCItemSchema) — GET /npcs/items.
 // `buy_price` = quanto o NPC nos COBRA; `sell_price` = quanto o NPC nos PAGA. Qualquer um pode
 // ser null (o NPC só vende, ou só compra) → Option. `currency` é "gold" ou o código do item-moeda

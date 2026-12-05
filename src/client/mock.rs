@@ -39,6 +39,12 @@ pub(crate) struct MockGameClient {
     // dos NPCs (npc_buy/npc_sell) e ouro no banco. Filas opcionais por ação para injetar
     // erros/respostas; sem fila, o dublê simula o efeito real no personagem.
     ge_book: Mutex<Vec<GeOrder>>,
+    // Leituras da aba Economia.
+    my_ge_history: Mutex<Vec<GeHistoryEntry>>,
+    pending_items: Mutex<Vec<crate::world::models::PendingItem>>,
+    active_events: Mutex<Vec<crate::world::models::ActiveEvent>>,
+    bank_slots_used: Mutex<u32>,
+    fail_events: Mutex<bool>,
     my_ge_orders: Mutex<Vec<GeOrder>>,
     npc_items: Mutex<Vec<NpcItem>>,
     bank_gold: Mutex<i32>,
@@ -99,6 +105,11 @@ impl MockGameClient {
             bank_full_codes: Mutex::new(Vec::new()),
             ge_book: Mutex::new(Vec::new()),
             my_ge_orders: Mutex::new(Vec::new()),
+            my_ge_history: Mutex::new(Vec::new()),
+            pending_items: Mutex::new(Vec::new()),
+            active_events: Mutex::new(Vec::new()),
+            bank_slots_used: Mutex::new(0),
+            fail_events: Mutex::new(false),
             npc_items: Mutex::new(Vec::new()),
             bank_gold: Mutex::new(0),
             next_order_id: Mutex::new(0),
@@ -144,6 +155,11 @@ impl MockGameClient {
         if *self.fail_achievement_reads.lock().unwrap() { return Err(network_error()); }
         Ok(())
     }
+    pub(crate) fn set_my_ge_history(&self, h: Vec<GeHistoryEntry>) { *self.my_ge_history.lock().unwrap() = h; }
+    pub(crate) fn set_pending_items(&self, p: Vec<crate::world::models::PendingItem>) { *self.pending_items.lock().unwrap() = p; }
+    pub(crate) fn set_active_events(&self, e: Vec<crate::world::models::ActiveEvent>) { *self.active_events.lock().unwrap() = e; }
+    pub(crate) fn set_bank_slots_used(&self, n: u32) { *self.bank_slots_used.lock().unwrap() = n; }
+    pub(crate) fn fail_events(&self, fail: bool) { *self.fail_events.lock().unwrap() = fail; }
     pub(crate) fn fail_market_reads(&self, fail: bool) { *self.fail_market_reads.lock().unwrap() = fail; }
     pub(crate) fn set_read_delay(&self, d: std::time::Duration) { *self.read_delay.lock().unwrap() = Some(d); }
     pub(crate) fn set_action_delay(&self, d: std::time::Duration) { *self.action_delay.lock().unwrap() = Some(d); }
@@ -672,6 +688,19 @@ impl ActionClient for MockGameClient {
         self.read_pause().await;
         Ok(crate::models::BankDetails { slots: 50, gold, ..Default::default() })
     }
+
+    async fn get_my_ge_history(&self) -> Result<Vec<GeHistoryEntry>, GameError> {
+        self.market_read("get_my_ge_history".into())?;
+        Ok(self.my_ge_history.lock().unwrap().clone())
+    }
+    async fn get_pending_items(&self) -> Result<Vec<crate::world::models::PendingItem>, GameError> {
+        self.market_read("get_pending_items".into())?;
+        Ok(self.pending_items.lock().unwrap().clone())
+    }
+    async fn get_bank_slots_used(&self) -> Result<u32, GameError> {
+        self.market_read("get_bank_slots_used".into())?;
+        Ok(*self.bank_slots_used.lock().unwrap())
+    }
 }
 
 // O live_loop lê o mercado pelo mesmo cliente das ações (HttpGameClient implementa as duas
@@ -705,6 +734,13 @@ impl crate::client::DataClient for MockGameClient {
         let items = self.npc_items.lock().unwrap().clone();
         self.read_pause().await;
         Ok(items)
+    }
+    async fn get_active_events(&self) -> Result<Vec<crate::world::models::ActiveEvent>, GameError> {
+        self.market_read("get_active_events".into())?;
+        if *self.fail_events.lock().unwrap() {
+            return Err(GameError::Api { code: 503, message: "eventos indisponíveis (mock)".into() });
+        }
+        Ok(self.active_events.lock().unwrap().clone())
     }
     async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError> {
         self.achievement_read("get_achievements".into()).await?;
@@ -907,6 +943,7 @@ impl crate::client::DataClient for MockDataClient {
         self.calls.lock().unwrap().push("get_npc_items".to_string());
         Ok(self.npc_items.lock().unwrap().clone())
     }
+    async fn get_active_events(&self) -> Result<Vec<crate::world::models::ActiveEvent>, crate::client::GameError> { Ok(Vec::new()) }
     async fn get_achievements(&self) -> Result<Vec<Achievement>, crate::client::GameError> {
         self.calls.lock().unwrap().push("get_achievements".to_string());
         Ok(Vec::new())
@@ -1165,6 +1202,9 @@ impl ActionClient for SimClient {
     async fn deposit_gold(&self, _n: &str, _q: i32) -> Result<BankGoldData, GameError> { panic!("sim: deposit_gold") }
     async fn withdraw_gold(&self, _n: &str, _q: i32) -> Result<BankGoldData, GameError> { panic!("sim: withdraw_gold") }
     async fn get_my_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> { Ok(vec![]) }
+    async fn get_my_ge_history(&self) -> Result<Vec<GeHistoryEntry>, GameError> { Ok(vec![]) }
+    async fn get_pending_items(&self) -> Result<Vec<crate::world::models::PendingItem>, GameError> { Ok(vec![]) }
+    async fn get_bank_slots_used(&self) -> Result<u32, GameError> { Ok(0) }
     async fn get_bank_details(&self) -> Result<crate::models::BankDetails, GameError> {
         Ok(crate::models::BankDetails { slots: 50, gold: self.world.lock().unwrap().bank_gold, ..Default::default() })
     }
@@ -1181,6 +1221,7 @@ impl crate::client::DataClient for SimClient {
     async fn get_ge_orders(&self) -> Result<Vec<GeOrder>, GameError> { Ok(Vec::new()) }
     async fn get_ge_history(&self, _code: &str) -> Result<Vec<GeHistoryEntry>, GameError> { Ok(Vec::new()) }
     async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> { Ok(Vec::new()) }
+    async fn get_active_events(&self) -> Result<Vec<crate::world::models::ActiveEvent>, GameError> { Ok(Vec::new()) }
     async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError> { Ok(self.world.lock().unwrap().achievements.clone()) }
     async fn get_account_achievements(&self, _account: &str) -> Result<Vec<AccountAchievement>, GameError> { Ok(self.world.lock().unwrap().progress.clone()) }
 }

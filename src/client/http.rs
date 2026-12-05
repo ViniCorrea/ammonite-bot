@@ -7,7 +7,7 @@ use crate::client::error::{map_error_code, ErrorEnvelope};
 use crate::client::{ActionClient, DataClient, GameError};
 use crate::models::{Character, Envelope, GatherData, MoveData, RestData, DepositData, FightData, CraftData, WithdrawData, RecycleData, ItemStack, TaskData, TaskCompleteData, EquipData, TaskTradeData, TaskCancelData, UnequipData,
     GeTransactionData, GeOrderCreatedData, NpcTransactionData, BankGoldData, UseData};
-use crate::world::models::{Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem, Achievement, AccountAchievement};
+use crate::world::models::{ActiveEvent, PendingItem, Resource, MapTile, PagedEnvelope, Item, Monster, Npc, Task, GeOrder, GeHistoryEntry, NpcItem, Achievement, AccountAchievement};
 
 pub struct HttpGameClient {
     // PERF (já aplicado): guardamos UM reqwest::Client e reusamos em toda request.
@@ -493,6 +493,28 @@ impl ActionClient for HttpGameClient {
         self.get_all_pages("my/grandexchange/orders").await
     }
 
+    async fn get_my_ge_history(&self) -> Result<Vec<GeHistoryEntry>, GameError> {
+        // Como no histórico por item, 404 = nenhum negócio nos últimos 7 dias.
+        match self.get_all_pages("my/grandexchange/history").await {
+            Err(GameError::Api { code: 404, .. }) => Ok(Vec::new()),
+            other => other,
+        }
+    }
+
+    async fn get_pending_items(&self) -> Result<Vec<PendingItem>, GameError> {
+        self.get_all_pages("my/pending_items").await
+    }
+
+    // Só o `total` da 1ª página: nº de itens distintos no banco com 1 leitura.
+    async fn get_bank_slots_used(&self) -> Result<u32, GameError> {
+        #[derive(serde::Deserialize)]
+        struct Total { total: u32 }
+        let url = format!("{}/my/bank/items?page=1&size=1", self.base_url);
+        let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
+        let page: Total = self.handle(resp).await?;
+        Ok(page.total)
+    }
+
     async fn get_bank_details(&self) -> Result<crate::models::BankDetails, GameError> {
         let url = format!("{}/my/bank", self.base_url);
         let resp = self.send_with_retry(|| self.http.get(&url).bearer_auth(&self.token)).await?;
@@ -560,6 +582,10 @@ impl DataClient for HttpGameClient {
 
     async fn get_npc_items(&self) -> Result<Vec<NpcItem>, GameError> {
         self.get_all_pages("npcs/items").await
+    }
+
+    async fn get_active_events(&self) -> Result<Vec<ActiveEvent>, GameError> {
+        self.get_all_pages("events/active").await
     }
 
     async fn get_achievements(&self) -> Result<Vec<Achievement>, GameError> {
@@ -982,6 +1008,56 @@ mod tests {
             .mount(&server).await;
         let client = HttpGameClient::new(server.uri(), "tok");
         assert!(client.get_ge_history("rare_thing").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_my_ge_history_reads_account_route_and_404_is_empty() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ { "order_id": "o1", "seller": "me", "buyer": "x", "code": "sap",
+            "quantity": 10, "price": 2, "sold_at": "2026-11-28T12:50:00Z" } ], "total": 1, "page": 1, "size": 100, "pages": 1 });
+        Mock::given(method("GET")).and(path("/my/grandexchange/history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/my/grandexchange/history"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({ "error": { "code": 404, "message": "nada" } })))
+            .mount(&server).await;
+        let client = HttpGameClient::new(server.uri(), "tok");
+        let h = client.get_my_ge_history().await.unwrap();
+        assert_eq!((h[0].order_id.as_str(), h[0].quantity, h[0].price), ("o1", 10, 2));
+        assert!(client.get_my_ge_history().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_pending_items_parses_openapi_shape() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ { "id": "p1", "account": "me", "source": "achievement", "source_id": "x",
+            "description": "Reward", "gold": 0, "items": [ { "code": "golden_egg", "quantity": 2 } ],
+            "created_at": "2026-11-28T00:00:00Z", "claimed_at": null } ], "total": 1, "page": 1, "size": 100, "pages": 1 });
+        Mock::given(method("GET")).and(path("/my/pending_items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let p = HttpGameClient::new(server.uri(), "tok").get_pending_items().await.unwrap();
+        assert_eq!((p[0].source.as_str(), p[0].items[0].code.as_str(), p[0].items[0].quantity), ("achievement", "golden_egg", 2));
+        assert_eq!(p[0].claimed_at, None);
+    }
+
+    #[tokio::test]
+    async fn get_bank_slots_used_reads_the_page_total() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ { "code": "sap", "quantity": 1 } ], "total": 12, "page": 1, "size": 1, "pages": 12 });
+        Mock::given(method("GET")).and(path("/my/bank/items")).and(query_param("size", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        assert_eq!(HttpGameClient::new(server.uri(), "tok").get_bank_slots_used().await.unwrap(), 12);
+    }
+
+    #[tokio::test]
+    async fn get_active_events_parses_code_and_expiration() {
+        let server = MockServer::start().await;
+        let page = serde_json::json!({ "data": [ { "name": "Herbal", "code": "herbal_merchant", "map": {}, "previous_map": {},
+            "duration": 60, "expiration": "2026-12-05T10:41:00Z", "created_at": "2026-12-05T09:41:00Z" } ],
+            "total": 1, "page": 1, "size": 100, "pages": 1 });
+        Mock::given(method("GET")).and(path("/events/active"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&server).await;
+        let e = HttpGameClient::new(server.uri(), "tok").get_active_events().await.unwrap();
+        assert_eq!((e[0].code.as_str(), e[0].expiration.as_str()), ("herbal_merchant", "2026-12-05T10:41:00Z"));
     }
 
     #[tokio::test]
