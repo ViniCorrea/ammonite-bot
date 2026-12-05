@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §4; ADR-0001 (híbrido), ADR-0009 (coordenação)
-- **Implementação:** 🟡 Em andamento — **L0, L2-plan e L1 entregues** (2026-07-25/26); **L3a/L3b pendentes**. Ver a coluna Status na tabela abaixo.
+- **Implementação:** ✅ L0, L2-plan, L1, L3a e L3b entregues. A L3b não segue o desenho de atores do ADR-0009.
 
 ## Contexto
 
@@ -18,8 +18,8 @@ Construir em **camadas incrementais que acrescentam, sem reescrever** a anterior
 | **L0** | só o Executor, objetivo e plano fixos | roda plano fixo, espera cooldown, resiliente | ✅ Feito |
 | **L2-plan** | + GOAP (plano derivado de objetivo fixo) | descobre o caminho sozinho | ✅ Feito |
 | **L1** | + Utility (objetivo escolhido dinamicamente) | escolhe o que fazer | ✅ Feito |
-| **L3a** | vários personagens independentes, dividindo o banco | equipe emergente | ⬜ Pendente |
-| **L3b** | + Coordenador (atribui papéis) | equipe coordenada | ⬜ Pendente |
+| **L3a** | vários personagens independentes, dividindo o banco | equipe emergente | ✅ Feito |
+| **L3b** | + Coordenador (atribui papéis) | equipe coordenada | ✅ Feito |
 
 A ordem de *implementação* (Executor → GOAP → Utility) **não** segue a do *pipeline* (Utility → GOAP → Executor): constrói-se o chão primeiro. Cada fatia terá seu próprio spec + plano derivado deste norte.
 

@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §3; ADR-0002 (GOAP), ADR-0003 (sem ML)
-- **Implementação:** ✅ Realizada para 1 personagem / verbo coleta — os três papéis existem e compõem o pipeline: Executor (L0, `brain/executor.rs`), Planejador GOAP (L2, `brain/planner.rs`) e Utility (L1, `brain/utility.rs`). Falta ampliar os *verbos* (combate/craft/tasks) e o multi-personagem (L3).
+- **Implementação:** ✅ Os três papéis existem e compõem o pipeline: Executor (L0, `brain/executor.rs`), Planejador GOAP (L2, `brain/planner.rs`) e Utility (L1, `brain/utility.rs`). Os verbos (combate, craft, tasks, equipamento, mercado) e o multi-personagem entraram depois. A maioria das cadeias novas é derivada pelo resolvedor (`world/resolver.rs`), não pelo GOAP.
 
 ## Contexto
 

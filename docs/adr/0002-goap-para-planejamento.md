@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §3, §8.1; ADR-0001 (híbrido), ADR-0006 (ações), ADR-0007 (A\*)
-- **Implementação:** ✅ `brain/planner.rs` (`plan` genérico + `plan_gather`). Hoje resolve só o objetivo "coletar N de um recurso"; a estrutura (ações pré-cond/efeito + A\*) já é geral e cresce com verbos novos.
+- **Implementação:** ✅ `brain/planner.rs` (`plan` genérico, `plan_gather`, `plan_fight`, `plan_craft` com 1 nível de encadeamento). Cadeias mais fundas usadas pela L1 saem de `world/resolver.rs`.
 
 ## Contexto
 

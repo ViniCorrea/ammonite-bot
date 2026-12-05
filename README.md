@@ -23,7 +23,7 @@ O status do projeto se lê em **dois eixos independentes**. É importante não c
 1. **Camadas do cérebro** (L0→L3) — *quão inteligente* é a tomada de decisão.
 2. **Cobertura de mecânicas** (verbos do jogo) — *quantas coisas* o bot sabe fazer.
 
-Hoje o cérebro já subiu três camadas, e o repertório de verbos que elas decidem cresceu de **coletar** (+ descansar e depositar) para incluir também **combate**, **crafting** (incluindo um nível de encadeamento de receita) e **saque do banco**. Tasks e a economia (Grand Exchange) ainda não existem em nenhuma camada de decisão — o client já sabe *falar* essas ações, mas ninguém ainda *decide* usá-las.
+Hoje o bot joga até 5 personagens da mesma conta: um planejador de conquistas dá metas a cada um, a L1 decide a cada tick (coleta, combate, crafting, banco, tasks, equipamento, comida e mercado) e uma interface mostra a frota e permite guiá-la.
 
 ### Eixo 1 — Camadas do cérebro
 
@@ -33,9 +33,9 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 |--------|-------|------|--------|
 | **L0 — Executor** | Traduz cada `Step` (dado puro) em chamada async; respeita cooldown; resiliente a erro | `src/brain/executor.rs`, `src/brain/step.rs` | ✅ Feito |
 | **L2 — Planner (GOAP)** | A\* do zero: deriva um `Vec<Step>` a partir de um objetivo | `src/brain/planner.rs`, `plan_state.rs`, `action.rs` | ✅ Feito |
-| **L1 — Utility** | Pontua candidatos (Gather/Rest/Deposit/Fight/Craft/Withdraw) e escolhe *o que querer* por argmax | `src/brain/utility.rs` | ✅ Feito |
-| **L3a — Multi-personagem** | Vários personagens independentes dividindo o banco | — | ⬜ Não iniciado |
-| **L3b — Coordenador** | Atribui papéis à equipe | — | ⬜ Não iniciado |
+| **L1 — Utility** | Pontua candidatos e escolhe *o que querer* por argmax | `src/brain/utility.rs` | ✅ Feito |
+| **L3a — Multi-personagem** | Uma task tokio por personagem, dividindo banco, ouro, ordens e limite de taxa | `src/supervisor.rs`, `src/brain/account.rs` | ✅ Feito |
+| **L3b — Coordenação** | Planejador de conquistas distribui metas; quadro de pedidos liga quem precisa a quem produz | `src/planner/`, `src/brain/achieve.rs`, `src/brain/requests.rs` | ✅ Feito (por estado compartilhado, não por atores como previa o [ADR-0009](docs/adr/0009-coordenacao-atores-canais.md)) |
 
 ### Eixo 2 — Cobertura de mecânicas do jogo
 
@@ -45,17 +45,18 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Coletar (gather)** | `game::gather` | recursos + tiles + `best_gatherable` | `Candidate::Gather` | ✅ |
 | **Descansar (rest)** | `game::rest` | — | `Candidate::Rest` | ✅ |
 | **Depositar no banco** | `game::deposit` (mantém o `tasks_coin` no inventário — tasks de item precisam dele na mão) | `nearest_bank` | `Candidate::Deposit` | ✅ |
-| **Sacar do banco (withdraw)** | `game::withdraw`, `game::withdraw_many` | ⬜ (consulta ao vivo via `bank_items`) | `Candidate::Withdraw` | ✅ |
+| **Sacar do banco (withdraw)** | `game::withdraw`, `game::withdraw_many` | — (estado de conta, lido ao vivo) | `Candidate::Withdraw` | ✅ |
 | **Combate (fight)** | `game::fight` | monstros + `best_fightable` ([ADR-0019](docs/adr/0019-estimador-de-combate.md)) | `Candidate::Fight` (L1) + `Fight` action (L2) | ✅ |
 | **Crafting** | `game::craft` | itens/receitas + `recipe`, `tiles_for_item_drop`, `workshop_tiles` | `Candidate::Craft` (L1) + `plan_craft`/`craft-chain` (L2, encadeamento de 1 nível: coleta → craft intermediário → craft alvo) | ✅ |
-| **Reciclar (recycle)** | `game::recycle` | ⬜ | ⬜ | 🟡 |
+| **Reciclar (recycle)** | `game::recycle` | receitas | `Candidate::Achieve` (só como passo de conquista) | 🟡 |
+| **Usar item (use)** | `game::use_item` | itens | passo do `Rest` (comida) e `Candidate::Achieve`; `Candidate::FoodRestock` abastece | 🟨 |
 | **Equipamento** | `game::equip`, `game::unequip` (com quantidade de utility) | **16 slots** + `Item.effects`/`conditions`; `build_pool` (vestido + inventário + banco), `best_loadout` guiado pelo **simulador de combate** (semente gulosa + hill-climb, histerese de 5% que também aceita a troca que cruza o limiar de vitória segura), `potential_target` (alvo pelo melhor gear possuído, com gate de Monte Carlo P(vitória) ≥ 0,95; monstros com `effects` não simulados ficam de fora), `best_gear_goal` (aquisição de gear por cadeias de craft de **qualquer profundidade** + treino de skill, custo em ações esperadas com teto de 150) | `Candidate::EquipLoadout` (aplica o loadout completo, sacando do banco se preciso; equip recusado → skip-list; troca exige espaço no inventário — 497 ao vivo) + `Candidate::GearGather`/`GearCraft`/`GearWithdraw`/`Train` (próximo passo do resolvedor, ver abaixo) + **feedback de luta perdida** (par monstro × assinatura do gear sai da escolha; quantidade de poção não conta) | ✅ (verificado ao vivo: troca de equip em slot ocupado, unequip, 497 com inventário cheio; **não** verificado: saque de gear do banco, utilities/poções, derrota real) |
 | **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (monstros e **itens**: viabilidade por skill, entrega em lotes, cancela inviável; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (itens: sem verificação ao vivo) |
 | **Grand Exchange (economia)** | `game::ge_buy`/`ge_create_sell_order`/`ge_cancel`, `npc_buy`/`npc_sell`, ouro no banco | `world::market::Market` (book do GE sem as ordens da própria conta, histórico, tabela dos NPCs, tiles do GE/NPCs); `brain::economy` (refresh a cada 20 ticks, gasto do dia, skip-list) | `Candidate::BuyItem` (passo da meta de gear quando comprar sai mais barato que fabricar) + `SellSurplus` + `CancelStaleOrder` (ver "Economia" abaixo) | 🟨 (verificado ao vivo: compra no GE entra no inventário, cancelar devolve ao inventário, sem taxas, códigos 598/404/434/492/435/478/460, venda pelo bot no GE; **não** verificado: compra decidida pelo bot, cancelamento de ordem velha, venda ao NPC pelo bot) |
 
-`🟡` = camada de client/`game` pronta (sabe falar com a API), mas ainda não modelada no `Knowledge` nem candidata na Utility.
+`🟡` = decidido só em parte dos casos. `🟨` = decidido, com verificação ao vivo incompleta.
 
-Os catálogos `resources`/`monsters`/`items` já estão indexados no `Knowledge` (recursos e monstros desde o início; itens/receitas desde a fatia de crafting). `npcs`/`tasks` ainda são só **buscáveis** via `DataClient` (implementado na Task 6 da fatia de largura de API), sem índice próprio no `Knowledge` nem candidato na Utility.
+`resources`, `maps`, `monsters` e `items` são cacheados em disco e indexados no `Knowledge`; NPCs, mercado, conquistas e eventos são lidos pela rede conforme o uso. Ainda não são modelados: raids, o altar de oferendas da season 9, `give` (itens/ouro entre personagens), resgate de itens pendentes, `transition` (portas/escadas) e ordens de compra decididas pelo bot.
 
 ---
 
@@ -63,45 +64,41 @@ Os catálogos `resources`/`monsters`/`items` já estão indexados no `Knowledge`
 
 ```
 src/
-├── main.rs           # boot: carrega .env, cria client, carrega Knowledge, sobe o REPL
-├── lib.rs            # re-exports
+├── main.rs           # boot: .env, modos (REPL / verify / plan / live), cliente, Knowledge
+├── lib.rs            # declaração dos módulos
 ├── models.rs         # DTOs de personagem/cooldown/resposta de ação (serde)
-├── game.rs           # ações de alto nível: status, move_to, gather, rest, deposit,
-│                     #   fight, craft, withdraw, withdraw_many, recycle, bank_items
-│                     #   (+ wait_for_cooldown)
+├── game.rs           # ações de alto nível (mover, coletar, lutar, craftar, banco, equipar,
+│                     #   tasks, GE, NPC, usar, reciclar) + wait_for_cooldown
 ├── gear.rs           # 16 slots, Loadout, GearStats, condições de uso, gear_signature
+├── repl.rs           # REPL interativo e o laço `live`
+├── live_log.rs       # log com timestamp (logs/live.log + stdout)
 ├── verify.rs         # modo `verify`: checagem de contrato somente-leitura
-├── repl.rs           # REPL interativo: parse de comandos + handlers
-├── live_log.rs       # log com timestamp de `live`/`craft-chain` (logs/live.log + stdout)
-├── client/           # camada de rede
-│   ├── http.rs       #   HttpGameClient (reqwest) — implementa ActionClient + DataClient
-│   ├── mock.rs       #   MockGameClient/MockDataClient — clients determinísticos p/ testes
-│   ├── error.rs      #   GameError tipado (checa o campo `code`, não só o HTTP)
-│   └── mod.rs        #   traits ActionClient/DataClient e re-exports
-├── world/            # conhecimento do mundo (dado estático cacheável)
-│   ├── knowledge.rs  #   Knowledge: índices de recursos/monstros/itens/tiles/bancos;
-│   │                 #   recipe, tiles_for_item_drop, workshop_tiles, best_gatherable,
-│   │                 #   best_fightable, nearest_bank
-│   ├── combat.rs     #   estimate_fight (valor esperado, ADR-0019) + simulador com
-│   │                 #   crítico sorteado e win_probability (Monte Carlo semeado)
-│   ├── resolver.rs   #   resolve/resolve_batched: "produzir N de X" → próxima necessidade
-│   │                 #   (coletar/fabricar/sacar/bloqueado por skill) + esforço da cadeia
-│   ├── skills.rs     #   modelo de XP por skill (fórmulas da doc oficial, calibrado com
-│   │                 #   137 amostras reais) e ações até um nível somando o XP de cada nível
-│   ├── loader.rs     #   carrega do cache em disco / da API
-│   ├── cache.rs      #   persistência em disco (cache/world.json)
-│   └── models.rs     #   Resource (+ DropRate), MapTile, Monster, Item, CraftInfo, ...
-└── brain/            # camadas de decisão (ver eixo 1)
-    ├── executor.rs   #   L0
-    ├── planner.rs, plan_state.rs, action.rs, step.rs   # L2: plan_gather/plan_fight/
-    │                 #   plan_craft (encadeamento de 1 nível) + primitivos
-    ├── loadout.rs    #   busca de loadout pelo simulador, alvo potencial, meta de gear
-    ├── training.rs   #   best_training: melhor atividade de XP por ação para uma skill
-    └── utility.rs    #   L1: Candidate::{Gather,Rest,Deposit,Fight,Craft,Withdraw,
-                      #   EquipLoadout,GearCraft,GearGather,GearWithdraw,Train,tasks...}
+├── plan_report.rs    # modo `plan`: relatório somente-leitura do planejador de conquistas
+├── supervisor.rs     # uma task por personagem, reinício com backoff
+├── fleet.rs          # interruptor Start/Stop da frota
+├── client/           # rede: traits ActionClient/DataClient, HttpGameClient, mocks,
+│                     #   GameError tipado, limitador de taxa, captura das respostas
+├── world/            # conhecimento do mundo e regras puras: Knowledge, cache e loader,
+│                     #   combat (simulador), effects e judge, resolver de receitas,
+│                     #   skills (XP), market (limites de gasto), scenery (cenas da UI)
+├── planner/          # planejador de conquistas: custo, pontos por hora, distribuição
+│                     #   e calibração pelo progresso medido
+├── brain/            # decisão: utility (L1), executor (L0), planner/action/plan_state/step
+│                     #   (L2), account (estado de conta), profile (papéis), loadout,
+│                     #   training, economy, selling, requests, achieve, food, proof,
+│                     #   budget, control, trace, ledger*
+├── telemetry/        # estado e eventos publicados para a interface
+└── server/           # HTTP + WebSocket da interface
+protocol/             # tipos do fio (serde + ts-rs), versão do protocolo
+ui/                   # interface React/TypeScript + app Windows (Tauri), ver ui/README.md
+deploy/               # unit do systemd
 ```
 
-**Resumo em uma frase:** o bot é hoje um *coletor, lutador e fabricante reativo* competente — sabe decidir entre coletar, descansar, depositar, lutar (com um estimador que só aceita lutas vencíveis), fabricar e sacar do banco por utilidade; sabe planejar com A\* tanto a rota até um recurso/monstro quanto uma cadeia de 1 nível (coleta → craft intermediário → craft alvo), e executa tudo respeitando o cooldown; falta ainda reciclagem decidida por utilidade, tasks e negociação (Grand Exchange) em qualquer camada.
+**Resumo em uma frase:** o bot joga uma frota de até 5 personagens, cada um com um papel e uma meta de conquista, escolhendo a cada tick por utilidade entre coletar, lutar (só lutas que o simulador dá como vencíveis), fabricar, usar o banco, fazer tasks, trocar de equipamento, comer, comprar e vender; o A\* da L2 segue encadeando só **1 nível** de receita (cadeias profundas são do resolvedor usado pela L1).
+
+### Planejador de conquistas (slice 6)
+
+O objetivo do bot são os **pontos de conquista** da conta. A cada período, `planner::plan` estima o custo de cada objetivo, ranqueia as conquistas por pontos por hora e dá uma meta a cada personagem; a L1 a transforma em candidatos (`Candidate::Achieve`). Conquista com algum objetivo sem preço não recebe trabalho direto ([ADR-0025](docs/adr/0025-so-conquistas-alcancaveis.md)). `cargo run -- plan` imprime o plano sem executar nada (só `GET`s).
 
 ### Gear por cadeias profundas e treino de skill (slice 3)
 
@@ -129,11 +126,16 @@ Ordem de prioridade da L1 (maior → menor):
 | TradeTask > TaskCraft > CancelTask | 0.9 > 0.85 > 0.8 |
 | CompleteTask | 0.7 |
 | EquipLoadout | 0.65 |
+| FoodRestock (buscar comida no banco) | 0.63 |
+| Meta de conquista fixada pelo operador | 0.62 |
 | AcceptTask (−0.001 por posição no perfil) / Craft / Withdraw | 0.6 |
-| **Gear em preempção:** GearWithdraw/GearStage > BuyItem > GearCraft > GearGather > Train | 0.5902 > 0.5901 > 0.5900 > 0.5898 > 0.5895 |
+| **Gear em preempção:** GearWithdraw/GearStage > BuyItem > GearCraft > GearGather/GearHunt > Train | 0.5902 > 0.5901 > 0.5900 > 0.5898 > 0.5895 |
+| FulfillRequest para um lutador | 0.586 |
+| Meta de conquista (`Achieve`) | 0.585 |
 | TaskFight / TaskGather | 0.58 |
 | Rest para poder lutar | 0.55 |
 | **Gear escalado:** GearWithdraw/GearStage > BuyItem > GearCraft > GearGather > Train | (0.545 > 0.542 > 0.54 > 0.53 > 0.52) × min(1, ganho) |
+| FulfillRequest (demais pedidos) > treino do papel > coleta do papel | 0.509 > 0.508 > 0.505 |
 | Fight / Gather comuns | 0.5 |
 | SellSurplus ativa (mochila ≥ 60% ou venda ≥ 100 ouro) | 0.51 |
 | SellSurplus (faxina) | 0.45 |
@@ -225,12 +227,14 @@ O simulador modela `barrier` e `poison` (do monstro) e `antipoison` (poção equ
 
 ## Como rodar
 
-Pré-requisitos: Rust (edição 2024) e um token da API do ArtifactsMMO.
+Pré-requisitos: Rust (edição 2024; versão fixada em `rust-toolchain.toml`) e um token da API do ArtifactsMMO.
 
 ```bash
 cp .env.example .env      # e preencha o token + nome do personagem
 cargo run                 # sobe o REPL interativo
 cargo run -- verify       # checagem de contrato SOMENTE-LEITURA: compara o JSON real dos catálogos/personagem com os modelos
+cargo run -- plan         # relatório SOMENTE-LEITURA do planejador de conquistas
+cargo run -- live         # joga sozinho (ver "Interface" para --ui e --idle)
 cargo test                # roda a suíte (usa MockGameClient + wiremock, sem tocar a API real)
 ```
 
@@ -252,7 +256,7 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `plan <code> <n>` | dry-run: mostra o plano de coleta sem executar |
 | `plan-fight <code> <n>` | dry-run: mostra o plano (L2) para derrotar `n` monstros `<code>` |
 | `auto [n]` | roda o plano fixo `n` vezes (ou pra sempre) |
-| `live [n]` | **L1**: decide e age sozinho por `n` ticks — considera coletar/lutar/craftar/sacar do banco (ou idle/erro) |
+| `live [n]` | **L1**: decide e age sozinho por `n` ticks (ou até idle/erro) |
 | `fight` | luta uma vez contra o monstro no tile atual |
 | `rest` | descansa uma vez (recupera HP) |
 | `equip <code> [slot]` | equipa um item do inventário no slot dado (padrão `weapon`; ex.: `shield`, `ring1`, `utility1`) — slot ocupado é trocado, o item antigo volta ao inventário |
@@ -263,11 +267,18 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 | `craft-chain <code> <n>` | planeja (coleta + craft intermediário + craft) e executa `n` unidades do alvo `<code>` |
 | `withdraw <code> <n>` | saca `n` unidades do item `<code>` do banco |
 | `recycle <code> <n>` | recicla `n` unidades do item `<code>` |
+| `use <code> <qty>` | consome `qty` unidades de um item do inventário |
+| `ge-orders <code>` | mostra as ordens do Grand Exchange e as vendas recentes de um item |
+| `ge-buy <order_id> <n>` | compra `n` unidades de uma ordem de venda (no tile do GE) |
+| `ge-sell <code> <n> <preco>` | cria uma ordem de venda (no tile do GE) |
+| `ge-cancel <order_id>` | cancela uma ordem sua |
+| `npc-buy <code> <n>` / `npc-sell <code> <n>` | compra do / vende ao NPC do tile atual |
+| `gold-deposit <n>` / `gold-withdraw <n>` | deposita / saca ouro (no tile do banco) |
 | `where <code>` | mostra os tiles conhecidos de um recurso |
 | `help` | mostra a ajuda |
 | `quit` / `exit` | sai do REPL |
 
-`verify` não é comando do REPL: é um modo de boot (`cargo run -- verify`) que lê os catálogos e o personagem da API real e aponta campos não modelados, sem executar ações.
+`verify` e `plan` não são comandos do REPL: são modos de boot (`cargo run -- verify`, `cargo run -- plan`) que só leem a API real, sem executar ações. `verify` aponta campos não modelados; `plan` imprime o ranking de conquistas e as metas.
 
 ---
 
@@ -349,7 +360,7 @@ Fixações, pausas e pulos de 1 h são gravados em `control.json` (ignorado pelo
 
 `GET /api/decisions?character=NOME` (mesma autenticação do snapshot) devolve as últimas 100 decisões do personagem, da mais antiga à mais nova: o que foi pontuado, a cadeia de objetivos e o resultado. Ficam só em memória.
 
-A versão atual do protocolo é a **6**: bot e interface precisam usar a mesma.
+A versão atual do protocolo é a **8** (`PROTOCOL_VERSION` em `protocol/src/lib.rs`): bot e interface precisam usar a mesma.
 
 O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a frota em tempo real (indicadores, cartões com cooldown e linha do tempo da última hora), em português brasileiro por padrão com troca para inglês. Veja [`ui/README.md`](ui/README.md) para rodar localmente, usar o modo demo, testar e regenerar os tipos do protocolo.
 
@@ -357,8 +368,8 @@ O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a fr
 
 ## CI
 
-O GitHub Actions (`.github/workflows/ci.yml`) roda a cada push no `master` e em cada pull
-request. Para reproduzir localmente:
+O GitHub Actions (`.github/workflows/ci.yml`) roda a cada push no `master`, em cada pull
+request e sob demanda. Para reproduzir localmente:
 
 ```bash
 cargo clippy --locked --all-targets -- -D warnings
@@ -375,7 +386,7 @@ do app Windows.
 - **Cooldown é mandatório**: toda resposta de ação traz `cooldown.expiration` (ISO). Enviar a próxima ação antes desse instante → erro **499**.
 - Erros vêm como `{"error": {"code", "message"}}`. Sempre checar `code`, não só o status HTTP.
 
-Detalhes completos em [`CLAUDE.md`](CLAUDE.md) e na skill `artifactsmmo` (`.claude/skills/artifactsmmo/SKILL.md`).
+Mais detalhes em [`CLAUDE.md`](CLAUDE.md) e na skill `artifactsmmo` (`.claude/skills/artifactsmmo/SKILL.md`).
 
 ---
 
@@ -389,6 +400,7 @@ As decisões de design estão registradas em [`docs/adr/`](docs/adr/) (formato N
 - [ADR-0013](docs/adr/0013-entrega-incremental-camadas.md) — a decisão de *processo* que emoldura as demais: entrega em camadas L0→L3.
 - [ADR-0019](docs/adr/0019-estimador-de-combate.md) — estimador de combate (`estimate_fight`) e seleção por gate de vitória (`best_fightable`).
 - [ADR-0021](docs/adr/0021-bot-como-servico-ocioso.md) — o bot como serviço que sobe parado; Start/Stop pela interface.
+- [ADR-0025](docs/adr/0025-so-conquistas-alcancaveis.md) — só trabalhar em conquistas alcançáveis.
 
 Índice completo: [`docs/adr/README.md`](docs/adr/README.md).
 
@@ -396,10 +408,9 @@ As decisões de design estão registradas em [`docs/adr/`](docs/adr/) (formato N
 
 ## Próximos passos (candidatos)
 
-Rumo ao objetivo de season, a maior alavanca é **abrir mecânicas novas** (eixo 2) — um bot que só coleta e luta ainda não fecha o loop de progressão. Ordem sugerida, cada fatia destravando a seguinte:
+- **Destravar progressão:** equipamento, níveis e skills são o que hoje mais deixa conquistas sem preço.
+- **Modernização:** `tracing` para os logs, depois SQLite e tipos gerados do OpenAPI. O CI já está pronto.
+- **Mecânicas ainda não modeladas** (ver o fim do eixo 2), incluindo o altar da season 9.
+- **Verificação ao vivo** dos itens marcados como não verificados neste documento.
 
-1. ~~**Combate**~~ — ✅ feito: `Step::Fight` + `Candidate::Fight` (com gate de HP) na L1, `Fight` action + `plan_fight`/`plan-fight` na L2 (ver [ADR-0019](docs/adr/0019-estimador-de-combate.md)). Falta calibrar a fórmula `dmg` de `estimate_fight` contra um `FightData` real e rodar a verificação ao vivo contra a API.
-2. ~~**Crafting + withdraw**~~ — ✅ feito: `Candidate::Craft`/`Candidate::Withdraw` na L1 (alvo hardcoded `copper_dagger`, sem seleção dinâmica); em seguida, `plan_craft`/`craft-chain` na L2 encadeia coleta → craft intermediário → craft alvo em **1 nível** (ex.: minério → `copper_bar` → `copper_dagger`). Falta: seleção dinâmica de alvo, encadeamento com profundidade > 1, modelar `DropRate.rate` (hoje todo drop é tratado como garantido), e rodar a verificação ao vivo contra a API (cache local em disco ainda não tem os campos `drops`/`items` — precisa ser renovado).
-3. ~~**Tasks de monstros**~~ — ✅ feito: aceita, cumpre (lutando) e entrega sozinho; perfil por personagem (`ARTIFACTSMMO_TASK_TYPES`, padrão `monsters`). Falta: `task/complete` ainda **não verificado ao vivo** (exige concluir uma task real), tasks de **item** (`trade`), cancelar/escolher por custo (opção C), `exchange` de coins.
-
-Follow-ups menores de consolidação do L1 (parkados): histerese anti-churn Gather↔Deposit↔Fight; override *life-first* (Rest sempre vence quando HP muito baixo); idle gracioso quando inventário cheio + sem banco no mapa; integrar o A\* (L2) dentro do modo reativo da L1; modelar níveis/XP **por skill** (hoje a Utility só olha o `level` geral); calibrar `estimate_fight` contra combate real.
+Follow-ups antigos da L1: histerese anti-churn Gather↔Deposit↔Fight; override *life-first*; idle gracioso com inventário cheio e sem banco no mapa; calibrar o simulador de combate contra mais lutas reais.

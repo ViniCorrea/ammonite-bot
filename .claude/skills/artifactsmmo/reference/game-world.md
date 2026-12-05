@@ -2,27 +2,33 @@
 
 ## Coordenadas e camadas
 
-O mundo é uma grade 2D endereçada por coordenadas inteiras `(x, y)` dentro de uma camada (`layer`):
+Grade 2D com coordenadas inteiras `(x, y)` dentro de uma camada (`layer`):
 
-- `overworld` — superfície principal
+- `overworld` — superfície
 - `underground` — minas e cavernas
 - `interior` — casas e dungeons
 
-Cada mapa tem um `map_id` único, ou é identificado pela tupla (camada, x, y).
+Cada mapa tem um `map_id` único, ou é identificado por (camada, x, y).
+
+## Conteúdo de um tile
+
+Em `interactions.content.type`: `monster`, `resource`, `workshop`, `npc`, `bank`, `grand_exchange`, `tasks_master`, `raid`, `seasonal_altar`. Eventos trocam o conteúdo de um tile temporariamente.
 
 ## Movimento
 
-- POST para mover o personagem, informando `x`/`y` de destino (ou `map_id`)
-- Pathfinding A* automático — o jogo calcula o caminho, contornando mapas bloqueados
-- Cooldown: 5s por tile percorrido
+- `move` com `x`/`y` (mesma camada) ou `map_id` (qualquer camada)
+- Pathfinding A* automático, contornando mapas bloqueados
+- 5s por tile
 
 ## Transições
 
-Quando o movimento direto não é possível, uma transição (porta, escada, portal) é necessária para mudar de mapa/camada. Cooldown: 5s.
+Quando não há caminho, é preciso uma transição (porta, escada, barco, portal): `interactions.transition` no tile, ação `transition`, 5s. Pode ter condições.
 
-## Acessibilidade de mapa
+## Acesso (`access.type`)
 
-- `standard` — livremente acessível
+- `standard` — livre
 - `blocked` — não caminhável
-- `conditional` — requer condição específica
-- `restricted` — só acessível a partir de outros mapas restritos
+- `conditional` — exige todas as condições
+- `restricted` — só se comunica com outros mapas restritos
+
+Condições (em `access` e `transition`): `eq`, `ne`, `gt`, `lt`, `has_item` (não consome), `cost` (consome item ou ouro), `achievement_unlocked`.

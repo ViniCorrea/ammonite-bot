@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §9.2, §9.3 (Decisão A4.2/A4.3); ADR-0008 (execução), ADR-0010 (banco)
-- **Implementação:** ⬜ Pendente (L3) — sem atores/canais (`mpsc`) nem Coordenador ainda; o cérebro só governa 1 personagem. É o topo do roadmap (ADR-0013), depende do L3a/L3b.
+- **Implementação:** ⚠️ Divergiu. A coordenação existe, mas sem atores nem canais `mpsc`: os personagens dividem um `AccountState` atrás de um `tokio::sync::Mutex` (`brain/account.rs`, com closure síncrona para o lock nunca atravessar `.await`), o planejador de conquistas (`planner/`) distribui metas e há um quadro de pedidos (`brain/requests.rs`).
 
 ## Contexto
 

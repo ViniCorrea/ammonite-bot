@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-11-29
 - **Relacionado:** spec `2026-11-28-desktop-ui-design`; ADR-0004 (I/O-bound, CPU livre), ADR-0009 (coordenação), ADR-0013 (camadas incrementais)
-- **Implementação:** 🟡 Parcial. Feito: `protocol/` (tipos + bindings em `ui/src/protocol/`), `src/telemetry/`, `src/server/mod.rs` (`GET /api/health`, `GET /api/snapshot`, `GET /api/ws`), `live --ui`, `examples/ui_watch.rs`. Falta: comandos HTTP e persistência do controle; o frontend e o empacotamento desktop.
+- **Implementação:** ✅ `protocol/`, `src/telemetry/`, `src/server/mod.rs` (leitura, `GET /api/decisions` e comandos `POST /api/control/*`), persistência em `control.json`, `live --ui`, frontend em `ui/` e empacotamento desktop (Tauri). O texto abaixo é o da primeira etapa, quando o servidor era só leitura.
 
 ## Contexto
 

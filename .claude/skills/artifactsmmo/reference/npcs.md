@@ -2,15 +2,18 @@
 
 ## Tipos
 
-- Merchant — compra/vende itens usando ouro
-- Trader — troca itens por outros itens (sem ouro)
+- Merchant — compra e vende por ouro
+- Trader — troca itens por outros itens (`currency` é um código de item)
+
+Alguns são fixos; outros só aparecem durante eventos.
 
 ## Interação
 
 - `POST /my/{name}/action/npc/buy` — `{ "code": "...", "quantity": 1-100 }`
 - `POST /my/{name}/action/npc/sell` — mesmos parâmetros
-- Requer estar num mapa com o NPC
+- Exige estar no mapa do NPC
 
 ## Consulta
 
-`GET /npcs/details` — lista NPCs, filtrável por nome, tipo, moeda ou itens.
+- `GET /npcs/details` — NPCs, com filtros `name`, `type`, `currency`, `item`
+- `GET /npcs/items` e `GET /npcs/items/{code}` — preços por item

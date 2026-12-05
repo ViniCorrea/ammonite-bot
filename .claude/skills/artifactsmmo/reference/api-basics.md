@@ -2,22 +2,24 @@
 
 ## Autenticação
 
-- Header: `Authorization: Bearer <token>`
+- Header: `Authorization: Bearer <token>` (o prefixo `Bearer` é obrigatório; sem token → 452)
 - Token obtido em https://artifactsmmo.com/account
 - Headers recomendados em toda requisição: `Accept: application/json`, `Content-Type: application/json`
 
 ## Rate limits
 
-Por tipo de endpoint (compartilhado por IP):
+Por IP, compartilhados entre todos os endpoints do mesmo balde:
 
-| Tipo | Limite |
-|------|--------|
-| Account | 10 req/s |
-| Data | 10 req/s |
-| Action | 10 req/s |
-| Simulation | 1 req/s |
+| Balde | /segundo | /minuto | /hora |
+|------|--------|--------|--------|
+| account (e token) | 10 | — | 300 |
+| data | 10 | 200 | 2.000 |
+| action | 10 | 100 | 5.000 |
+| simulation | 1 | — | — |
 
-Excedeu o limite → HTTP 429. Consulte `GET /my/rates` para ver o restante e o tempo de reset por janela (segundo/minuto/hora).
+- Os valores atuais vêm em `GET /`; o restante de cada janela em `GET /my/rates`.
+- Todas as ações de personagem dividem o balde `action`; todo `GET` de catálogo, banco, mercado, personagens e logs usa `data`.
+- Excedeu → HTTP 429. O bot se limita a 79% de cada janela (`src/client/limiter.rs`).
 
 ## Formato de erro
 
@@ -32,7 +34,7 @@ Excedeu o limite → HTTP 429. Consulte `GET /my/rates` para ver o restante e o 
 
 Sempre checar `error.code`, não só o status HTTP.
 
-## Códigos de erro conhecidos
+## Códigos de erro
 
 | Código | Significado |
 |--------|-------------|
@@ -40,13 +42,16 @@ Sempre checar `error.code`, não só o status HTTP.
 | 422 | Payload inválido |
 | 429 | Muitas requisições |
 | 500 | Erro fatal do servidor |
-| 452 | Token inválido |
-| 453 | Token expirado |
-| 454 | Token ausente |
+| **Conta** | |
+| 451 | Conta não é membro |
+| 452 / 453 / 454 | Token inválido / expirado / ausente |
+| **Personagem** | |
+| 474 | A task não é essa |
+| 475 | Itens demais para a task |
 | 483 | HP insuficiente |
 | 484 | Máximo de utilitários equipados |
 | 485 | Item já equipado |
-| 486 | Personagem bloqueado |
+| 486 | Personagem bloqueado (ação em andamento) |
 | 487 | Sem tarefa ativa |
 | 488 | Tarefa não completada |
 | 489 | Já possui tarefa |
@@ -60,19 +65,38 @@ Sempre checar `error.code`, não só o status HTTP.
 | 497 | Inventário cheio |
 | 498 | Personagem não encontrado |
 | 499 | Cooldown ativo |
-| 460 | Ouro insuficiente (banco) |
-| 461 | Transação de banco em progresso |
+| **Item** | |
+| 472 | Equipamento inválido |
+| 473 | Item não reciclável |
+| 476 | Consumível inválido |
+| 478 | Item ausente / quantidade insuficiente |
+| **Grand Exchange** | |
+| 431 | Sem ordens |
+| 433 | Máximo de ordens atingido |
+| 434 | Itens demais |
+| 435 | Ordem da própria conta |
+| 436 | Transação em andamento |
+| 437 | Item não negociável |
+| 438 | Ordem não é sua |
+| 479 | Quantidade máxima |
+| 480 | Sem estoque |
+| 482 | Preço divergente |
+| **Banco** | |
+| 460 | Ouro insuficiente no banco |
+| 461 | Transação de banco em andamento |
 | 462 | Banco cheio |
-| 479 | Grand Exchange: quantidade máxima atingida |
-| 480 | Grand Exchange: sem estoque |
-| 482 | Grand Exchange: preço incorreto |
-| 431 | Grand Exchange: sem pedidos |
-| 433 | Grand Exchange: máximo de pedidos atingido |
-| 438 | Grand Exchange: pedido não pertence a você |
+| **Mapa** | |
+| 595 | Caminho não encontrado |
+| 596 | Mapa bloqueado |
+| 597 | Mapa não encontrado |
+| 598 | Conteúdo não encontrado no mapa (tile errado para a ação) |
+| **NPC** | |
 | 441 | NPC não vende |
 | 442 | NPC não compra |
-| 595 | Mapa: caminho não encontrado |
-| 596 | Mapa: bloqueado |
-| 597 | Mapa: não encontrado |
+| **Eventos / raids / altar** | |
+| 563 / 564 / 566 / 571 | Gems insuficientes / evento não encontrado / em cooldown / não comprável |
+| 567 / 568 / 569 | Raid inativa / recurso inválido / bloqueada |
+| 570 | Limite do assistente |
+| 574–577 | Oferenda: já completada / indisponível / já escolhida / não aceita |
 
-(Lista completa e sempre atualizada em https://docs.artifactsmmo.com/api_guide/response_codes/)
+Lista completa e atualizada: https://docs.artifactsmmo.com/api_guide/response_codes/

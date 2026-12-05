@@ -30,7 +30,7 @@ ssh -L 7878:localhost:7878 vm
 
 Depois use o perfil `http://localhost:7878` (ou cadastre outro perfil em **Ajustes → Conexões**). Se o bot exigir `ARTIFACTSMMO_UI_TOKEN`, preencha o campo **Token** no perfil.
 
-Bot e interface precisam falar a mesma versão do protocolo (atualmente **7**); versões diferentes mostram a tela de incompatibilidade.
+Bot e interface precisam falar a mesma versão do protocolo (atualmente **8**); versões diferentes mostram a tela de incompatibilidade.
 
 ## Telas e controles
 
@@ -41,11 +41,12 @@ Bot e interface precisam falar a mesma versão do protocolo (atualmente **7**); 
 - **Saúde** (tecla `4`): painel de telemetria com tempo no ar, versões, estabilidade do supervisor por personagem, gráficos de cota de requisições (ações e dados) e latência da API, distribuição de erros da API (última hora e acumulado por código) e disparos recentes do circuit-breaker.
 - **Detalhe do personagem**: abre ao clicar no cartão da Frota (ou `Enter`). Mostra objetivo, explicação, próximos passos, atividade, equipamento e habilidades, com os botões de pausar/retomar, pular o objetivo atual (1 h), fixar/desafixar e voltar ao automático. `↑`/`↓` troca de personagem; `Esc` volta à Frota.
   - Aba **Decisões**: as últimas 100 decisões do personagem. Mostra a cadeia de objetivos que a ação serve e a disputa (toda opção pontuada, com a escolhida). `←`/`→` ou clique na faixa inspeciona uma anterior; **Ao vivo** volta a seguir a mais nova.
-- **Notificações** (em **Ajustes**, tecla `5`): chave geral, pedido de permissão do sistema/navegador, envio de teste e chaves por gatilho — **Personagem parado**, **Rajada de reinícios** (≥ 3/h), **Conquista obtida**, **Objetivo fixado travado** e **Conexão perdida** (> 30 s offline).
+- **Economia** (tecla `5`): ouro total e ao longo do tempo, vendas e compras, ordens abertas, negócios e seus motivos. Só leitura; ver o [README principal](../README.md#aba-economia-tecla-5).
+- **Notificações** (em **Ajustes**, tecla `,`): chave geral, pedido de permissão do sistema/navegador, envio de teste e chaves por gatilho — **Personagem parado**, **Rajada de reinícios** (≥ 3/h), **Conquista obtida**, **Objetivo fixado travado** e **Conexão perdida** (> 30 s offline).
 - **Menus de contexto** (botão direito): nos cartões da Frota e nas linhas do Planejador.
 - **Paleta `Ctrl+K`**: com a conexão ao vivo, tem comandos para replanejar e, por personagem, pausar/retomar, voltar ao automático e desafixar (quando há fixação).
 
-Os controles ficam desligados sem conexão ao vivo. Avisos de sucesso oferecem **Desfazer** quando há o que desfazer. Eles usam as rotas `POST /api/control/{pin,unpin,skip,unskip,pause,resume,auto,replan}` (JSON, com `Authorization: Bearer` quando o perfil tem token). Defina `ARTIFACTSMMO_UI_TOKEN` no bot: sem ele, qualquer processo local ou página numa origem permitida consegue comandá-lo. Corpos das rotas e persistência (`control.json`) estão no [README principal](../README.md#controles-do-planejador).
+Os controles ficam desligados sem conexão ao vivo. Avisos de sucesso oferecem **Desfazer** quando há o que desfazer. Eles usam as rotas `POST /api/control/{pin,unpin,skip,unskip,pause,resume,auto,replan,start,stop}` (JSON, com `Authorization: Bearer` quando o perfil tem token). Defina `ARTIFACTSMMO_UI_TOKEN` no bot: sem ele, qualquer processo local ou página numa origem permitida consegue comandá-lo. Corpos das rotas e persistência (`control.json`) estão no [README principal](../README.md#controles-do-planejador).
 
 ## Desktop no Windows (Tauri v2)
 
@@ -91,7 +92,7 @@ Para ver a tela com dados simulados sem conectar a um bot real (não entra no bu
 - `&still` — desativa animações (útil para capturas de tela)
 - `&bot=stopped|starting|stopping` — estado da frota (padrão: rodando)
 - `&conn=stale|offline|incompatible` — simula aviso de dados desatualizados, tela offline ou versão incompatível
-- `&ws=fleet|planner|activity|health|settings` — abre direto em uma tela específica
+- `&ws=fleet|planner|activity|health|economy|settings` — abre direto em uma tela específica
 - `&palette` — abre com a paleta `Ctrl+K` visível
 
 ## Captura de tela (WSL → Edge do Windows)

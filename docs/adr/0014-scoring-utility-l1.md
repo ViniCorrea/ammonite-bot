@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-26 (registrado retroativamente: decisão tomada ao implementar a L1)
 - **Relacionado:** spec `2026-07-26-l1-utility-design`; ADR-0001 (papel Utility), ADR-0004 (CPU livre), ADR-0013 (camada L1)
-- **Implementação:** ✅ `brain/utility.rs`.
+- **Implementação:** ✅ `brain/utility.rs`. O modelo de score com argmax continua; o conjunto de candidatos e a ordem dos scores cresceram muito desde esta decisão (ver o README principal).
 
 ## Contexto
 

@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-12-04
 - **Relacionado:** spec `2026-12-02-gear-pricing-design`; ADR-0019 (estimador de combate)
-- **Implementação:** 🟡 Parcial. Feito: `brain::loadout::gear_plan`, preço em `planner::cost`, execução em `brain::achieve`. Falta: obter ingredientes que só caem de monstros.
+- **Implementação:** 🟡 Parcial. Feito: `brain::loadout::gear_plan`, preço em `planner::cost`, execução em `brain::achieve`, caça de materiais que só caem de monstros (ver a atualização abaixo). Falta ver contra o jogo real.
 
 ## Contexto
 

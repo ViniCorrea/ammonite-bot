@@ -34,8 +34,8 @@ A maioria dos "otimizadores de tudo" pula direto pro passo 3. Fazer 1 e 2 primei
 - **Mover** (`T` por valor) quando a função precisa realmente possuir o dado (guardá-lo numa struct de longa duração, mandá-lo pra outra thread).
 
 **Exemplo concreto:**
-- `src/game.rs`: `status<C: GameClient>(client: &C, ...)` — só **empresta** o cliente por chamada, porque as funções auxiliares não precisam ser donas.
-- `src/repl.rs::run` e `src/main.rs`: o `main` é o dono do `HttpGameClient`; o loop de topo empresta pras funções de `game.rs`. Padrão típico: **o topo é dono, os auxiliares pegam emprestado.**
+- `src/game.rs`: `status<C: ActionClient>(client: &C, ...)` — só **empresta** o cliente por chamada, porque as funções auxiliares não precisam ser donas.
+- `src/main.rs`: é o dono do `HttpGameClient` e o divide por `Arc` entre as tasks dos personagens; as funções de `game.rs` só pegam emprestado. Padrão típico: **o topo é dono, os auxiliares pegam emprestado.**
 - `HttpGameClient` guarda `base_url: String` e `token: String` (owned, não `&str`), porque precisa que esses dados sobrevivam a todas as chamadas futuras — se fossem `&str`, propagariam lifetime pra struct inteira.
 
 ---
@@ -46,7 +46,7 @@ A maioria dos "otimizadores de tudo" pula direto pro passo 3. Fazer 1 e 2 primei
 - `String`, `Vec<T>`, `Box<T>` alocam no **heap** — mais lento (chamada ao alocador), menos previsível (fragmentação), e uma indireção de ponteiro (possível cache miss). Necessário para tamanho dinâmico ou dados que sobrevivem ao escopo que os criou.
 - Preferir stack quando não há necessidade real de posse ou crescimento dinâmico.
 
-**Exemplo concreto — `enum Command` (`src/repl.rs`):** vive inteiro na stack. É guardado como um *discriminante* (tag dizendo qual variante) + espaço pra maior variante (`Move { x: i32, y: i32 }` = 8 bytes). Um `Status` ocupa o mesmo tamanho de um `Move`; as variantes compartilham o mesmo bloco (é uma união etiquetada). Pegar/comparar é quase de graça.
+**Exemplo concreto — `enum Command` (`src/repl.rs`):** o valor vive na stack como um *discriminante* (tag dizendo qual variante) + espaço para a maior variante; um `Status` ocupa o mesmo tamanho de um `GeSell`, porque as variantes compartilham o mesmo bloco (união etiquetada). Variantes com `String` guardam na stack só o cabeçalho (ponteiro, tamanho, capacidade); o texto fica no heap.
 
 **Exemplo concreto — `Vec` vs alternativas (`parse_command`):** `input.split_whitespace().collect::<Vec<&str>>()` faz **1 alocação no heap** pro `Vec`. Alternativas para hot path:
 
@@ -65,11 +65,11 @@ A maioria dos "otimizadores de tudo" pula direto pro passo 3. Fazer 1 e 2 primei
 - **Genéricos** (`fn f<T: Trait>(x: T)`) → *monomorphization*: o compilador gera uma cópia especializada por tipo concreto. Chamada resolvida em compilação, sem indireção, permite inlining — *zero-cost abstraction*.
 - **`dyn Trait`** → vtable: chamada resolvida em runtime via ponteiro de função. Pequeno custo por chamada, impede inlining. Necessário só quando o tipo concreto só é conhecido em runtime (ex.: lista heterogênea de implementações).
 
-**Exemplo concreto — `GameClient` (`src/client/mod.rs`):** sempre usado como genérico (`run<C: GameClient>`, `status<C: GameClient>`), nunca como `dyn GameClient`. Só existe uma implementação real (`HttpGameClient`) + os mocks de teste, todos resolvidos em compilação. Não há necessidade de polimorfismo em runtime.
+**Exemplo concreto — `ActionClient` / `DataClient` (`src/client/mod.rs`):** usados sempre como genéricos (`status<C: ActionClient>`), nunca como `dyn`. Só existe uma implementação real (`HttpGameClient`) + os mocks de teste, todos resolvidos em compilação. Contraponto no mesmo projeto: as ações GOAP são `Box<dyn Action>`, porque o planejador percorre uma lista heterogênea (ADR-0006).
 
 **Consequência importante:** por usarmos sempre genéricos, podemos usar `async fn` **nativo** na trait (estabilizado no Rust 2024) sem precisar do crate `async_trait` — que faria `Box`ing do Future no heap por chamada. Static dispatch + async fn nativo = zero alocação extra pela abstração.
 
-**Sobre o `#[allow(async_fn_in_trait)]`:** o lint alerta que o Future da trait não é garantidamente `Send`. Isso só importaria pra mandá-lo a outra thread (`tokio::spawn` multi-thread). Como o crate é interno, sempre genérico, e o loop é single-task gated por cooldown, `Send` nunca é exigido — daí o `allow` cirúrgico (na trait, não no crate) com comentário justificando. Silenciar lint sem justificativa é *code smell*; com justificativa é engenharia. (Análogos: `#pragma warning disable` em C#, `// eslint-disable-next-line` em JS.)
+**Sobre o `#[allow(async_fn_in_trait)]`:** o lint alerta que a trait não promete que o Future seja `Send`. As tasks por personagem (`tokio::spawn`, runtime multi-thread) exigem `Send`, mas o `spawn` é chamado com o tipo concreto conhecido, e aí o compilador verifica o Future real. A promessa só faria falta para quem precisasse dela de forma genérica; como o crate é interno, o `allow` fica na trait, com comentário justificando. Silenciar lint sem justificativa é *code smell*; com justificativa é engenharia. (Análogos: `#pragma warning disable` em C#, `// eslint-disable-next-line` em JS.)
 
 ---
 
@@ -116,10 +116,10 @@ struct MoveBody { x: i32, y: i32 }
 
 Registro de uma decisão de robustez (não performance, mas arquitetura) tomada em `src/game.rs::wait_for_cooldown`:
 
-- A API dá o cooldown de duas formas: `remaining_seconds` (duração relativa) e `expiration` (instante absoluto).
-- `expiration` compensa a latência da rede, **mas depende dos relógios cliente/servidor estarem sincronizados** (vulnerável a clock skew). `remaining_seconds` é imune a skew e erra sempre pro lado seguro (esperar demais).
-- Sincronizar relógios pela rede tem incerteza irredutível de ±RTT/2 (impossível saber a latência de ida e volta separadamente) — "esperar o tempo exato" não existe.
-- **Padrão robusto:** melhor estimativa client-side (relógio via NTP + pequena margem de segurança) + tratar 499 como autoridade final (o servidor é a fonte da verdade). O cliente propõe, o servidor dispõe.
+- A API dá o cooldown como duração (`total_seconds`, `remaining_seconds`) e como instante absoluto (`expiration`).
+- `expiration` **depende dos relógios cliente/servidor estarem sincronizados** (vulnerável a clock skew). Uma duração é imune.
+- **O que o bot faz:** dorme `total_seconds − rtt/2`. O cooldown começa quando o servidor processa a ação, antes de a resposta chegar; o `rtt` é medido com `Instant` (relógio monotônico). Descontar só metade do round-trip erra para o lado seguro.
+- O 499 continua sendo a autoridade final (o servidor é a fonte da verdade). O cliente propõe, o servidor dispõe.
 - Ao arredondar tempo de espera, arredondar **pra cima** (`div_ceil`/ceil), nunca truncar — truncar faz acordar cedo → 499. `num_seconds()` trunca; cuidado.
 
 ---

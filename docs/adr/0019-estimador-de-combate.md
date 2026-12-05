@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-26 (registrado retroativamente: decisão tomada ao implementar o slice de combate)
 - **Relacionado:** spec `2026-07-26-combate-cerebro-l1-l2-design`; ADR-0001 (papel Utility/planner), ADR-0004 (CPU livre), ADR-0013 (camadas incrementais), ADR-0014 (scoring da Utility — o gate de HP do `Candidate::Fight` estende o mesmo modelo de argmax)
-- **Implementação:** ✅ `world/combat.rs` (`estimate_fight`), `world/knowledge.rs` (`best_fightable`).
+- **Implementação:** ✅ `world/combat.rs` (`estimate_fight`), `world/knowledge.rs` (`best_fightable`). Evoluiu depois: o mesmo módulo tem um simulador com crítico sorteado e `win_probability` (Monte Carlo semeado), o que supera o "sem RNG, ignora crítico" abaixo; efeitos de combate no ADR-0022.
 
 ## Contexto
 

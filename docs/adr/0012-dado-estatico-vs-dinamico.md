@@ -3,7 +3,7 @@
 - **Status:** Aceito
 - **Data:** 2026-07-24
 - **Relacionado:** design §5, §10 (Tier B-5, B-7); ADR-0010 (servidor autoritativo), ADR-0011 (clients)
-- **Implementação:** 🟡 Parcial — **definições estáticas** cacheadas em disco (`world/loader.rs` + `world/cache.rs`, hoje só `resources` + `maps`) e carregadas no boot; **estado do personagem** sempre re-buscado (nunca cacheado p/ decisão). **Faltam:** o **overlay dinâmico** (eventos/GE/raids como crença-com-`expiration`) — inexistente — e a robustez da invalidação por versão no boot (limitação `boot-version-hard-dep`: um blip de rede no start ainda derruba a inicialização).
+- **Implementação:** 🟡 Parcial — `resources`, `maps`, `monsters` e `items` são cacheados em disco (`world/loader.rs` + `world/cache.rs`), invalidados pela versão do servidor; se a consulta de versão falhar no boot, o cache existente é usado. Estado do personagem sempre re-buscado. **Falta:** o **overlay dinâmico** como crença-com-`expiration` (o mercado é relido periodicamente e os eventos só alimentam a aba Economia).
 
 ## Contexto
 
