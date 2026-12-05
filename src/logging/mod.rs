@@ -62,7 +62,9 @@ impl Record {
     pub fn json(&self, ts: &str) -> String {
         let mut map = serde_json::Map::new();
         for (name, value) in &self.fields {
-            map.insert((*name).to_string(), value.clone());
+            // `about`: de quem a linha fala, sem prefixar o texto nem mudar o dono no feed da UI.
+            let name = if *name == "about" { "character" } else { name };
+            map.insert(name.to_string(), value.clone());
         }
         // Depois dos campos: os nomes reservados vencem uma colisão.
         map.insert("ts".into(), ts.into());
@@ -254,7 +256,7 @@ pub fn character_span(name: &str) -> tracing::Span {
     tracing::error_span!("character", name = %name)
 }
 
-pub(crate) fn subscriber(dir: &Path, rust_log: Option<&str>) -> impl Subscriber + Send + Sync + use<> {
+pub fn subscriber(dir: &Path, rust_log: Option<&str>) -> impl Subscriber + Send + Sync + use<> {
     Registry::default()
         .with(env_filter(rust_log))
         .with(filter_fn(within_cap))
@@ -347,6 +349,18 @@ mod tests {
         });
         assert_eq!(json_lines(dir.path())[0]["character"], "Bia");
         assert!(text(dir.path()).trim_end().ends_with("] [Bia] x"));
+    }
+
+    #[test]
+    fn about_field_names_the_character_only_in_json() {
+        let dir = tempfile::tempdir().unwrap();
+        ui_take();
+        with_default(subscriber(dir.path(), None), || info!(about = %"Ana", "controle: Ana pausado"));
+        let v = json_lines(dir.path());
+        assert_eq!(v[0]["character"], "Ana");
+        assert!(v[0].get("about").is_none(), "{}", v[0]);
+        assert!(text(dir.path()).trim_end().ends_with("] controle: Ana pausado"), "{}", text(dir.path()));
+        assert_eq!(ui_take(), vec![(None, "controle: Ana pausado".into())]);
     }
 
     #[tokio::test]

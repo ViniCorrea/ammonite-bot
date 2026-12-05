@@ -171,7 +171,7 @@ async fn main() {
             if idle {
                 tracing::info!(event = "live", "live: modo ocioso — parado, esperando o Start pela interface");
             } else if let Err(r) = switch.request_start() {
-                tracing::info!(event = "live", error_code = %r.code(), "live: partida recusada ({})", r.code());
+                log_refused_start(r.code());
             }
             // Uma execução por Start. O future do live_loop é Send com o cliente concreto
             // (HttpGameClient): as traits usam `async fn` sem bound de Send, mas o auto-trait é
@@ -315,6 +315,10 @@ async fn run_plan(client: &HttpGameClient) -> Result<(), artifactsmmo_bot::clien
         .with_effect_book(EffectBook::load(Path::new(EFFECTS_PATH)));
     print!("{}", artifactsmmo_bot::plan_report::run(client, &knowledge).await?);
     Ok(())
+}
+
+fn log_refused_start(code: impl std::fmt::Display) {
+    tracing::warn!(event = "live", error_code = %code, "live: partida recusada ({})", code);
 }
 
 // Espera o próximo SIGINT (Ctrl-C) ou SIGTERM (`kill <pid>`). Devolve o nome do sinal. Sem
@@ -474,6 +478,14 @@ mod tests {
     use super::*;
 
     fn args(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn a_refused_start_is_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        tracing::subscriber::with_default(logging::subscriber(dir.path(), None), || log_refused_start("boot_failed"));
+        let text = std::fs::read_to_string(dir.path().join("atual.log")).unwrap();
+        assert!(text.contains("] WARN live: partida recusada (boot_failed)"), "{text}");
+    }
 
     #[test]
     fn ui_is_off_without_flag_or_env() {

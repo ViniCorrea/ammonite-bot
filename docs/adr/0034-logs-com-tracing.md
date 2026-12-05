@@ -12,7 +12,7 @@ O log era um módulo próprio que gravava texto livre em `logs/live.log`: sem n�
 ## Decisão
 
 1. **Todas as chamadas viram eventos `tracing`**, com nível e campos. O personagem vem de um span.
-2. **A mensagem é a frase para humanos; os campos são para consulta.** O texto e o feed da UI mostram só a mensagem, e por isso quase não mudaram.
+2. **A mensagem é a frase para humanos; os campos são para consulta.** O texto e o feed da UI mostram só a mensagem, e por isso quase não mudaram. Linhas de comando do operador (`controle:`) nomeiam o personagem no campo `about`, que no JSON sai como `character` sem mudar o texto nem o feed.
 3. **Três camadas:** texto (terminal e arquivo), JSON plano e UI.
 4. **Pasta `logs/diario/`**, rotação diária, 14 arquivos. A limpeza do `tracing-appender` casa por prefixo e sufixo e apagaria o `live.log` antigo se ficasse ao lado dele.
 5. **Dependências nunca abaixo de `WARN`**, mesmo com `RUST_LOG`: um `debug` de rede pode registrar o token da URL da UI.

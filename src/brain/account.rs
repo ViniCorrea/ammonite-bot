@@ -994,7 +994,7 @@ impl AccountHandle {
         if changed {
             self.persist_control().await;
             let verb = if paused { "pausado" } else { "retomado" };
-            tracing::info!(event = "control", character = %character, "controle: {character} {verb}");
+            tracing::info!(event = "control", about = %character, "controle: {character} {verb}");
             self.replan_now(k).await;
         }
         let control = self.with(|a| a.control.view(Utc::now())).await;
@@ -1062,7 +1062,7 @@ impl AccountHandle {
         }).await;
         self.persist_control().await;
         tracing::info!(
-            event = "control", character = %req.character, goal = %req.achievement, objective = resolved_obj,
+            event = "control", about = %req.character, goal = %req.achievement, objective = resolved_obj,
             "controle: {} fixado em {} #{}", req.character, req.achievement, resolved_obj
         );
         self.replan_now(k).await;
@@ -1090,7 +1090,7 @@ impl AccountHandle {
         };
         if removed {
             self.persist_control().await;
-            tracing::info!(event = "control", character = %req.character, "controle: pin removido de {}", req.character);
+            tracing::info!(event = "control", about = %req.character, "controle: pin removido de {}", req.character);
             self.replan_now(k).await;
             self.notify_control();
         }
@@ -1138,7 +1138,7 @@ impl AccountHandle {
         }
         self.persist_control().await;
         tracing::info!(
-            event = "control", character = %req.character, goal = %req.achievement, objective = req.objective,
+            event = "control", about = %req.character, goal = %req.achievement, objective = req.objective,
             "controle: {} pulou {} #{} ({:?})", req.character, req.achievement, req.objective, req.duration
         );
         self.replan_now(k).await;
@@ -1175,7 +1175,7 @@ impl AccountHandle {
         if removed {
             self.persist_control().await;
             tracing::info!(
-                event = "control", character = %req.character, goal = %req.achievement, objective = req.objective,
+                event = "control", about = %req.character, goal = %req.achievement, objective = req.objective,
                 "controle: pulo removido de {} em {} #{}", req.character, req.achievement, req.objective
             );
         }
@@ -1221,7 +1221,7 @@ impl AccountHandle {
         };
         if changed {
             self.persist_control().await;
-            tracing::info!(event = "control", character = %req.character, "controle: {} voltou ao modo automático", req.character);
+            tracing::info!(event = "control", about = %req.character, "controle: {} voltou ao modo automático", req.character);
         }
         if changed || internal_changed {
             self.replan_now(k).await;
@@ -3298,6 +3298,7 @@ mod tests {
             plan_tick(&h, &mock, &k, "b", tick).await;
         }
         let (_, mut rx) = t.subscribe().unwrap();
+        crate::logging::capture::start();
 
         // Personagem desconhecido é recusado.
         let bad = h.cmd_pause(&k, CharacterRequest { character: "ghost".into() }).await;
@@ -3345,6 +3346,17 @@ mod tests {
             }
         }
         assert!(control_events >= 3, "esperava eventos ControlChanged: {control_events}");
+
+        // Linhas de comando são do sistema no texto e no feed (como antes); o personagem vai só
+        // no campo `about`, que o JSON publica como `character`.
+        let commands: Vec<_> = crate::logging::capture::take().into_iter()
+            .filter(|r| r.field("event") == Some(&serde_json::json!("control")) && r.field("about").is_some() | r.character.is_some())
+            .collect();
+        assert!(!commands.is_empty(), "esperava linhas de controle");
+        for r in &commands {
+            assert_eq!(r.character, None, "{}", r.line());
+            assert_eq!(r.field("about"), Some(&serde_json::json!("a")), "{}", r.line());
+        }
     }
 
     #[tokio::test]

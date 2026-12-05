@@ -401,7 +401,7 @@ impl StopReason {
 // motivo de parada conta a mesma história: por quê, quanto rodou, e em que
 // estado o personagem ficou (o que o usuário precisa saber ao voltar depois).
 fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character: &crate::models::Character, econ: &str) {
-    tracing::info!(event = "live", 
+    let line = format!(
         "live: parando — {}. ticks={} ações=[{}] estado: hp={}/{} nivel={} pos=({},{}) inventario={}{}",
         reason.describe(),
         tick,
@@ -411,6 +411,11 @@ fn log_summary(reason: &StopReason, tick: usize, counts: &StepCounts, character:
         character.inv_count(),
         econ,
     );
+    // O circuit-breaker é parada por falha: tem de aparecer em quem filtra por nível.
+    match reason {
+        StopReason::CircuitBreaker { .. } => tracing::warn!(event = "live", "{line}"),
+        _ => tracing::info!(event = "live", "{line}"),
+    }
 }
 
 // L1 utility: decide+age a cada tick até max_ticks/idle-esgotado/circuit-breaker.
@@ -2589,10 +2594,14 @@ mod tests {
         }
         let t = crate::telemetry::Telemetry::enabled(&[("hero".into(), "generalist".into())]);
         let account = crate::brain::account::AccountHandle::with_telemetry(t.clone());
+        crate::logging::capture::start();
 
         let end = live_loop_shared(&mock, "hero", &k, &crate::brain::profile::CharacterProfile::default(), None, &account).await;
 
         assert_eq!(end, crate::supervisor::RunEnd::Stopped);
+        let records = crate::logging::capture::take();
+        let summary = records.iter().find(|r| r.message.starts_with("live: parando")).expect("resumo de parada");
+        assert_eq!(summary.level, tracing::Level::WARN, "{}", summary.line());
         let snap = t.snapshot().unwrap();
         assert_eq!(snap.health.circuit_breaker_total, 1);
         assert_eq!(snap.health.circuit_breaker_trips.len(), 1);
