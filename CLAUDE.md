@@ -1,4 +1,4 @@
-# artifactsmmo
+# ammonite-bot
 
 Cliente/bot em Rust para o jogo [ArtifactsMMO](https://artifactsmmo.com) — projeto de aprendizado de Rust.
 

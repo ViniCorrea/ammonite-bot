@@ -1,4 +1,8 @@
-# artifactsmmo-bot
+![AMMOnite](docs/assets/logo.png)
+
+# ammonite-bot
+
+**Five characters, one shell. A bot for ArtifactsMMO.**
 
 Cliente/bot em **Rust** para o jogo [ArtifactsMMO](https://artifactsmmo.com) — um MMO controlado 100% por API HTTP, onde personagens coletam, lutam, fabricam e negociam sob um cooldown obrigatório entre ações.
 
@@ -51,7 +55,7 @@ Arquitetura híbrida BDI (ver [ADR-0001](docs/adr/0001-cerebro-hibrido-bdi.md)).
 | **Reciclar (recycle)** | `game::recycle` | receitas | `Candidate::Achieve` (só como passo de conquista) | 🟡 |
 | **Usar item (use)** | `game::use_item` | itens | passo do `Rest` (comida) e `Candidate::Achieve`; `Candidate::FoodRestock` abastece | 🟨 |
 | **Equipamento** | `game::equip`, `game::unequip` (com quantidade de utility) | **16 slots** + `Item.effects`/`conditions`; `build_pool` (vestido + inventário + banco), `best_loadout` guiado pelo **simulador de combate** (semente gulosa + hill-climb, histerese de 5% que também aceita a troca que cruza o limiar de vitória segura), `potential_target` (alvo pelo melhor gear possuído, com gate de Monte Carlo P(vitória) ≥ 0,95; monstros com `effects` não simulados ficam de fora), `best_gear_goal` (aquisição de gear por cadeias de craft de **qualquer profundidade** + treino de skill, custo em ações esperadas com teto de 150) | `Candidate::EquipLoadout` (aplica o loadout completo, sacando do banco se preciso; equip recusado → skip-list; troca exige espaço no inventário — 497 ao vivo) + `Candidate::GearGather`/`GearCraft`/`GearWithdraw`/`Train` (próximo passo do resolvedor, ver abaixo) + **feedback de luta perdida** (par monstro × assinatura do gear sai da escolha; quantidade de poção não conta) | ✅ (verificado ao vivo: troca de equip em slot ocupado, unequip, 497 com inventário cheio; **não** verificado: saque de gear do banco, utilities/poções, derrota real) |
-| **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (monstros e **itens**: viabilidade por skill, entrega em lotes, cancela inviável; perfil via `ARTIFACTSMMO_TASK_TYPES`) | ✅ (itens: sem verificação ao vivo) |
+| **Tasks (Tasksmaster)** | `game::task_new`, `game::task_complete` | mestres (`task_master_tile`) + `fight_target` | `Candidate::AcceptTask`/`CompleteTask` + luta mira o monstro da task (monstros e **itens**: viabilidade por skill, entrega em lotes, cancela inviável; perfil via `AMMONITE_TASK_TYPES`) | ✅ (itens: sem verificação ao vivo) |
 | **Grand Exchange (economia)** | `game::ge_buy`/`ge_create_sell_order`/`ge_cancel`, `npc_buy`/`npc_sell`, ouro no banco | `world::market::Market` (book do GE sem as ordens da própria conta, histórico, tabela dos NPCs, tiles do GE/NPCs); `brain::economy` (refresh a cada 20 ticks, gasto do dia, skip-list) | `Candidate::BuyItem` (passo da meta de gear quando comprar sai mais barato que fabricar) + `SellSurplus` + `CancelStaleOrder` (ver "Economia" abaixo) | 🟨 (verificado ao vivo: compra no GE entra no inventário, cancelar devolve ao inventário, sem taxas, códigos 598/404/434/492/435/478/460, venda pelo bot no GE; **não** verificado: compra decidida pelo bot, cancelamento de ordem velha, venda ao NPC pelo bot) |
 
 `🟡` = decidido só em parte dos casos. `🟨` = decidido, com verificação ao vivo incompleta.
@@ -171,7 +175,7 @@ O bot usa ouro para **economizar ações** na meta de gear e vende o que sobra. 
 
 ### Papéis de personagem (slice 5)
 
-Com `ARTIFACTSMMO_CHARACTERS` o bot roda vários personagens da mesma conta, cada um com um **papel**. O papel só **enviesa** a L1 (não proíbe nada): todo personagem ainda descansa, deposita, equipa, aceita tasks e persegue gear. O viés mora numa faixa de score própria, **acima** de lutar/coletar (0.5) e **abaixo** de tudo que precisa de prioridade — venda ativa (0.51), `Train`/gear (≥ 0.52), `RestToFight` (0.55), tasks, `Craft`/`Withdraw`, `EquipLoadout` (0.65) e as rampas urgentes de `Rest`/`Deposit`.
+Com `AMMONITE_CHARACTERS` o bot roda vários personagens da mesma conta, cada um com um **papel**. O papel só **enviesa** a L1 (não proíbe nada): todo personagem ainda descansa, deposita, equipa, aceita tasks e persegue gear. O viés mora numa faixa de score própria, **acima** de lutar/coletar (0.5) e **abaixo** de tudo que precisa de prioridade — venda ativa (0.51), `Train`/gear (≥ 0.52), `RestToFight` (0.55), tasks, `Craft`/`Withdraw`, `EquipLoadout` (0.65) e as rampas urgentes de `Rest`/`Deposit`.
 
 | Papel | Skills principais | Tasks aceitas (ordem) | Viés na L1 |
 |---|---|---|---|
@@ -185,21 +189,21 @@ Com `ARTIFACTSMMO_CHARACTERS` o bot roda vários personagens da mesma conta, cad
 - **Coleta do papel** (`ROLE_GATHER_SCORE` 0.505): um `Gather` de recurso de uma skill principal que a **skill** já alcança. O recurso escolhido é o de **maior nível que a skill alcança** (empate → menor código), independente da posição; a posição só escolhe o tile mais perto.
 - **Treino do papel** (`ROLE_TRAIN_SCORE` 0.508, `Candidate::RoleTrain`): "subir a minha skill principal". A skill é a principal de **menor nível** (empate → nome) e o alvo é o **próximo nível** (`ROLE_TRAIN_STEP` = 1), reavaliado a cada tick. A atividade vem do mesmo `best_training` da slice 3, que agora conta o estoque do **banco** como o do inventário (barras no banco tornam um craft treinável sem minerar; o treino de gear da slice 3 também ganha isso, e com o banco vazio nada muda). Se não há plano, ou se o custo até o alvo passa de `ROLE_MAX_EFFORT_ACTIONS` (500 ações; o teto de 150 da meta de gear continua para o gear), não há treino e o papel só coleta, fabrica ou luta normalmente. O passo segue o fluxo do `Train`: ir ao recurso ou workshop, coletar ou fabricar, sacar os insumos do banco (capado a 75% da mochila) ou fazer staging. Ele usa o mesmo `GoalBudget` com a chave `role-train:<skill>`, com orçamento de min(2× esforço, 300) ações (piso 40). Ao chegar no alvo do início, a entrada é esquecida e a próxima rodada ganha orçamento novo. Uma falha põe a chave no skip-list (recusa de regra → sessão; erro de estado → janela) e a próxima skill principal assume. Esta é uma fonte **extra** de treino: o `Train` da slice 3 (só a serviço da meta de gear) continua igual.
 - **Produtos do treino são lixo:** o `DepositExcept` poupa os **insumos** do treino, não o produto. A política de venda trata o produto atual como excedente, mesmo que ele esteja no pool de gear ou na cadeia do craft legado. Só a meta de gear, a task de item ou o slot vestido ainda o protegem. Os produtos de rodadas **anteriores** da sessão também são lixo, mas o pool de gear ainda os protege.
-- `ARTIFACTSMMO_TASK_TYPES` vale **só** no modo de um personagem. No modo multi-personagem ela é ignorada, com um aviso de uma linha no log, e cada personagem usa as tasks do seu papel.
+- `AMMONITE_TASK_TYPES` vale **só** no modo de um personagem. No modo multi-personagem ela é ignorada, com um aviso de uma linha no log, e cada personagem usa as tasks do seu papel.
 
 Formato (até 5 personagens; papel sem distinção de maiúsculas; sem papel = `generalist`):
 
 ```
-ARTIFACTSMMO_CHARACTERS=Vangorime:fighter,Vang_Miner:miner,Vang_Wood:woodcutter,Vang_Smith:crafter,Vang_Blade:fighter
+AMMONITE_CHARACTERS=Vangorime:fighter,Vang_Miner:miner,Vang_Wood:woodcutter,Vang_Smith:crafter,Vang_Blade:fighter
 ```
 
-No `live`, cada personagem roda com `CharacterProfile::for_role(papel)` sob o supervisor; REPL e `verify` usam só o primeiro. Não há mais trava para vários personagens (a antiga `ARTIFACTSMMO_ALLOW_UNSAFE_MULTI` saiu): o estado de conta é compartilhado (teto/reserva de ouro, banco, ordens, quadro de pedidos).
+No `live`, cada personagem roda com `CharacterProfile::for_role(papel)` sob o supervisor; REPL e `verify` usam só o primeiro. Não há mais trava para vários personagens (a antiga `AMMONITE_ALLOW_UNSAFE_MULTI` saiu): o estado de conta é compartilhado (teto/reserva de ouro, banco, ordens, quadro de pedidos).
 
 Para os 5 personagens, compile em modo release — o modo debug do resolvedor/estimador por tick pesa com 5 laços e o limitador de taxa:
 
 ```
 cargo build --release
-ARTIFACTSMMO_CHARACTERS=Vangorime:fighter,Vang_Miner:miner,Vang_Wood:woodcutter,Vang_Smith:crafter,Vang_Blade:fighter ./target/release/artifactsmmo-bot live
+AMMONITE_CHARACTERS=Vangorime:fighter,Vang_Miner:miner,Vang_Wood:woodcutter,Vang_Smith:crafter,Vang_Blade:fighter ./target/release/ammonite-bot live
 ```
 
 O supervisor nunca desiste de vez de um personagem: depois de 5 reinícios numa hora ele dorme 30 min e tenta de novo; idle esgotado reinicia depois de 10 min; só um personagem que não existe na conta (498) para de vez. A cada 30 min o log traz uma linha `frota:` com o estado e o último tick de cada um.
@@ -241,10 +245,10 @@ cargo test                # roda a suíte (usa MockGameClient + wiremock, sem to
 
 Variáveis de ambiente (em `.env`, nunca commitado):
 
-- `ARTIFACTSMMO_TOKEN` — token Bearer da API.
-- `ARTIFACTSMMO_CHARACTER` — nome do personagem a controlar (modo de um personagem, papel `generalist`).
-- `ARTIFACTSMMO_CHARACTERS` — (opcional, tem precedência) lista `Nome:papel,...` do modo multi-personagem; ver [Papéis de personagem](#papéis-de-personagem-slice-5).
-- `ARTIFACTSMMO_TASK_TYPES` — (opcional, só no modo de um personagem) tipos de task que o personagem aceita, em ordem de preferência: `monsters` (padrão) ou `items,monsters`. Tasks de item só são aceitas com ≥ 1 `tasks_coin` de reserva — use `items,monsters` para ganhar o 1º coin. No modo multi-personagem é ignorada (vale o papel).
+- `AMMONITE_TOKEN` — token Bearer da API.
+- `AMMONITE_CHARACTER` — nome do personagem a controlar (modo de um personagem, papel `generalist`).
+- `AMMONITE_CHARACTERS` — (opcional, tem precedência) lista `Nome:papel,...` do modo multi-personagem; ver [Papéis de personagem](#papéis-de-personagem-slice-5).
+- `AMMONITE_TASK_TYPES` — (opcional, só no modo de um personagem) tipos de task que o personagem aceita, em ordem de preferência: `monsters` (padrão) ou `items,monsters`. Tasks de item só são aceitas com ≥ 1 `tasks_coin` de reserva — use `items,monsters` para ganhar o 1º coin. No modo multi-personagem é ignorada (vale o papel).
 
 ### Comandos do REPL
 
@@ -285,7 +289,7 @@ Variáveis de ambiente (em `.env`, nunca commitado):
 
 ## Interface (UI)
 
-`live --ui` sobe, junto do bot, um servidor HTTP + WebSocket com o estado dos personagens, os eventos recentes, o plano e a saúde (uso do limitador, erros, latência), além dos comandos de controle descritos abaixo. Sem a flag (e sem `ARTIFACTSMMO_UI_ADDR`) o bot roda como antes; se o servidor não subir, o log traz `ui: desligada — <motivo>` e o bot segue sem ele.
+`live --ui` sobe, junto do bot, um servidor HTTP + WebSocket com o estado dos personagens, os eventos recentes, o plano e a saúde (uso do limitador, erros, latência), além dos comandos de controle descritos abaixo. Sem a flag (e sem `AMMONITE_UI_ADDR`) o bot roda como antes; se o servidor não subir, o log traz `ui: desligada — <motivo>` e o bot segue sem ele.
 
 ```bash
 cargo run -- live --ui                  # escuta em 127.0.0.1:7878
@@ -310,17 +314,17 @@ Com a UI no ar, a frota pode ser parada e iniciada pelo botão do título (ou `C
 ```bash
 cargo build --release
 mkdir -p ~/.config/systemd/user
-cp deploy/artifactsmmo-bot.service ~/.config/systemd/user/
+cp deploy/ammonite-bot.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now artifactsmmo-bot
+systemctl --user enable --now ammonite-bot
 ```
 
-O serviço assume o projeto em `~/artifactsmmo` e sobe parado: o bot **nunca começa a jogar sozinho**, nem depois de uma queda ou reinício.
+O serviço assume o projeto em `~/ammonite` e sobe parado: o bot **nunca começa a jogar sozinho**, nem depois de uma queda ou reinício.
 
 ```bash
-systemctl --user status artifactsmmo-bot     # está no ar?
-journalctl --user -u artifactsmmo-bot -f     # saída do processo (a mesma de logs/diario/atual.log)
-systemctl --user restart artifactsmmo-bot    # depois de um `cargo build --release`
+systemctl --user status ammonite-bot     # está no ar?
+journalctl --user -u ammonite-bot -f     # saída do processo (a mesma de logs/diario/atual.log)
+systemctl --user restart ammonite-bot    # depois de um `cargo build --release`
 ```
 
 - Com o serviço no ar, **não** rode `live` à mão: os dois jogariam com os mesmos personagens.
@@ -334,9 +338,9 @@ ssh -L 7878:localhost:7878 vm
 
 Variáveis de ambiente (opcionais):
 
-- `ARTIFACTSMMO_UI_ADDR` — liga a UI neste `IP:porta` sem a flag (a flag vence).
-- `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot`, `/api/decisions` e `/api/history` (`Authorization: Bearer`), `/api/ws` (`?token=`) e `/api/control/*` (`Authorization: Bearer`); obrigatório fora de loopback. `/api/health` não exige. **Recomendado mesmo em loopback**: sem token, qualquer processo local ou página numa origem permitida consegue comandar o bot.
-- `ARTIFACTSMMO_UI_ORIGINS` — origens extras aceitas, separadas por vírgula (as do Vite e do Tauri locais já entram).
+- `AMMONITE_UI_ADDR` — liga a UI neste `IP:porta` sem a flag (a flag vence).
+- `AMMONITE_UI_TOKEN` — token exigido em `/api/snapshot`, `/api/decisions` e `/api/history` (`Authorization: Bearer`), `/api/ws` (`?token=`) e `/api/control/*` (`Authorization: Bearer`); obrigatório fora de loopback. `/api/health` não exige. **Recomendado mesmo em loopback**: sem token, qualquer processo local ou página numa origem permitida consegue comandar o bot.
+- `AMMONITE_UI_ORIGINS` — origens extras aceitas, separadas por vírgula (as do Vite e do Tauri locais já entram).
 
 ### Logs
 
@@ -364,7 +368,7 @@ jq -s 'map(select(.event=="action")) | group_by(.character)
 
 ### Controles do planejador
 
-Rotas `POST`, sempre com corpo JSON (`Content-Type: application/json`) e, com `ARTIFACTSMMO_UI_TOKEN` definido, `Authorization: Bearer <token>`:
+Rotas `POST`, sempre com corpo JSON (`Content-Type: application/json`) e, com `AMMONITE_UI_TOKEN` definido, `Authorization: Bearer <token>`:
 
 | Rota | Corpo | Efeito |
 |------|-------|--------|

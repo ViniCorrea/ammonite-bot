@@ -1,4 +1,4 @@
-# Artifacts Control (UI)
+# AMMOnite (UI)
 
 Interface web/desktop em React + TypeScript + Tailwind + Motion para acompanhar a frota do bot em tempo real. Por padrão abre em **português brasileiro** (com troca imediata para inglês em **Ajustes** ou pela paleta `Ctrl+K`).
 
@@ -28,7 +28,7 @@ Mantenha o bot escutando em loopback na VM e encaminhe a porta por SSH:
 ssh -L 7878:localhost:7878 vm
 ```
 
-Depois use o perfil `http://localhost:7878` (ou cadastre outro perfil em **Ajustes → Conexões**). Se o bot exigir `ARTIFACTSMMO_UI_TOKEN`, preencha o campo **Token** no perfil.
+Depois use o perfil `http://localhost:7878` (ou cadastre outro perfil em **Ajustes → Conexões**). Se o bot exigir `AMMONITE_UI_TOKEN`, preencha o campo **Token** no perfil.
 
 Bot e interface precisam falar a mesma versão do protocolo (atualmente **9**); versões diferentes mostram a tela de incompatibilidade.
 
@@ -49,11 +49,11 @@ Bot e interface precisam falar a mesma versão do protocolo (atualmente **9**); 
 - **Menus de contexto** (botão direito): nos cartões da Frota e nas linhas do Planejador.
 - **Paleta `Ctrl+K`**: com a conexão ao vivo, tem comandos para replanejar e, por personagem, pausar/retomar, voltar ao automático e desafixar (quando há fixação).
 
-Os controles ficam desligados sem conexão ao vivo. Avisos de sucesso oferecem **Desfazer** quando há o que desfazer. Eles usam as rotas `POST /api/control/{pin,unpin,skip,unskip,pause,resume,auto,replan,start,stop}` (JSON, com `Authorization: Bearer` quando o perfil tem token). Defina `ARTIFACTSMMO_UI_TOKEN` no bot: sem ele, qualquer processo local ou página numa origem permitida consegue comandá-lo. Corpos das rotas e persistência (`control.json`) estão no [README principal](../README.md#controles-do-planejador).
+Os controles ficam desligados sem conexão ao vivo. Avisos de sucesso oferecem **Desfazer** quando há o que desfazer. Eles usam as rotas `POST /api/control/{pin,unpin,skip,unskip,pause,resume,auto,replan,start,stop}` (JSON, com `Authorization: Bearer` quando o perfil tem token). Defina `AMMONITE_UI_TOKEN` no bot: sem ele, qualquer processo local ou página numa origem permitida consegue comandá-lo. Corpos das rotas e persistência (`control.json`) estão no [README principal](../README.md#controles-do-planejador).
 
 ## Desktop no Windows (Tauri v2)
 
-O empacotamento desktop (`ui/src-tauri/`) usa Tauri v2 e habilita barra de título sem moldura nativa com controles de janela, ícone na bandeja do sistema (a dica mostra quantos estão rodando, reiniciando ou precisando de atenção; clique esquerdo ou *Abrir Artifacts Control* restaura a janela; *Sair* encerra o app), notificações nativas e a chave **Iniciar com o sistema** em **Ajustes**. O pacote Tauri fica fora do workspace Rust da raiz (`exclude = ["ui/src-tauri"]`), então `cargo test` no WSL não compila crates desktop.
+O empacotamento desktop (`ui/src-tauri/`) usa Tauri v2 e habilita barra de título sem moldura nativa com controles de janela, ícone na bandeja do sistema (a dica mostra quantos estão rodando, reiniciando ou precisando de atenção; clique esquerdo ou *Abrir AMMOnite* restaura a janela; *Sair* encerra o app), notificações nativas e a chave **Iniciar com o sistema** em **Ajustes**. O pacote Tauri fica fora do workspace Rust da raiz (`exclude = ["ui/src-tauri"]`), então `cargo test` no WSL não compila crates desktop.
 
 ### 1. Pré-requisitos únicos no Windows
 
@@ -63,7 +63,7 @@ O empacotamento desktop (`ui/src-tauri/`) usa Tauri v2 e habilita barra de títu
 
 ### 2. Onde clonar o repositório
 
-Mantenha um clone nativo no disco do Windows (por exemplo, `C:\Users\<usuario>\src\artifactsmmo`) em vez de rodar `cargo` e `npm` através de `\\wsl$` — compilar atravessando a ponte de arquivos do WSL é significativamente mais lento.
+Mantenha um clone nativo no disco do Windows (por exemplo, `C:\Users\<usuario>\src\ammonite`) em vez de rodar `cargo` e `npm` através de `\\wsl$` — compilar atravessando a ponte de arquivos do WSL é significativamente mais lento.
 
 Mesmo rodando nativamente no Windows, o aplicativo conecta direto ao bot em execução no WSL em `http://localhost:7878` (perfil padrão `WSL`). Para um bot em VM remota, mantenha o encaminhamento SSH aberto (`ssh -L 7878:localhost:7878 vm`) e use `http://localhost:7878`.
 
@@ -121,5 +121,5 @@ npm run build      # tsc -b && vite build
 Os tipos em `src/protocol/` são gerados automaticamente a partir da crate `protocol` via `ts-rs` — não edite à mão. Ao mudar mensagens do protocolo no Rust, regenere e valide na raiz do repositório:
 
 ```bash
-UPDATE_BINDINGS=1 cargo test -p artifactsmmo-protocol
+UPDATE_BINDINGS=1 cargo test -p ammonite-protocol
 ```
