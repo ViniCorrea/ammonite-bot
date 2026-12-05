@@ -6,6 +6,7 @@ pub mod control;
 pub mod economy;
 pub mod executor;
 pub mod food;
+pub mod ledger;
 pub mod loadout;
 pub mod plan_state;
 pub mod selling;
