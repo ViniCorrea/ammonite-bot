@@ -132,20 +132,20 @@ impl EffectBook {
         let entries = match std::fs::read(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => {
-                crate::live_log::log_line(&format!("efeitos: falha ao ler {} ({e}); nada provado", path.display()));
+                tracing::warn!(event = "effects", path = %path.display(), error = %e, "efeitos: falha ao ler {} ({e}); nada provado", path.display());
                 BTreeMap::new()
             }
             Ok(bytes) => match serde_json::from_slice::<Persisted>(&bytes) {
                 Ok(p) if p.rules_version == RULES_VERSION => p.effects,
                 Ok(p) => {
-                    crate::live_log::log_line(&format!(
-                        "efeitos: {} é das regras v{} (atual v{RULES_VERSION}); nada provado",
-                        path.display(), p.rules_version
-                    ));
+                    tracing::info!(
+                        event = "effects", path = %path.display(),
+                        "efeitos: {} é das regras v{} (atual v{RULES_VERSION}); nada provado", path.display(), p.rules_version
+                    );
                     BTreeMap::new()
                 }
                 Err(e) => {
-                    crate::live_log::log_line(&format!("efeitos: {} corrompido ({e}); nada provado", path.display()));
+                    tracing::warn!(event = "effects", path = %path.display(), error = %e, "efeitos: {} corrompido ({e}); nada provado", path.display());
                     BTreeMap::new()
                 }
             },
@@ -195,7 +195,7 @@ impl EffectBook {
             .and_then(|bytes| std::fs::write(&tmp, bytes))
             .and_then(|()| std::fs::rename(&tmp, path));
         if let Err(e) = saved {
-            crate::live_log::log_line(&format!("efeitos: falha ao salvar {} — {e}", path.display()));
+            tracing::warn!(event = "effects", path = %path.display(), error = %e, "efeitos: falha ao salvar {} — {e}", path.display());
         }
     }
 

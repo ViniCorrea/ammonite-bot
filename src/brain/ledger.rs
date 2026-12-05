@@ -120,11 +120,11 @@ impl Ledger {
                 }
                 l.torn = !text.is_empty() && !text.ends_with('\n');
                 if bad > 0 {
-                    crate::live_log::log_line(&format!("economia: {bad} linha(s) ilegível(is) no registro, ignoradas"));
+                    tracing::warn!(event = "economy", bad_lines = bad, "economia: {bad} linha(s) ilegível(is) no registro, ignoradas");
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => crate::live_log::log_line(&format!("economia: não consegui ler o registro: {e}")),
+            Err(e) => tracing::warn!(event = "economy", error = %e, "economia: não consegui ler o registro: {e}"),
         }
         l.path = Some(path);
         l
@@ -168,7 +168,7 @@ impl Ledger {
                 Ok(()) => self.torn = false,
                 Err(e) if !self.write_failed => {
                     self.write_failed = true;
-                    crate::live_log::log_line(&format!("economia: não consegui gravar o registro: {e}"));
+                    tracing::error!(event = "economy", error = %e, "economia: não consegui gravar o registro: {e}");
                 }
                 Err(_) => {}
             }

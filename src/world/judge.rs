@@ -249,7 +249,7 @@ pub fn apply_fight(k: &Knowledge, before: &Character, fight: &FightResult, log_d
         Verdict::Match => {
             if let [only] = unproven[..] {
                 book.set(only, Status::Trusted);
-                crate::live_log::log_line(&format!("efeitos: {} PROVADO — a luta contra {} bateu com o simulador", only.code(), mob.code));
+                tracing::info!(event = "effects", effect = %only.code(), monster = %mob.code, "efeitos: {} PROVADO — a luta contra {} bateu com o simulador", only.code(), mob.code);
             }
         }
         Verdict::Differ(why) => {
@@ -258,7 +258,7 @@ pub fn apply_fight(k: &Knowledge, before: &Character, fight: &FightResult, log_d
                 book.set(*effect, Status::Refused);
             }
             let file = save_fight(log_dir, before, &stats, fight, &verdict);
-            crate::live_log::log_line(&format!("efeitos: {} RECUSADO — {why} (luta: {file})", names(&blamed)));
+            tracing::warn!(event = "effects", effect = %names(&blamed), reason = %why, "efeitos: {} RECUSADO — {why} (luta: {file})", names(&blamed));
         }
         // Numa moagem o mesmo motivo se repetiria a cada luta: 1 arquivo e 1 linha por monstro e
         // motivo (o texto depois de ':' varia e fica fora da chave).
@@ -266,7 +266,7 @@ pub fn apply_fight(k: &Knowledge, before: &Character, fight: &FightResult, log_d
             if book.first_report(format!("{}|{}", mob.code, why.split(':').next().unwrap_or(why))) =>
         {
             let file = save_fight(log_dir, before, &stats, fight, &verdict);
-            crate::live_log::log_line(&format!("efeitos: {} sem veredito — {why} (luta: {file})", names(&involved)));
+            tracing::warn!(event = "effects", effect = %names(&involved), reason = %why, "efeitos: {} sem veredito — {why} (luta: {file})", names(&involved));
         }
         Verdict::Inconclusive(_) => {}
     }

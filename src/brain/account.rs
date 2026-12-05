@@ -663,6 +663,9 @@ pub struct AccountHandle {
     economy: Arc<std::sync::Mutex<Option<crate::brain::ledger_store::EconomyStore>>>,
 }
 
+/// Linha produzida sob o lock da conta, logada depois de soltá-lo: nível, id do evento e texto.
+type PlanLine = (tracing::Level, &'static str, String);
+
 /// Ticks da CONTA entre leituras do banco inteiro (mesmo ritmo do antigo cache por personagem,
 /// agora 1 leitura por período para todos).
 pub(crate) const BANK_SNAPSHOT_TICKS: usize = 20;
@@ -770,11 +773,11 @@ impl AccountHandle {
             let character = match read {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => {
-                    crate::live_log::log_line_for(name, &format!("controle: pausado sem estado inicial — {e}"));
+                    tracing::warn!(event = "control", character = %name, error = %e, "controle: pausado sem estado inicial — {e}");
                     continue;
                 }
                 Err(_) => {
-                    crate::live_log::log_line_for(name, "controle: pausado sem estado inicial — tempo esgotado");
+                    tracing::warn!(event = "control", character = %name, "controle: pausado sem estado inicial — tempo esgotado");
                     continue;
                 }
             };
@@ -892,7 +895,7 @@ impl AccountHandle {
         if let Some((control, path)) = snapshot
             && let Err(e) = control.save_atomic(&path)
         {
-            crate::live_log::log_line(&format!("controle: falha ao salvar {}: {e}", path.display()));
+            tracing::error!(event = "control", path = %path.display(), error = %e, "controle: falha ao salvar {}: {e}", path.display());
         }
     }
 
@@ -964,8 +967,11 @@ impl AccountHandle {
         if control_changed {
             self.persist_control().await;
         }
-        for l in lines {
-            crate::live_log::log_line(&l);
+        for (level, event, l) in lines {
+            match level {
+                tracing::Level::WARN => tracing::warn!(event, "{l}"),
+                _ => tracing::info!(event, "{l}"),
+            };
         }
     }
 
@@ -988,7 +994,7 @@ impl AccountHandle {
         if changed {
             self.persist_control().await;
             let verb = if paused { "pausado" } else { "retomado" };
-            crate::live_log::log_line(&format!("controle: {character} {verb}"));
+            tracing::info!(event = "control", character = %character, "controle: {character} {verb}");
             self.replan_now(k).await;
         }
         let control = self.with(|a| a.control.view(Utc::now())).await;
@@ -1055,10 +1061,10 @@ impl AccountHandle {
             self.telemetry.control_changed(a.control.view(now));
         }).await;
         self.persist_control().await;
-        crate::live_log::log_line(&format!(
-            "controle: {} fixado em {} #{}",
-            req.character, req.achievement, resolved_obj
-        ));
+        tracing::info!(
+            event = "control", character = %req.character, goal = %req.achievement, objective = resolved_obj,
+            "controle: {} fixado em {} #{}", req.character, req.achievement, resolved_obj
+        );
         self.replan_now(k).await;
         self.notify_control();
         let control = self.with(|a| a.control.view(Utc::now())).await;
@@ -1084,7 +1090,7 @@ impl AccountHandle {
         };
         if removed {
             self.persist_control().await;
-            crate::live_log::log_line(&format!("controle: pin removido de {}", req.character));
+            tracing::info!(event = "control", character = %req.character, "controle: pin removido de {}", req.character);
             self.replan_now(k).await;
             self.notify_control();
         }
@@ -1131,10 +1137,10 @@ impl AccountHandle {
             return err;
         }
         self.persist_control().await;
-        crate::live_log::log_line(&format!(
-            "controle: {} pulou {} #{} ({:?})",
-            req.character, req.achievement, req.objective, req.duration
-        ));
+        tracing::info!(
+            event = "control", character = %req.character, goal = %req.achievement, objective = req.objective,
+            "controle: {} pulou {} #{} ({:?})", req.character, req.achievement, req.objective, req.duration
+        );
         self.replan_now(k).await;
         self.notify_control();
         let control = self.with(|a| a.control.view(Utc::now())).await;
@@ -1168,10 +1174,10 @@ impl AccountHandle {
         };
         if removed {
             self.persist_control().await;
-            crate::live_log::log_line(&format!(
-                "controle: pulo removido de {} em {} #{}",
-                req.character, req.achievement, req.objective
-            ));
+            tracing::info!(
+                event = "control", character = %req.character, goal = %req.achievement, objective = req.objective,
+                "controle: pulo removido de {} em {} #{}", req.character, req.achievement, req.objective
+            );
         }
         if removed || internal_removed {
             self.replan_now(k).await;
@@ -1215,7 +1221,7 @@ impl AccountHandle {
         };
         if changed {
             self.persist_control().await;
-            crate::live_log::log_line(&format!("controle: {} voltou ao modo automático", req.character));
+            tracing::info!(event = "control", character = %req.character, "controle: {} voltou ao modo automático", req.character);
         }
         if changed || internal_changed {
             self.replan_now(k).await;
@@ -1245,7 +1251,7 @@ impl AccountHandle {
             let r = crate::game::bank_items(client, "").await;
             let log = self.with(|a| a.apply_bank_read(r, ver)).await;
             drop(claim);
-            if let Some(l) = log { crate::live_log::log_line(&l); }
+            if let Some(l) = log { tracing::warn!(event = "live", "{l}"); }
         }
         self.with(|a| a.bank_items.clone()).await
     }
@@ -1277,7 +1283,7 @@ impl AccountHandle {
         let timed_out = crate::client::timeout_excluding_limiter(crate::brain::economy::REFRESH_TIMEOUT, reading).await.is_err();
         let log = self.with(|a| a.apply_progress_read(catalog, progress, timed_out, &self.telemetry)).await;
         drop(claim);
-        if let Some(l) = log { crate::live_log::log_line(&l); }
+        if let Some(l) = log { tracing::warn!(event = "goal", "{l}"); }
     }
 
     /// Plano de metas (slice 6, Task 4) para o tick `char_tick` de `who`: quando chega uma geração nova
@@ -1701,7 +1707,7 @@ impl AccountState {
     }
 
     // Remove pins cuja conquista já foi concluída ou cujo objetivo chegou a `remaining <= 0`.
-    fn auto_clear_completed_pins(&mut self) -> (Vec<String>, bool) {
+    fn auto_clear_completed_pins(&mut self) -> (Vec<PlanLine>, bool) {
         if self.achievements.is_empty() || self.progress.is_empty() {
             return (Vec::new(), false);
         }
@@ -1728,10 +1734,10 @@ impl AccountState {
         for (ch, ach_code, obj_idx) in completed {
             if self.control.clear_pin(&ch) {
                 cleared = true;
-                lines.push(format!(
+                lines.push((tracing::Level::INFO, "control", format!(
                     "controle: pin de {} em {} #{} concluído; removido",
                     ch, ach_code, obj_idx
-                ));
+                )));
             }
         }
         (lines, cleared)
@@ -1747,7 +1753,7 @@ impl AccountState {
         ms: u128,
         rates: crate::planner::cost::RateTable,
         progress_gen: u64,
-    ) -> (Vec<String>, bool, Vec<(String, Option<String>)>) {
+    ) -> (Vec<PlanLine>, bool, Vec<(String, Option<String>)>) {
         let (mut lines, pins_cleared) = self.auto_clear_completed_pins();
         let stuck_changes = self.update_unresolved_pins(&out.unresolved_pins, &mut lines);
         let mut names: Vec<&String> = out.goals.keys().chain(self.goals.keys()).collect();
@@ -1761,15 +1767,15 @@ impl AccountState {
                 _ => false,
             };
             if !same {
-                lines.push(match new {
+                lines.push((tracing::Level::INFO, "goal", match new {
                     Some(g) => format!("plano: {} → {} ({:.3} pt/h)", n, crate::planner::describe_goal(g), g.value),
                     None => format!("plano: {} sem meta de conquista", n),
-                });
+                }));
             }
         }
-        lines.push(format!("plano: {} conquistas ranqueadas, {} metas, {} ms", out.ranked.len(), out.goals.len(), ms));
+        lines.push((tracing::Level::INFO, "goal", format!("plano: {} conquistas ranqueadas, {} metas, {} ms", out.ranked.len(), out.goals.len(), ms)));
         let chars: Vec<&str> = self.chars_seen.keys().map(String::as_str).collect();
-        lines.push(crate::planner::summary_line(&out, &chars, &rates));
+        lines.push((tracing::Level::INFO, "goal", crate::planner::summary_line(&out, &chars, &rates)));
         self.ranked_rates = rates;
         // Meta que mudou (ou surgiu) no meio da janela não é medida: não valeu a janela toda.
         match &mut self.window_goals {
@@ -1792,7 +1798,7 @@ impl AccountState {
     fn update_unresolved_pins(
         &mut self,
         unresolved: &HashMap<String, String>,
-        lines: &mut Vec<String>,
+        lines: &mut Vec<PlanLine>,
     ) -> Vec<(String, Option<String>)> {
         let mut changes = Vec::new();
         // PERF: ≤ 5 entradas; ordena só para o log e os eventos saírem em ordem estável.
@@ -1805,7 +1811,7 @@ impl AccountState {
         gone.sort_unstable();
         for who in gone {
             self.pin_unresolved.remove(&who);
-            lines.push(format!("controle: fixação de {who} voltou a ter caminho no plano (ou foi removida)"));
+            lines.push((tracing::Level::INFO, "control", format!("controle: fixação de {who} voltou a ter caminho no plano (ou foi removida)")));
             changes.push((who, None));
         }
         let mut now: Vec<(&String, &String)> = unresolved.iter().collect();
@@ -1815,7 +1821,7 @@ impl AccountState {
             if self.pin_unresolved.get(who) == Some(&msg) {
                 continue;
             }
-            lines.push(format!("controle: {who} — {msg} (pin mantido)"));
+            lines.push((tracing::Level::WARN, "control", format!("controle: {who} — {msg} (pin mantido)")));
             self.pin_unresolved.insert(who.clone(), msg.clone());
             changes.push((who.clone(), Some(msg)));
         }
@@ -3652,5 +3658,19 @@ mod tests {
         assert!(t.snapshot().unwrap().characters[0].goal.is_some(), "vista da meta preservada");
         assert!(!h.with(|a| a.requests.get(req_id).unwrap().is_open()).await, "claim de quem não está pausado fica");
     }
-}
 
+    #[tokio::test]
+    async fn falha_ao_salvar_o_controle_e_erro() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = AccountHandle::new();
+        // O caminho é um diretório: a troca atômica não consegue substituí-lo.
+        let path = dir.path().to_path_buf();
+        h.with(|a| a.control_path = Some(path)).await;
+        crate::logging::capture::start();
+        h.persist_control().await;
+        let r = crate::logging::capture::take();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].level, tracing::Level::ERROR);
+        assert_eq!(r[0].field("event"), Some(&serde_json::json!("control")));
+    }
+}

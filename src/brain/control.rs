@@ -65,17 +65,11 @@ impl Control {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::live_log::log_line(&format!(
-                    "controle: {} ausente; iniciando vazio",
-                    path.display()
-                ));
+                tracing::info!(event = "control", path = %path.display(), "controle: {} ausente; iniciando vazio", path.display());
                 return Self::default();
             }
             Err(e) => {
-                crate::live_log::log_line(&format!(
-                    "controle: falha ao ler {} ({e}); iniciando vazio",
-                    path.display()
-                ));
+                tracing::warn!(event = "control", path = %path.display(), error = %e, "controle: falha ao ler {} ({e}); iniciando vazio", path.display());
                 return Self::default();
             }
         };
@@ -83,10 +77,7 @@ impl Control {
         let persisted: PersistedControl = match serde_json::from_slice(&bytes) {
             Ok(p) => p,
             Err(e) => {
-                crate::live_log::log_line(&format!(
-                    "controle: {} corrompido ({e}); iniciando vazio",
-                    path.display()
-                ));
+                tracing::warn!(event = "control", path = %path.display(), error = %e, "controle: {} corrompido ({e}); iniciando vazio", path.display());
                 return Self::default();
             }
         };
@@ -104,11 +95,10 @@ impl Control {
         for s in persisted.skips {
             let Ok(exp) = DateTime::parse_from_rfc3339(&s.expires_at).map(|dt| dt.with_timezone(&Utc))
             else {
-                crate::live_log::log_line(&format!(
-                    "controle: timestamp inválido em {} ({}); iniciando vazio",
-                    path.display(),
-                    s.expires_at
-                ));
+                tracing::warn!(
+                    event = "control", path = %path.display(),
+                    "controle: timestamp inválido em {} ({}); iniciando vazio", path.display(), s.expires_at
+                );
                 return Self::default();
             };
             ctrl.upsert_skip(SkipEntry {
@@ -517,5 +507,19 @@ mod tests {
             sibling_tmp_path(Path::new("/var/bot/control.json")).unwrap(),
             PathBuf::from("/var/bot/.control.json.tmp")
         );
+    }
+
+    #[test]
+    fn controle_corrompido_vira_aviso_estruturado() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        std::fs::write(&path, b"{ nada").unwrap();
+        crate::logging::capture::start();
+        Control::load_or_default(&path);
+        let r = crate::logging::capture::take();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].level, tracing::Level::WARN);
+        assert_eq!(r[0].field("event"), Some(&serde_json::json!("control")));
+        assert!(r[0].field("path").is_some() && r[0].field("error").is_some(), "{r:?}");
     }
 }

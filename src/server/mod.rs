@@ -192,14 +192,15 @@ pub async fn start(
     let addr = listener.local_addr().map_err(|e| format!("endereço local indisponível: {e}"))?;
     // Só aviso: em loopback o token segue opcional.
     if cfg.token.is_none() {
-        crate::live_log::log_line(
-            "ui: controle sem token — qualquer processo local comanda o bot; defina ARTIFACTSMMO_UI_TOKEN no .env",
+        tracing::warn!(
+            event = "ui",
+            "ui: controle sem token — qualquer processo local comanda o bot; defina ARTIFACTSMMO_UI_TOKEN no .env"
         );
     }
     let app = router(t, &cfg, chrono::Utc::now().to_rfc3339(), control);
     let handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
-            crate::live_log::log_line(&format!("ui: servidor parou: {e}"));
+            tracing::error!(event = "ui", error = %e, "ui: servidor parou: {e}");
         }
     });
     Ok((addr, handle))

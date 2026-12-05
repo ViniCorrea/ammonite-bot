@@ -175,7 +175,7 @@ impl BotSwitch {
                 Err(e) => {
                     // Tasks de personagem que tenham ficado órfãs param no próximo tick.
                     stop.store(true, Ordering::SeqCst);
-                    crate::live_log::log_line(&format!("live: a execução da frota falhou — {e}"));
+                    tracing::error!(event = "fleet", error = %e, "live: a execução da frota falhou — {e}");
                     Some(BotEndReason::Failed)
                 }
             };
@@ -217,7 +217,7 @@ where
         async move {
             let lost = account.with(|a| a.forget_character(&name)).await;
             if lost > 0 {
-                crate::live_log::log_line_for(&name, &format!("economia: reserva de {lost} ouro largada (personagem parado; fica no gasto do dia)"));
+                tracing::info!(event = "economy", character = %name, released_gold = lost, "economia: reserva de {lost} ouro largada (personagem parado; fica no gasto do dia)");
             }
         }
     };
@@ -228,7 +228,7 @@ where
         let account = for_report.clone();
         async move {
             let ticks = account.with(|a| a.last_ticks()).await;
-            crate::live_log::log_line(&supervisor::fleet_line(&states, &ticks));
+            tracing::info!(event = "fleet", "{}", supervisor::fleet_line(&states, &ticks));
         }
     };
     // Pausa cooperativa: o supervisor consulta a MESMA conta que o live_loop; sem isto um

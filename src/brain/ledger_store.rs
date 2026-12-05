@@ -174,7 +174,7 @@ impl EconomyStore {
             && !self.write_failed
         {
             self.write_failed = true;
-            crate::live_log::log_line(&format!("economia: não consegui gravar as últimas leituras: {e}"));
+            tracing::error!(event = "economy", error = %e, "economia: não consegui gravar as últimas leituras: {e}");
         }
     }
 }

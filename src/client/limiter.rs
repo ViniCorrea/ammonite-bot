@@ -256,7 +256,7 @@ impl RateBudget {
             if lane.last_wait_log.is_none_or(|t| now.duration_since(t) >= LOG_EVERY) {
                 lane.last_wait_log = Some(now);
                 drop(lane);
-                crate::live_log::log_line(&format!("limitador: balde de {} esperou {:.1}s por uma ficha", bucket.label(), waited.as_secs_f64()));
+                tracing::info!(event = "rate_wait", bucket = %bucket.label(), waited_s = waited.as_secs_f64(), "limitador: balde de {} esperou {:.1}s por uma ficha", bucket.label(), waited.as_secs_f64());
             }
         }
         self.note_usage(now, waited);
@@ -280,9 +280,10 @@ impl RateBudget {
         if let Some(max_wait) = due {
             let (a_used, a_lim) = self.hourly_used(Bucket::Action).unwrap_or((0, 0));
             let (d_used, d_lim) = self.hourly_used(Bucket::Data).unwrap_or((0, 0));
-            crate::live_log::log_line(&format!(
+            tracing::info!(
+                event = "rate_wait", data_used = d_used, action_used = a_used, max_wait_s = max_wait.as_secs_f64(),
                 "limitador: última hora — dados {d_used}/{d_lim}, ação {a_used}/{a_lim}; maior espera {:.1}s nos últimos 10 min",
-                max_wait.as_secs_f64()));
+                max_wait.as_secs_f64());
         }
     }
 
@@ -317,7 +318,7 @@ impl RateBudget {
         };
         if log {
             let block = retry_after.map_or(String::new(), |d| format!(", bloqueado {}s (Retry-After)", d.min(MAX_RETRY_AFTER_BLOCK).as_secs()));
-            crate::live_log::log_line(&format!("limitador: 429 no balde de {} — balde zerado{block}, ritmo reduzido até recarregar", bucket.label()));
+            tracing::warn!(event = "rate_wait", bucket = %bucket.label(), "limitador: 429 no balde de {} — balde zerado{block}, ritmo reduzido até recarregar", bucket.label());
         }
     }
 
@@ -623,5 +624,21 @@ mod tests {
         assert!(!b.nearly_exhausted(Bucket::Action));
         tokio::time::advance(Duration::from_secs(3601)).await;
         assert!(!b.nearly_exhausted(Bucket::Data), "janela andou");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limiter_logs_are_structured() {
+        crate::logging::capture::start();
+        let b = RateBudget::new();
+        b.on_429_retry_after(Bucket::Action, Some(Duration::from_secs(20)));
+        let r = crate::logging::capture::take();
+        assert_eq!(r[0].level, tracing::Level::WARN, "{r:?}");
+        assert_eq!(r[0].field("event"), Some(&serde_json::json!("rate_wait")));
+        assert_eq!(r[0].field("bucket"), Some(&serde_json::json!(Bucket::Action.label())));
+        b.acquire(Bucket::Action).await; // espera ~20 s
+        let r = crate::logging::capture::take();
+        let wait = r.iter().find(|x| x.field("waited_s").is_some()).expect("linha de espera");
+        assert_eq!(wait.level, tracing::Level::INFO);
+        assert_eq!(wait.field("event"), Some(&serde_json::json!("rate_wait")));
     }
 }
