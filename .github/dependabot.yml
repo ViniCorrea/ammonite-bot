@@ -1,0 +1,30 @@
+# Atualizações semanais, agrupadas (minor e patch num PR só; major vem separado). O cooldown
+# espera 7 dias antes de adotar uma versão nova, tempo para um pacote comprometido ser retirado.
+# Correções de segurança não esperam o cooldown.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      rust: { update-types: [minor, patch] }
+  # App Windows: tem Cargo.lock próprio e o CI NÃO o compila; compile antes do merge.
+  - package-ecosystem: cargo
+    directory: /ui/src-tauri
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      tauri: { update-types: [minor, patch] }
+  - package-ecosystem: npm
+    directory: /ui
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      ui: { update-types: [minor, patch] }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      actions: { patterns: ["*"] }
