@@ -78,9 +78,11 @@ pub fn read(path: &Path, params: &Params) -> Result<Series, StoreError> {
     // Uma transação só: todas as séries saem do mesmo instante do banco.
     let tx = conn.transaction()?;
     let tz = i64::from(params.tz_minutes) * 60_000;
+    // O começo recua até a virada da hora local, para o primeiro intervalo vir inteiro.
+    let hour_start = |at: i64| (at + tz) / HOUR_MS * HOUR_MS - tz;
     let (from, bucket) = match params.range {
-        Range::Day => (params.now_ms - DAY_MS, HOUR_MS),
-        Range::Week => (params.now_ms - 7 * DAY_MS, HOUR_MS),
+        Range::Day => (hour_start(params.now_ms - DAY_MS), HOUR_MS),
+        Range::Week => (hour_start(params.now_ms - 7 * DAY_MS), HOUR_MS),
         Range::Season => {
             let first: Option<i64> = tx.query_row(
                 "SELECT MIN(t) FROM (SELECT MIN(at_ms) AS t FROM action UNION ALL
@@ -235,6 +237,22 @@ mod tests {
         assert_eq!(total_xp(&ask(&p, Range::Week, None, 0)), 11.0);
         let season = ask(&p, Range::Season, None, 0);
         assert_eq!((total_xp(&season), season.from, season.bucket_ms), (111.0, (NOW - 30 * DAY) as f64, DAY as f64));
+    }
+
+    // Às 14:37, a primeira hora do gráfico tem de ser a hora inteira: contada só a partir das
+    // 14:37 de ontem, ela apareceria como uma queda que não houve.
+    #[test]
+    fn primeiro_intervalo_conta_a_hora_inteira() {
+        let (_d, p) = db(&[
+            A::new(NOW - DAY + 5, "A", "gather").xp(1).rec(),
+            A::new(NOW - DAY - 1, "A", "gather").xp(10).rec(),
+            A::new(NOW - 7 * DAY + 5, "A", "gather").xp(100).rec(),
+        ]);
+        let at = |range| read(&p, &Params { range, character: None, tz_minutes: -180, now_ms: NOW + 37 * 60_000 }).unwrap();
+        let day = at(Range::Day);
+        assert_eq!((day.from, total_xp(&day)), ((NOW - DAY) as f64, 1.0));
+        let week = at(Range::Week);
+        assert_eq!((week.from, total_xp(&week)), ((NOW - 7 * DAY) as f64, 111.0));
     }
 
     #[test]
