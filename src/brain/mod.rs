@@ -15,3 +15,4 @@ pub mod utility;
 pub mod profile;
 pub mod requests;
 pub mod proof;
+pub mod trace;

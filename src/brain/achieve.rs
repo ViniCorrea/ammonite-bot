@@ -279,7 +279,7 @@ fn without(mut per: BTreeMap<String, i32>, item: &str) -> BTreeMap<String, i32> 
 // mais o mercado deste tick).
 // PERF: um best_gear_goal_against por chamada (milhares de estimate_fight); roda poucas vezes por
 // tick e só com meta de gear.
-fn achievement_gear_goal(s: &WorldState, monster: &str, hunts: &HuntTable) -> Option<GearGoal> {
+pub(crate) fn achievement_gear_goal(s: &WorldState, monster: &str, hunts: &HuntTable) -> Option<GearGoal> {
     let mob = s.knowledge.monster(monster)?;
     let market = market_ctx(s);
     best_gear_goal_against(s.knowledge, &GearCtx {
@@ -768,6 +768,20 @@ mod tests {
         assert_eq!(achieve_of(&s), None, "espera a vida");
         assert!(!goal_stuck(&s));
         assert_eq!(decide(&s), Some(Candidate::Rest));
+    }
+
+    #[test]
+    fn chain_of_an_achievement_step_starts_at_the_achievement() {
+        use crate::brain::trace::chain;
+        let s = stick_hero(pool(&[("wooden_stick", Source::Worn)]), &[]);
+        let c = chain(&s, &Candidate::Achieve { step: achieve_of(&s).unwrap() });
+        let got: Vec<_> = c.iter().map(|n| (n.depth, n.kind.as_str(), n.label.as_str(), n.active)).collect();
+        assert_eq!(got, vec![
+            (0, "achievement", "a1", false),
+            (1, "prerequisite", "gear vs wolf", false),
+            (2, "gear", "iron_blade", false),
+            (3, "gather", "copper_ore (copper_rocks)", true),
+        ]);
     }
 
     #[test]

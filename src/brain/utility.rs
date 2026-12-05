@@ -1668,19 +1668,45 @@ fn score_with(c: &Candidate, s: &WorldState, gear: Option<&GearGoal>) -> f64 {
 pub fn decide(s: &WorldState) -> Option<Candidate> {
     // Cache do tick: potencial + meta de gear calculados UMA vez (ver TickCache).
     let cache = TickCache::new(s);
-    candidates_with(s, &cache)
-        .map(|candidate| {
-            let s_score = score_with(&candidate, s, cache.goal.as_ref());
-            (s_score, candidate)
-        })
+    pick(candidates_with(s, &cache).map(|c| (score_with(&c, s, cache.goal.as_ref()), c)))
+}
+
+// A escolha: maior score > 0; empate → prioridade de desempate (entre iguais, o último).
+fn pick(scored: impl Iterator<Item = (f64, Candidate)>) -> Option<Candidate> {
+    scored
         .filter(|(s_score, _)| *s_score > 0.0) // descarta scores nulos ou negativos
-        .max_by(|(score_a, cand_a), (score_b, cand_b)| {
-            // total_cmp compara f64 perfeitamente sem risco de quebrar com NaN
-            score_a.total_cmp(score_b)
-                // then_with aplica o desempate automático se os scores forem exatamente iguais
-                .then_with(|| cand_a.tiebreak_priority().cmp(&cand_b.tiebreak_priority()))
-        })
+        .max_by(by_preference)
         .map(|(_, candidate)| candidate)
+}
+
+fn by_preference((score_a, cand_a): &(f64, Candidate), (score_b, cand_b): &(f64, Candidate)) -> std::cmp::Ordering {
+    // total_cmp compara f64 perfeitamente sem risco de quebrar com NaN
+    score_a.total_cmp(score_b)
+        // then_with aplica o desempate automático se os scores forem exatamente iguais
+        .then_with(|| cand_a.tiebreak_priority().cmp(&cand_b.tiebreak_priority()))
+}
+
+/// A decisão com tudo o que foi pontuado (para a tela de Decisões).
+pub struct Traced {
+    pub chosen: Option<Candidate>,
+    /// Da melhor para a pior; a escolhida é a primeira.
+    pub scored: Vec<(f64, Candidate)>,
+}
+
+/// Como `decide` (mesma lista, mesma escolha), guardando os scores usados.
+// PERF: um Vec de ~15 candidatos e um clone da vencedora; só com a telemetria ligada.
+pub fn decide_traced(s: &WorldState) -> Traced {
+    let cache = TickCache::new(s);
+    let mut scored: Vec<(f64, Candidate)> =
+        candidates_with(s, &cache).map(|c| (score_with(&c, s, cache.goal.as_ref()), c)).collect();
+    let chosen = pick(scored.iter().cloned());
+    scored.sort_by(|a, b| by_preference(b, a));
+    // Entre empates completos `pick` fica com o último: põe a escolhida na frente.
+    if let Some(at) = chosen.as_ref().and_then(|c| scored.iter().position(|(_, x)| x == c)) {
+        let winner = scored.remove(at);
+        scored.insert(0, winner);
+    }
+    Traced { chosen, scored }
 }
 
 #[cfg(test)]
@@ -2526,6 +2552,49 @@ mod tests {
         assert!(current_gear_goal(&s).is_some_and(|g| gear_preempts(&g)), "pré-condição: a lâmina destrava o bear");
         assert!(!candidates(&s).any(|c| matches!(c, Candidate::EquipLoadout { ref target, .. } if target == "chicken")));
         assert!(matches!(decide(&s), Some(Candidate::Achieve { .. })), "{:?}", decide(&s));
+    }
+
+    // ---- rastro de decisão (tela Decisões) ----
+
+    #[test]
+    fn traced_choice_equals_decide_and_the_scored_list_is_ordered() {
+        use crate::brain::trace::options;
+        let hunting = hunting_world();
+        let acquire = acquire_world(&["copper_sword"]);
+        let empty: &[InventorySlot] = &[];
+        let held = inv(&[("copper_ore", 10)]);
+        let mut hurt = acquire_state(&hunting, empty, stick_pool(), (0, 0));
+        (hurt.hp, hurt.stats.hp) = (20, 20);
+        let states = [
+            acquire_state(&hunting, empty, stick_pool(), (0, 0)),
+            acquire_state(&acquire, empty, stick_pool(), (0, 0)),
+            acquire_state(&acquire, &held, stick_pool(), (2, 0)),
+            hurt,
+        ];
+        for s in &states {
+            let t = decide_traced(s);
+            assert_eq!(t.chosen, decide(s));
+            assert!(t.scored.windows(2).all(|w| w[0].0 >= w[1].0), "{:?}", t.scored);
+            assert_eq!(t.scored.len(), candidates(s).count(), "tudo o que foi pontuado, inclusive zeros");
+            let o = options(&t);
+            assert_eq!(o.iter().filter(|o| o.chosen).count(), usize::from(t.chosen.is_some()));
+            assert!(o.first().is_none_or(|first| first.chosen || t.chosen.is_none()), "a vencedora vem primeiro");
+        }
+    }
+
+    #[test]
+    fn chain_of_a_hunt_goes_goal_then_ingredient_with_the_active_leaf() {
+        use crate::brain::trace::chain;
+        let k = hunting_world();
+        let s = acquire_state(&k, &[], stick_pool(), (0, 0));
+        let c = chain(&s, &decide(&s).unwrap());
+        let got: Vec<_> = c.iter().map(|n| (n.depth, n.kind.as_str(), n.label.as_str(), n.have, n.need, n.active)).collect();
+        assert_eq!(got, vec![
+            (0, "gear", "feather_sword", Some(0), Some(1), false),
+            (1, "hunt", "feather (chicken)", Some(0), Some(3), true),
+        ]);
+        // Rest não serve meta nenhuma.
+        assert!(chain(&s, &Candidate::Rest).is_empty());
     }
 
     #[test]

@@ -119,7 +119,7 @@ fn step_kind_label(step: &Step) -> (StepKind, String) {
 // Nome da variante. Um `match` explícito em vez de cortar o `Debug`, que formataria (e
 // alocaria) a variante inteira com os dados.
 // PERF: devolve &'static str; só o chamador aloca.
-fn decision_name(candidate: &Candidate) -> &'static str {
+pub(crate) fn decision_name(candidate: &Candidate) -> &'static str {
     match candidate {
         Candidate::Gather { .. } => "Gather",
         Candidate::Rest => "Rest",
