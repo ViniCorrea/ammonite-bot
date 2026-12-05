@@ -3,7 +3,7 @@ import { browserAdapter } from "./browser";
 import { tauriAdapter } from "./tauri";
 import type { PlatformAdapter } from "./types";
 
-export type { NotificationPermissionState, PlatformAdapter } from "./types";
+export type { AvailableUpdate, NotificationPermissionState, PlatformAdapter } from "./types";
 
 let testOverride: PlatformAdapter | null = null;
 

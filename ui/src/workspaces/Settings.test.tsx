@@ -105,6 +105,9 @@ function desktopAdapter(over: Partial<PlatformAdapter> = {}): PlatformAdapter {
     isAutostartEnabled: async () => false,
     setAutostartEnabled: async () => {},
     setTrayStatus: async () => {},
+    supportsUpdates: false,
+    appVersion: async () => null,
+    checkUpdate: async () => null,
     ...over,
   };
 }

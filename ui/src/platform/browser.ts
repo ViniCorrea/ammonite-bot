@@ -56,4 +56,7 @@ export const browserAdapter: PlatformAdapter = {
   setTrayStatus: noop,
   isAutostartEnabled: async () => false,
   setAutostartEnabled: noop,
+  supportsUpdates: false,
+  appVersion: async () => null,
+  checkUpdate: async () => null,
 };

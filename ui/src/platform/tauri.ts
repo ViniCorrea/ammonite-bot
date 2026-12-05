@@ -1,6 +1,12 @@
 // Adaptador desktop Tauri v2: imports dinâmicos e preguiçosos para que carregar `platform/`
 // num navegador nunca execute IPC nem puxe módulos Tauri antes da hora.
-import type { NotificationPermissionState, PlatformAdapter } from "./types";
+import type { Update } from "@tauri-apps/plugin-updater";
+import { readProtocol } from "@/lib/update";
+import type { AvailableUpdate, NotificationPermissionState, PlatformAdapter } from "./types";
+
+const CHECK_TIMEOUT_MS = 30_000;
+/** O `Update` é um recurso do lado Rust; o anterior é fechado antes de guardar outro. */
+let held: Update | null = null;
 
 function normalizePermission(raw: unknown): NotificationPermissionState {
   if (raw === "granted" || raw === "denied" || raw === "default") return raw;
@@ -113,5 +119,36 @@ export const tauriAdapter: PlatformAdapter = {
     const { enable, disable } = await import("@tauri-apps/plugin-autostart");
     if (enabled) await enable();
     else await disable();
+  },
+  supportsUpdates: true,
+  async appVersion(): Promise<string | null> {
+    try {
+      const { getVersion } = await import("@tauri-apps/api/app");
+      return await getVersion();
+    } catch {
+      return null;
+    }
+  },
+  async checkUpdate(): Promise<AvailableUpdate | null> {
+    // Sem `try`: quem chama mostra o erro nos Ajustes.
+    const { check } = await import("@tauri-apps/plugin-updater");
+    const update = await check({ timeout: CHECK_TIMEOUT_MS });
+    await held?.close().catch(() => {});
+    held = update;
+    if (update === null) return null;
+    return {
+      version: update.version,
+      protocol: readProtocol(update.rawJson),
+      async install(onProgress) {
+        let total: number | undefined;
+        let received = 0;
+        await update.downloadAndInstall((e) => {
+          if (e.event === "Started") total = e.data.contentLength;
+          else if (e.event === "Progress") received += e.data.chunkLength;
+          // PERF: um aviso por pedaço baixado; se a barra pesar, avisar só quando o inteiro mudar.
+          onProgress(total ? Math.min(1, received / total) : null);
+        });
+      },
+    };
   },
 };
