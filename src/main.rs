@@ -143,6 +143,12 @@ async fn main() {
                 std::process::exit(1);
             }
             let has_ui = ui.is_some();
+            // Aba Economia: registro ao lado do control.json, um por season.
+            let season = artifactsmmo_bot::client::DataClient::get_server_version(client.as_ref()).await.ok()
+                .and_then(|v| artifactsmmo_bot::brain::ledger::season_of(&v));
+            let roster: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+            let dir = Path::new(CONTROL_PATH).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            account.load_economy(dir, season, &roster);
             // Tasks da UI, abortadas quando o processo termina.
             let ui_tasks = ui.map(|ui| {
                 let sink = ui.telemetry.clone();

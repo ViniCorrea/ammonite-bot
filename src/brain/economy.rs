@@ -18,11 +18,12 @@
 // Só um personagem lê por vez (flag `refreshing`); a leitura HTTP acontece FORA do lock da conta.
 // Falha de leitura: mantém o snapshot anterior, loga uma vez, não conta no circuit-breaker.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
+use crate::brain::ledger_store::{Extras, Observed};
 use crate::brain::account::{AccountHandle, AccountState, RefreshClaim, SpendToken};
 use crate::brain::executor::Trade;
 use crate::brain::step::Step;
@@ -183,11 +184,14 @@ struct ReadPlan {
     codes: Vec<String>,
     // Pedidos sem histórico (para recalcular `codes` sobre o book recém-lido).
     unread: Vec<String>,
+    // Leituras da aba Economia (só no refresh agendado); os códigos que o mercado já tem.
+    extra: bool,
+    known_history: HashSet<String>,
 }
 
 // Resultado de cada leitura, na ordem em que aconteceu (o log de falhas depende da ordem).
 enum Read {
-    Bank(Result<i32, GameError>),
+    Bank(Result<crate::models::BankDetails, GameError>),
     Book(Result<Vec<GeOrder>, GameError>),
     Own(Result<Vec<GeOrder>, GameError>),
     Npc(Result<Vec<NpcItem>, GameError>),
@@ -236,6 +240,9 @@ impl Economy {
     pub(crate) async fn attach(k: &Knowledge, account: &str, handle: &AccountHandle, name: &str) -> Economy {
         let mut e = Economy::build(k, account, handle.clone(), name);
         let who = e.name.clone();
+        if let Some(store) = e.account.economy_store().as_mut() {
+            store.set_account(&e.account_name);
+        }
         let l = &mut e.local;
         let stale = e.account.with(|a| {
             let stale = a.register_run(&who);
@@ -355,6 +362,7 @@ impl Economy {
         // rodada (sem marcar como lido: tenta de novo no próximo tick, só aritmética) e deixa a
         // folga para as leituras essenciais (estado, banco). Loga 1x por episódio.
         let throttled = client.rate_budget().is_some_and(|b| b.nearly_exhausted(crate::client::Bucket::Data));
+        let tab = self.account.economy_store().is_some();
         // Fase 1 (lock): o que está vencido e, se ninguém estiver lendo, o direito de ler.
         let (at, plan, throttle_log) = self.account.with(|a| {
             let at = a.observe_tick(who, tick);
@@ -386,8 +394,10 @@ impl Economy {
                 a.orders_due = false;
             }
             let codes = if hist { listed_codes(&a.orders, &own_lc, wanted) } else { top_up };
+            let extra = tab && scheduled;
+            let known_history = if extra { a.history.keys().cloned().collect() } else { HashSet::new() };
             (at, Some(ReadPlan { _claim: claim, book, bank, hist, npc: book && a.npc_items.is_none() && has_npc,
-                bank_ver: a.bank_ver(), own_seq: a.own_seq(), codes, unread }), false)
+                bank_ver: a.bank_ver(), own_seq: a.own_seq(), codes, unread, extra, known_history }), false)
         }).await;
         if throttle_log {
             crate::live_log::log_line("economia: orçamento de dados da última hora quase no fim (< 10%) — refresh do mercado adiado até a janela andar");
@@ -400,13 +410,14 @@ impl Economy {
                 self.local.history_due = false;
             }
             let mut reads: Vec<Read> = Vec::new();
+            let mut extras = Extras::default();
             let (do_bank, do_book, do_npc, do_hist) = (p.bank, p.book, p.npc, p.hist);
             let codes = &mut p.codes;
             let ge_tile = self.ge_tile;
             let reading = async {
                 // Ouro do banco: +1 leitura por refresh (ou quando um saque deixou o saldo incerto).
                 if do_bank {
-                    reads.push(Read::Bank(client.get_bank_details().await.map(|b| b.gold)));
+                    reads.push(Read::Bank(client.get_bank_details().await));
                 }
                 if do_book {
                     let r = client.get_ge_orders().await;
@@ -427,6 +438,26 @@ impl Economy {
                     reads.push(Read::History(code, r));
                     if failed { break; }
                 }
+                // Aba Economia, DEPOIS das leituras que decidem: se o tempo estourar, perde-se
+                // só a tela. Falha mantém o valor anterior, sem log por tick.
+                if p.extra {
+                    let mine: BTreeSet<String> = reads.iter()
+                        .filter_map(|r| match r { Read::Own(Ok(o)) => Some(o), _ => None })
+                        .flatten()
+                        .map(|o| o.code.clone())
+                        .filter(|c| !p.known_history.contains(c))
+                        .collect();
+                    extras.trades = client.get_my_ge_history().await.ok();
+                    extras.pending = client.get_pending_items().await.ok();
+                    extras.slots_used = client.get_bank_slots_used().await.ok();
+                    extras.events = client.get_active_events().await.ok();
+                    // PERF: em série e ≤ MAX_HISTORY_CALLS; paralelo gastaria a mesma cota.
+                    for code in mine.into_iter().take(MAX_HISTORY_CALLS) {
+                        if let Ok(h) = client.get_ge_history(&code).await {
+                            extras.display.push((code, h));
+                        }
+                    }
+                }
             };
             // Teto da fase inteira: leitura pendurada não segura `refreshing` para sempre. O que
             // já foi lido é aplicado; o resto fica para o próximo refresh (snapshot anterior fica).
@@ -436,6 +467,8 @@ impl Economy {
             if timed_out && do_hist {
                 self.local.history_due = true;
             }
+            let book_read_ok = reads.iter().any(|r| matches!(r, Read::Book(Ok(_))));
+            let bank_details = reads.iter().find_map(|r| match r { Read::Bank(Ok(b)) => Some(b.clone()), _ => None });
             // Fase 3 (lock): aplica as leituras e troca o snapshot da conta.
             let (account_name, ge_tile, npc_tiles) = (&self.account_name, self.ge_tile, &self.npc_tiles);
             let logs = self.account.with(|a| {
@@ -450,8 +483,8 @@ impl Economy {
                 }
                 for r in reads {
                     match r {
-                        Read::Bank(Ok(gold)) => {
-                            if let (true, Some(x)) = a.observe_bank_read(gold, p.bank_ver) {
+                        Read::Bank(Ok(b)) => {
+                            if let (true, Some(x)) = a.observe_bank_read(b.gold, p.bank_ver) {
                                 logs.push(format!("economia: vendas creditaram {x} ouro no banco (sessão: {})", a.sales_income));
                             }
                         }
@@ -500,6 +533,9 @@ impl Economy {
                 }
                 logs
             }).await;
+            if tab {
+                self.publish_tab(book_read_ok, bank_details, extras).await;
+            }
             // `p` (e o claim) sai de escopo aqui: `refreshing` volta a false.
             drop(p);
             for l in logs {
@@ -545,6 +581,44 @@ impl Economy {
         l.paused_until = None;
         if let Some(base) = &base {
             l.view = Some(view_with_skips(base, &l.skips));
+        }
+    }
+
+    /// Atualiza a aba Economia com o que a conta sabe agora e publica. Não muda nada que
+    /// alimente decisão.
+    // PERF: clona ordens próprias e ids (≤ 100) e varre o book (~1000) uma vez por refresh.
+    async fn publish_tab(&self, book_read: bool, bank: Option<crate::models::BankDetails>, extras: Extras) {
+        let own_name = self.account_name.as_str();
+        let now = Utc::now();
+        let observed = self.account.with(|a| {
+            let own_orders = a.own_orders.clone();
+            let codes: HashSet<&str> = own_orders.iter().map(|o| o.code.as_str()).collect();
+            let mut rivals: HashMap<String, i32> = HashMap::new();
+            for o in a.orders.iter().filter(|o| o.is_sell() && o.price > 0 && codes.contains(o.code.as_str())
+                && o.account.as_deref().is_none_or(|x| !x.trim().eq_ignore_ascii_case(own_name)))
+            {
+                let best = rivals.entry(o.code.clone()).or_insert(o.price);
+                *best = (*best).min(o.price);
+            }
+            let typical = codes.iter()
+                .filter_map(|c| Some((c.to_string(), crate::world::market::typical_price(a.history.get(*c)?)?)))
+                .collect();
+            Observed {
+                book_read,
+                bank,
+                bank_gold: a.bank_known.then_some(a.bank_gold),
+                rivals,
+                typical,
+                mine: a.created_orders.keys().cloned().collect(),
+                spent_today: a.spent(now),
+                hands: a.hand_gold(),
+                npcs: a.npc_items.iter().flatten().map(|n| n.npc.clone()).collect(),
+                own_orders,
+            }
+        }).await;
+        let view = self.account.economy_store().as_mut().map(|s| s.apply(observed, extras, now));
+        if let Some(view) = view {
+            self.account.telemetry().economy(view);
         }
     }
 
@@ -967,6 +1041,109 @@ mod tests {
         assert!(e.market().unwrap().ge_sell_price("item09").is_none(), "histórico nunca lido → não cotável");
         e.refresh(&mock, 1, &many).await;
         assert!(e.market().unwrap().ge_sell_price("item09").is_some());
+    }
+
+    // ---- aba Economia ----
+
+    async fn tab(dir: &std::path::Path, roster: &[&str]) -> (AccountHandle, Economy) {
+        let handle = AccountHandle::with_telemetry(crate::telemetry::Telemetry::enabled(&[]));
+        let roster: Vec<String> = roster.iter().map(|s| s.to_string()).collect();
+        handle.load_economy(dir, Some(9), &roster);
+        let e = Economy::attach(&world(), ACC, &handle, "a").await;
+        (handle, e)
+    }
+
+    fn view_of(h: &AccountHandle) -> protocol::EconomyView { h.telemetry().snapshot().unwrap().economy }
+
+    fn tab_mock() -> MockGameClient {
+        let mock = mock_with_book();
+        mock.set_my_ge_history(vec![GeHistoryEntry { order_id: "s1".into(), seller: ACC.into(), buyer: "x".into(),
+            code: "sap".into(), quantity: 2, price: 5, sold_at: chrono::Utc::now().to_rfc3339() }]);
+        mock.set_pending_items(vec![crate::world::models::PendingItem { id: "p1".into(), source: "achievement".into(),
+            ..Default::default() }]);
+        mock.set_bank_slots_used(12);
+        mock
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_feeds_the_tab_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, mut e) = tab(dir.path(), &["a"]).await;
+        e.refresh(&tab_mock(), 0, &[]).await;
+        let v = view_of(&handle);
+        assert!(v.as_of.is_some());
+        assert_eq!((v.sold_7d, v.pending.len(), v.bank_slots_used, v.orders.len()), (10, 1, Some(12), 1));
+        assert_eq!(v.orders[0].rival, Some(3));
+        let (handle, _) = tab(dir.path(), &["a"]).await;
+        let again = view_of(&handle);
+        assert_eq!((again.sold_7d, again.as_of, again.orders.len()), (10, v.as_of, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_extra_read_keeps_previous_values_and_the_others_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, mut e) = tab(dir.path(), &["a"]).await;
+        let mock = tab_mock();
+        mock.set_npc_items(vec![NpcItem { code: "feather".into(), npc: "herbal_merchant".into(), currency: "gold".into(),
+            buy_price: Some(2), sell_price: None }]);
+        let event = |code: &str| crate::world::models::ActiveEvent { code: code.into(), expiration: "2999-01-01T00:00:00Z".into() };
+        mock.set_active_events(vec![event("herbal_merchant"), event("corrupted_ogre")]);
+        e.refresh(&mock, 0, &[]).await;
+        assert_eq!(view_of(&handle).merchants.iter().map(|m| m.code.clone()).collect::<Vec<_>>(), vec!["herbal_merchant"]);
+        mock.fail_events(true);
+        mock.set_bank_slots_used(13);
+        e.refresh(&mock, MARKET_REFRESH_TICKS, &[]).await;
+        assert_eq!((view_of(&handle).merchants.len(), view_of(&handle).bank_slots_used), (1, Some(13)));
+    }
+
+    #[tokio::test]
+    async fn extra_reads_only_on_scheduled_refresh_and_only_with_the_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_h, mut e) = tab(dir.path(), &["a"]).await;
+        let mock = tab_mock();
+        for tick in 0..MARKET_REFRESH_TICKS {
+            e.refresh(&mock, tick, &[]).await;
+        }
+        assert_eq!(count(&mock, "get_my_ge_history"), 1);
+        let plain = tab_mock();
+        Economy::new(&world(), ACC).refresh(&plain, 0, &[]).await;
+        assert_eq!(count(&plain, "get_my_ge_history"), 0);
+    }
+
+    #[tokio::test]
+    async fn display_data_does_not_change_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, mut with_tab) = tab(dir.path(), &["a"]).await;
+        let mock = tab_mock();
+        mock.set_ge_history("copper_bar", hist("copper_bar", 2));
+        with_tab.refresh(&mock, 0, &[]).await;
+        let mut plain = Economy::new(&world(), ACC);
+        plain.refresh(&mock, 0, &[]).await;
+        let (m, p) = (with_tab.market().unwrap(), plain.market().unwrap());
+        assert_eq!(m.median("copper_bar"), None);
+        assert_eq!(m.median("copper_bar"), p.median("copper_bar"));
+        assert_eq!(m.sell_quote("copper_bar", 1), p.sell_quote("copper_bar", 1));
+        assert_eq!(m.buy_offer("copper_bar", 1), p.buy_offer("copper_bar", 1));
+        assert_eq!(view_of(&handle).orders[0].typical, Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn gold_is_sampled_only_with_every_character_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, mut e) = tab(dir.path(), &["a", "b"]).await;
+        let mock = tab_mock();
+        e.refresh(&mock, 0, &[]).await;
+        assert!(view_of(&handle).gold_all.is_empty());
+        assert_eq!(view_of(&handle).hand_gold, None);
+        let mut c = character_at(0, 0);
+        c.gold = 7;
+        let (mut x, mut y) = (c.clone(), c.clone());
+        x.name = "a".into();
+        y.name = "b".into();
+        handle.with(|a| { a.publish_character(&x); a.publish_character(&y); }).await;
+        e.refresh(&mock, MARKET_REFRESH_TICKS, &[]).await;
+        let v = view_of(&handle);
+        assert_eq!((v.hand_gold, v.gold_all.len()), (Some(14), 1));
     }
 
     #[tokio::test]

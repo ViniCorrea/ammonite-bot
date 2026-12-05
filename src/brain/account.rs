@@ -658,6 +658,9 @@ pub struct AccountHandle {
     // Quem espera relê `control_gen` do SEU personagem: acordar sem mudança dele não corta nada.
     control_notify: Arc<tokio::sync::Notify>,
     control_io: Arc<tokio::sync::Mutex<()>>,
+    // Aba Economia (registro + últimas leituras). `None` = não carregado (testes, comandos
+    // avulsos): nenhuma leitura extra acontece. Mutex std: nunca atravessa `.await`.
+    economy: Arc<std::sync::Mutex<Option<crate::brain::ledger_store::EconomyStore>>>,
 }
 
 /// Ticks da CONTA entre leituras do banco inteiro (mesmo ritmo do antigo cache por personagem,
@@ -684,10 +687,25 @@ impl AccountHandle {
             pause_notify: Arc::default(),
             control_notify: Arc::default(),
             control_io: Arc::default(),
+            economy: Arc::default(),
         }
     }
 
     pub fn telemetry(&self) -> &Telemetry { &self.telemetry }
+
+    /// Liga a aba Economia: carrega o registro de `dir` e publica o que havia (a tela mostra
+    /// dados com o bot parado).
+    pub fn load_economy(&self, dir: &std::path::Path, season: Option<i64>, roster: &[String]) {
+        let now = Utc::now();
+        let store = crate::brain::ledger_store::EconomyStore::load(dir, season, roster, now);
+        self.telemetry.economy(store.view(now));
+        *self.economy_store() = Some(store);
+    }
+
+    /// Lock envenenado é recuperado: a aba nunca derruba o bot.
+    pub(crate) fn economy_store(&self) -> std::sync::MutexGuard<'_, Option<crate::brain::ledger_store::EconomyStore>> {
+        self.economy.lock().unwrap_or_else(|p| p.into_inner())
+    }
 
     /// Notificador disparado em toda mudança de pausa (`cmd_pause`/`cmd_resume`) para acordar
     /// imediatamente o supervisor e o loop do personagem.
@@ -1985,6 +2003,11 @@ impl AccountState {
     }
 
     /// Ids das ordens criadas por `who` (as únicas que ele pode cancelar).
+    /// Ouro na mão de cada personagem já publicado.
+    pub(crate) fn hand_gold(&self) -> Vec<(String, i32)> {
+        self.chars_seen.iter().map(|(n, c)| (n.clone(), c.gold)).collect()
+    }
+
     pub(crate) fn created_by(&self, who: &str) -> std::collections::HashSet<String> {
         self.created_orders.iter().filter(|(_, c)| c.as_str() == who).map(|(id, _)| id.clone()).collect()
     }

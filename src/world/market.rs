@@ -439,6 +439,11 @@ fn npc_route(n: &NpcQuote) -> SellQuote {
     SellQuote { route: SellRoute::Npc { npc: n.npc.clone(), tile: n.tile, price: n.price } }
 }
 
+/// Preço típico para a aba Economia: mediana com ≥ 3 vendas.
+pub fn typical_price(entries: &[GeHistoryEntry]) -> Option<f64> {
+    median_price(entries, MIN_HISTORY_FOR_MEDIAN)
+}
+
 /// Mediana dos preços > 0 do histórico (média dos dois do meio em quantidade par); `None` com
 /// menos de `min` preços válidos.
 // PERF: chamada 2x por item (piso/compra e teto), cada uma com seu Vec + sort; irrelevante aqui.

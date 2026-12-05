@@ -132,6 +132,12 @@ impl Ledger {
 
     pub fn account(&self) -> &str { &self.account }
 
+    pub fn set_account(&mut self, account: &str) {
+        if !account.is_empty() {
+            self.account = account.to_string();
+        }
+    }
+
     pub fn records(&self) -> &[Record] { &self.records }
 
     // Guarda em memória mantendo os índices (dedupe, último ouro).
