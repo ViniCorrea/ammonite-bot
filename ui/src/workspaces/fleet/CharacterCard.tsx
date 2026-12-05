@@ -1,30 +1,21 @@
 // Cartão de um personagem: quem é, o cooldown, o estado do supervisor, o passo atual e o objetivo.
-import {
-  BedDouble,
-  CircleDot,
-  Footprints,
-  Hammer,
-  Landmark,
-  Pickaxe,
-  ScrollText,
-  Shirt,
-  Store,
-  Swords,
-  TriangleAlert,
-  type LucideIcon,
-} from "lucide-react";
+import { CircleDot, TriangleAlert } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { memo } from "react";
+import { memo, useLayoutEffect, useState } from "react";
+import { SceneStrip } from "@/components/scene/SceneStrip";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { CooldownRing } from "@/components/viz/CooldownRing";
 import { ProgressBar } from "@/components/viz/ProgressBar";
+import { useCountdownRunning } from "@/hooks/useCountdownRunning";
 import { useNow } from "@/hooks/useNow";
 import { useReducedMotionPref } from "@/hooks/useReducedMotionPref";
 import { translateBot, translateRole, useI18n } from "@/i18n";
 import { characterStatus, goalSummary, type Tone } from "@/lib/fleet";
+import { sceneFor } from "@/lib/scene";
+import { STEP_COLOR, STEP_ICON } from "@/lib/stepIcons";
+import { remaining } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import type { CharacterView } from "@/protocol/CharacterView";
-import type { StepKind } from "@/protocol/StepKind";
 import { useBot } from "@/state/store";
 import type { CooldownAnchor } from "@/state/types";
 import { CardMenu } from "./CardMenu";
@@ -66,6 +57,8 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
   const now = useNow(1_000, counting && live);
   const status = characterStatus(c, now + clockOffsetMs, lang, bot);
   const goal = goalSummary(c, lang);
+  // Sem conexão, parado ou ainda não carregado: o anel e a cena não sabem nada.
+  const frozen = !live || !running || !c.loaded;
 
   const pinned = c.goal?.source === "pinned";
 
@@ -102,8 +95,8 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
                 {t.fleet.level(c.loaded && c.level > 0 ? c.level : null)}
               </p>
             </div>
-            {/* Sem conexão, parado ou ainda não carregado, o anel não sabe nada: "—", nunca "ready". */}
-            <CooldownRing anchor={anchor} frozen={!live || !running || !c.loaded} size={38} />
+            {/* Congelado, o anel mostra "—", nunca "ready". */}
+            <CooldownRing anchor={anchor} frozen={frozen} size={38} />
           </header>
 
           <div className="mt-3 flex min-h-[22px] items-start gap-2">
@@ -129,6 +122,8 @@ export const CharacterCard = memo(function CharacterCard({ c, anchor, live, cloc
               )}
             </div>
           </div>
+
+          <Scenery c={c} anchor={anchor} frozen={frozen} />
 
           <Step c={c} running={running} />
 
@@ -207,32 +202,32 @@ function StatusBadge({ label, tone }: { label: string; tone: Tone }) {
   );
 }
 
-const STEP_ICON: Record<StepKind, LucideIcon> = {
-  fight: Swords,
-  gather: Pickaxe,
-  craft: Hammer,
-  bank: Landmark,
-  move: Footprints,
-  rest: BedDouble,
-  equip: Shirt,
-  task: ScrollText,
-  market: Store,
-  other: CircleDot,
-};
+/** O que falta da contagem quando ela chega (ou quando o cartão monta no meio dela). */
+function useRemainingAtArrival(anchor: CooldownAnchor | undefined): number {
+  const [ms, setMs] = useState(() => remaining(anchor, Date.now()).ms);
+  // Antes da pintura, como em `useNow`: a caminhada nunca começa com a duração da anterior.
+  useLayoutEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- ler o relógio quando a contagem muda é o objetivo
+    setMs(remaining(anchor, Date.now()).ms);
+  }, [anchor]);
+  return ms;
+}
 
-// As mesmas cores da linha do tempo, para o ícone e o bloco falarem a mesma língua.
-const STEP_COLOR: Record<StepKind, string> = {
-  fight: "text-act-fight",
-  gather: "text-act-gather",
-  craft: "text-act-craft",
-  bank: "text-act-bank",
-  move: "text-act-bank",
-  rest: "text-muted-foreground",
-  equip: "text-act-bank",
-  task: "text-act-bank",
-  market: "text-act-bank",
-  other: "text-act-bank",
-};
+/** A cena do que o personagem está fazendo agora. */
+function Scenery({ c, anchor, frozen }: { c: CharacterView; anchor: CooldownAnchor | undefined; frozen: boolean }) {
+  const awaiting = useBot((s) => s.data?.awaitingCooldown[c.name] ?? false);
+  const stepTile = useBot((s) => s.data?.stepTile[c.name]);
+  const active = useCountdownRunning(anchor, awaiting);
+  const still = useReducedMotionPref();
+  const moveMs = useRemainingAtArrival(anchor);
+  const scene = sceneFor({ c, frozen, active, stepTile });
+  const idle = scene.pose === "frozen" || scene.pose === "waiting";
+  return (
+    <div className="mt-2.5">
+      <SceneStrip scene={scene} kind={idle ? null : (c.step?.kind ?? null)} still={still} moveMs={moveMs} />
+    </div>
+  );
+}
 
 /** O passo atual troca com um fade cruzado curto; fora de execução não há passo atual. */
 function Step({ c, running }: { c: CharacterView; running: boolean }) {

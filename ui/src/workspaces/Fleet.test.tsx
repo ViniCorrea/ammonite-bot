@@ -314,3 +314,11 @@ it("the_health_tile_counts_nobody_as_running_while_the_bot_is_stopped", () => {
   expect(health).toHaveTextContent("2 stopped");
   expect(health).not.toHaveTextContent("running");
 });
+
+it("each card has a scene, grey when the character is not running", () => {
+  const asleep = { state: "sleeping" as const, restarts_last_hour: 0, next_restart_at: null, reason: "idle" as const };
+  load(snapshot({ characters: [character({ name: "Ayla", skin: "men1" }), character({ name: "Dara", skin: "men2", supervisor: asleep })] }));
+  render(<Fleet />);
+  expect(card("Ayla").querySelector("[data-scene]")).toHaveAttribute("data-scene", "waiting");
+  expect(card("Dara").querySelector("[data-scene]")).toHaveAttribute("data-scene", "frozen");
+});

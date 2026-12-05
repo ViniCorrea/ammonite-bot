@@ -1,0 +1,119 @@
+/* Cena do cartão. Só `transform`, `opacity` e `filter` se movem. */
+.scene {
+  position: relative;
+  height: 100px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #0b0c0f linear-gradient(#161a22 72%, #232a34 72%);
+}
+.scene img {
+  position: absolute;
+  image-rendering: pixelated;
+  user-select: none;
+}
+
+.scene-ground { position: absolute; inset: 0; }
+.scene-ground img { position: static; width: 100%; height: 100%; object-fit: cover; }
+.scene-ground::after { content: ""; position: absolute; inset: 0; background: rgb(11 12 15 / 0.6); }
+.scene-scroll { right: auto; width: 200%; display: flex; }
+.scene-scroll img { width: 50%; }
+.scene-scroll-once { animation: scene-scroll linear both; }
+.scene-scroll-loop { animation: scene-scroll 4s linear infinite; }
+
+.scene-hero { position: absolute; bottom: 10px; left: 14%; width: 42px; height: 60px; transform-origin: bottom center; }
+.scene .scene-hero img { bottom: 0; left: 0; width: 42px; height: 60px; }
+.scene .scene-target {
+  right: 8%;
+  bottom: 10px;
+  height: 64px;
+  max-width: min(80px, 42%);
+  object-fit: contain;
+  object-position: bottom;
+  transform-origin: bottom center;
+}
+.scene .scene-tool { left: calc(14% + 32px); bottom: 34px; height: 26px; transform-origin: bottom left; }
+.scene-track { position: absolute; left: calc(14% + 40px); right: 10%; bottom: 22px; height: 28px; }
+.scene-carry { position: relative; width: 100%; height: 100%; }
+.scene .scene-item { position: absolute; left: 0; bottom: 0; height: 28px; width: auto; }
+.scene-coin {
+  width: 18px !important;
+  height: 18px !important;
+  border-radius: 9999px;
+  background: radial-gradient(circle at 35% 35%, #ffe9a3, #e0a526 60%, #9c6b0e);
+}
+.scene-zzz {
+  position: absolute;
+  left: calc(50% + 18px);
+  bottom: 52px;
+  color: #cdd3ff;
+  font: 700 13px/1 var(--font-sans, sans-serif);
+  animation: scene-pop 2s ease-out infinite;
+}
+.scene-fallback { position: absolute; inset: 0; display: grid; place-items: center; }
+
+/* Sem alvo ao lado: personagem no meio. */
+[data-scene="waiting"] .scene-hero,
+[data-scene="frozen"] .scene-hero,
+[data-scene="rest"] .scene-hero,
+[data-scene="move"] .scene-hero { left: calc(50% - 21px); }
+
+[data-scene="waiting"] .scene-hero,
+[data-scene="rest"] .scene-hero,
+[data-scene="deposit"] .scene-hero,
+[data-scene="withdraw"] .scene-hero,
+[data-scene="hand"] .scene-hero,
+[data-scene="eat"] .scene-hero,
+[data-scene="equip"] .scene-hero { animation: scene-breathe 3s ease-in-out infinite; }
+[data-scene="rest"] .scene-hero { filter: brightness(0.8); }
+[data-scene="frozen"] { filter: grayscale(1) brightness(0.6); }
+
+[data-scene="fight"] .scene-hero { animation: scene-lunge 1.1s ease-in infinite; }
+[data-scene="fight"] .scene-target { animation: scene-hit 1.1s linear infinite; }
+[data-scene="gather"] .scene-hero { animation: scene-lean 0.9s ease-in infinite; }
+[data-scene="gather"] .scene-tool { animation: scene-swing 0.9s ease-in infinite; }
+[data-scene="gather"] .scene-target { animation: scene-shake 0.9s linear infinite; }
+[data-scene="move"] .scene-hero { animation: scene-hop 0.4s ease-in-out infinite; }
+[data-scene="craft"] .scene-hero { animation: scene-lean 0.9s ease-in infinite; }
+[data-scene="craft"] .scene-item { left: 20px; animation: scene-pop 1.2s ease-out infinite; }
+/* Vai do personagem para o outro lado; voltar é o mesmo caminho ao contrário. */
+[data-scene="deposit"] .scene-carry,
+[data-scene="hand"] .scene-carry { animation: scene-travel 1.4s ease-in infinite; }
+[data-scene="withdraw"] .scene-carry,
+[data-scene="equip"] .scene-carry { animation: scene-travel 1.4s ease-out infinite reverse; }
+[data-scene="eat"] .scene-carry { animation: scene-travel 1.4s ease-in infinite reverse; }
+[data-scene="eat"] .scene-track { left: calc(14% + 24px); right: 55%; bottom: 30px; }
+
+@keyframes scene-scroll { to { transform: translateX(-50%); } }
+@keyframes scene-breathe { 50% { transform: scaleY(0.96); } }
+@keyframes scene-lunge {
+  0%, 55%, 100% { transform: none; }
+  70% { transform: translateX(28px) rotate(8deg); }
+}
+@keyframes scene-hit {
+  0%, 66%, 88%, 100% { transform: none; filter: none; }
+  72% { transform: translateX(6px) scale(0.96); filter: brightness(2.2); }
+  80% { transform: translateX(-3px); }
+}
+@keyframes scene-lean { 0%, 100% { transform: rotate(-6deg); } 60% { transform: rotate(9deg); } }
+@keyframes scene-swing { 0%, 100% { transform: rotate(-35deg); } 60% { transform: rotate(40deg); } }
+@keyframes scene-shake {
+  0%, 55%, 85%, 100% { transform: none; }
+  62% { transform: rotate(4deg); }
+  72% { transform: rotate(-3deg); }
+}
+@keyframes scene-hop { 50% { transform: translateY(-7px) rotate(5deg); } }
+@keyframes scene-pop {
+  0% { transform: translateY(14px) scale(0.4); opacity: 0; }
+  40% { opacity: 1; }
+  100% { transform: translateY(-16px); opacity: 0; }
+}
+@keyframes scene-travel {
+  0% { transform: none; opacity: 0; }
+  15% { opacity: 1; }
+  85% { opacity: 1; }
+  100% { transform: translateX(100%); opacity: 0; }
+}
+
+/* Movimento reduzido (ajuste do app): a mesma cena, parada. */
+[data-still],
+[data-still] * { animation: none !important; }
