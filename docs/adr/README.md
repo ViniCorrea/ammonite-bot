@@ -36,6 +36,7 @@ Documento de arquitetura que originou estas decisões: [`../superpowers/specs/20
 | [0024](0024-historico-de-decisoes.md) | O bot guarda o que pontuou e a interface desenha a decisão | Aceito | ✅ |
 | [0025](0025-so-conquistas-alcancaveis.md) | Conquista com parte impossível não recebe trabalho direto; trocas só em ouro | Aceito | ✅ |
 | [0026](0026-comida-no-lugar-do-descanso.md) | Comer no lugar de descansar; o banco abastece e um produtor cozinha | Aceito | ✅ |
+| [0027](0027-registro-de-economia.md) | Registro de economia em arquivo, um por season, separado das decisões | Aceito | ✅ |
 
 ## Status possíveis
 

@@ -283,6 +283,12 @@ cargo run -- live 50 --ui               # 50 ticks com a UI (`--ui 50` também; 
 
 Argumento desconhecido depois de `live` é erro de boot (linha em `logs/live.log`), não é ignorado.
 
+### Aba Economia (tecla 5)
+
+Mostra o ouro total (banco + personagens), vendas e compras de 7 dias, gasto do dia, valor anunciado contra o preço típico, vagas do banco, o ouro ao longo do tempo, as ordens abertas (com alertas), os negócios e o motivo de cada um, totais por item, recompensas não resgatadas e mercadores presentes. É só leitura: a aba não compra, vende, cancela nem resgata, e abri-la não gera chamadas à API do jogo.
+
+O bot grava `economy-s{n}.jsonl` (um por season) e `economy-last.json` ao lado do `control.json`. Gráfico de ouro, motivos e negócios com NPC começam quando a gravação começa; os negócios do GE vêm semeados com os 7 dias que a API guarda. Com o bot parado, a tela mostra o último dado lido, com a hora ([ADR-0027](docs/adr/0027-registro-de-economia.md)).
+
 ### Iniciar e parar pela interface
 
 Com a UI no ar, a frota pode ser parada e iniciada pelo botão do título (ou `Ctrl+K`) sem matar o processo. `live --ui` começa jogando; `live --ui --idle` sobe **parado** e só joga depois do Start (`--idle` sem interface é erro de boot). Parar é limpo: cada personagem termina o passo em curso. Quando a frota acaba sozinha, o processo continua no ar, parado; só SIGINT/SIGTERM o encerram. A cada Start o estado de conta é refeito do zero, exceto o controle do operador (fixações, pulos, pausas), o gasto do dia, os preços e ordens de mercado próprios e a calibração do planejador ([ADR-0021](docs/adr/0021-bot-como-servico-ocioso.md)).
