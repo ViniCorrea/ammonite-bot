@@ -7,6 +7,7 @@ use artifactsmmo_bot::logging;
 use artifactsmmo_bot::repl;
 use artifactsmmo_bot::server::{self, ServerConfig};
 use artifactsmmo_bot::telemetry::Telemetry;
+use artifactsmmo_bot::history::History;
 use artifactsmmo_bot::world::effects::{EffectBook, EFFECTS_PATH};
 use artifactsmmo_bot::world::knowledge::Knowledge;
 use artifactsmmo_bot::world::loader;
@@ -151,6 +152,10 @@ async fn main() {
             let roster: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
             let dir = Path::new(CONTROL_PATH).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             account.load_economy(dir, season, &roster);
+            // Histórico (SQLite), um arquivo por season ao lado do control.json. Se não abrir,
+            // o bot joga sem ele e /api/health diz "unavailable".
+            account.install_history(History::open(dir, season));
+            let history = account.history();
             // Tasks da UI, abortadas quando o processo termina.
             let ui_tasks = ui.map(|ui| {
                 let sink = ui.telemetry.clone();
@@ -209,6 +214,12 @@ async fn main() {
                 .await;
             for task in ui_tasks.into_iter().flatten() {
                 task.abort();
+            }
+            // Parada limpa: grava o que ficou na fila. A saída forçada (2º sinal, 130) não passa
+            // por aqui e perde esses registros.
+            // PERF: bloqueia a thread do runtime por até 5 s, só na saída do processo.
+            if !history.close(Duration::from_secs(5)) {
+                tracing::warn!(event = "history", "histórico: não terminou de gravar em 5 s — saindo assim mesmo");
             }
             // Sem UI a frota também sai sozinha (fim normal): aí não houve parada a anunciar.
             if switch.shutting_down() {

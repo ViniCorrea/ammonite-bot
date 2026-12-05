@@ -262,8 +262,14 @@ fn authorized(state: &AppState, given: Option<&str>) -> bool {
     }
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true, "protocol_version": PROTOCOL_VERSION}))
+// Sempre 200 com `ok: true`: o bot joga sem o banco, e o app usa esta rota para diagnosticar a
+// conexão. Sem autenticação, então só o estado: nada de mensagem, caminho ou contagem.
+async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let mut body = serde_json::json!({"ok": true, "protocol_version": PROTOCOL_VERSION});
+    if let Some(status) = state.control.as_ref().and_then(|(account, _, _)| account.history().status()) {
+        body["history"] = status.as_str().into();
+    }
+    Json(body)
 }
 
 /// Token do cabeçalho `Authorization: Bearer`.
@@ -572,6 +578,30 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body, serde_json::json!({"ok": true, "protocol_version": PROTOCOL_VERSION}));
+    }
+
+    // Sobe o servidor com o histórico aberto em `dir` e devolve o corpo de /api/health.
+    async fn health_with_history(dir: &std::path::Path) -> (u16, serde_json::Value) {
+        let (t, deps) = control_fixture(dir.join("control.json")).await;
+        deps.0.install_history(crate::history::History::open(dir, Some(9)));
+        let addr = serve_control(t, Some(deps), Some("s3cret")).await;
+        let resp = reqwest::get(format!("http://{addr}/api/health")).await.unwrap();
+        (resp.status().as_u16(), resp.json().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn health_traz_o_estado_do_historico() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = serde_json::json!({"ok": true, "protocol_version": PROTOCOL_VERSION, "history": "ok"});
+        assert_eq!(health_with_history(dir.path()).await, (200, body));
+    }
+
+    #[tokio::test]
+    async fn health_com_banco_inacessivel_responde_200_sem_detalhes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("history-s9.db"), b"isto nao e um banco de dados SQLite, so texto qualquer. ".repeat(4)).unwrap();
+        let body = serde_json::json!({"ok": true, "protocol_version": PROTOCOL_VERSION, "history": "unavailable"});
+        assert_eq!(health_with_history(dir.path()).await, (200, body));
     }
 
     #[tokio::test]
