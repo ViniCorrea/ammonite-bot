@@ -7,6 +7,7 @@ import type { DecisionView } from "@/protocol/DecisionView";
 import type { EconomyView } from "@/protocol/EconomyView";
 import type { Event } from "@/protocol/Event";
 import type { EventPayload } from "@/protocol/EventPayload";
+import type { HistoryStatus } from "@/protocol/HistoryStatus";
 import type { HealthView } from "@/protocol/HealthView";
 import type { PlannerView } from "@/protocol/PlannerView";
 
@@ -43,6 +44,8 @@ export type BotData = {
   control: ControlState;
   bot: BotView;
   economy: EconomyView;
+  /** Gravação do histórico no bot; `null` = sem histórico. */
+  history: HistoryStatus | null;
   activity: ActivityEvent[];
   feed: FeedEvent[];
   cooldowns: Record<string, CooldownAnchor>;

@@ -160,7 +160,7 @@ async fn main() {
             let ui_tasks = ui.map(|ui| {
                 let sink = ui.telemetry.clone();
                 logging::set_ui_sink(move |character, line| sink.log(character, line));
-                let sampler = tokio::spawn(sample_rates(ui.telemetry, budget.clone()));
+                let sampler = tokio::spawn(sample_rates(ui.telemetry, budget.clone(), account.clone()));
                 tracing::info!(event = "ui", addr = %ui.addr, "ui: ouvindo em {}", ui.addr);
                 [ui.server, sampler]
             });
@@ -312,11 +312,13 @@ fn rate_views(budget: &RateBudget) -> Vec<RateView> {
 }
 
 // O 1º tick do interval é imediato: a UI já nasce com os números. Roda até ser abortada.
-async fn sample_rates(telemetry: Telemetry, budget: Arc<RateBudget>) {
+// Também publica o estado do histórico, no mesmo ritmo e mesmo com o bot parado.
+async fn sample_rates(telemetry: Telemetry, budget: Arc<RateBudget>, account: AccountHandle) {
     let mut every = tokio::time::interval(RATE_SAMPLE_EVERY);
     loop {
         every.tick().await;
         telemetry.rate(rate_views(&budget));
+        telemetry.history(account.history().status().map(Into::into));
     }
 }
 

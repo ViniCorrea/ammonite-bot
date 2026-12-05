@@ -10,6 +10,13 @@ const step: StepInfo = { tick: 7, kind: "fight", label: "Fight", decision: "Figh
 const cooldown = { expires_at: iso(30_000), total_seconds: 30, reason: "fight" };
 const base = () => fromSnapshot(snapshot({ seq: 10, characters: [character({ name: "Ayla" })] }), clock);
 
+it("o estado do histórico vem do snapshot e muda por evento", () => {
+  const d = fromSnapshot(snapshot({ seq: 10, history: "ok" }), clock);
+  expect(d.history).toBe("ok");
+  const next = applyEvent(d, { seq: 11, at: iso(0), payload: { kind: "HistoryChanged", status: "unavailable" } }, clock);
+  expect(next.history).toBe("unavailable");
+});
+
 it("bot_changed_replaces_the_bot_state", () => {
   const bot = { state: "stopping", since: iso(0), ended: null } as const;
   const next = applyEvent(base(), event(11, { kind: "BotChanged", bot }, iso(0)), clock);

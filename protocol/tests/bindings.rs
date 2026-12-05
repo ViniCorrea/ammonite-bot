@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use artifactsmmo_protocol::{
     CharacterRequest, CircuitBreakerTrip, ClientMessage, CommandError, CommandResult, ControlState,
     ErrorCount, Event, EventPayload, GoalDecision, GoalSource, HealthSample, HealthView,
+    HistoryStatus, HistoryView,
     PROTOCOL_VERSION, PinRequest, PinView, RateView, RunState, ServerMessage, SkipDuration,
     SkipRequest, SkipView, UnpinRequest, UnskipRequest,
 };
@@ -26,6 +27,8 @@ fn export_into(dir: &Path) {
     UnskipRequest::export_all(&cfg).expect("exportar UnskipRequest");
     CharacterRequest::export_all(&cfg).expect("exportar CharacterRequest");
     CommandResult::export_all(&cfg).expect("exportar CommandResult");
+    // Resposta de GET /api/history: não é alcançada por `ServerMessage`.
+    HistoryView::export_all(&cfg).expect("exportar HistoryView");
 }
 
 /// Nome -> conteúdo de todo `.ts` em `dir`; diretório ausente conta como vazio.
@@ -78,7 +81,8 @@ fn bindings_are_up_to_date() {
 
 #[test]
 fn wire_shape_is_tagged_and_numbers_are_js_safe() {
-    assert_eq!(PROTOCOL_VERSION, 8);
+    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(serde_json::to_value(HistoryStatus::Unavailable).unwrap(), "unavailable");
 
     let m = ServerMessage::Event(Event {
         seq: 7.0,

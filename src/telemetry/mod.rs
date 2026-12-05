@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use protocol::{
+use protocol::{HistoryStatus, 
     EconomyView,
     AccountView, BotView, DecisionOutcome, DecisionView, CharacterView, CircuitBreakerTrip, ControlState, CooldownView, ErrorCount, Event,
     EventPayload, GoalView, HealthSample, HealthView, PlannerView, RateView, RunState, Snapshot,
@@ -51,6 +51,7 @@ struct State {
     seq: u64,
     account: AccountView,
     economy: EconomyView,
+    history: Option<HistoryStatus>,
     characters: Vec<CharacterView>,
     planner: PlannerView,
     health: HealthView,
@@ -88,6 +89,7 @@ fn is_activity(payload: &EventPayload) -> bool {
         | EventPayload::ControlChanged { .. }
         | EventPayload::BotChanged { .. }
         | EventPayload::EconomyUpdated { .. }
+        | EventPayload::HistoryChanged { .. }
         | EventPayload::DecisionMade { .. }
         | EventPayload::DecisionFinished { .. } => false,
     }
@@ -171,6 +173,7 @@ impl State {
             account: self.account.clone(),
             // PERF: clona a vista inteira (≤ ~200 negócios + 1000 pontos) por conexão/resync.
             economy: self.economy.clone(),
+            history: self.history,
             characters: self.characters.clone(),
             planner: self.planner.clone(),
             health: self.health.clone(),
@@ -199,6 +202,7 @@ impl Telemetry {
             seq: 0,
             account: AccountView::default(),
             economy: EconomyView::default(),
+            history: None,
             characters,
             planner: PlannerView::default(),
             health: HealthView::default(),
@@ -368,6 +372,16 @@ impl Telemetry {
         }
         state.economy = view.clone();
         state.emit(EventPayload::EconomyUpdated { economy: Box::new(view) });
+    }
+
+    /// Estado da gravação do histórico; só emite quando muda.
+    pub fn history(&self, status: Option<HistoryStatus>) {
+        let Some(mut state) = self.lock() else { return };
+        if state.history == status {
+            return;
+        }
+        state.history = status;
+        state.emit(EventPayload::HistoryChanged { status });
     }
 
     /// `trend` é daqui (o que vier em `view` é descartado): cada plano novo acrescenta o seu
@@ -552,6 +566,24 @@ mod tests {
 
     fn cooldown() -> CooldownView {
         CooldownView { expires_at: "2026-11-28T00:00:00Z".into(), total_seconds: 5, reason: "fight".into() }
+    }
+
+    #[test]
+    fn historico_so_emite_quando_muda() {
+        let t = fleet();
+        assert_eq!(t.snapshot().unwrap().history, None);
+        let (_, mut rx) = t.subscribe().unwrap();
+        t.history(Some(HistoryStatus::Ok));
+        t.history(Some(HistoryStatus::Ok));
+        t.history(Some(HistoryStatus::Degraded));
+        let mut seen = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let EventPayload::HistoryChanged { status } = e.payload {
+                seen.push(status);
+            }
+        }
+        assert_eq!(seen, [Some(HistoryStatus::Ok), Some(HistoryStatus::Degraded)]);
+        assert_eq!(t.snapshot().unwrap().history, Some(HistoryStatus::Degraded));
     }
 
     #[test]

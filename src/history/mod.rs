@@ -4,7 +4,7 @@
 pub mod store;
 mod writer;
 
-pub use writer::{History, Options, Status};
+pub use writer::{Details, History, Options, Status};
 
 use crate::models::{Character, ItemStack, Skills};
 

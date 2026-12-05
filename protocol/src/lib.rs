@@ -15,7 +15,7 @@ use ts_rs::TS;
 // volume é pequeno frente ao cooldown do jogo e `String` mantém o fio simples.
 
 /// Versão do protocolo anunciada no `Hello`.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Mensagem do bot para a UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -55,6 +55,8 @@ pub struct Snapshot {
     pub control: ControlState,
     pub bot: BotView,
     pub economy: EconomyView,
+    /// Estado da gravação do histórico; `None` = sem histórico.
+    pub history: Option<HistoryStatus>,
     /// Só histórico de atividade (passos, logs, conquistas), do mais antigo ao mais novo. Os
     /// eventos de estado não entram aqui (o estado atual já está nos campos acima), então os
     /// `seq` têm buracos: não use esta lista para detectar evento perdido nem para reaplicar
@@ -93,6 +95,9 @@ pub enum EventPayload {
     EconomyUpdated {
         economy: Box<EconomyView>,
     },
+    HistoryChanged {
+        status: Option<HistoryStatus>,
+    },
     StepStarted {
         character: String,
         step: StepInfo,
@@ -122,6 +127,91 @@ pub enum EventPayload {
         id: f64,
         outcome: DecisionOutcome,
     },
+}
+
+/// Gravação do histórico em SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryStatus {
+    Ok,
+    /// A última gravação falhou, ou algum registro foi perdido desde o boot.
+    Degraded,
+    /// O banco não abriu.
+    Unavailable,
+}
+
+/// Resposta de `GET /api/history`, já somada pelo bot. Instantes em ms desde a época.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct HistoryView {
+    pub from: f64,
+    pub to: f64,
+    /// Largura de cada intervalo: 1 h, ou 1 dia local na season.
+    pub bucket_ms: f64,
+    /// Fuso usado para alinhar os intervalos (somar ao UTC).
+    pub tz_offset_ms: f64,
+    pub details: HistoryDetails,
+    pub xp: Vec<XpPoint>,
+    pub errors: Vec<ErrorPoint>,
+    /// Mudanças de nível; o nível que já valia no começo do período vem com `t == from`.
+    pub levels: Vec<LevelPoint>,
+    pub events: Vec<HistoryEvent>,
+    pub drops: Vec<DropRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct HistoryDetails {
+    pub status: HistoryStatus,
+    pub last_error: Option<String>,
+    /// `None` = nada gravado desde o boot.
+    pub last_write_at: Option<f64>,
+    pub dropped: f64,
+    pub size_bytes: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct XpPoint {
+    /// Início do intervalo.
+    pub t: f64,
+    pub character: String,
+    pub xp: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ErrorPoint {
+    pub t: f64,
+    /// `None` = erro sem código da API (rede, leitura da resposta).
+    pub code: Option<u32>,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct LevelPoint {
+    pub t: f64,
+    pub character: String,
+    /// "" = nível do personagem.
+    pub skill: String,
+    pub level: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct HistoryEvent {
+    pub t: f64,
+    pub character: String,
+    /// "restart" ou "breaker_trip".
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct DropRow {
+    pub code: String,
+    /// "fight" ou "gather".
+    pub kind: String,
+    /// Monstro ou recurso; `None` = tile sem alvo conhecido.
+    pub source: Option<String>,
+    pub quantity: f64,
+    /// Ações bem-sucedidas naquela origem, com ou sem drop.
+    pub actions: f64,
 }
 
 /// Aba Economia. `None` = ainda não lido (a UI mostra um traço, nunca zero).

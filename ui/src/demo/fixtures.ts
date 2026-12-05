@@ -73,6 +73,7 @@ export function snapshot(over: Partial<Snapshot> = {}): Snapshot {
     control: { pins: [], skips: [], paused: [] },
     bot: { state: "running", since: "2026-11-29T12:00:00Z", ended: null },
     economy: emptyEconomy(),
+    history: null,
     recent_events: [],
     ...over,
   };
@@ -389,6 +390,7 @@ export function demoSnapshot(now: number): Snapshot {
 
   return snapshot({
     economy: demoEconomy(now),
+    history: "ok",
     bot: { state: "running", since: new Date(start).toISOString(), ended: null },
     seq: recent.length * 3 + 1,
     account: {

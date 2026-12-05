@@ -4,7 +4,7 @@
 // Thread própria, não task do tokio: o SQLite é síncrono e prenderia um worker do runtime.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -47,13 +47,41 @@ impl Status {
     }
 }
 
+/// O que `GET /api/history` conta sobre a gravação.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Details {
+    pub status: Status,
+    /// Falha ainda em curso (ou o motivo de o banco não ter aberto).
+    pub last_error: Option<String>,
+    /// `None` = nada gravado desde o boot.
+    pub last_write_ms: Option<i64>,
+    pub dropped: u64,
+}
+
+impl From<Status> for protocol::HistoryStatus {
+    fn from(s: Status) -> protocol::HistoryStatus {
+        match s {
+            Status::Ok => protocol::HistoryStatus::Ok,
+            Status::Degraded => protocol::HistoryStatus::Degraded,
+            Status::Unavailable => protocol::HistoryStatus::Unavailable,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Health {
     write_failed: AtomicBool,
     dropped: AtomicU64,
+    // 0 = nada gravado ainda.
+    last_write_ms: AtomicI64,
+    last_error: Mutex<Option<String>>,
 }
 
 impl Health {
+    fn set_error(&self, error: Option<String>) {
+        *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = error;
+    }
+
     fn drop_records(&self, n: u64) {
         if n > 0 && self.dropped.fetch_add(n, Ordering::Relaxed) == 0 {
             tracing::warn!(event = "history", "histórico: registros descartados — o disco não acompanha");
@@ -70,6 +98,7 @@ struct Running {
 }
 
 struct Shared {
+    path: PathBuf,
     // `None` = o banco não abriu.
     running: Option<Running>,
     health: Arc<Health>,
@@ -108,14 +137,16 @@ impl History {
 
     pub fn open_with(dir: &Path, season: Option<i64>, options: Options) -> History {
         let health = Arc::new(Health::default());
-        let running = match start(db_path(dir, season), options, health.clone()) {
+        let path = db_path(dir, season);
+        let running = match start(path.clone(), options, health.clone()) {
             Ok(running) => Some(running),
             Err(e) => {
                 tracing::error!(event = "history", error = %e, "histórico: desligado, o bot segue sem gravar — {e}");
+                health.set_error(Some(e));
                 None
             }
         };
-        History(Some(Arc::new(Shared { running, health })))
+        History(Some(Arc::new(Shared { path, running, health })))
     }
 
     /// Há uma thread recebendo registros? (para não montar registro à toa)
@@ -143,6 +174,23 @@ impl History {
             Status::Degraded
         } else {
             Status::Ok
+        })
+    }
+
+    /// O arquivo desta season; `None` = desligado.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.0.as_ref().map(|s| s.path.clone())
+    }
+
+    pub fn details(&self) -> Option<Details> {
+        let status = self.status()?;
+        let health = &self.0.as_ref()?.health;
+        let last_write = health.last_write_ms.load(Ordering::Relaxed);
+        Some(Details {
+            status,
+            last_error: health.last_error.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            last_write_ms: (last_write != 0).then_some(last_write),
+            dropped: health.dropped.load(Ordering::Relaxed),
         })
     }
 
@@ -194,11 +242,15 @@ fn flush(store: &mut Store, pending: &mut Vec<Record>, health: &Health) {
     match store.write(pending) {
         Ok(()) => {
             pending.clear();
+            health.last_write_ms.store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
+            // Antes de baixar a flag: quem vê "ok" não pode ler um erro velho.
+            health.set_error(None);
             if health.write_failed.swap(false, Ordering::Relaxed) {
                 tracing::info!(event = "history", "histórico: voltou a gravar");
             }
         }
         Err(e) => {
+            health.set_error(Some(e.to_string()));
             // Um log por sequência de falhas.
             if !health.write_failed.swap(true, Ordering::Relaxed) {
                 tracing::error!(event = "history", error = %e, "histórico: falha ao gravar — {e}");
@@ -306,6 +358,40 @@ mod tests {
         assert!(h.close(CLOSE));
         assert_eq!(h.status(), Some(Status::Unavailable));
         assert_eq!(std::fs::read(&path).unwrap(), junk);
+    }
+
+    #[test]
+    fn detalhes_guardam_o_erro_e_a_ultima_gravacao() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history-s9.db");
+        assert_eq!(History::default().details(), None);
+        let h = History::open_with(dir.path(), Some(9), quick(1024));
+        assert_eq!(h.path(), Some(path.clone()));
+        let d = h.details().unwrap();
+        assert_eq!((d.status, d.last_error, d.last_write_ms, d.dropped), (Status::Ok, None, None, 0));
+        let blocker = locked(&path);
+        h.record(action());
+        espera(|| h.status() == Some(Status::Degraded));
+        assert!(h.details().unwrap().last_error.unwrap().contains("locked"));
+        blocker.execute_batch("ROLLBACK").unwrap();
+        h.record(action());
+        espera(|| h.status() == Some(Status::Ok));
+        let d = h.details().unwrap();
+        assert!(d.last_write_ms.is_some());
+        assert_eq!(d.last_error, None);
+        assert!(h.close(CLOSE));
+    }
+
+    #[test]
+    fn detalhes_de_banco_que_nao_abre() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history-s9.db");
+        std::fs::write(&path, b"isto nao e um banco de dados SQLite, so texto qualquer. ".repeat(4)).unwrap();
+        let h = History::open(dir.path(), Some(9));
+        let d = h.details().unwrap();
+        assert_eq!(d.status, Status::Unavailable);
+        assert!(d.last_error.is_some());
+        assert_eq!(h.path(), Some(path));
     }
 
     #[test]

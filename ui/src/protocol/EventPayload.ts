@@ -7,10 +7,11 @@ import type { DecisionOutcome } from "./DecisionOutcome";
 import type { DecisionView } from "./DecisionView";
 import type { EconomyView } from "./EconomyView";
 import type { HealthView } from "./HealthView";
+import type { HistoryStatus } from "./HistoryStatus";
 import type { PlannerView } from "./PlannerView";
 import type { StepInfo } from "./StepInfo";
 
-export type EventPayload = { "kind": "CharacterUpdated", character: CharacterView, } | { "kind": "AccountUpdated", account: AccountView, } | { "kind": "PlanUpdated", planner: PlannerView, } | { "kind": "HealthUpdated", health: HealthView, } | { "kind": "ControlChanged", control: ControlState, } | { "kind": "BotChanged", bot: BotView, } | { "kind": "EconomyUpdated", economy: EconomyView, } | { "kind": "StepStarted", character: string, step: StepInfo, } | { "kind": "StepFinished", character: string, step: StepInfo, ok: boolean, 
+export type EventPayload = { "kind": "CharacterUpdated", character: CharacterView, } | { "kind": "AccountUpdated", account: AccountView, } | { "kind": "PlanUpdated", planner: PlannerView, } | { "kind": "HealthUpdated", health: HealthView, } | { "kind": "ControlChanged", control: ControlState, } | { "kind": "BotChanged", bot: BotView, } | { "kind": "EconomyUpdated", economy: EconomyView, } | { "kind": "HistoryChanged", status: HistoryStatus | null, } | { "kind": "StepStarted", character: string, step: StepInfo, } | { "kind": "StepFinished", character: string, step: StepInfo, ok: boolean, 
 /**
  * `None` também em erro sem código da API.
  */
