@@ -1,17 +1,17 @@
-use artifactsmmo_bot::brain::profile::{parse_characters, CharacterProfile, CharacterSpec, Role};
-use artifactsmmo_bot::brain::account::AccountHandle;
-use artifactsmmo_bot::brain::control::CONTROL_PATH;
-use artifactsmmo_bot::client::{Bucket, HttpGameClient, RateBudget};
-use artifactsmmo_bot::fleet::{self, BotSwitch};
-use artifactsmmo_bot::logging;
-use artifactsmmo_bot::repl;
-use artifactsmmo_bot::server::{self, ServerConfig};
-use artifactsmmo_bot::telemetry::Telemetry;
-use artifactsmmo_bot::history::History;
-use artifactsmmo_bot::world::effects::{EffectBook, EFFECTS_PATH};
-use artifactsmmo_bot::world::knowledge::Knowledge;
-use artifactsmmo_bot::world::loader;
-use artifactsmmo_bot::supervisor::RestartPolicy;
+use ammonite_bot::brain::profile::{parse_characters, CharacterProfile, CharacterSpec, Role};
+use ammonite_bot::brain::account::AccountHandle;
+use ammonite_bot::brain::control::CONTROL_PATH;
+use ammonite_bot::client::{Bucket, HttpGameClient, RateBudget};
+use ammonite_bot::fleet::{self, BotSwitch};
+use ammonite_bot::logging;
+use ammonite_bot::repl;
+use ammonite_bot::server::{self, ServerConfig};
+use ammonite_bot::telemetry::Telemetry;
+use ammonite_bot::history::History;
+use ammonite_bot::world::effects::{EffectBook, EFFECTS_PATH};
+use ammonite_bot::world::knowledge::Knowledge;
+use ammonite_bot::world::loader;
+use ammonite_bot::supervisor::RestartPolicy;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,7 +109,7 @@ async fn main() {
     // `verify`: checagem de contrato somente-leitura (Slice 1). Roda ANTES de carregar o
     // Knowledge — não depende do cache e não envia nenhuma ação.
     if is_verify {
-        let report = artifactsmmo_bot::verify::run(&client, &character_name).await;
+        let report = ammonite_bot::verify::run(&client, &character_name).await;
         println!("{report}");
         let _ = std::fs::create_dir_all("logs");
         let _ = std::fs::write("logs/contract-report.txt", &report);
@@ -147,8 +147,8 @@ async fn main() {
             }
             let has_ui = ui.is_some();
             // Aba Economia: registro ao lado do control.json, um por season.
-            let season = artifactsmmo_bot::client::DataClient::get_server_version(client.as_ref()).await.ok()
-                .and_then(|v| artifactsmmo_bot::brain::ledger::season_of(&v));
+            let season = ammonite_bot::client::DataClient::get_server_version(client.as_ref()).await.ok()
+                .and_then(|v| ammonite_bot::brain::ledger::season_of(&v));
             let roster: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
             let dir = Path::new(CONTROL_PATH).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             account.load_economy(dir, season, &roster);
@@ -323,10 +323,10 @@ async fn sample_rates(telemetry: Telemetry, budget: Arc<RateBudget>, account: Ac
 }
 
 // Carrega o mundo (cache de disco, mesma regra do boot normal) e imprime o relatório.
-async fn run_plan(client: &HttpGameClient) -> Result<(), artifactsmmo_bot::client::GameError> {
+async fn run_plan(client: &HttpGameClient) -> Result<(), ammonite_bot::client::GameError> {
     let knowledge = loader::load(client, Path::new("cache/world.json")).await?
         .with_effect_book(EffectBook::load(Path::new(EFFECTS_PATH)));
-    print!("{}", artifactsmmo_bot::plan_report::run(client, &knowledge).await?);
+    print!("{}", ammonite_bot::plan_report::run(client, &knowledge).await?);
     Ok(())
 }
 
@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn env_task_types_ignored_in_multi_character_mode() {
-        use artifactsmmo_bot::models::TaskKind;
+        use ammonite_bot::models::TaskKind;
         assert!(is_multi_mode(Some("Aaa:miner")) && !is_multi_mode(Some("  ")) && !is_multi_mode(None));
         // Multi: ignorada (mesmo inválida) com aviso; cada personagem fica com o perfil do papel.
         let (p, notice) = task_types_override(true, Some("items")).unwrap();

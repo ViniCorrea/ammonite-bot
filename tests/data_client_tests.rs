@@ -1,4 +1,4 @@
-use artifactsmmo_bot::client::{DataClient, HttpGameClient};
+use ammonite_bot::client::{DataClient, HttpGameClient};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

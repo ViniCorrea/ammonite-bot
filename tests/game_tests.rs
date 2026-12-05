@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use artifactsmmo_bot::client::HttpGameClient;
-use artifactsmmo_bot::game;
+use ammonite_bot::client::HttpGameClient;
+use ammonite_bot::game;
 use chrono::{Duration as ChronoDuration, Utc};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

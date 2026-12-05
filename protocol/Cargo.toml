@@ -1,5 +1,5 @@
 [package]
-name = "artifactsmmo-protocol"
+name = "ammonite-protocol"
 version = "0.1.0"
 edition = "2024"
 

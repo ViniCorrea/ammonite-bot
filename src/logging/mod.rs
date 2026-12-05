@@ -23,9 +23,9 @@ use tracing_subscriber::registry::{LookupSpan, Registry};
 pub const LOG_DIR: &str = "logs/diario";
 pub const KEEP_FILES: usize = 14;
 /// Eventos neste alvo vão só para o JSON (um por ação, sem duplicar o texto).
-pub const ACTION_TARGET: &str = "artifactsmmo_bot::action";
+pub const ACTION_TARGET: &str = "ammonite_bot::action";
 
-const OWN_CRATE: &str = "artifactsmmo_bot";
+const OWN_CRATE: &str = "ammonite_bot";
 
 fn is_own(target: &str) -> bool {
     target.starts_with(OWN_CRATE)

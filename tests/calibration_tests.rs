@@ -2,9 +2,9 @@
 // (tests/fixtures/real_fights.jsonl — autocontido: nunca lê logs/ nem a rede).
 // Cada linha: stats do personagem (HP = HP antes da luta), entrada do catálogo
 // do monstro, e o resultado real (turns, final_hp, result, logs).
-use artifactsmmo_bot::models::CombatStats;
-use artifactsmmo_bot::world::combat::{estimate_fight, simulate_log, simulate_with, strike_damage, Rng};
-use artifactsmmo_bot::world::models::Monster;
+use ammonite_bot::models::CombatStats;
+use ammonite_bot::world::combat::{estimate_fight, simulate_log, simulate_with, strike_damage, Rng};
+use ammonite_bot::world::models::Monster;
 use serde_json::Value;
 
 struct RealFight {

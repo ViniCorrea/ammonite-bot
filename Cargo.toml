@@ -4,7 +4,7 @@ default-members = [".", "protocol"]
 exclude = ["ui/src-tauri"]
 
 [package]
-name = "artifactsmmo-bot"
+name = "ammonite-bot"
 version = "0.1.0"
 edition = "2024"
 
@@ -20,7 +20,7 @@ rustc-hash = "2.1.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std", "env-filter"] }
 tracing-appender = "0.2.5"
-protocol = { package = "artifactsmmo-protocol", path = "protocol" }
+protocol = { package = "ammonite-protocol", path = "protocol" }
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.7.1", features = ["cors"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }

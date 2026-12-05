@@ -1,6 +1,6 @@
-use artifactsmmo_bot::brain::executor::run_cycles;
-use artifactsmmo_bot::brain::step::Step;
-use artifactsmmo_bot::client::HttpGameClient;
+use ammonite_bot::brain::executor::run_cycles;
+use ammonite_bot::brain::step::Step;
+use ammonite_bot::client::HttpGameClient;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

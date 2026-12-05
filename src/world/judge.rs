@@ -186,7 +186,7 @@ fn replay(
 /// Onde vão as lutas que não bateram ou não puderam ser julgadas. Nos testes, um diretório
 /// temporário (como o log).
 pub fn effects_log_dir() -> PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("artifactsmmo-test-effects") } else { PathBuf::from("logs/effects") }
+    if cfg!(test) { std::env::temp_dir().join("ammonite-test-effects") } else { PathBuf::from("logs/effects") }
 }
 
 /// Os itens equipados (um por slot ocupado).

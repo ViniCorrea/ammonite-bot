@@ -1,7 +1,7 @@
 // Regressão com corpos REAIS capturados da API na verificação ao vivo (Task 9 da fatia de
 // equipamento). Os JSONs em tests/fixtures/live/ vieram de logs/api-capture.jsonl; aqui são
 // servidos por um wiremock local — nada de rede de verdade, nada de logs/.
-use artifactsmmo_bot::client::{ActionClient, HttpGameClient};
+use ammonite_bot::client::{ActionClient, HttpGameClient};
 use wiremock::matchers::{method, path, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -44,7 +44,7 @@ async fn real_497_on_unequip_and_swap_with_full_inventory_is_inventory_full_not_
     // Ao vivo, inventário 108/108: `unequip weapon` e `equip apprentice_gloves weapon` (troca
     // com wooden_staff vestido) → HTTP 497. Vira InventoryFull, que NÃO é recusa de gear
     // (estado transitório: some depois de um Deposit) — não entra no skip-list.
-    use artifactsmmo_bot::client::GameError;
+    use ammonite_bot::client::GameError;
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/my/Vangorime/action/unequip"))
         .respond_with(ResponseTemplate::new(497).set_body_json(fixture("unequip_full_inventory_497.json")))
@@ -81,7 +81,7 @@ async fn real_unequip_shield_parses_and_returns_item_to_inventory() {
 async fn real_copper_helmet_craft_parses_xp_and_skill_progress() {
     // Ao vivo: o próprio live_loop fez copper_ore → copper_bar → copper_helmet (gearcrafting 1,
     // 6 barras) → 61 XP, exatamente o modelo da doc; o character traz gearcrafting_xp/_max_xp.
-    use artifactsmmo_bot::world::skills::craft_xp_for_skill;
+    use ammonite_bot::world::skills::craft_xp_for_skill;
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/my/Vangorime/action/crafting"))
         .respond_with(ResponseTemplate::new(200).set_body_json(fixture("craft_copper_helmet.json")))
@@ -99,7 +99,7 @@ async fn real_copper_helmet_craft_parses_xp_and_skill_progress() {
 async fn real_gather_that_levels_up_mining_reports_new_level_and_curve() {
     // Ao vivo: a coleta que subiu mining 2 → 3 devolve 9 XP (nível de ANTES) e o character já
     // no nível 3 com o resto (6/350): max_xp 350 é a tabela oficial (max_xp_at(3)).
-    use artifactsmmo_bot::world::skills::{gather_xp, max_xp_at};
+    use ammonite_bot::world::skills::{gather_xp, max_xp_at};
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/my/Vangorime/action/gathering"))
         .respond_with(ResponseTemplate::new(200).set_body_json(fixture("gather_copper_mining_levelup.json")))
@@ -115,7 +115,7 @@ async fn real_gather_that_levels_up_mining_reports_new_level_and_curve() {
 async fn real_500_fatal_error_is_transient_not_a_gear_refusal() {
     // Ao vivo, no meio de um GearGather: HTTP 500 "Fatal error (Get User)." — erro do servidor.
     // NÃO é recusa de regra: a meta sai só pela janela curta (skip_gear_window), não pela sessão.
-    use artifactsmmo_bot::client::GameError;
+    use ammonite_bot::client::GameError;
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/my/Vangorime/action/gathering"))
         .respond_with(ResponseTemplate::new(500).set_body_json(fixture("gather_500_fatal_error.json")))
@@ -208,7 +208,7 @@ async fn real_gold_deposit_and_withdraw_report_bank_balance() {
 async fn real_market_refusals_map_to_typed_errors_and_are_refusals() {
     // Códigos REAIS observados (nenhum consome cooldown): todos são recusa de mercado (skip-list,
     // sem strike no breaker).
-    use artifactsmmo_bot::client::GameError;
+    use ammonite_bot::client::GameError;
     // (rota, status HTTP, fixture, predicado do erro esperado)
     type Case = (&'static str, u16, &'static str, fn(&GameError) -> bool);
     let cases: Vec<Case> = vec![
@@ -248,8 +248,8 @@ async fn real_book_with_own_order_never_offers_or_prices_against_it() {
     // Book REAL de raw_chicken (GET /grandexchange/orders?code=raw_chicken) + a nossa ordem como a
     // API a listou (`account: "Vangorime"`, 2 × 13). Sem as 3 ordens de eruphoria a 13, a mais
     // barata de OUTRA conta é 14: se a nossa contasse, seria 13 (e o bot "compraria de si").
-    use artifactsmmo_bot::client::DataClient;
-    use artifactsmmo_bot::world::market::{Market, OfferSource};
+    use ammonite_bot::client::DataClient;
+    use ammonite_bot::world::market::{Market, OfferSource};
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/grandexchange/orders"))
         .respond_with(ResponseTemplate::new(200).set_body_json(fixture("ge_orders_raw_chicken_with_own.json")))

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use artifactsmmo_protocol::{
+use ammonite_protocol::{
     CharacterRequest, CircuitBreakerTrip, ClientMessage, CommandError, CommandResult, ControlState,
     ErrorCount, Event, EventPayload, GoalDecision, GoalSource, HealthSample, HealthView,
     HistoryStatus, HistoryView,
@@ -13,7 +13,7 @@ use artifactsmmo_protocol::{
 };
 use ts_rs::{Config, TS};
 
-const HINT: &str = "rode UPDATE_BINDINGS=1 cargo test -p artifactsmmo-protocol";
+const HINT: &str = "rode UPDATE_BINDINGS=1 cargo test -p ammonite-protocol";
 
 /// Exporta todas as raízes do protocolo (WebSocket e comandos HTTP) para `dir`.
 fn export_into(dir: &Path) {

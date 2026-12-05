@@ -1,5 +1,5 @@
-use artifactsmmo_bot::client::HttpGameClient;
-use artifactsmmo_bot::verify;
+use ammonite_bot::client::HttpGameClient;
+use ammonite_bot::verify;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

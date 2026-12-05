@@ -12,19 +12,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "android_system_properties"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "819e7219dbd41043ac279b19830f2efc897156490d7fd6ea916720117ee66311"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "artifactsmmo-bot"
+name = "ammonite-bot"
 version = "0.1.0"
 dependencies = [
- "artifactsmmo-protocol",
+ "ammonite-protocol",
  "axum",
  "chrono",
  "dotenvy",
@@ -46,13 +37,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "artifactsmmo-protocol"
+name = "ammonite-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "tempfile",
  "ts-rs",
+]
+
+[[package]]
+name = "android_system_properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "819e7219dbd41043ac279b19830f2efc897156490d7fd6ea916720117ee66311"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -5,7 +5,7 @@
 //! (`seq`, `tick`, `generation`) usam `f64`, exato até 2^53.
 //!
 //! Depois de mudar um tipo, regenere os bindings com
-//! `UPDATE_BINDINGS=1 cargo test -p artifactsmmo-protocol`.
+//! `UPDATE_BINDINGS=1 cargo test -p ammonite-protocol`.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;

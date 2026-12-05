@@ -2065,7 +2065,7 @@ pub async fn run<C: ActionClient + DataClient>(client: &C, character_name: &str,
     use std::io::{self, Write};
 
     // Banner de boas-vindas: contexto (quem você é) + o empurrão pro `help`.
-    println!("ArtifactsMMO REPL — personagem: {}", character_name);
+    println!("Ammonite REPL — personagem: {}", character_name);
     println!("Digite `help` para ver os comandos, `quit` para sair.");
 
     loop {
