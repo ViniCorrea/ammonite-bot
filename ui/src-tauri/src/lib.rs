@@ -1,4 +1,4 @@
-//! Casca desktop Tauri v2 para o Artifacts Control.
+//! Casca desktop Tauri v2 para o AMMOnite.
 //!
 //! Registra os plugins de notificação do sistema e inicialização automática com o SO
 //! e configura o ícone na bandeja do sistema com restauração rápida da janela principal.
@@ -45,7 +45,7 @@ pub fn run() {
             let abrir = MenuItem::with_id(
                 app,
                 "abrir",
-                "Abrir Artifacts Control",
+                "Abrir AMMOnite",
                 true,
                 None::<&str>,
             )?;
@@ -53,7 +53,7 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&abrir, &sair])?;
 
             let mut bandeja = TrayIconBuilder::with_id(BANDEJA)
-                .tooltip("Artifacts Control")
+                .tooltip("AMMOnite")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, evento| match evento.id.as_ref() {
@@ -80,5 +80,5 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("erro ao iniciar o aplicativo desktop Artifacts Control");
+        .expect("erro ao iniciar o aplicativo desktop AMMOnite");
 }

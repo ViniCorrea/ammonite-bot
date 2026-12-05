@@ -4,13 +4,13 @@
 [workspace]
 
 [package]
-name = "artifacts-control"
+name = "ammonite"
 version = "0.1.0"
 edition = "2021"
-description = "Interface desktop Tauri v2 para controlar a frota do bot ArtifactsMMO"
+description = "Interface desktop do AMMOnite, um bot para ArtifactsMMO"
 
 [lib]
-name = "artifacts_control_lib"
+name = "ammonite_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

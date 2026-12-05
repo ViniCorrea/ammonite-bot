@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    artifacts_control_lib::run();
+    ammonite_lib::run();
 }

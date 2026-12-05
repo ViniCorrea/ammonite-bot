@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Artifacts Control",
+  "productName": "AMMOnite",
   "version": "0.1.0",
-  "identifier": "com.artifactsmmo.control",
+  "identifier": "com.ammonite-bot.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5173",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Artifacts Control",
+        "title": "AMMOnite",
         "width": 1280,
         "height": 820,
         "minWidth": 960,
