@@ -313,7 +313,7 @@ ssh -L 7878:localhost:7878 vm
 Variáveis de ambiente (opcionais):
 
 - `ARTIFACTSMMO_UI_ADDR` — liga a UI neste `IP:porta` sem a flag (a flag vence).
-- `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot` (`Authorization: Bearer`) `/api/ws` (`?token=`) e `/api/control/*` (`Authorization: Bearer`); obrigatório fora de loopback. `/api/health` não exige. **Recomendado mesmo em loopback**: sem token, qualquer processo local ou página numa origem permitida consegue comandar o bot.
+- `ARTIFACTSMMO_UI_TOKEN` — token exigido em `/api/snapshot` e `/api/decisions` (`Authorization: Bearer`) `/api/ws` (`?token=`) e `/api/control/*` (`Authorization: Bearer`); obrigatório fora de loopback. `/api/health` não exige. **Recomendado mesmo em loopback**: sem token, qualquer processo local ou página numa origem permitida consegue comandar o bot.
 - `ARTIFACTSMMO_UI_ORIGINS` — origens extras aceitas, separadas por vírgula (as do Vite e do Tauri locais já entram).
 
 ### Controles do planejador
@@ -337,7 +337,9 @@ A resposta é `{"ok", "error": {"code", "message"} | null, "control": {"pins", "
 
 Fixações, pausas e pulos de 1 h são gravados em `control.json` (ignorado pelo git), no diretório de onde o bot roda, e carregados no `live` mesmo sem a UI. Pulos de sessão não são gravados. Arquivo ausente ou corrompido resulta em estado vazio, com uma linha no log.
 
-A versão atual do protocolo é a **5**: bot e interface precisam usar a mesma.
+`GET /api/decisions?character=NOME` (mesma autenticação do snapshot) devolve as últimas 100 decisões do personagem, da mais antiga à mais nova: o que foi pontuado, a cadeia de objetivos e o resultado. Ficam só em memória.
+
+A versão atual do protocolo é a **6**: bot e interface precisam usar a mesma.
 
 O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a frota em tempo real (indicadores, cartões com cooldown e linha do tempo da última hora), em português brasileiro por padrão com troca para inglês. Veja [`ui/README.md`](ui/README.md) para rodar localmente, usar o modo demo, testar e regenerar os tipos do protocolo.
 

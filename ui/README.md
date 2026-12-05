@@ -39,6 +39,7 @@ Bot e interface precisam falar a mesma versão do protocolo (atualmente **5**); 
 - **Atividade** (tecla `3`): feed virtualizado ao vivo com passos, logs e conquistas, com busca, filtro por personagem (ou sistema), tipo de evento (todos, passos, logs, conquistas), opção **Somente erros** e rolagem automática que pausa ao explorar o histórico.
 - **Saúde** (tecla `4`): painel de telemetria com tempo no ar, versões, estabilidade do supervisor por personagem, gráficos de cota de requisições (ações e dados) e latência da API, distribuição de erros da API (última hora e acumulado por código) e disparos recentes do circuit-breaker.
 - **Detalhe do personagem**: abre ao clicar no cartão da Frota (ou `Enter`). Mostra objetivo, explicação, próximos passos, atividade, equipamento e habilidades, com os botões de pausar/retomar, pular o objetivo atual (1 h), fixar/desafixar e voltar ao automático. `↑`/`↓` troca de personagem; `Esc` volta à Frota.
+  - Aba **Decisões**: as últimas 100 decisões do personagem. Mostra a cadeia de objetivos que a ação serve e a disputa (toda opção pontuada, com a escolhida). `←`/`→` ou clique na faixa inspeciona uma anterior; **Ao vivo** volta a seguir a mais nova.
 - **Notificações** (em **Ajustes**, tecla `5`): chave geral, pedido de permissão do sistema/navegador, envio de teste e chaves por gatilho — **Personagem parado**, **Rajada de reinícios** (≥ 3/h), **Conquista obtida**, **Objetivo fixado travado** e **Conexão perdida** (> 30 s offline).
 - **Menus de contexto** (botão direito): nos cartões da Frota e nas linhas do Planejador.
 - **Paleta `Ctrl+K`**: com a conexão ao vivo, tem comandos para replanejar e, por personagem, pausar/retomar, voltar ao automático e desafixar (quando há fixação).
@@ -84,6 +85,7 @@ Os artefatos finais ficam em `ui/src-tauri/target/release/bundle/`.
 
 Para ver a tela com dados simulados sem conectar a um bot real (não entra no build de produção):
 
+- `http://localhost:5173/?demo&tab=decisions` — abre a aba Decisões do primeiro personagem, com histórico inventado
 - `http://localhost:5173/?demo` — frota completa com 5 personagens e histórico de 1 hora
 - `&still` — desativa animações (útil para capturas de tela)
 - `&bot=stopped|starting|stopping` — estado da frota (padrão: rodando)
