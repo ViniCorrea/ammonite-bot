@@ -93,7 +93,7 @@ O app instalado se atualiza sozinho a partir das [releases do GitHub](https://gi
 1. Suba `version` em `src-tauri/tauri.conf.json` e faça o commit no `master`.
 2. `git tag vX.Y.Z && git push origin master vX.Y.Z` (a tag tem de ser `v` + a versão).
 
-O workflow `release.yml` compila o instalador NSIS, assina e publica `latest.json` junto, com o número do protocolo do bot.
+O workflow `release.yml` compila o instalador NSIS (sem a chave), assina num passo separado e publica `latest.json` junto, com o número do protocolo do bot.
 
 - **Protocolo:** se a versão muda o protocolo, atualize e reinicie o bot antes. O app não instala sozinho uma versão que não fala com o bot; pelo botão, ele avisa.
 - **Quando instala:** sozinho só na abertura (com a chave em **Ajustes → Atualizações** ligada), cada versão uma única vez. A verificação a cada 6 h só notifica.

@@ -34,3 +34,14 @@ test("the app only accepts an installer signed for the announced version", () =>
   const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   assert.equal(conf.plugins.updater.requireSignedVersion, true);
 });
+
+// A chave não pode estar no ambiente do build: ele roda o vite e os `build.rs` de toda a árvore.
+test("only the signing step of the release workflow sees the key", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8");
+  const steps = workflow.split(/^ {6}- /m).slice(1);
+  const withKey = steps.filter((step) => step.includes("secrets.TAURI_SIGNING"));
+  assert.equal(withKey.length, 1);
+  assert.match(withKey[0], /signer sign --app-version/);
+  assert.doesNotMatch(withKey[0], /tauri build/);
+  assert.match(workflow, /persist-credentials: false/);
+});
