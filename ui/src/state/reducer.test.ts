@@ -232,3 +232,26 @@ it("applyEvent_appends_live_log_to_feed_and_caps_at_FEED_CAP", () => {
   expect(oneMore.feed[0].seq).toBe(4);
   expect(oneMore.feed.at(-1)?.seq).toBe(999_999);
 });
+
+const cd = (expires_at: string) => ({ expires_at, total_seconds: 10, reason: "x" });
+const forest = { skin: "forest_1", content: { kind: "monster", code: "chicken" } };
+const spawn = { skin: "spawn", content: null };
+
+it("a_new_step_waits_for_its_own_countdown", () => {
+  const before = fromSnapshot(snapshot({ characters: [character({ cooldown: cd("a"), tile: forest })] }), clock);
+  const started = applyEvent(before, event(2, { kind: "StepStarted", character: "Ayla", step }), clock);
+  expect(started.awaitingCooldown.Ayla).toBe(true);
+  // posição nova com a contagem antiga não libera
+  const old = character({ cooldown: cd("a"), tile: spawn, step });
+  const moved = applyEvent(started, event(3, { kind: "CharacterUpdated", character: old }), clock);
+  expect(moved.awaitingCooldown.Ayla).toBe(true);
+  const fresh = character({ cooldown: cd("b"), tile: spawn, step });
+  const counted = applyEvent(moved, event(4, { kind: "CharacterUpdated", character: fresh }), clock);
+  expect(counted.awaitingCooldown.Ayla).toBeUndefined();
+  expect(counted.stepTile.Ayla).toEqual(forest);
+});
+
+it("a_snapshot_starts_with_no_pending_step_and_no_remembered_tile", () => {
+  const d = fromSnapshot(snapshot(), clock);
+  expect([d.awaitingCooldown, d.stepTile]).toEqual([{}, {}]);
+});

@@ -1,3 +1,4 @@
+import type { TileView } from "@/protocol/TileView";
 import type { AccountView } from "@/protocol/AccountView";
 import type { BotView } from "@/protocol/BotView";
 import type { CharacterView } from "@/protocol/CharacterView";
@@ -43,6 +44,10 @@ export type BotData = {
   activity: ActivityEvent[];
   feed: FeedEvent[];
   cooldowns: Record<string, CooldownAnchor>;
+  /** Passo começou e a contagem dele ainda não chegou. */
+  awaitingCooldown: Record<string, true>;
+  /** Tile do personagem quando o passo atual começou (uma luta perdida o teleporta antes do fim). */
+  stepTile: Record<string, TileView>;
   /** Só os personagens cuja tela de Decisões foi aberta; um snapshot novo esvazia. */
   decisions: Record<string, DecisionView[]>;
   seq: number;

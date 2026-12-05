@@ -49,6 +49,8 @@ export function fromSnapshot(s: Snapshot, clock: Clock): BotData {
     activity: retain(s.recent_events.filter(isActivity), clock),
     feed: s.recent_events.filter(isFeedEvent).slice(-FEED_CAP),
     cooldowns,
+    awaitingCooldown: {},
+    stepTile: {},
     decisions: {},
     seq: s.seq,
   };
@@ -65,6 +67,14 @@ function replaceCharacter(d: BotData, next: CharacterView): BotData["characters"
   return d.characters.map((c) => (c.name === next.name ? next : c));
 }
 
+// Mesma referência quando a chave não está lá, para não redesenhar à toa.
+function without<T>(map: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in map)) return map;
+  const copy = { ...map };
+  delete copy[key];
+  return copy;
+}
+
 function updateCharacter(d: BotData, next: CharacterView, clock: Clock): BotData {
   if (!d.characters.some((c) => c.name === next.name)) return d;
   const prev = d.cooldowns[next.name];
@@ -76,7 +86,12 @@ function updateCharacter(d: BotData, next: CharacterView, clock: Clock): BotData
     if (anchor) cooldowns[next.name] = anchor;
     else delete cooldowns[next.name];
   }
-  return { ...d, characters: replaceCharacter(d, next), cooldowns };
+  let { awaitingCooldown } = d;
+  // Contagem nova = a do passo em curso.
+  if (anchor && anchor !== prev && awaitingCooldown[next.name]) {
+    awaitingCooldown = without(awaitingCooldown, next.name);
+  }
+  return { ...d, characters: replaceCharacter(d, next), cooldowns, awaitingCooldown };
 }
 
 function change(d: BotData, e: Event, clock: Clock): BotData {
@@ -97,7 +112,13 @@ function change(d: BotData, e: Event, clock: Clock): BotData {
     case "StepStarted": {
       // O bot não manda `CharacterUpdated` ao começar um passo: o passo atual vem daqui.
       const c = d.characters.find((c) => c.name === p.character);
-      return c ? { ...d, characters: replaceCharacter(d, { ...c, step: p.step }) } : d;
+      if (!c) return d;
+      return {
+        ...d,
+        characters: replaceCharacter(d, { ...c, step: p.step }),
+        awaitingCooldown: { ...d.awaitingCooldown, [c.name]: true },
+        stepTile: c.tile ? { ...d.stepTile, [c.name]: c.tile } : without(d.stepTile, c.name),
+      };
     }
     case "StepFinished":
     case "AchievementEarned":
