@@ -17,6 +17,9 @@ control.json
 effects.json
 effects.json.tmp
 .control.json.tmp
+economy-s*.jsonl
+economy-last.json
+economy-last.json.tmp
 
 # Interface (ui/)
 ui/node_modules/
