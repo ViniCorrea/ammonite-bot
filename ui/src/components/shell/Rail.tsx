@@ -14,6 +14,7 @@ export const RAIL_ITEMS: Item[] = [
   { workspace: "planner", icon: ListOrdered },
   { workspace: "activity", icon: Activity },
   { workspace: "health", icon: HeartPulse },
+  { workspace: "economy", icon: Coins },
 ];
 export const SETTINGS_ITEM: Item = { workspace: "settings", icon: Settings };
 
@@ -27,19 +28,6 @@ export function Rail() {
       {RAIL_ITEMS.map((item) => (
         <RailButton key={item.workspace} item={item} />
       ))}
-      <Tooltip>
-        <TooltipTrigger asChild>
-          {/* Botão desabilitado não recebe ponteiro; o span segura a dica. */}
-          <span tabIndex={0} className="rounded-lg focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring">
-            <button type="button" disabled aria-label={t.workspaces.economy} className={cn(ITEM, "opacity-35")}>
-              <Coins className="size-[18px]" strokeWidth={1.75} />
-            </button>
-          </span>
-        </TooltipTrigger>
-        <TooltipContent side="right" sideOffset={8}>
-          {t.comingSoon.economyTooltip}
-        </TooltipContent>
-      </Tooltip>
       <div className="flex-1" />
       <RailButton item={SETTINGS_ITEM} />
     </nav>

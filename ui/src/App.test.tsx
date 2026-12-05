@@ -153,7 +153,7 @@ it("settings_stay_reachable_while_offline", async () => {
   expect(screen.getByRole("button", { name: "Add connection" })).toBeInTheDocument();
 });
 
-it("rail_opens_planner_activity_and_health_while_economy_stays_disabled", async () => {
+it("rail_opens_every_workspace", async () => {
   const user = userEvent.setup();
   renderApp();
   act(() => socket().goLive());
@@ -165,7 +165,8 @@ it("rail_opens_planner_activity_and_health_while_economy_stays_disabled", async 
   await user.click(screen.getByRole("button", { name: "Health" }));
   expect(await screen.findByRole("table", { name: "Supervisor stability" })).toBeInTheDocument();
   expect(screen.queryByText("Coming later")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Economy" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Economy" }));
+  expect(screen.getByText("Nothing read yet. Start the bot to collect economy data.")).toBeInTheDocument();
 });
 
 it("the_profile_menu_switches_connection", async () => {

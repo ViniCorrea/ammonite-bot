@@ -20,6 +20,7 @@ import { useToasts } from "@/state/toasts";
 import { Activity } from "@/workspaces/Activity";
 import { CharacterDetail } from "@/workspaces/CharacterDetail";
 import { Fleet } from "@/workspaces/Fleet";
+import { Economy } from "@/workspaces/Economy";
 import { Health } from "@/workspaces/Health";
 import { Planner } from "@/workspaces/Planner";
 import { Settings } from "@/workspaces/Settings";
@@ -145,6 +146,8 @@ function WorkspaceView({ workspace }: { workspace: Workspace }) {
       return <Activity />;
     case "health":
       return <Health />;
+    case "economy":
+      return <Economy />;
   }
 }
 
