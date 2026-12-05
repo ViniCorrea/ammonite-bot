@@ -5,6 +5,7 @@ pub mod brain;
 pub mod repl;
 pub mod world;
 pub mod live_log;
+pub mod logging;
 pub mod verify;
 pub mod gear;
 pub mod supervisor;
