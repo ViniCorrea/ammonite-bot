@@ -355,6 +355,20 @@ O aplicativo da interface (React + TypeScript + Vite) vive em `ui/` e exibe a fr
 
 ---
 
+## CI
+
+O GitHub Actions (`.github/workflows/ci.yml`) roda a cada push no `master` e em cada pull
+request. Para reproduzir localmente:
+
+```bash
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cd ui && npm ci && npm run typecheck && npm run lint && npm test && npm run build
+```
+
+A versão do Rust é fixada em `rust-toolchain.toml`. Não há checagem de `rustfmt` nem build
+do app Windows.
+
 ## Invariantes da API (resumo)
 
 - Base URL: `https://api.artifactsmmo.com`; auth via header `Authorization: Bearer <token>`.
