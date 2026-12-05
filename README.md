@@ -432,8 +432,8 @@ cargo test --locked
 cd ui && npm ci && npm run typecheck && npm run lint && npm test && npm run build
 ```
 
-A versão do Rust é fixada em `rust-toolchain.toml`. Não há checagem de `rustfmt` nem build
-do app Windows.
+A versão do Rust é fixada em `rust-toolchain.toml`. O app Windows (`ui/src-tauri`) é compilado num runner Windows (sem gerar
+instalador). Não há checagem de `rustfmt`.
 
 ## Invariantes da API (resumo)
 
