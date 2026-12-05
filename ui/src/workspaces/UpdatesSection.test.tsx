@@ -116,3 +116,15 @@ it("incompatible_screen_offers_only_the_matching_update", async () => {
   await userEvent.setup().click(installButton());
   expect(install).toHaveBeenCalledTimes(1);
 });
+
+it("incompatible_screen_checks_again_when_it_appears", async () => {
+  const checkUpdate = vi.fn(async () => release(10));
+  setPlatformForTest({ ...browserAdapter, supportsUpdates: true, checkUpdate });
+  useBot.setState({ conn: { phase: "incompatible", botVersion: 10 } });
+  // O app estava na bandeja desde antes da release: o que ele sabe é que está em dia.
+  useUpdate.setState({ status: "current", available: null });
+  render(<IncompatibleScreen />);
+  await act(async () => {});
+  expect(checkUpdate).toHaveBeenCalledTimes(1);
+  expect(installButton()).toBeInTheDocument();
+});

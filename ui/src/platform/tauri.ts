@@ -5,6 +5,8 @@ import { readProtocol } from "@/lib/update";
 import type { AvailableUpdate, NotificationPermissionState, PlatformAdapter } from "./types";
 
 const CHECK_TIMEOUT_MS = 30_000;
+/** Prazo do download inteiro: o plugin não tem nenhum por padrão. */
+const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 /** O `Update` é um recurso do lado Rust; o anterior é fechado antes de guardar outro. */
 let held: Update | null = null;
 
@@ -147,7 +149,7 @@ export const tauriAdapter: PlatformAdapter = {
           else if (e.event === "Progress") received += e.data.chunkLength;
           // PERF: um aviso por pedaço baixado; se a barra pesar, avisar só quando o inteiro mudar.
           onProgress(total ? Math.min(1, received / total) : null);
-        });
+        }, { timeout: DOWNLOAD_TIMEOUT_MS });
       },
     };
   },

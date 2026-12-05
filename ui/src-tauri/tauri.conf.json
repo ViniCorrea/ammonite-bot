@@ -30,6 +30,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyQ0FENjU5MTExM0Y4QkMKUldTOCtCTVJXZGJLRW1YeXQrMUhoVXRVREVRUkdCaXAvYlJLNmt0VUFtdUo3cWFvY3NXbzR0NDQK",
       "endpoints": ["https://github.com/ViniCorrea/ammonite-bot/releases/latest/download/latest.json"],
+      "requireSignedVersion": true,
       "windows": { "installMode": "passive" }
     }
   },

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { buildManifest, checkTag, readProtocolSource } from "./release-manifest.mjs";
 
@@ -27,4 +28,9 @@ test("the manifest has the shape the updater reads, plus the protocol", () => {
     pub_date: "2026-12-05T00:00:00Z",
     platforms: { "windows-x86_64": { signature: "sig", url: "https://x/y.exe" } },
   });
+});
+
+test("the app only accepts an installer signed for the announced version", () => {
+  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  assert.equal(conf.plugins.updater.requireSignedVersion, true);
 });
