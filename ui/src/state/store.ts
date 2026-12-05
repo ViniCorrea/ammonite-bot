@@ -1,9 +1,11 @@
 import { create } from "zustand";
 import { clockOffset } from "@/lib/time";
 import type { ControlState } from "@/protocol/ControlState";
+import type { DecisionView } from "@/protocol/DecisionView";
 import type { Event } from "@/protocol/Event";
 import type { Hello } from "@/protocol/Hello";
 import type { Snapshot } from "@/protocol/Snapshot";
+import { mergeDecisions } from "./decisions";
 import { applyEvent, fromSnapshot } from "./reducer";
 import type { BotData, Clock, ConnState } from "./types";
 
@@ -23,6 +25,9 @@ export type BotStore = {
   onConn(c: ConnState, now: number): void;
   /** Resposta HTTP de um comando: só vale se o controle ainda for o `expected` (o de antes do envio). */
   applyControl(control: ControlState, expected: ControlState): void;
+  /** Começa a guardar as decisões de um personagem (antes de pedir o histórico). */
+  watchDecisions(character: string): void;
+  setDecisions(character: string, list: DecisionView[]): void;
   reset(): void;
 };
 
@@ -64,5 +69,17 @@ export const useBot = create<BotStore>()((set) => ({
   // nossa mudança, publicada antes da resposta). O `seq` não muda: isto não é um evento.
   applyControl: (control, expected) =>
     set((st) => (st.data && st.data.control === expected ? { data: { ...st.data, control } } : {})),
+  watchDecisions: (character) =>
+    set((st) =>
+      st.data && !st.data.decisions[character]
+        ? { data: { ...st.data, decisions: { ...st.data.decisions, [character]: [] } } }
+        : {},
+    ),
+  setDecisions: (character, list) =>
+    set((st) => {
+      if (!st.data) return {};
+      const merged = mergeDecisions(st.data.decisions[character] ?? [], list);
+      return { data: { ...st.data, decisions: { ...st.data.decisions, [character]: merged } } };
+    }),
   reset: () => set(initial),
 }));

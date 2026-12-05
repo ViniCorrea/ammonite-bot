@@ -2,6 +2,7 @@ import type { AccountView } from "@/protocol/AccountView";
 import type { BotView } from "@/protocol/BotView";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { ControlState } from "@/protocol/ControlState";
+import type { DecisionView } from "@/protocol/DecisionView";
 import type { Event } from "@/protocol/Event";
 import type { EventPayload } from "@/protocol/EventPayload";
 import type { HealthView } from "@/protocol/HealthView";
@@ -42,5 +43,7 @@ export type BotData = {
   activity: ActivityEvent[];
   feed: FeedEvent[];
   cooldowns: Record<string, CooldownAnchor>;
+  /** Só os personagens cuja tela de Decisões foi aberta; um snapshot novo esvazia. */
+  decisions: Record<string, DecisionView[]>;
   seq: number;
 };

@@ -2,6 +2,7 @@ import { anchorCooldown } from "@/lib/time";
 import type { CharacterView } from "@/protocol/CharacterView";
 import type { Event } from "@/protocol/Event";
 import type { Snapshot } from "@/protocol/Snapshot";
+import { appendDecision, finishDecision } from "./decisions";
 import type { ActivityEvent, BotData, Clock, CooldownAnchor, FeedEvent } from "./types";
 
 export const ACTIVITY_RETENTION_MS = 75 * 60_000;
@@ -48,8 +49,15 @@ export function fromSnapshot(s: Snapshot, clock: Clock): BotData {
     activity: retain(s.recent_events.filter(isActivity), clock),
     feed: s.recent_events.filter(isFeedEvent).slice(-FEED_CAP),
     cooldowns,
+    decisions: {},
     seq: s.seq,
   };
+}
+
+// Só estende históricos que a tela pediu: os outros personagens não acumulam nada.
+function updateDecisions(d: BotData, name: string, next: (list: BotData["decisions"][string]) => BotData["decisions"][string]): BotData {
+  const list = d.decisions[name];
+  return list ? { ...d, decisions: { ...d.decisions, [name]: next(list) } } : d;
 }
 
 // PERF: busca linear e cópia do array; com 5 personagens um mapa não ganha nada.
@@ -94,9 +102,11 @@ function change(d: BotData, e: Event, clock: Clock): BotData {
     case "StepFinished":
     case "AchievementEarned":
     case "Log":
-    case "DecisionMade":
-    case "DecisionFinished":
       return d;
+    case "DecisionMade":
+      return updateDecisions(d, p.character, (list) => appendDecision(list, p.decision));
+    case "DecisionFinished":
+      return updateDecisions(d, p.character, (list) => finishDecision(list, p.id, p.outcome));
   }
 }
 
