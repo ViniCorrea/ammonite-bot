@@ -88,6 +88,8 @@ Os artefatos finais ficam em `ui/src-tauri/target/release/bundle/`.
 
 ## Publicar uma versão do app
 
+Resumo; o guia completo (segurança, chave, recuperação) está em [`docs/seguranca-e-releases.md`](../docs/seguranca-e-releases.md).
+
 O app instalado se atualiza sozinho a partir das [releases do GitHub](https://github.com/ViniCorrea/ammonite-bot/releases). Publicar é criar uma tag:
 
 1. Suba `version` em `src-tauri/tauri.conf.json` e faça o commit no `master`.

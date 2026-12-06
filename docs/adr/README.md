@@ -46,6 +46,7 @@ Os documentos de design citados nos ADRs (`spec ...`, `design §...`) ficam em `
 | [0034](0034-logs-com-tracing.md) | Logs com `tracing`: texto para humanos e JSON para consulta | Aceito | ✅ |
 | [0035](0035-historico-em-sqlite.md) | Histórico em SQLite, uma linha por ação, gravado por uma thread própria | Aceito | ✅ |
 | [0036](0036-nome-ammonite.md) | O projeto passa a se chamar ammonite-bot | Aceito | 🟡 |
+| [0037](0037-atualizacao-automatica-do-app.md) | O app Windows se atualiza por releases assinadas do GitHub | Aceito | ✅ |
 
 ## Status possíveis
 
